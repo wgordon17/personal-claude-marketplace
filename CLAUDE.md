@@ -14,7 +14,7 @@ make test-review-rules       # Run isolated uv project tests in code-quality/rev
 make test-standup            # Run standup plugin tests (cd standup && uv run --group dev pytest)
 ```
 
-Python 3.13+. Ruff line-length 100, select `E,W,F,I,UP,B,SIM`. Tests live in per-plugin `tests/` directories (see `pyproject.toml` `testpaths`): `dev-guard/tests/`, `chai-bot/tests/`, and `feature-delivery/tests/`, plus `code-quality/review-rules/tests/` (`make test-review-rules`) and `standup/tests/` (`make test-standup`) in their isolated `uv` projects (both wired into `make test` and `make all`).
+Python 3.13+. Ruff line-length 100, select `E,W,F,I,UP,B,SIM`. Tests live in per-plugin `tests/` directories (see `pyproject.toml` `testpaths`): `dev-guard/tests/`, `chai-bot/tests/`, `feature-delivery/tests/`, and `tech-radar/tests/`, plus `code-quality/review-rules/tests/` (`make test-review-rules`) and `standup/tests/` (`make test-standup`) in their isolated `uv` projects (both wired into `make test` and `make all`).
 
 ## Critical Rules
 
@@ -46,7 +46,7 @@ Python 3.13+. Ruff line-length 100, select `E,W,F,I,UP,B,SIM`. Tests live in per
 
 ## Repository Structure
 
-Personal Claude Code plugin marketplace with 15 plugins. Master registry: `.claude-plugin/marketplace.json`.
+Personal Claude Code plugin marketplace with 16 plugins. Master registry: `.claude-plugin/marketplace.json`.
 
 - **LSP plugins (5):** `pyright-uvx`, `vtsls-npx`, `gopls-go`, `vscode-html-css-npx`, `rust-analyzer-rustup`
 - **dev-guard/** — Tool selection guard, commit validation, subagent completion verification
@@ -59,6 +59,7 @@ Personal Claude Code plugin marketplace with 15 plugins. Master registry: `.clau
 - **chai-bot/** — Advisory SessionStart nudge (OSAC-repo-gated) + unrestricted `/chai-bot` command for offloading OSAC research/actions or general second-opinion questions to the Red Hat-internal Chai Bot MCP server; VPN-dependent
 - **standup/** — Config-driven daily standup digest across git, PRs, Jira, Slack, Google Workspace, project memory, and coding transcripts; `/standup` and `/standup-preview` commands, `/standup-onboard` skill, 4 agents (`standup-draft`, `standup-pr-review`, `standup-priorities`, `standup-signals`), and `standup-tool` CLI
 - **feature-delivery/** — Jira feature delivery across T3 Code threads (`/feature-delivery:feature-delivery`): orchestrator, single-cycle worker threads, tracker thread, e2e thread; `featctl` CLI in `feature-delivery/scripts/` owns state, events, gates and the tracker table; tests in `feature-delivery/tests/`
+- **tech-radar/** — Scheduled personal tech radar (new features you could use, compromises, lifecycle risks, superior replacements, and relevant horizon tools across your machine, projects, and AI harness); PEP 723 CLI + `tech_radar` package, `/tech-radar:radar` skill, and hourly LLM-free launchd compromise check
 
 Each plugin ships dual manifests: `.claude-plugin/plugin.json` (Claude Code) and root `plugin.json` (Agent Plugins v1), registered in `.claude-plugin/marketplace.json` and `.agents/plugins/marketplace.json`. Hooks register in `hooks/hooks.json`. Skills live in `skills/*/SKILL.md`.
 
