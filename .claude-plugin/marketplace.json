@@ -3,7 +3,7 @@
   "name": "personal-claude-marketplace",
   "metadata": {
     "description": "Personal Claude Code plugins: LSP servers (uvx/npx) and custom agents",
-    "version": "3.7.0"
+    "version": "3.8.0"
   },
   "owner": {
     "name": "wgordon17"
@@ -158,6 +158,15 @@
       "author": {
         "name": "wgordon17"
       }
+    },
+    {
+      "name": "tech-radar",
+      "version": "0.1.0",
+      "source": "./tech-radar",
+      "description": "Scheduled personal tech radar: new features you could use, compromises, lifecycle risks, superior replacements and relevant new tools across your machine, projects and AI harness",
+      "category": "productivity",
+      "tags": ["tech-radar", "dependencies", "security", "discovery"],
+      "author": { "name": "wgordon17" }
     }
   ]
 }

@@ -136,7 +136,8 @@
         "drawio/**",
         "fetchaller-mcp/**",
         "chai-bot/**",
-        "standup/**"
+        "standup/**",
+        "tech-radar/**"
       ],
       "matchDatasources": [
         "pypi"
@@ -165,7 +166,8 @@
         "drawio/**",
         "fetchaller-mcp/**",
         "chai-bot/**",
-        "standup/**"
+        "standup/**",
+        "tech-radar/**"
       ],
       "matchDatasources": [
         "!pypi"
