@@ -137,7 +137,8 @@
         "fetchaller-mcp/**",
         "chai-bot/**",
         "standup/**",
-        "feature-delivery/**"
+        "feature-delivery/**",
+        "tech-radar/**"
       ],
       "matchDatasources": [
         "pypi"
@@ -167,7 +168,8 @@
         "fetchaller-mcp/**",
         "chai-bot/**",
         "standup/**",
-        "feature-delivery/**"
+        "feature-delivery/**",
+        "tech-radar/**"
       ],
       "matchDatasources": [
         "!pypi"
