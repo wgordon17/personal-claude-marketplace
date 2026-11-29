@@ -9,10 +9,11 @@
 """Automated Betterleaks v1/v2 unified rule-overlay compiler and validator.
 
 Fetches public LeakTK (`leaktk/patterns`) and Google OSV-SCALIBR Veles (`veles.yml`)
-rules, filters out rules that duplicate Betterleaks built-ins or legacy Generic Secret
-noise, normalizes all capture groups to group 1 (so neither v1 `secretGroup` nor v2
-`valueGroup` is required), translates legacy allowlists/entropy to pure Betterleaks v2
-`Expr` `filter` expressions, validates with `betterleaks`, and atomically writes:
+rules, keeps curated LeakTK `alert:repo-owner` and Veles rules not covered (or filtered
+more strictly) by Betterleaks built-ins, normalizes all capture groups to group 1 (so
+neither v1 `secretGroup` nor v2 `valueGroup` is required), translates legacy
+allowlists/entropy to pure Betterleaks v2 `Expr` `filter` expressions, validates with
+`betterleaks`, and atomically writes:
   - ~/.config/betterleaks/overlay-v2.toml (pure `[extend] useDefault = true` v2 config)
   - ~/.config/betterleaks/betterleaks-unified.toml (active runtime config for installed v1/v2)
 """
@@ -67,6 +68,16 @@ CURATED_LEAKTK_RULE_IDS: dict[str, str] = {
     "RA8jFaMQxIg": "leaktk-pkcs12-file",
     "NoSStdj9pfY": "leaktk-url-user-password",
     "Erxpc1eNAD0": "leaktk-vulnerable-gh-workflow",
+    "QqS4RvI6Zmg": "leaktk-authorization-header",
+    "_-9w6-yrc-4": "leaktk-generic-secret-quoted",
+    "hG-qMjbXGro": "leaktk-generic-secret-env",
+    "rnWF160pWNg": "leaktk-generic-secret-yaml",
+    "eCOHX_SKGzA": "leaktk-generic-secret-xml",
+    "mC5kOxQ6kn4": "leaktk-generic-secret-file",
+    "d01DtP9iA8I": "leaktk-base64-aws-secret-key",
+    "RVee3wT2Z4I": "leaktk-base64-openssh-private-key",
+    "pcwMvzsYJ5U": "leaktk-snowflake-oauth-jwt",
+    "TiwMt5e05g4": "leaktk-tines-webhook",
     "bYudTkTa56I": "leaktk-password-hash-yescrypt",
     "fqtWnpN0lfA": "leaktk-password-hash-gost-yescrypt",
     "MxYvbqkT9IM": "leaktk-password-hash-scrypt",
@@ -314,10 +325,14 @@ def _validate_and_smoke_test(config_path: Path, is_v2: bool) -> None:
     ghp_tok = "ghp_" + "9Km4Lp7Qr2Vx8Bn5Ct1Zy6Wd3Jf0HgSqW8eA"
     flag_sec = "LTKF{" + "secret}"
     flag_pub = "LTKF{" + "public}"
+    auth_b64 = "dXNlcjp0b2tl" + "bg==9Km4"
+    short_tok = "ghs_" + "no_401_chunk"
     sample = (
         f'DENO_ORG = "{deno_tok}"\n'
         f'FLAG_HIT = "{flag_sec}"\n'
         f'FLAG_PUB = "{flag_pub}"\n'
+        f"Authorization: Basic {auth_b64}\n"
+        f'access_token: "{short_tok}"\n'
         f'IGNORED = "{ghp_tok}" # notsecret\n'
     )
     cmd = [
@@ -338,9 +353,11 @@ def _validate_and_smoke_test(config_path: Path, is_v2: bool) -> None:
     proc = subprocess.run(cmd, input=sample, capture_output=True, text=True, check=True)
     parsed = json.loads(proc.stdout)
     findings = parsed.get("findings", []) if isinstance(parsed, dict) else parsed
-    if len(findings) != 2:
+    if len(findings) != 4:
         raise RuntimeError(
-            f"Smoke test expected 2 findings (DENO_ORG + LTKF{{secret}}), got {len(findings)}"
+            "Smoke test expected 4 findings "
+            "(DENO_ORG + LeakTK flag + Authorization header + generic secret), "
+            f"got {len(findings)}"
         )
 
 

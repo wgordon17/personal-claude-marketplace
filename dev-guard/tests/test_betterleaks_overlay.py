@@ -35,7 +35,7 @@ sync_mod = _load_sync_module()
 
 
 def _build_fixture_feeds() -> tuple[str, str]:
-    """Create synthetic LeakTK TOML and Veles YAML containing all 22 + 14 curated rule IDs."""
+    """Create synthetic LeakTK TOML and Veles YAML containing all 32 + 14 curated rule IDs."""
     leaktk_rules: list[dict[str, Any]] = []
     for orig_id, readable_id in sync_mod.CURATED_LEAKTK_RULE_IDS.items():
         rule: dict[str, Any] = {
@@ -176,8 +176,14 @@ class TestSyncBetterleaksOverlayUnit:
         (cache_dir / "veles.yml").write_text(veles_yaml, encoding="utf-8")
 
         rules = sync_mod.build_v2_compatible_overlay_rules(offline=True)
-        assert len(rules) == 36
+        assert len(rules) == 46
         by_id = {r["id"]: r for r in rules}
+        assert "leaktk-authorization-header" in by_id
+        assert "leaktk-generic-secret-quoted" in by_id
+        assert "leaktk-base64-aws-secret-key" in by_id
+        assert "leaktk-base64-openssh-private-key" in by_id
+        assert "leaktk-snowflake-oauth-jwt" in by_id
+        assert "leaktk-tines-webhook" in by_id
         # htpasswd regex override
         assert by_id["leaktk-htpasswd-file"]["regex"].startswith(r'(?:^|\n)[^:\s"/]{1,64}:')
         # bitwarden named group normalized to non-capturing group
@@ -230,10 +236,11 @@ class TestSyncBetterleaksOverlayUnit:
             if cmd[:3] in (["betterleaks", "config", "check"], ["betterleaks", "config", "show"]):
                 return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
             if cmd[:2] == ["betterleaks", "stdin"]:
+                smoke_findings = [{"id": "1"}, {"id": "2"}, {"id": "3"}, {"id": "4"}]
                 out = (
-                    json.dumps({"findings": [{"id": "1"}, {"id": "2"}]})
+                    json.dumps({"findings": smoke_findings})
                     if is_v2
-                    else json.dumps([{"id": "1"}, {"id": "2"}])
+                    else json.dumps(smoke_findings)
                 )
                 return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
             raise AssertionError(f"Unexpected run: {cmd}")
@@ -251,12 +258,12 @@ class TestSyncBetterleaksOverlayUnit:
         if is_v2:
             assert summary["schema_mode"] == "v2_extend_overlay"
             assert summary["builtin_rules"] == 0
-            assert summary["total_active_rules"] == 36
+            assert summary["total_active_rules"] == 46
         else:
             assert summary["schema_mode"] == "v1_merged_v2_ready_rules"
             assert summary["builtin_rules"] == 2
-            # 2 builtin + 36 overlay - 1 overlapping ("leaktk-flag") = 37
-            assert summary["total_active_rules"] == 37
+            # 2 builtin + 46 overlay - 1 overlapping ("leaktk-flag") = 47
+            assert summary["total_active_rules"] == 47
 
     def test_sync_all_smoke_test_failure_rolls_back_staging(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -287,7 +294,7 @@ class TestSyncBetterleaksOverlayUnit:
 
         monkeypatch.setattr(subprocess, "run", fake_run_bad_smoke)
 
-        with pytest.raises(RuntimeError, match="Smoke test expected 2 findings"):
+        with pytest.raises(RuntimeError, match="Smoke test expected 4 findings"):
             sync_mod.sync_all(offline=True)
 
         assert existing_active.read_text(encoding="utf-8") == "title = 'existing'\n"
