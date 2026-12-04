@@ -502,6 +502,33 @@ class TestHashForm:
         elapsed_ms = (time.perf_counter() - start) * 1000.0
         assert elapsed_ms < 500.0, f"hash_form took {elapsed_ms:.1f} ms (>= 500 ms)"
 
+    def test_gates_pii_boundary_and_max_output_chars_invariant(self) -> None:
+        # Email straddling the 64 KB truncation boundary is redacted before capping.
+        boundary_email = (
+            ("x" * (MAX_OUTPUT_CHARS - 36)) + " alice.secret@private-corp.org " + ("y" * 100)
+        )
+        res_boundary = redact_event(boundary_email)
+        assert res_boundary.action == "truncate"
+        assert "[EMAIL]" in res_boundary.text
+        assert "alice.secret" not in res_boundary.text
+        assert "private-corp.org" not in res_boundary.text
+        assert len(res_boundary.text) <= MAX_OUTPUT_CHARS
+
+        # Short emails expanding to [EMAIL] cannot exceed MAX_OUTPUT_CHARS.
+        many_emails = "a@b.cd " * 10_000
+        res_emails = redact_event(many_emails)
+        assert res_emails.action == "truncate"
+        assert "a@b.cd" not in res_emails.text
+        assert len(res_emails.text) <= MAX_OUTPUT_CHARS
+
+        # Many small fenced paste blocks whose truncation marker is longer than removed lines
+        # cannot exceed MAX_OUTPUT_CHARS and remain idempotent on re-redaction.
+        tiny_blocks = ("```\n" + ("a\n" * 21) + "```\n") * 1_500
+        res_pastes = redact_event(tiny_blocks)
+        assert res_pastes.action == "truncate"
+        assert len(res_pastes.text) <= MAX_OUTPUT_CHARS
+        assert redact_event(res_pastes.text).text == res_pastes.text
+
 
 class TestStandaloneAndHygiene:
     def test_stdlib_only_and_spec_from_file_location(self) -> None:

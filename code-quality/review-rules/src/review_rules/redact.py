@@ -53,6 +53,9 @@ _EXCLUDED_ENV_KEY_SUFFIXES = ("_PATH", "_DIR", "_HOME", "_URL")
 
 _PEM_BEGIN_RE = re.compile(r"-----BEGIN ([A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?)-----")
 _REDACTED_SPAN_RE = re.compile(r"\[REDACTED:[a-z0-9_]+\]")
+_PROTECTED_MARKER_RE = re.compile(
+    r"\[(?:REDACTED:[a-z0-9_]+|EMAIL|HOST|PASTE: \d+ more lines truncated)\]"
+)
 _AUTH_KW_RE = re.compile(r"(?i)\b(?:bearer|basic)\b")
 _AUTH_CHUNK_SPLIT_RE = re.compile(r"[ \t;,]+")
 _AUTH_KV_CHUNK_RE = re.compile(r"^[A-Za-z0-9_.-]+=(.*)$")
@@ -223,7 +226,9 @@ _RFC1918_RE = re.compile(
 )
 
 _FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
-_PASTE_TRUNC_LINE_RE = re.compile(r"^\[PASTE: \d+ more lines truncated\]\r?$")
+_PASTE_TRUNC_LINE_RE = re.compile(
+    r"^\[(?:PASTE: \d+ more lines truncated|TRUNCATED:\d+ chars)\]\r?$"
+)
 _MULTI_SPACE_RE = re.compile(r" {2,}")
 _PASTE_MARKER_RES: tuple[re.Pattern[str], ...] = (
     re.compile(r"^\s{0,4}\[?(?:\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}|\d{2}:\d{2}:\d{2})"),
@@ -435,7 +440,7 @@ def _cap_output(text: str, extra_pre_sliced: int, cap_idx: int) -> tuple[str, bo
     if len(text) <= effective_limit and extra_pre_sliced == 0:
         return text, False
 
-    redacted_spans = [m.span() for m in _REDACTED_SPAN_RE.finditer(text)]
+    redacted_spans = [m.span() for m in _PROTECTED_MARKER_RE.finditer(text)]
     cut = min(len(text), effective_limit)
     for _ in range(4):
         n_truncated = (len(text) - cut) + extra_pre_sliced
@@ -458,10 +463,10 @@ def _cap_output(text: str, extra_pre_sliced: int, cap_idx: int) -> tuple[str, bo
     return text[:cut] + suffix, True
 
 
-def _scrub_pii(text: str) -> str:
-    text = _EMAIL_RE.sub("[EMAIL]", text)
-    text = _INTERNAL_HOST_RE.sub("[HOST]", text)
-    return _RFC1918_RE.sub("[HOST]", text)
+def _scrub_pii(text: str, cap_idx: int) -> tuple[str, int]:
+    text, cap_idx = _sub_with_cap(_EMAIL_RE, lambda _m: "[EMAIL]", text, cap_idx)
+    text, cap_idx = _sub_with_cap(_INTERNAL_HOST_RE, lambda _m: "[HOST]", text, cap_idx)
+    return _sub_with_cap(_RFC1918_RE, lambda _m: "[HOST]", text, cap_idx)
 
 
 def _is_paste_marker(line: str) -> bool:
@@ -734,9 +739,12 @@ def redact_event(text: str) -> Redacted:
     cap_idx = MAX_OUTPUT_CHARS
     text, cap_idx = _scrub_known_secrets(text, cap_idx)
     text, cap_idx = _apply_patterns(text, cap_idx)
+    text, cap_idx = _scrub_pii(text, cap_idx)
     text, cap_truncated = _cap_output(text, extra_pre_sliced, cap_idx)
-    text = _scrub_pii(text)
     text, paste_truncated = _truncate_pastes(text)
+    if len(text) > MAX_OUTPUT_CHARS:
+        text, post_paste_capped = _cap_output(text, 0, MAX_OUTPUT_CHARS)
+        cap_truncated = cap_truncated or post_paste_capped
 
     if not _passes_entropy_gate(text):
         return Redacted(text="", action="drop", dropped_reason="entropy")

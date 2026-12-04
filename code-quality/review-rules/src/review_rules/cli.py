@@ -59,7 +59,7 @@ def _tighten_existing_empty_store_dir(store_dir: Path) -> None:
         os.lstat(store_dir)
     except FileNotFoundError:
         return
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(store_dir, flags)
     except OSError as exc:
@@ -99,6 +99,8 @@ def _precheck_config_target(store_dir: Path, config_path: Path) -> None:
         os.lstat(config_path)
     except FileNotFoundError:
         return
+    except NotADirectoryError as exc:
+        raise StoreInsecure(f"Expected directory, got non-directory: {config_path.parent}") from exc
     verify_private_path(config_path, is_dir=False)
 
 
@@ -227,12 +229,13 @@ def _cmd_doctor() -> int:
     spool_path = get_spool_path()
     config_path = get_config_path()
 
-    _prune_old_scratch(scratch_root)
-
     checks: list[tuple[bool, str]] = []
     store_ok, store_msg = _check_required_path("store_dir", store_dir, is_dir=True)
     checks.append((store_ok, store_msg))
-    checks.append(_check_optional_path("scratch", scratch_root, is_dir=True))
+    scratch_ok, scratch_msg = _check_optional_path("scratch", scratch_root, is_dir=True)
+    checks.append((scratch_ok, scratch_msg))
+    if store_ok and scratch_ok:
+        _prune_old_scratch(scratch_root)
     db_ok, db_msg = _check_required_path("review.db", db_path, is_dir=False)
     checks.append((db_ok, db_msg))
     wal_ok, wal_msg = _check_optional_path("review.db-wal", wal_path, is_dir=False)
@@ -252,7 +255,10 @@ def _cmd_doctor() -> int:
                 if row is None:
                     checks.append((False, "[fail] schema_version: missing in meta table"))
                 else:
-                    ver = int(row[0])
+                    raw_ver = str(row[0])
+                    ver = int(raw_ver)
+                    if str(ver) != raw_ver:
+                        raise ValueError(f"Non-canonical schema_version: {raw_ver!r}")
                     if ver != SCHEMA_VERSION:
                         checks.append(
                             (
@@ -287,7 +293,7 @@ def _cmd_doctor() -> int:
                 and bool(top_proc.stdout.strip())
                 and Path(top_proc.stdout.strip()).resolve() == repo_path.resolve()
             )
-            if not top_ok or branch_proc.returncode != 0:
+            if not top_ok or branch_proc.returncode != 0 or status_proc.returncode != 0:
                 warnings.append(f"[warn] rules_repo: not a valid git checkout ({repo_path})")
             else:
                 branch = branch_proc.stdout.strip()

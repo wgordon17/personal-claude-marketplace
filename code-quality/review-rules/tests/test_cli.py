@@ -179,6 +179,28 @@ class TestCliInit:
         assert not store_dir.exists()
         assert not (store_dir / "review.db").exists()
 
+    def test_init_refuses_fifo_at_store_dir_without_blocking(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        store_dir = _set_cli_env(monkeypatch, tmp_path)
+        os.mkfifo(store_dir)
+
+        # Default config inside FIFO store_dir fails cleanly without raising NotADirectoryError.
+        assert main(["init"]) == 2
+        assert "Expected directory" in capsys.readouterr().err
+
+        # Custom config outside store_dir reaches _tighten_existing_empty_store_dir on the FIFO
+        # and must fail cleanly without blocking on open().
+        cfg_dir = tmp_path / "cfg-dir"
+        cfg_dir.mkdir(mode=0o700)
+        os.chmod(cfg_dir, 0o700)
+        monkeypatch.setenv("REVIEW_RULES_CONFIG", str(cfg_dir / "config.toml"))
+        assert main(["init"]) == 2
+        assert "Expected directory" in capsys.readouterr().err
+
 
 class TestCliDoctor:
     def test_doctor_warns_and_exits_zero_when_repo_key_and_gh_missing(
@@ -527,3 +549,74 @@ class TestCliDoctor:
         assert "[warn] rules_repo: branch=feature, clean=False" in out
         assert "[warn] anthropic_key:" in out
         assert "0644" in out or "Insecure permissions" in out
+
+    def test_doctor_does_not_prune_scratch_through_symlinked_store_dir(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        real_target = tmp_path / "external-target"
+        real_target.mkdir(mode=0o700)
+        os.chmod(real_target, 0o700)
+        ext_scratch = real_target / "scratch"
+        ext_scratch.mkdir(mode=0o700)
+        os.chmod(ext_scratch, 0o700)
+        old_data = ext_scratch / "keep-me"
+        old_data.mkdir(mode=0o700)
+        os.chmod(old_data, 0o700)
+        old_ts = time.time() - (3 * 86_400)
+        os.utime(old_data, (old_ts, old_ts))
+
+        store_link = tmp_path / "store-link"
+        os.symlink(real_target, store_link)
+        monkeypatch.setenv("REVIEW_RULES_DB", str(store_link / "review.db"))
+        monkeypatch.setenv("REVIEW_RULES_CONFIG", str(store_link / "config.toml"))
+        monkeypatch.setenv("REVIEW_RULES_SPOOL", str(store_link / "spool.jsonl"))
+        monkeypatch.setenv("REVIEW_RULES_REPO", str(tmp_path / "missing-repo"))
+        monkeypatch.setenv("REVIEW_RULES_ANTHROPIC_KEY_FILE", str(tmp_path / "missing.key"))
+        _install_gh_stub(monkeypatch, tmp_path / "bin", exit_code=1)
+
+        assert main(["doctor"]) == 1
+        assert "[fail] store_dir:" in capsys.readouterr().out
+        assert old_data.exists()
+
+    def test_doctor_rejects_non_canonical_schema_version_and_failed_git_status(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        repo = tmp_path / "rules-repo"
+        repo.mkdir()
+        subprocess.run(["git", "init", "-b", "main", str(repo)], check=True, capture_output=True)
+        store_dir = _set_cli_env(monkeypatch, tmp_path, repo_path=repo)
+        _install_gh_stub(monkeypatch, tmp_path / "bin", exit_code=1)
+        assert main(["init"]) == 0
+        capsys.readouterr()
+
+        db_path = store_dir / "review.db"
+        conn = sqlite3.connect(db_path)
+        try:
+            with conn:
+                conn.execute("UPDATE meta SET value = '01' WHERE key = 'schema_version'")
+        finally:
+            conn.close()
+
+        real_run_git = cli_mod.run_git
+
+        def _failing_status_run_git(
+            repo_arg: Path, args: list[str], *rest: object, **kwargs: object
+        ) -> subprocess.CompletedProcess[str]:
+            if args[:1] == ["status"]:
+                return subprocess.CompletedProcess(
+                    ["git", *args], 128, stdout="", stderr="fatal: status error"
+                )
+            return real_run_git(repo_arg, args, *rest, **kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(cli_mod, "run_git", _failing_status_run_git)
+
+        assert main(["doctor"]) == 1
+        out = capsys.readouterr().out
+        assert "[fail] db_open: Non-canonical schema_version: '01'" in out
+        assert "[warn] rules_repo: not a valid git checkout" in out
