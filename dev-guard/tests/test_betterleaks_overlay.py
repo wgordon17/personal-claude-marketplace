@@ -180,6 +180,10 @@ class TestSyncBetterleaksOverlayUnit:
         by_id = {r["id"]: r for r in rules}
         assert "leaktk-authorization-header" in by_id
         assert "leaktk-generic-secret-quoted" in by_id
+        assert "leaktk-generic-secret-env" in by_id
+        assert "leaktk-generic-secret-yaml" in by_id
+        assert "leaktk-generic-secret-xml" in by_id
+        assert "leaktk-generic-secret-file" in by_id
         assert "leaktk-base64-aws-secret-key" in by_id
         assert "leaktk-base64-openssh-private-key" in by_id
         assert "leaktk-snowflake-oauth-jwt" in by_id
@@ -232,10 +236,13 @@ class TestSyncBetterleaksOverlayUnit:
                 return builtin_cfg
             raise AssertionError(f"Unexpected check_output: {cmd}")
 
+        captured_inputs: list[str | None] = []
+
         def fake_run(cmd, **kwargs):
             if cmd[:3] in (["betterleaks", "config", "check"], ["betterleaks", "config", "show"]):
                 return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
             if cmd[:2] == ["betterleaks", "stdin"]:
+                captured_inputs.append(kwargs.get("input"))
                 smoke_findings = [{"id": "1"}, {"id": "2"}, {"id": "3"}, {"id": "4"}]
                 out = (
                     json.dumps({"findings": smoke_findings})
@@ -249,6 +256,18 @@ class TestSyncBetterleaksOverlayUnit:
         monkeypatch.setattr(subprocess, "run", fake_run)
 
         summary = sync_mod.sync_all(offline=True)
+        assert len(captured_inputs) == 1
+        smoke_lines = (captured_inputs[0] or "").splitlines()
+        deno_tok = "ddo_" + "9Km4Lp7Qr2Vx8Bn5Ct1Zy6Wd3Jf0HgSqW8eA"
+        ghp_tok = "ghp_" + "9Km4Lp7Qr2Vx8Bn5Ct1Zy6Wd3Jf0HgSqW8eA"
+        auth_b64 = "dXNlcjp0b2tl" + "bg==9Km4"
+        short_tok = "ghs_" + "no_401_chunk"
+        assert f'DENO_ORG = "{deno_tok}"' in smoke_lines
+        assert 'FLAG_HIT = "LTKF{' + 'secret}"' in smoke_lines
+        assert 'FLAG_PUB = "LTKF{' + 'public}"' in smoke_lines
+        assert f"Authorization: Basic {auth_b64}" in smoke_lines
+        assert f'access_token: "{short_tok}"' in smoke_lines
+        assert f'IGNORED = "{ghp_tok}" # notsecret' in smoke_lines
         assert summary["installed_betterleaks"] == ver_str
         assert (tmp_path / "overlay-v2.toml").is_file()
         assert (tmp_path / "betterleaks-unified.toml").is_file()
@@ -306,6 +325,15 @@ class TestBetterleaksHookSubprocess:
         path.write_text(content, encoding="utf-8")
         path.chmod(0o755)
         return path
+
+    def _shimmed_env(self, bin_dir: Path) -> dict[str, str]:
+        env = os.environ.copy()
+        # Strip BASH_ENV/ENV so non-interactive shells do not source host startup files
+        # that prepend wrapper directories ahead of bin_dir on PATH.
+        env.pop("BASH_ENV", None)
+        env.pop("ENV", None)
+        env["PATH"] = f"{bin_dir}:{env.get('PATH', '/usr/bin:/bin')}"
+        return env
 
     def test_missing_betterleaks_binary_fails_closed(self, tmp_path: Path):
         hook_copy = tmp_path / "betterleaks-hook.sh"
@@ -393,8 +421,7 @@ exit 0
         if ignore_file:
             (repo_dir / ignore_file).write_text("", encoding="utf-8")
 
-        env = os.environ.copy()
-        env["PATH"] = f"{bin_dir}:{env.get('PATH', '/usr/bin:/bin')}"
+        env = self._shimmed_env(bin_dir)
         env["BETTERLEAKS_CONFIG_DIR"] = str(cfg_dir)
 
         proc = subprocess.run(
@@ -456,8 +483,7 @@ exit 0
 """,
         )
 
-        env = os.environ.copy()
-        env["PATH"] = f"{bin_dir}:{env.get('PATH', '/usr/bin:/bin')}"
+        env = self._shimmed_env(bin_dir)
         env["BETTERLEAKS_CONFIG_DIR"] = str(cfg_dir)
 
         proc = subprocess.run(
@@ -497,8 +523,7 @@ exit 0
         bin_dir.mkdir()
         self._make_executable(bin_dir / "betterleaks", "#!/bin/sh\necho 'betterleaks 2.0.0'\n")
 
-        env = os.environ.copy()
-        env["PATH"] = f"{bin_dir}:{env.get('PATH', '/usr/bin:/bin')}"
+        env = self._shimmed_env(bin_dir)
         env["BETTERLEAKS_CONFIG_DIR"] = str(cfg_dir)
         env["GIT_CONFIG_GLOBAL"] = str(gitconfig)
         env["GIT_CONFIG_NOSYSTEM"] = "1"
@@ -563,10 +588,9 @@ exit 0
         bin_dir.mkdir()
         self._make_executable(bin_dir / "betterleaks", "#!/bin/sh\necho 'betterleaks 2.0.0'\n")
 
-        env = os.environ.copy()
+        env = self._shimmed_env(bin_dir)
         env.pop("BETTERLEAKS_CONFIG_DIR", None)
         env["HOME"] = str(home_dir)
-        env["PATH"] = f"{bin_dir}:{env.get('PATH', '/usr/bin:/bin')}"
         env["GIT_CONFIG_GLOBAL"] = str(gitconfig)
         env["GIT_CONFIG_NOSYSTEM"] = "1"
 
