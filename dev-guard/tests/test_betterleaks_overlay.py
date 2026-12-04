@@ -35,7 +35,7 @@ sync_mod = _load_sync_module()
 
 
 def _build_fixture_feeds() -> tuple[str, str]:
-    """Create synthetic LeakTK TOML and Veles YAML containing all 32 + 14 curated rule IDs."""
+    """Create synthetic LeakTK TOML and Veles YAML containing all 36 + 14 curated rule IDs."""
     leaktk_rules: list[dict[str, Any]] = []
     for orig_id, readable_id in sync_mod.CURATED_LEAKTK_RULE_IDS.items():
         rule: dict[str, Any] = {
@@ -176,7 +176,7 @@ class TestSyncBetterleaksOverlayUnit:
         (cache_dir / "veles.yml").write_text(veles_yaml, encoding="utf-8")
 
         rules = sync_mod.build_v2_compatible_overlay_rules(offline=True)
-        assert len(rules) == 46
+        assert len(rules) == 50
         by_id = {r["id"]: r for r in rules}
         assert "leaktk-authorization-header" in by_id
         assert "leaktk-generic-secret-quoted" in by_id
@@ -186,6 +186,10 @@ class TestSyncBetterleaksOverlayUnit:
         assert "leaktk-generic-secret-file" in by_id
         assert "leaktk-base64-aws-secret-key" in by_id
         assert "leaktk-base64-openssh-private-key" in by_id
+        assert "leaktk-aws-secret-access-key" in by_id
+        assert "leaktk-openssh-private-key-body" in by_id
+        assert "leaktk-braintree-access-token" in by_id
+        assert "leaktk-square-oauth-secret" in by_id
         assert "leaktk-snowflake-oauth-jwt" in by_id
         assert "leaktk-tines-webhook" in by_id
         # htpasswd regex override
@@ -243,7 +247,16 @@ class TestSyncBetterleaksOverlayUnit:
                 return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
             if cmd[:2] == ["betterleaks", "stdin"]:
                 captured_inputs.append(kwargs.get("input"))
-                smoke_findings = [{"id": "1"}, {"id": "2"}, {"id": "3"}, {"id": "4"}]
+                rule_key = "rule_id" if is_v2 else "RuleID"
+                secret_key = "secret" if is_v2 else "Secret"
+                smoke_findings = [
+                    {rule_key: "veles.secrets/denopatorg", secret_key: "ddo_smoke"},
+                    {rule_key: "leaktk-flag", secret_key: "secret"},
+                    {rule_key: "leaktk-authorization-header", secret_key: "auth_smoke"},
+                    {rule_key: "leaktk-generic-secret-quoted", secret_key: "tok_smoke"},
+                    # Extra built-in overlap on a positive line must not fail closed
+                    {rule_key: "generic-api-key", secret_key: "tok_smoke"},
+                ]
                 out = (
                     json.dumps({"findings": smoke_findings})
                     if is_v2
@@ -277,15 +290,56 @@ class TestSyncBetterleaksOverlayUnit:
         if is_v2:
             assert summary["schema_mode"] == "v2_extend_overlay"
             assert summary["builtin_rules"] == 0
-            assert summary["total_active_rules"] == 46
+            assert summary["total_active_rules"] == 50
         else:
             assert summary["schema_mode"] == "v1_merged_v2_ready_rules"
             assert summary["builtin_rules"] == 2
-            # 2 builtin + 46 overlay - 1 overlapping ("leaktk-flag") = 47
-            assert summary["total_active_rules"] == 47
+            # 2 builtin + 50 overlay - 1 overlapping ("leaktk-flag") = 51
+            assert summary["total_active_rules"] == 51
 
+    @pytest.mark.parametrize(
+        "bad_findings, expected_err",
+        [
+            (
+                [{"rule_id": "leaktk-flag", "secret": "secret"}],
+                "Smoke test missing expected findings",
+            ),
+            (
+                [
+                    {"rule_id": "veles.secrets/denopatorg", "secret": "ddo_smoke"},
+                    {"rule_id": "leaktk-flag", "secret": "secret"},
+                    {"rule_id": "leaktk-authorization-header", "secret": "auth_smoke"},
+                    {"rule_id": "leaktk-generic-secret-quoted", "secret": "tok_smoke"},
+                    {
+                        "rule_id": "github-pat",
+                        "secret": "ghp_" + "9Km4Lp7Qr2Vx8Bn5Ct1Zy6Wd3Jf0HgSqW8eA",
+                    },
+                ],
+                "Smoke test triggered on negative-control lines",
+            ),
+            (
+                [
+                    {"rule_id": "veles.secrets/denopatorg", "secret": "ddo_smoke"},
+                    {"rule_id": "leaktk-flag", "secret": "secret"},
+                    {"rule_id": "leaktk-flag", "secret": "public"},
+                    {"rule_id": "leaktk-authorization-header", "secret": "auth_smoke"},
+                    {"rule_id": "leaktk-generic-secret-quoted", "secret": "tok_smoke"},
+                ],
+                "Smoke test triggered on negative-control lines",
+            ),
+        ],
+        ids=[
+            "missing-expected-rule",
+            "notsecret-negative-control-triggered",
+            "flag-public-negative-control-triggered",
+        ],
+    )
     def test_sync_all_smoke_test_failure_rolls_back_staging(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        bad_findings: list[dict[str, Any]],
+        expected_err: str,
     ):
         monkeypatch.setenv("BETTERLEAKS_CONFIG_DIR", str(tmp_path))
         cache_dir = tmp_path / "cache"
@@ -307,13 +361,13 @@ class TestSyncBetterleaksOverlayUnit:
                 return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
             if cmd[:2] == ["betterleaks", "stdin"]:
                 return subprocess.CompletedProcess(
-                    cmd, 0, stdout=json.dumps({"findings": [{"id": "only-1"}]}), stderr=""
+                    cmd, 0, stdout=json.dumps({"findings": bad_findings}), stderr=""
                 )
             raise AssertionError(f"Unexpected run: {cmd}")
 
         monkeypatch.setattr(subprocess, "run", fake_run_bad_smoke)
 
-        with pytest.raises(RuntimeError, match="Smoke test expected 4 findings"):
+        with pytest.raises(RuntimeError, match=expected_err):
             sync_mod.sync_all(offline=True)
 
         assert existing_active.read_text(encoding="utf-8") == "title = 'existing'\n"

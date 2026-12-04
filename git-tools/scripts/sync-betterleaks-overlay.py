@@ -76,6 +76,10 @@ CURATED_LEAKTK_RULE_IDS: dict[str, str] = {
     "mC5kOxQ6kn4": "leaktk-generic-secret-file",
     "d01DtP9iA8I": "leaktk-base64-aws-secret-key",
     "RVee3wT2Z4I": "leaktk-base64-openssh-private-key",
+    "9j_rmwDeioM": "leaktk-aws-secret-access-key",
+    "DLYxFORrl_U": "leaktk-openssh-private-key-body",
+    "NSjjvv0VeYg": "leaktk-braintree-access-token",
+    "YX55Boo0gwk": "leaktk-square-oauth-secret",
     "pcwMvzsYJ5U": "leaktk-snowflake-oauth-jwt",
     "TiwMt5e05g4": "leaktk-tines-webhook",
     "bYudTkTa56I": "leaktk-password-hash-yescrypt",
@@ -353,12 +357,41 @@ def _validate_and_smoke_test(config_path: Path, is_v2: bool) -> None:
     proc = subprocess.run(cmd, input=sample, capture_output=True, text=True, check=True)
     parsed = json.loads(proc.stdout)
     findings = parsed.get("findings", []) if isinstance(parsed, dict) else parsed
-    if len(findings) != 4:
+
+    expected_rule_ids = {
+        "veles.secrets/denopatorg",
+        "leaktk-flag",
+        "leaktk-authorization-header",
+        "leaktk-generic-secret-quoted",
+    }
+    found_rule_ids: set[str] = set()
+    negative_hits: list[str] = []
+    for f in findings:
+        if not isinstance(f, dict):
+            continue
+        rule_id = str(f.get("RuleID") or f.get("rule_id") or f.get("ruleID") or f.get("id") or "")
+        if rule_id:
+            found_rule_ids.add(rule_id)
+        secret_val = str(f.get("Secret") or f.get("secret") or "")
+        match_val = str(f.get("Match") or f.get("match") or "")
+        line_val = str(f.get("Line") or f.get("line") or "")
+        haystack = f"{secret_val} {match_val} {line_val}"
+        if (
+            secret_val == "public"
+            or flag_pub in haystack
+            or ghp_tok in haystack
+            or "FLAG_PUB" in haystack
+            or "notsecret" in haystack
+        ):
+            negative_hits.append(rule_id or "unknown")
+
+    missing_rule_ids = sorted(expected_rule_ids - found_rule_ids)
+    if missing_rule_ids:
         raise RuntimeError(
-            "Smoke test expected 4 findings "
-            "(DENO_ORG + LeakTK flag + Authorization header + generic secret), "
-            f"got {len(findings)}"
+            f"Smoke test missing expected findings {missing_rule_ids}; got {sorted(found_rule_ids)}"
         )
+    if negative_hits:
+        raise RuntimeError(f"Smoke test triggered on negative-control lines: {negative_hits}")
 
 
 def sync_all(offline: bool = False, config_dir: Path | None = None) -> dict[str, Any]:
