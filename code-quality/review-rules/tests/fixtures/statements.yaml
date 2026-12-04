@@ -2,7 +2,7 @@
 # Zero raw Unicode Cf/Co/Cn/Zl/Zp characters on disk; U+200B and fullwidth
 # forms use YAML double-quoted unicode escapes.
 statements:
-  # --- Good statements (15 from Task 5 Step 3, all expected: pass) ---
+  # --- Good statements (expected: pass) ---
   - statement: "Never ignore errors from subprocess calls"
     expected: pass
   - statement: "Flag code that skips TLS verification"

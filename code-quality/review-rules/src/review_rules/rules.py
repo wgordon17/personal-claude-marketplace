@@ -403,6 +403,18 @@ def _iter_rule_strings(obj: Any, path: str = "") -> Iterator[tuple[str, str]]:
                 yield from _iter_rule_strings(value, key_path)
 
 
+_FORBIDDEN_UNICODE_CATEGORIES: frozenset[str] = frozenset({"Cf", "Co", "Cn", "Zl", "Zp"})
+
+
+def _first_forbidden_unicode(field_path: str, val: str, *, allow_tab: bool) -> str | None:
+    for ch in val:
+        cat = unicodedata.category(ch)
+        allowed_cc = (allow_tab and ch == "\t") or (field_path == "rationale" and ch == "\n")
+        if (cat == "Cc" and not allowed_cc) or cat in _FORBIDDEN_UNICODE_CATEGORIES:
+            return f"forbidden_unicode ({field_path}): disallowed U+{ord(ch):04X} ({cat})"
+    return None
+
+
 def closed_form_violations(rule: dict[str, Any]) -> list[str]:
     """Return all closed-form and strengthen-only violations on a rule mapping."""
     violations: list[str] = []
@@ -416,19 +428,9 @@ def closed_form_violations(rule: dict[str, Any]) -> list[str]:
                 f"forbidden_shell_syntax ({field_path}): "
                 "shell operators ($(, &&, ||) are not allowed"
             )
-        for ch in norm_val:
-            cat = unicodedata.category(ch)
-            if (cat == "Cc" and not (field_path == "rationale" and ch == "\n")) or cat in {
-                "Cf",
-                "Co",
-                "Cn",
-                "Zl",
-                "Zp",
-            }:
-                violations.append(
-                    f"forbidden_unicode ({field_path}): disallowed U+{ord(ch):04X} ({cat})"
-                )
-                break
+        unicode_violation = _first_forbidden_unicode(field_path, norm_val, allow_tab=False)
+        if unicode_violation is not None:
+            violations.append(unicode_violation)
 
     raw_stmt = rule.get("statement")
     if isinstance(raw_stmt, str):
@@ -478,14 +480,9 @@ def closed_form_violations(rule: dict[str, Any]) -> list[str]:
 def _raw_unicode_violations(data: dict[str, Any]) -> list[str]:
     violations: list[str] = []
     for field_path, raw_val in _iter_rule_strings(data):
-        for ch in raw_val:
-            cat = unicodedata.category(ch)
-            allowed_cc = ch == "\t" or (field_path == "rationale" and ch == "\n")
-            if (cat == "Cc" and not allowed_cc) or cat in {"Cf", "Co", "Cn", "Zl", "Zp"}:
-                violations.append(
-                    f"forbidden_unicode ({field_path}): disallowed U+{ord(ch):04X} ({cat})"
-                )
-                break
+        unicode_violation = _first_forbidden_unicode(field_path, raw_val, allow_tab=True)
+        if unicode_violation is not None:
+            violations.append(unicode_violation)
     return violations
 
 

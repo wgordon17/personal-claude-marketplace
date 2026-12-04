@@ -418,3 +418,67 @@ class TestCliDoctor:
         assert executed_sql.index("PRAGMA busy_timeout = 2000") < next(
             i for i, sql in enumerate(executed_sql) if "schema_version" in sql
         )
+
+    def test_doctor_fails_on_uninitialized_store(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        _set_cli_env(monkeypatch, tmp_path)
+        _install_gh_stub(monkeypatch, tmp_path / "bin", exit_code=1)
+
+        assert main(["doctor"]) == 1
+        out = capsys.readouterr().out
+        assert "[fail] store_dir: missing" in out
+        assert "[fail] review.db: missing" in out
+        assert "[fail] db_open: skipped" in out
+
+    def test_doctor_fails_on_schema_version_errors_and_corrupt_db(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        store_dir = _set_cli_env(monkeypatch, tmp_path)
+        _install_gh_stub(monkeypatch, tmp_path / "bin", exit_code=1)
+        assert main(["init"]) == 0
+        capsys.readouterr()
+
+        db_path = store_dir / "review.db"
+
+        # Missing schema_version row in meta table.
+        conn = sqlite3.connect(db_path)
+        try:
+            with conn:
+                conn.execute("DELETE FROM meta WHERE key = 'schema_version'")
+        finally:
+            conn.close()
+        assert main(["doctor"]) == 1
+        assert "[fail] schema_version: missing in meta table" in capsys.readouterr().out
+
+        # Mismatched schema_version != SCHEMA_VERSION.
+        conn = sqlite3.connect(db_path)
+        try:
+            with conn:
+                conn.execute("INSERT INTO meta (key, value) VALUES ('schema_version', '999')")
+        finally:
+            conn.close()
+        assert main(["doctor"]) == 1
+        assert "[fail] schema_version: 999 (expected " in capsys.readouterr().out
+
+        # Non-integer schema_version triggers ValueError in int(row[0]).
+        conn = sqlite3.connect(db_path)
+        try:
+            with conn:
+                conn.execute("UPDATE meta SET value = 'not-an-int' WHERE key = 'schema_version'")
+        finally:
+            conn.close()
+        assert main(["doctor"]) == 1
+        assert "[fail] db_open:" in capsys.readouterr().out
+
+        # Corrupt 0600 review.db triggers sqlite3.Error.
+        db_path.write_bytes(b"not a sqlite database")
+        os.chmod(db_path, 0o600)
+        assert main(["doctor"]) == 1
+        assert "[fail] db_open:" in capsys.readouterr().out

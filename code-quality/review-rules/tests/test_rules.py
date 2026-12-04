@@ -21,6 +21,7 @@ from review_rules.paths import StoreInsecure, ensure_store_dir
 from review_rules.rules import (
     CATEGORY_DEFAULT_REVIEWERS,
     MAX_RULE_BYTES,
+    RuleCheck,
     RulesUnavailable,
     closed_form_violations,
     default_rule_metadata,
@@ -155,6 +156,31 @@ class TestPinnedLoading:
         assert res3.fetched is False
         assert res3.fetch_error is not None and len(res3.fetch_error) > 0
         assert [r.id for r in res3.candidates] == ["r-first"]
+
+    def test_pinned_fetch_without_store_dir_and_no_fetch_env_override(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, rules_repo: RulesRepo
+    ) -> None:
+        missing_store = tmp_path / "missing-store"
+        monkeypatch.setenv("REVIEW_RULES_DB", str(missing_store / "review.db"))
+
+        rules_repo.commit_file(
+            "rules/r-first.yaml",
+            _dump_rule_yaml(_make_rule_dict("r-first")),
+            push=True,
+        )
+        res = load_rules(rules_repo.path, fetch=True)
+        assert res.fetched is True
+        assert res.fetch_error is None
+        assert not missing_store.exists()
+        assert [r.id for r in res.candidates] == ["r-first"]
+
+        # REVIEW_RULES_NO_FETCH=1 suppresses fetch even when origin is gone and fetch=True.
+        shutil.rmtree(rules_repo.origin)
+        monkeypatch.setenv("REVIEW_RULES_NO_FETCH", "1")
+        res_suppressed = load_rules(rules_repo.path, fetch=True)
+        assert res_suppressed.fetched is False
+        assert res_suppressed.fetch_error is None
+        assert [r.id for r in res_suppressed.candidates] == ["r-first"]
 
     def test_pinned_missing_repo_missing_ref_and_schema_drift_raise_unavailable(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, rules_repo: RulesRepo
@@ -305,6 +331,26 @@ class TestPinnedLoading:
         # Only schema/rule.schema.json uses git show; rules use cat-file --batch.
         assert len(show_calls) == 1
 
+    def test_pinned_rejects_invalid_rule_tree_paths(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, rules_repo: RulesRepo
+    ) -> None:
+        monkeypatch.setenv("REVIEW_RULES_DB", str(tmp_path / "store" / "review.db"))
+        rules_repo.commit_file(
+            "rules/Bad_Name.yaml",
+            _dump_rule_yaml(_make_rule_dict("r-bad-name")),
+            push=False,
+        )
+        rules_repo.commit_file(
+            "rules/nested/r-nested.yaml",
+            _dump_rule_yaml(_make_rule_dict("r-nested")),
+            push=True,
+        )
+
+        res = load_rules(rules_repo.path, fetch=False)
+        rej_by_path = {r.path: r.reason for r in res.rejected}
+        assert "invalid rule path" in rej_by_path["rules/Bad_Name.yaml"]
+        assert "disallowed git object mode=040000 type=tree" in rej_by_path["rules/nested"]
+
 
 class TestParsingAndSchema:
     def test_parse_rejects_all_seven_task2_invalid_cases(self) -> None:
@@ -381,6 +427,35 @@ class TestParsingAndSchema:
         # Global yaml.SafeLoader must remain untouched so standard YAML dates stay date objects.
         parsed_global = yaml.safe_load("d: 2026-01-01")
         assert isinstance(parsed_global["d"], date)
+
+    def test_validate_rule_rejects_id_mismatch(self) -> None:
+        data = _make_rule_dict("r-actual-id")
+        errs = validate_rule(data, "r-other-stem")
+        assert any("id_mismatch:" in e and "r-actual-id" in e and "r-other-stem" in e for e in errs)
+
+    def test_lint_directory_parses_check_and_provenance_optional_fields(
+        self, tmp_path: Path
+    ) -> None:
+        data = _make_rule_dict("r-with-meta")
+        data["provenance"] = {
+            "created_by": "classifier",
+            "created_at": "2026-11-20",
+            "model": "claude-sonnet-5-5",
+            "prompt_version": "v1.2",
+        }
+        data["check"] = {"tool": "ruff", "ref": "B006"}
+
+        lint_dir = tmp_path / "meta-rules"
+        lint_dir.mkdir()
+        (lint_dir / "r-with-meta.yaml").write_text(_dump_rule_yaml(data), encoding="utf-8")
+
+        res = lint_directory(lint_dir)
+        assert res.rejected == ()
+        assert len(res.candidates) == 1
+        rule = res.candidates[0]
+        assert rule.provenance.model == "claude-sonnet-5-5"
+        assert rule.provenance.prompt_version == "v1.2"
+        assert rule.check == RuleCheck(tool="ruff", ref="B006")
 
 
 class TestClosedForm:
@@ -650,3 +725,25 @@ class TestCliLint:
         schema_path.write_text(json.dumps(schema_data, indent=2) + "\n", encoding="utf-8")
         assert main(["lint", "--worktree"]) == 1
         assert "schema drift" in capsys.readouterr().err
+
+    def test_lint_directory_rejects_symlink_dir_subdir_and_invalid_filename(
+        self, tmp_path: Path
+    ) -> None:
+        real_dir = tmp_path / "real-rules"
+        real_dir.mkdir()
+        symlink_dir = tmp_path / "link-rules"
+        os.symlink(real_dir, symlink_dir)
+
+        with pytest.raises(RulesUnavailable, match="non-symlink directory"):
+            lint_directory(symlink_dir)
+
+        (real_dir / "subdir").mkdir()
+        (real_dir / "Bad_Name.yaml").write_text(
+            _dump_rule_yaml(_make_rule_dict("r-bad-name")),
+            encoding="utf-8",
+        )
+
+        res = lint_directory(real_dir)
+        rej_by_path = {r.path: r.reason for r in res.rejected}
+        assert "expected regular file" in rej_by_path["subdir"]
+        assert "invalid rule filename" in rej_by_path["Bad_Name.yaml"]

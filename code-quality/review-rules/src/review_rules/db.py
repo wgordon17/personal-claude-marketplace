@@ -209,6 +209,9 @@ SCHEMA_V1_STATEMENTS: tuple[str, ...] = (
         "CREATE INDEX IF NOT EXISTS idx_outcomes_key_ts ON outcomes(finding_key, ts DESC) "
         "WHERE strength = 'strong' AND kind IN ('accepted', 'dismissed')"
     ),
+    # Keep semantically in sync with db.counters(), which mirrors this view
+    # with inline :rule_id predicate pushdown (SQLite cannot push predicates
+    # past UNION/window CTEs in a view).
     """
     CREATE VIEW IF NOT EXISTS rule_counters AS
     WITH all_rules AS (
@@ -427,7 +430,12 @@ def connect(
 
 
 def counters(conn: sqlite3.Connection, rule_id: str) -> dict[str, Any]:
-    """Return rule_counters row for rule_id, or an all-zero dict if absent."""
+    """Return rule_counters row for rule_id, or an all-zero dict if absent.
+
+    Mirrors the rule_counters view with inline :rule_id predicate pushdown
+    because SQLite cannot push predicates past UNION/window CTEs in a view.
+    Both queries must stay semantically in sync.
+    """
     row = conn.execute(
         """
         WITH
