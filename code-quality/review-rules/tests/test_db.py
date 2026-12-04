@@ -676,3 +676,63 @@ class TestRuleCounters:
             assert view_rows["r-new"] == c_new
         finally:
             conn.close()
+
+    def test_rule_counters_ignores_strong_fixed_outcomes_for_disposition(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        monkeypatch.setenv("REVIEW_RULES_DB", str(tmp_path / "store" / "review.db"))
+        conn = connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            _insert_run(conn, "run-1", started_at="2026-11-20T01:00:00Z")
+            _insert_finding(conn, "run-1", "fk-acc", rule_id="r-fixed-test", verdict="verified")
+            _insert_finding(conn, "run-1", "fk-dis", rule_id="r-fixed-test", verdict="verified")
+            _insert_outcome(
+                conn,
+                "fk-acc",
+                "accepted",
+                strength="strong",
+                ref="ans-1",
+                ts="2026-11-20T02:00:00Z",
+                run_id="run-1",
+            )
+            _insert_outcome(
+                conn,
+                "fk-acc",
+                "fixed",
+                strength="strong",
+                ref="fix-1",
+                ts="2026-11-21T02:00:00Z",
+                run_id="run-1",
+            )
+            _insert_outcome(
+                conn,
+                "fk-dis",
+                "dismissed",
+                strength="strong",
+                ref="ans-2",
+                ts="2026-11-20T02:00:00Z",
+                run_id="run-1",
+            )
+            _insert_outcome(
+                conn,
+                "fk-dis",
+                "fixed",
+                strength="strong",
+                ref="fix-2",
+                ts="2026-11-21T02:00:00Z",
+                run_id="run-1",
+            )
+            conn.execute("COMMIT")
+
+            c = counters(conn, "r-fixed-test")
+            assert c["accepted"] == 1
+            assert c["dismissed"] == 1
+            view_row = dict(
+                conn.execute(
+                    "SELECT * FROM rule_counters WHERE rule_id = 'r-fixed-test'"
+                ).fetchone()
+            )
+            assert view_row == c
+        finally:
+            conn.close()

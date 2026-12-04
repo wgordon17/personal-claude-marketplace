@@ -40,6 +40,7 @@ class Redacted(NamedTuple):
 PatternValidator = Callable[[re.Match[str]], bool]
 
 _KNOWN_SECRETS_CACHE: tuple[str, ...] | None = None
+_KNOWN_SECRETS_PATTERN: re.Pattern[str] | None = None
 
 _SECRET_ENV_KEY_RE = re.compile(
     r"(?i)(?:(?:^|_)(?:TOKEN|KEY|SECRET|PASSWORD|PASSWD|PWD|PAT|AUTH|COOKIE|CREDENTIALS?)(?:_|$)"
@@ -260,9 +261,10 @@ _WS_RUN_RE = re.compile(r"\s+")
 
 
 def reset_known_secrets_cache() -> None:
-    """Clear the cached known-secrets tuple (for unit tests)."""
-    global _KNOWN_SECRETS_CACHE
+    """Clear the cached known-secrets tuple and compiled pattern (for unit tests)."""
+    global _KNOWN_SECRETS_CACHE, _KNOWN_SECRETS_PATTERN
     _KNOWN_SECRETS_CACHE = None
+    _KNOWN_SECRETS_PATTERN = None
 
 
 def _is_secret_env_key(key: str) -> bool:
@@ -313,7 +315,7 @@ def _read_settings_env() -> dict[str, str]:
 
 def load_known_secrets() -> tuple[str, ...]:
     """Load secret env values (>=16 chars) from Claude settings.json env + os.environ."""
-    global _KNOWN_SECRETS_CACHE
+    global _KNOWN_SECRETS_CACHE, _KNOWN_SECRETS_PATTERN
     if _KNOWN_SECRETS_CACHE is not None:
         return _KNOWN_SECRETS_CACHE
 
@@ -324,6 +326,11 @@ def load_known_secrets() -> tuple[str, ...]:
                 values.add(val)
 
     _KNOWN_SECRETS_CACHE = tuple(sorted(values, key=len, reverse=True))
+    _KNOWN_SECRETS_PATTERN = (
+        re.compile("|".join(re.escape(s) for s in _KNOWN_SECRETS_CACHE))
+        if _KNOWN_SECRETS_CACHE
+        else None
+    )
     return _KNOWN_SECRETS_CACHE
 
 
@@ -358,11 +365,10 @@ def _sub_with_cap(
 
 
 def _scrub_known_secrets(text: str, cap_idx: int) -> tuple[str, int]:
-    secrets = load_known_secrets()
-    if not secrets:
+    load_known_secrets()
+    if _KNOWN_SECRETS_PATTERN is None:
         return text, cap_idx
-    pattern = re.compile("|".join(re.escape(s) for s in secrets))
-    return _sub_with_cap(pattern, lambda _m: "[REDACTED:known]", text, cap_idx)
+    return _sub_with_cap(_KNOWN_SECRETS_PATTERN, lambda _m: "[REDACTED:known]", text, cap_idx)
 
 
 def _redact_private_keys(text: str, cap_idx: int) -> tuple[str, int]:
@@ -700,13 +706,15 @@ def _passes_entropy_gate(text: str) -> bool:
         tok = raw_tok.rstrip(".:!?")
         if not tok:
             continue
-        if _URL_SCHEME_RE.match(tok):
+        if "://" in tok and _URL_SCHEME_RE.match(tok):
             if _check_url_token(tok):
                 return False
             continue
+        if len(tok) < ENTROPY_MIN_TOKEN_LEN or not _is_mixed_alnum(tok):
+            continue
         if _is_allowlisted_non_url(tok):
             continue
-        if _is_high_entropy_secret(tok, min_len=ENTROPY_MIN_TOKEN_LEN):
+        if _shannon_entropy(tok) >= ENTROPY_THRESHOLD:
             return False
     return True
 

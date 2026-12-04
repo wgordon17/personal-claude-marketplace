@@ -891,34 +891,23 @@ def load_rules(
 
     vendored_digest, _, _ = _vendored_schema_info()
     try:
-        schema_proc = _run_git_bytes(
+        tree_proc = run_git(
             resolved_repo,
-            ["show", "--no-textconv", "--no-ext-diff", f"{sha}:schema/rule.schema.json"],
+            ["ls-tree", "-l", "-z", sha, "schema/rule.schema.json", "rules/"],
         )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise RulesUnavailable(f"Failed to read schema/rule.schema.json at {sha}: {exc}") from exc
-
-    if schema_proc.returncode != 0:
-        raise RulesUnavailable("schema drift: schema/rule.schema.json missing at pinned commit")
-
-    remote_digest = hashlib.sha256(schema_proc.stdout).hexdigest()
-    if remote_digest != vendored_digest:
-        raise RulesUnavailable("schema drift: schema/rule.schema.json differs from vendored schema")
-
-    try:
-        tree_proc = run_git(resolved_repo, ["ls-tree", "-l", "-z", sha, "rules/"])
     except (OSError, subprocess.TimeoutExpired, UnicodeDecodeError) as exc:
-        raise RulesUnavailable(f"Failed to list rules/ at {sha}: {exc}") from exc
+        raise RulesUnavailable(f"Failed to list schema/rules at {sha}: {exc}") from exc
 
     if tree_proc.returncode != 0:
         detail = _one_line(tree_proc.stderr) or f"git ls-tree exited {tree_proc.returncode}"
-        raise RulesUnavailable(f"Failed to list rules/ at {sha}: {detail}")
+        raise RulesUnavailable(f"Failed to list schema/rules at {sha}: {detail}")
 
     active: list[Rule] = []
     candidates: list[Rule] = []
     retired: list[Rule] = []
     rejected: list[Rejection] = []
     pending_blobs: list[tuple[str, str]] = []
+    schema_oid: str | None = None
 
     for record in tree_proc.stdout.split("\0"):
         if not record:
@@ -931,6 +920,23 @@ def load_rules(
             rejected.append(Rejection(rel_path, f"malformed ls-tree entry: {meta_part!r}"))
             continue
         mode, obj_type, oid, size_str = parts
+
+        if rel_path == "schema/rule.schema.json":
+            if mode != "100644" or obj_type != "blob" or not _GIT_SHA_RE.fullmatch(oid):
+                raise RulesUnavailable(
+                    f"schema drift: schema/rule.schema.json has invalid git object "
+                    f"mode={mode} type={obj_type}"
+                )
+            try:
+                schema_size = int(size_str)
+            except ValueError as exc:
+                raise RulesUnavailable(
+                    f"schema drift: invalid schema blob size {size_str!r}"
+                ) from exc
+            if schema_size > 1_048_576:
+                raise RulesUnavailable("schema drift: schema/rule.schema.json exceeds size limit")
+            schema_oid = oid
+            continue
 
         if rel_path == "rules/.gitkeep" and mode == "100644" and obj_type == "blob":
             continue
@@ -962,7 +968,20 @@ def load_rules(
             continue
         pending_blobs.append((rel_path, oid))
 
-    for rel_path, blob_bytes, batch_err in _batch_read_blobs(resolved_repo, pending_blobs):
+    if schema_oid is None:
+        raise RulesUnavailable("schema drift: schema/rule.schema.json missing at pinned commit")
+
+    batched = _batch_read_blobs(
+        resolved_repo,
+        [("schema/rule.schema.json", schema_oid), *pending_blobs],
+    )
+    _, schema_bytes, schema_err = batched[0]
+    if schema_err is not None or schema_bytes is None:
+        raise RulesUnavailable("schema drift: schema/rule.schema.json missing at pinned commit")
+    if hashlib.sha256(schema_bytes).hexdigest() != vendored_digest:
+        raise RulesUnavailable("schema drift: schema/rule.schema.json differs from vendored schema")
+
+    for rel_path, blob_bytes, batch_err in batched[1:]:
         if batch_err is not None or blob_bytes is None:
             rejected.append(Rejection(rel_path, batch_err or "git_cat_file_error: missing blob"))
             continue
@@ -1041,8 +1060,11 @@ def lint_directory(dir_path: Path | os.PathLike[str]) -> LoadResult:
                 max_bytes=MAX_RULE_BYTES,
                 require_private=False,
             )
-            text = raw.decode("utf-8")
-        except (OSError, ValueError, StoreInsecure, UnicodeDecodeError) as exc:
+            text = raw.decode("utf-8", errors="strict")
+        except UnicodeDecodeError as exc:
+            rejected.append(Rejection(name, f"utf8_decode: {exc}"))
+            continue
+        except (OSError, ValueError, StoreInsecure) as exc:
             rejected.append(Rejection(name, str(exc)))
             continue
 

@@ -328,8 +328,8 @@ class TestPinnedLoading:
         cat_file_calls = [c for c in git_cmds if "cat-file" in c and "--batch" in c]
         show_calls = [c for c in git_cmds if "show" in c]
         assert len(cat_file_calls) == 1
-        # Only schema/rule.schema.json uses git show; rules use cat-file --batch.
-        assert len(show_calls) == 1
+        # Both schema/rule.schema.json and all rule blobs are fetched in one cat-file --batch call.
+        assert len(show_calls) == 0
 
     def test_pinned_rejects_invalid_rule_tree_paths(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, rules_repo: RulesRepo
@@ -350,6 +350,31 @@ class TestPinnedLoading:
         rej_by_path = {r.path: r.reason for r in res.rejected}
         assert "invalid rule path" in rej_by_path["rules/Bad_Name.yaml"]
         assert "disallowed git object mode=040000 type=tree" in rej_by_path["rules/nested"]
+
+    def test_pinned_and_lint_directory_reject_invalid_utf8_without_aborting(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, rules_repo: RulesRepo
+    ) -> None:
+        monkeypatch.setenv("REVIEW_RULES_DB", str(tmp_path / "store" / "review.db"))
+        rules_repo.commit_file(
+            "rules/r-valid.yaml",
+            _dump_rule_yaml(_make_rule_dict("r-valid", status="active")),
+            push=False,
+        )
+        bad_path = rules_repo.path / "rules" / "r-bad-utf8.yaml"
+        bad_path.write_bytes(b"\xff\xfe\x00")
+        rules_repo.git("add", "rules/r-bad-utf8.yaml")
+        rules_repo.git("commit", "-m", "add invalid utf-8 rule")
+        rules_repo.git("push", "origin", "main")
+
+        res_pinned = load_rules(rules_repo.path, fetch=False)
+        assert [r.id for r in res_pinned.active] == ["r-valid"]
+        rej_pinned = {r.path: r.reason for r in res_pinned.rejected}
+        assert "utf8_decode:" in rej_pinned["rules/r-bad-utf8.yaml"]
+
+        res_dir = lint_directory(rules_repo.path / "rules")
+        assert [r.id for r in res_dir.active] == ["r-valid"]
+        rej_dir = {r.path: r.reason for r in res_dir.rejected}
+        assert "utf8_decode:" in rej_dir["r-bad-utf8.yaml"]
 
 
 class TestParsingAndSchema:
@@ -497,6 +522,16 @@ class TestClosedForm:
         assert any(
             "suppression_clause_1 (rationale)" in v for v in closed_form_violations(cand_rule)
         )
+
+    def test_closed_form_allows_multiline_rationale_and_rejects_newline_in_other_fields(
+        self,
+    ) -> None:
+        ml_rationale = _make_rule_dict("r-ml-rat", rationale="Line one.\nLine two.")
+        assert validate_rule(ml_rationale, "r-ml-rat") == []
+
+        nl_dnaw = _make_rule_dict("r-nl-dnaw", do_not_apply_when=["line1\nline2"])
+        violations = closed_form_violations(nl_dnaw)
+        assert any("forbidden_unicode (do_not_apply_when[0])" in v for v in violations)
 
         retired_rule = _make_rule_dict(
             "r-rat-retired",
@@ -747,3 +782,35 @@ class TestCliLint:
         rej_by_path = {r.path: r.reason for r in res.rejected}
         assert "expected regular file" in rej_by_path["subdir"]
         assert "invalid rule filename" in rej_by_path["Bad_Name.yaml"]
+
+    def test_cli_lint_default_fetch_and_fetch_error_output(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        rules_repo: RulesRepo,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        store_dir = tmp_path / "store"
+        monkeypatch.setenv("REVIEW_RULES_DB", str(store_dir / "review.db"))
+        monkeypatch.setenv("REVIEW_RULES_REPO", str(rules_repo.path))
+        ensure_store_dir()
+
+        rules_repo.commit_file(
+            "rules/r-good.yaml",
+            _dump_rule_yaml(_make_rule_dict("r-good", status="active")),
+            push=True,
+        )
+        assert main(["lint"]) == 0
+        out_fetched = capsys.readouterr().out
+        assert "fetched:   True" in out_fetched
+        assert "fetch_err:" not in out_fetched
+
+        # Clear stamp and remove origin so default fetch fails gracefully and prints fetch_err.
+        for stamp in store_dir.glob("fetch-stamp-*"):
+            stamp.unlink()
+        shutil.rmtree(rules_repo.origin)
+
+        assert main(["lint"]) == 0
+        out_err = capsys.readouterr().out
+        assert "fetched:   False" in out_err
+        assert "fetch_err:" in out_err

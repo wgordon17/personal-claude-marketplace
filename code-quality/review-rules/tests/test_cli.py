@@ -482,3 +482,48 @@ class TestCliDoctor:
         os.chmod(db_path, 0o600)
         assert main(["doctor"]) == 1
         assert "[fail] db_open:" in capsys.readouterr().out
+
+    def test_doctor_warns_non_fatally_on_dirty_repo_and_insecure_anthropic_key(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        repo = tmp_path / "rules-repo"
+        repo.mkdir()
+        subprocess.run(["git", "init", "-b", "main", str(repo)], check=True, capture_output=True)
+        subprocess.run(
+            ["git", "-C", str(repo), "config", "user.email", "test@example.com"],
+            check=True,
+            capture_output=True,
+        )
+        subprocess.run(
+            ["git", "-C", str(repo), "config", "user.name", "Test User"],
+            check=True,
+            capture_output=True,
+        )
+        (repo / "README.md").write_text("# rules\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True, capture_output=True)
+        subprocess.run(
+            ["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True
+        )
+        subprocess.run(
+            ["git", "-C", str(repo), "switch", "-c", "feature"], check=True, capture_output=True
+        )
+        (repo / "untracked.txt").write_text("dirty\n", encoding="utf-8")
+
+        key_path = tmp_path / "anthropic.key"
+        key_path.write_text("secret-value", encoding="utf-8")
+        os.chmod(key_path, 0o644)
+
+        _set_cli_env(monkeypatch, tmp_path, key_path=key_path, repo_path=repo)
+        _install_gh_stub(monkeypatch, tmp_path / "bin", exit_code=0)
+
+        assert main(["init"]) == 0
+        capsys.readouterr()
+
+        assert main(["doctor"]) == 0
+        out = capsys.readouterr().out
+        assert "[warn] rules_repo: branch=feature, clean=False" in out
+        assert "[warn] anthropic_key:" in out
+        assert "0644" in out or "Insecure permissions" in out
