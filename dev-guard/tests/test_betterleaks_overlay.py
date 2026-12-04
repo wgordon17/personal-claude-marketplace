@@ -35,7 +35,7 @@ sync_mod = _load_sync_module()
 
 
 def _build_fixture_feeds() -> tuple[str, str]:
-    """Create synthetic LeakTK TOML and Veles YAML containing all 22 + 14 curated rule IDs."""
+    """Create synthetic LeakTK TOML and Veles YAML containing all 36 + 14 curated rule IDs."""
     leaktk_rules: list[dict[str, Any]] = []
     for orig_id, readable_id in sync_mod.CURATED_LEAKTK_RULE_IDS.items():
         rule: dict[str, Any] = {
@@ -176,8 +176,22 @@ class TestSyncBetterleaksOverlayUnit:
         (cache_dir / "veles.yml").write_text(veles_yaml, encoding="utf-8")
 
         rules = sync_mod.build_v2_compatible_overlay_rules(offline=True)
-        assert len(rules) == 36
+        assert len(rules) == 50
         by_id = {r["id"]: r for r in rules}
+        assert "leaktk-authorization-header" in by_id
+        assert "leaktk-generic-secret-quoted" in by_id
+        assert "leaktk-generic-secret-env" in by_id
+        assert "leaktk-generic-secret-yaml" in by_id
+        assert "leaktk-generic-secret-xml" in by_id
+        assert "leaktk-generic-secret-file" in by_id
+        assert "leaktk-base64-aws-secret-key" in by_id
+        assert "leaktk-base64-openssh-private-key" in by_id
+        assert "leaktk-aws-secret-access-key" in by_id
+        assert "leaktk-openssh-private-key-body" in by_id
+        assert "leaktk-braintree-access-token" in by_id
+        assert "leaktk-square-oauth-secret" in by_id
+        assert "leaktk-snowflake-oauth-jwt" in by_id
+        assert "leaktk-tines-webhook" in by_id
         # htpasswd regex override
         assert by_id["leaktk-htpasswd-file"]["regex"].startswith(r'(?:^|\n)[^:\s"/]{1,64}:')
         # bitwarden named group normalized to non-capturing group
@@ -226,14 +240,27 @@ class TestSyncBetterleaksOverlayUnit:
                 return builtin_cfg
             raise AssertionError(f"Unexpected check_output: {cmd}")
 
+        captured_inputs: list[str | None] = []
+
         def fake_run(cmd, **kwargs):
             if cmd[:3] in (["betterleaks", "config", "check"], ["betterleaks", "config", "show"]):
                 return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
             if cmd[:2] == ["betterleaks", "stdin"]:
+                captured_inputs.append(kwargs.get("input"))
+                rule_key = "rule_id" if is_v2 else "RuleID"
+                secret_key = "secret" if is_v2 else "Secret"
+                smoke_findings = [
+                    {rule_key: "veles.secrets/denopatorg", secret_key: "ddo_smoke"},
+                    {rule_key: "leaktk-flag", secret_key: "secret"},
+                    {rule_key: "leaktk-authorization-header", secret_key: "auth_smoke"},
+                    {rule_key: "leaktk-generic-secret-quoted", secret_key: "tok_smoke"},
+                    # Extra built-in overlap on a positive line must not fail closed
+                    {rule_key: "generic-api-key", secret_key: "tok_smoke"},
+                ]
                 out = (
-                    json.dumps({"findings": [{"id": "1"}, {"id": "2"}]})
+                    json.dumps({"findings": smoke_findings})
                     if is_v2
-                    else json.dumps([{"id": "1"}, {"id": "2"}])
+                    else json.dumps(smoke_findings)
                 )
                 return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
             raise AssertionError(f"Unexpected run: {cmd}")
@@ -242,6 +269,18 @@ class TestSyncBetterleaksOverlayUnit:
         monkeypatch.setattr(subprocess, "run", fake_run)
 
         summary = sync_mod.sync_all(offline=True)
+        assert len(captured_inputs) == 1
+        smoke_lines = (captured_inputs[0] or "").splitlines()
+        deno_tok = "ddo_" + "9Km4Lp7Qr2Vx8Bn5Ct1Zy6Wd3Jf0HgSqW8eA"
+        ghp_tok = "ghp_" + "9Km4Lp7Qr2Vx8Bn5Ct1Zy6Wd3Jf0HgSqW8eA"
+        auth_b64 = "dXNlcjp0b2tl" + "bg==9Km4"
+        short_tok = "ghs_" + "no_401_chunk"
+        assert f'DENO_ORG = "{deno_tok}"' in smoke_lines
+        assert 'FLAG_HIT = "LTKF{' + 'secret}"' in smoke_lines
+        assert 'FLAG_PUB = "LTKF{' + 'public}"' in smoke_lines
+        assert f"Authorization: Basic {auth_b64}" in smoke_lines
+        assert f'access_token: "{short_tok}"' in smoke_lines
+        assert f'IGNORED = "{ghp_tok}" # notsecret' in smoke_lines
         assert summary["installed_betterleaks"] == ver_str
         assert (tmp_path / "overlay-v2.toml").is_file()
         assert (tmp_path / "betterleaks-unified.toml").is_file()
@@ -251,15 +290,56 @@ class TestSyncBetterleaksOverlayUnit:
         if is_v2:
             assert summary["schema_mode"] == "v2_extend_overlay"
             assert summary["builtin_rules"] == 0
-            assert summary["total_active_rules"] == 36
+            assert summary["total_active_rules"] == 50
         else:
             assert summary["schema_mode"] == "v1_merged_v2_ready_rules"
             assert summary["builtin_rules"] == 2
-            # 2 builtin + 36 overlay - 1 overlapping ("leaktk-flag") = 37
-            assert summary["total_active_rules"] == 37
+            # 2 builtin + 50 overlay - 1 overlapping ("leaktk-flag") = 51
+            assert summary["total_active_rules"] == 51
 
+    @pytest.mark.parametrize(
+        "bad_findings, expected_err",
+        [
+            (
+                [{"rule_id": "leaktk-flag", "secret": "secret"}],
+                "Smoke test missing expected findings",
+            ),
+            (
+                [
+                    {"rule_id": "veles.secrets/denopatorg", "secret": "ddo_smoke"},
+                    {"rule_id": "leaktk-flag", "secret": "secret"},
+                    {"rule_id": "leaktk-authorization-header", "secret": "auth_smoke"},
+                    {"rule_id": "leaktk-generic-secret-quoted", "secret": "tok_smoke"},
+                    {
+                        "rule_id": "github-pat",
+                        "secret": "ghp_" + "9Km4Lp7Qr2Vx8Bn5Ct1Zy6Wd3Jf0HgSqW8eA",
+                    },
+                ],
+                "Smoke test triggered on negative-control lines",
+            ),
+            (
+                [
+                    {"rule_id": "veles.secrets/denopatorg", "secret": "ddo_smoke"},
+                    {"rule_id": "leaktk-flag", "secret": "secret"},
+                    {"rule_id": "leaktk-flag", "secret": "public"},
+                    {"rule_id": "leaktk-authorization-header", "secret": "auth_smoke"},
+                    {"rule_id": "leaktk-generic-secret-quoted", "secret": "tok_smoke"},
+                ],
+                "Smoke test triggered on negative-control lines",
+            ),
+        ],
+        ids=[
+            "missing-expected-rule",
+            "notsecret-negative-control-triggered",
+            "flag-public-negative-control-triggered",
+        ],
+    )
     def test_sync_all_smoke_test_failure_rolls_back_staging(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        bad_findings: list[dict[str, Any]],
+        expected_err: str,
     ):
         monkeypatch.setenv("BETTERLEAKS_CONFIG_DIR", str(tmp_path))
         cache_dir = tmp_path / "cache"
@@ -281,13 +361,13 @@ class TestSyncBetterleaksOverlayUnit:
                 return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
             if cmd[:2] == ["betterleaks", "stdin"]:
                 return subprocess.CompletedProcess(
-                    cmd, 0, stdout=json.dumps({"findings": [{"id": "only-1"}]}), stderr=""
+                    cmd, 0, stdout=json.dumps({"findings": bad_findings}), stderr=""
                 )
             raise AssertionError(f"Unexpected run: {cmd}")
 
         monkeypatch.setattr(subprocess, "run", fake_run_bad_smoke)
 
-        with pytest.raises(RuntimeError, match="Smoke test expected 2 findings"):
+        with pytest.raises(RuntimeError, match=expected_err):
             sync_mod.sync_all(offline=True)
 
         assert existing_active.read_text(encoding="utf-8") == "title = 'existing'\n"
@@ -299,6 +379,15 @@ class TestBetterleaksHookSubprocess:
         path.write_text(content, encoding="utf-8")
         path.chmod(0o755)
         return path
+
+    def _shimmed_env(self, bin_dir: Path) -> dict[str, str]:
+        env = os.environ.copy()
+        # Strip BASH_ENV/ENV so non-interactive shells do not source host startup files
+        # that prepend wrapper directories ahead of bin_dir on PATH.
+        env.pop("BASH_ENV", None)
+        env.pop("ENV", None)
+        env["PATH"] = f"{bin_dir}:{env.get('PATH', '/usr/bin:/bin')}"
+        return env
 
     def test_missing_betterleaks_binary_fails_closed(self, tmp_path: Path):
         hook_copy = tmp_path / "betterleaks-hook.sh"
@@ -386,8 +475,7 @@ exit 0
         if ignore_file:
             (repo_dir / ignore_file).write_text("", encoding="utf-8")
 
-        env = os.environ.copy()
-        env["PATH"] = f"{bin_dir}:{env.get('PATH', '/usr/bin:/bin')}"
+        env = self._shimmed_env(bin_dir)
         env["BETTERLEAKS_CONFIG_DIR"] = str(cfg_dir)
 
         proc = subprocess.run(
@@ -449,8 +537,7 @@ exit 0
 """,
         )
 
-        env = os.environ.copy()
-        env["PATH"] = f"{bin_dir}:{env.get('PATH', '/usr/bin:/bin')}"
+        env = self._shimmed_env(bin_dir)
         env["BETTERLEAKS_CONFIG_DIR"] = str(cfg_dir)
 
         proc = subprocess.run(
@@ -490,8 +577,7 @@ exit 0
         bin_dir.mkdir()
         self._make_executable(bin_dir / "betterleaks", "#!/bin/sh\necho 'betterleaks 2.0.0'\n")
 
-        env = os.environ.copy()
-        env["PATH"] = f"{bin_dir}:{env.get('PATH', '/usr/bin:/bin')}"
+        env = self._shimmed_env(bin_dir)
         env["BETTERLEAKS_CONFIG_DIR"] = str(cfg_dir)
         env["GIT_CONFIG_GLOBAL"] = str(gitconfig)
         env["GIT_CONFIG_NOSYSTEM"] = "1"
@@ -556,10 +642,9 @@ exit 0
         bin_dir.mkdir()
         self._make_executable(bin_dir / "betterleaks", "#!/bin/sh\necho 'betterleaks 2.0.0'\n")
 
-        env = os.environ.copy()
+        env = self._shimmed_env(bin_dir)
         env.pop("BETTERLEAKS_CONFIG_DIR", None)
         env["HOME"] = str(home_dir)
-        env["PATH"] = f"{bin_dir}:{env.get('PATH', '/usr/bin:/bin')}"
         env["GIT_CONFIG_GLOBAL"] = str(gitconfig)
         env["GIT_CONFIG_NOSYSTEM"] = "1"
 
