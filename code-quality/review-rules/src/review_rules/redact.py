@@ -54,8 +54,9 @@ _EXCLUDED_ENV_KEY_SUFFIXES = ("_PATH", "_DIR", "_HOME", "_URL")
 _PEM_BEGIN_RE = re.compile(r"-----BEGIN ([A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?)-----")
 _REDACTED_SPAN_RE = re.compile(r"\[REDACTED:[a-z0-9_]+\]")
 _PROTECTED_MARKER_RE = re.compile(
-    r"\[(?:REDACTED:[a-z0-9_]+|EMAIL|HOST|PASTE: \d+ more lines truncated)\]"
+    r"\[(?:REDACTED:[a-z0-9_]+|EMAIL|HOST|PASTE: \d+ more lines truncated|TRUNCATED:\d+ chars)\]"
 )
+_TRAILING_TRUNCATED_RE = re.compile(r"\[TRUNCATED:(\d+) chars\]$")
 _AUTH_KW_RE = re.compile(r"(?i)\b(?:bearer|basic)\b")
 _AUTH_CHUNK_SPLIT_RE = re.compile(r"[ \t;,]+")
 _AUTH_KV_CHUNK_RE = re.compile(r"^[A-Za-z0-9_.-]+=(.*)$")
@@ -743,7 +744,13 @@ def redact_event(text: str) -> Redacted:
     text, cap_truncated = _cap_output(text, extra_pre_sliced, cap_idx)
     text, paste_truncated = _truncate_pastes(text)
     if len(text) > MAX_OUTPUT_CHARS:
-        text, post_paste_capped = _cap_output(text, 0, MAX_OUTPUT_CHARS)
+        prior_truncated = 0
+        if cap_truncated:
+            tail_match = _TRAILING_TRUNCATED_RE.search(text)
+            if tail_match is not None:
+                prior_truncated = int(tail_match.group(1))
+                text = text[: tail_match.start()]
+        text, post_paste_capped = _cap_output(text, prior_truncated, MAX_OUTPUT_CHARS)
         cap_truncated = cap_truncated or post_paste_capped
 
     if not _passes_entropy_gate(text):

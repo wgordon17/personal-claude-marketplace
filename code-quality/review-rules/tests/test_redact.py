@@ -392,6 +392,46 @@ class TestGates:
         slash_b64 = "/9j/" + "aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5bC"
         assert redact_event(slash_b64) == Redacted(text="", action="drop", dropped_reason="entropy")
 
+    def test_gates_pii_boundary_and_max_output_chars_invariant(self) -> None:
+        # Email straddling the 64 KB truncation boundary is redacted before capping.
+        boundary_email = (
+            ("x" * (MAX_OUTPUT_CHARS - 36)) + " alice.secret@private-corp.org " + ("y" * 100)
+        )
+        res_boundary = redact_event(boundary_email)
+        assert res_boundary.action == "truncate"
+        assert "[EMAIL]" in res_boundary.text
+        assert "alice.secret" not in res_boundary.text
+        assert "private-corp.org" not in res_boundary.text
+        assert len(res_boundary.text) <= MAX_OUTPUT_CHARS
+
+        # Short emails expanding to [EMAIL] cannot exceed MAX_OUTPUT_CHARS.
+        many_emails = "a@b.cd " * 10_000
+        res_emails = redact_event(many_emails)
+        assert res_emails.action == "truncate"
+        assert "a@b.cd" not in res_emails.text
+        assert len(res_emails.text) <= MAX_OUTPUT_CHARS
+
+        # Many small fenced paste blocks whose truncation marker is longer than removed lines
+        # cannot exceed MAX_OUTPUT_CHARS and remain idempotent on re-redaction.
+        tiny_blocks = ("```\n" + ("a\n" * 21) + "```\n") * 1_500
+        res_pastes = redact_event(tiny_blocks)
+        assert res_pastes.action == "truncate"
+        assert len(res_pastes.text) <= MAX_OUTPUT_CHARS
+        assert redact_event(res_pastes.text).text == res_pastes.text
+
+        # Expanding paste truncation after an initial cap folds the prior [TRUNCATED:...]
+        # count cleanly without slicing the existing marker.
+        block_21 = "```\n" + ("a\n" * 20) + ("z" * 30) + "\n```\n"
+        res_combined = redact_event(block_21 + ("x" * 200_000))
+        assert res_combined.action == "truncate"
+        assert len(res_combined.text) <= MAX_OUTPUT_CHARS
+        assert "[TR[" not in res_combined.text
+        assert res_combined.text.count("[TRUNCATED:") == 1
+        assert res_combined.text.endswith(" chars]")
+        count_str = res_combined.text.rsplit("[TRUNCATED:", 1)[1].removesuffix(" chars]")
+        assert int(count_str) > 130_000
+        assert redact_event(res_combined.text).text == res_combined.text
+
 
 class TestKnownSecretsScrub:
     def test_known_secrets_from_settings_and_environ_with_exclusions(
@@ -501,33 +541,6 @@ class TestHashForm:
         _ = hash_form(unclosed_payload)
         elapsed_ms = (time.perf_counter() - start) * 1000.0
         assert elapsed_ms < 500.0, f"hash_form took {elapsed_ms:.1f} ms (>= 500 ms)"
-
-    def test_gates_pii_boundary_and_max_output_chars_invariant(self) -> None:
-        # Email straddling the 64 KB truncation boundary is redacted before capping.
-        boundary_email = (
-            ("x" * (MAX_OUTPUT_CHARS - 36)) + " alice.secret@private-corp.org " + ("y" * 100)
-        )
-        res_boundary = redact_event(boundary_email)
-        assert res_boundary.action == "truncate"
-        assert "[EMAIL]" in res_boundary.text
-        assert "alice.secret" not in res_boundary.text
-        assert "private-corp.org" not in res_boundary.text
-        assert len(res_boundary.text) <= MAX_OUTPUT_CHARS
-
-        # Short emails expanding to [EMAIL] cannot exceed MAX_OUTPUT_CHARS.
-        many_emails = "a@b.cd " * 10_000
-        res_emails = redact_event(many_emails)
-        assert res_emails.action == "truncate"
-        assert "a@b.cd" not in res_emails.text
-        assert len(res_emails.text) <= MAX_OUTPUT_CHARS
-
-        # Many small fenced paste blocks whose truncation marker is longer than removed lines
-        # cannot exceed MAX_OUTPUT_CHARS and remain idempotent on re-redaction.
-        tiny_blocks = ("```\n" + ("a\n" * 21) + "```\n") * 1_500
-        res_pastes = redact_event(tiny_blocks)
-        assert res_pastes.action == "truncate"
-        assert len(res_pastes.text) <= MAX_OUTPUT_CHARS
-        assert redact_event(res_pastes.text).text == res_pastes.text
 
 
 class TestStandaloneAndHygiene:
