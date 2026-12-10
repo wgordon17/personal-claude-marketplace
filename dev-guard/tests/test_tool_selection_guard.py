@@ -7402,12 +7402,12 @@ class TestAutoModeRelaxation:
         assert_guard(res, 2, expected_fragment, test_id=f"auto-still-block:{cmd[:30]}")
 
     def test_cd_git_in_auto_mode_enforces_git_trusted_dirs(self, tmp_path):
-        trusted_dir = tmp_path / "trusted"
-        untrusted_dir = tmp_path / "untrusted"
-        trusted_dir.mkdir()
-        untrusted_dir.mkdir()
+        # Avoid tmp_path in the command string: on Linux CI tmp_path is under
+        # /tmp/, which triggers the tmp-path rule before git-untrusted-dir.
+        trusted_dir = "/nonexistent/trusted"
+        untrusted_dir = "/nonexistent/untrusted"
         config_file = tmp_path / "dev-guard.json"
-        config_file.write_text(json.dumps({"git_trusted_dirs": [str(trusted_dir)]}))
+        config_file.write_text(json.dumps({"git_trusted_dirs": [trusted_dir]}))
 
         env = os.environ.copy()
         env["GUARD_DB_PATH"] = str(tmp_path / "test.db")
@@ -7423,7 +7423,7 @@ class TestAutoModeRelaxation:
         )
         assert_guard(blocked, 2, "untrusted directory", test_id="auto-cd-git-untrusted")
 
-        # Trusted dir + mutating git (with stderr redirect on cd) is allowed in auto mode
+        # Trusted dir + git (with stderr redirect on cd) is allowed in auto mode
         allowed = run_guard(
             "Bash",
             {"command": f"cd {trusted_dir} 2>/dev/null; git status"},
