@@ -414,6 +414,15 @@ class TestProjectConventions:
             ("VERTEX_LOG_FORCE=1 /home/u/.claude/plugins/cache/p/0.1.0/hooks/refresh.sh", 0, None),
             ("/root/.claude/plugins/cache/p/hooks/status.sh --plain", 0, None),
             ("bash /home/u/.claude/plugins/cache/p/hooks/refresh.sh", 0, None),
+            # Scratch/tmp helper scripts have no make target -- exempt them.
+            ("/Users/u/.t3/scratch/doctor-watch.sh", 0, None),
+            ("bash /Users/u/.t3/scratch/doctor-watch.sh", 0, None),
+            ("bash /proj/tools/.cache/scratch/run/cycle-host.sh", 0, None),
+            ("./hack/tmp/probe.sh --check", 0, None),
+            ("sh hack/tmp/probe.sh", 0, None),
+            # Traversal and trailing-arg spoofing into scratch dirs stay blocked.
+            ("bash /Users/u/.t3/scratch/../scripts/deploy.sh", 2, "make"),
+            ("bash scripts/deploy.sh /Users/u/.t3/scratch/foo.sh", 2, "make"),
         ],
         ids=[
             "bash-script",
@@ -438,6 +447,13 @@ class TestProjectConventions:
             "plugin-hook-env-prefix-allow",
             "plugin-hook-direct-allow",
             "plugin-hook-bash-allow",
+            "t3-scratch-direct-allow",
+            "t3-scratch-bash-allow",
+            "cache-scratch-bash-allow",
+            "hack-tmp-direct-allow",
+            "hack-tmp-sh-allow",
+            "scratch-traversal-blocked",
+            "scratch-trailing-arg-spoof-blocked",
         ],
     )
     def test_conventions(self, command, expected_exit, expected_msg):
@@ -4609,11 +4625,29 @@ class TestKillCommandGuard:
         [
             "kill -l",
             "kill -L",
+            "kill -0 1234",
+            "kill -s 0 1234",
+            "kill -n 0 1234",
+            "kill -0 -- 1234",
+            "while kill -0 59362 2>/dev/null",
         ],
-        ids=["kill-l", "kill-L"],
+        ids=[
+            "kill-l",
+            "kill-L",
+            "kill-0",
+            "kill-s-0",
+            "kill-n-0",
+            "kill-0-double-dash",
+            "while-kill-0",
+        ],
     )
     def test_extract_kill_targets_informational_returns_none(self, cmd):
         assert _mod._extract_kill_targets(cmd) is None
+
+    def test_extract_kill_targets_zero_plus_real_signal_not_exempt(self):
+        """Mixing -0 with another signal (e.g. -9) must NOT be treated as a liveness check."""
+        result = _mod._extract_kill_targets("kill -0 -9 1234")
+        assert result == ("kill", [1234], [])
 
     def test_extract_kill_targets_killall_command_type(self):
         result = _mod._extract_kill_targets("killall python3")
@@ -4677,9 +4711,26 @@ class TestKillCommandGuard:
         result = run_bash("kill 999999999")
         assert_ask_decision(result, "kill-non-claude-process")
 
-    def test_kill_zero_nonexistent_pid_triggers_ask(self):
-        """`kill -0 999999999` (existence check) still triggers ask."""
-        result = run_bash("kill -0 999999999")
+    @pytest.mark.parametrize(
+        "cmd",
+        [
+            "kill -0 999999999",
+            "kill -s 0 999999999",
+            "kill -n 0 999999999",
+            "kill -0 -- 999999999",
+            "while kill -0 999999999 2>/dev/null; do break; done",
+        ],
+        ids=["kill-0", "kill-s-0", "kill-n-0", "kill-0-double-dash", "while-kill-0"],
+    )
+    def test_kill_zero_liveness_check_passes_through(self, cmd):
+        """Signal 0 is a read-only liveness check — guard allows it (exit 0, no ask)."""
+        result = run_bash(cmd)
+        assert_guard(result, 0)
+        assert result.stdout.strip() == ""
+
+    def test_kill_zero_plus_real_signal_triggers_ask(self):
+        """`kill -0 -9 999999999` carries a real signal and must still trigger ask."""
+        result = run_bash("kill -0 -9 999999999")
         assert_ask_decision(result, "kill-non-claude-process")
 
     def test_kill_with_guard_bypass_allowed(self):
@@ -7245,3 +7296,165 @@ class TestFetchallerFetchGate:
             env=env,
         )
         assert_ask_decision(result, "example.com/webhook", test_id="fetchaller-post-url-in-reason")
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Auto-mode relaxation (permission_mode == "auto")
+# ═══════════════════════════════════════════════════════════════════════════════
+
+
+class TestAutoModeRelaxation:
+    """When permission_mode == 'auto', skip legacy prompt-avoidance rules while
+    keeping all safety, correctness, and hang-prevention rules enforced."""
+
+    @pytest.mark.parametrize(
+        "cmd",
+        [
+            "cat README.md",
+            "head -n 20 README.md",
+            "tail -n 20 README.md",
+            "sed -i '' 's/a/b/' foo.txt",
+            "awk '{print $1}' foo.txt > out.txt",
+            "echo hello > out.txt",
+            "cat <<'EOF'\nhello\nEOF",
+            "echo '--- section ---'",
+            "printf 'done\\n'",
+            "ls | echo done",
+            "diff <(ls a) <(ls b)",
+            "uv run python -c '\nimport sys\nprint(sys.version)\n'",
+            "cd /some/dir && git status",
+        ],
+        ids=[
+            "cat-file",
+            "head-file",
+            "tail-file",
+            "sed-i",
+            "awk-redir",
+            "echo-redir",
+            "cat-heredoc",
+            "echo-noop",
+            "printf-noop",
+            "pipe-terminal-echo-noop",
+            "process-substitution",
+            "multiline-python-c",
+            "cd-git-compound",
+        ],
+    )
+    def test_prompt_avoidance_rules_relaxed_in_auto_mode(self, cmd, tmp_path):
+        env = os.environ.copy()
+        env["GUARD_DB_PATH"] = str(tmp_path / "test.db")
+        env["DEV_GUARD_CONFIG"] = str(tmp_path / "missing-config.json")
+        env.pop("GIT_TRUSTED_DIRS", None)
+
+        # Still blocked in default mode
+        default_res = run_guard(
+            "Bash",
+            {"command": cmd},
+            env=env,
+            payload_extra={"permission_mode": "default"},
+        )
+        assert default_res.returncode == 2, (
+            f"Expected default mode to block {cmd!r}, got rc={default_res.returncode}"
+        )
+
+        # Allowed in auto mode
+        auto_res = run_guard(
+            "Bash",
+            {"command": cmd},
+            env=env,
+            payload_extra={"permission_mode": "auto"},
+        )
+        assert_guard(auto_res, 0, test_id=f"auto-allow:{cmd[:30]}")
+
+    @pytest.mark.parametrize(
+        "cmd, expected_fragment",
+        [
+            ("git push --force origin feat", "force"),
+            ("git commit --no-verify -m 'msg'", "no-verify"),
+            ("python script.py", "uv run"),
+            ("vim foo.txt", "Edit tool"),
+            ("less README.md", "Read tool"),
+            ("git rebase -i HEAD~2", "Interactive rebase"),
+            ("cat /tmp/foo.txt", "hack/tmp/"),
+        ],
+        ids=[
+            "git-push-force",
+            "git-no-verify",
+            "bare-python",
+            "vim-interactive",
+            "less-pager",
+            "git-rebase-i",
+            "tmp-path",
+        ],
+    )
+    def test_safety_and_correctness_rules_still_block_in_auto_mode(
+        self, cmd, expected_fragment, tmp_path
+    ):
+        env = os.environ.copy()
+        env["GUARD_DB_PATH"] = str(tmp_path / "test.db")
+        env["DEV_GUARD_CONFIG"] = str(tmp_path / "missing-config.json")
+        res = run_guard(
+            "Bash",
+            {"command": cmd},
+            env=env,
+            payload_extra={"permission_mode": "auto"},
+        )
+        assert_guard(res, 2, expected_fragment, test_id=f"auto-still-block:{cmd[:30]}")
+
+    def test_cd_git_in_auto_mode_enforces_git_trusted_dirs(self, tmp_path):
+        trusted_dir = tmp_path / "trusted"
+        untrusted_dir = tmp_path / "untrusted"
+        trusted_dir.mkdir()
+        untrusted_dir.mkdir()
+        config_file = tmp_path / "dev-guard.json"
+        config_file.write_text(json.dumps({"git_trusted_dirs": [str(trusted_dir)]}))
+
+        env = os.environ.copy()
+        env["GUARD_DB_PATH"] = str(tmp_path / "test.db")
+        env["DEV_GUARD_CONFIG"] = str(config_file)
+        env.pop("GIT_TRUSTED_DIRS", None)
+
+        # Untrusted dir + mutating git stays blocked in auto mode
+        blocked = run_guard(
+            "Bash",
+            {"command": f"cd {untrusted_dir} && git commit -m 'x'"},
+            env=env,
+            payload_extra={"permission_mode": "auto"},
+        )
+        assert_guard(blocked, 2, "untrusted directory", test_id="auto-cd-git-untrusted")
+
+        # Trusted dir + mutating git (with stderr redirect on cd) is allowed in auto mode
+        allowed = run_guard(
+            "Bash",
+            {"command": f"cd {trusted_dir} 2>/dev/null; git status"},
+            env=env,
+            payload_extra={"permission_mode": "auto"},
+        )
+        assert_guard(allowed, 0, test_id="auto-cd-git-trusted")
+
+    def test_extra_user_rules_still_enforced_in_auto_mode(self, tmp_path):
+        extra_rules = tmp_path / "extra.json"
+        extra_rules.write_text(
+            json.dumps(
+                [
+                    {
+                        "name": "custom-block",
+                        "pattern": r"^\s*forbidden-cmd\b",
+                        "message": "Blocked by custom rule",
+                        "action": "block",
+                    }
+                ]
+            )
+        )
+        env = os.environ.copy()
+        env["GUARD_DB_PATH"] = str(tmp_path / "test.db")
+        env["DEV_GUARD_CONFIG"] = str(tmp_path / "missing-config.json")
+        env["COMMAND_GUARD_EXTRA_RULES"] = str(extra_rules)
+
+        res = run_guard(
+            "Bash",
+            {"command": "forbidden-cmd --flag"},
+            env=env,
+            payload_extra={"permission_mode": "auto"},
+        )
+        assert_guard(res, 2, "Blocked by custom rule", test_id="auto-custom-block")

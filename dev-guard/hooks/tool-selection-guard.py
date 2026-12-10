@@ -54,6 +54,33 @@ class GitRule(NamedTuple):
     message: str
 
 
+# Exempt script path pattern for bash-script / direct-script:
+# installed plugin hooks and scratch/tmp helper scripts have no make target.
+_EXEMPT_SCRIPT_PATH = (
+    r"""['"]?(?:(?!\.\.)[\w.~/-])*"""
+    r"""(?:\.claude/plugins/|\.t3/scratch/|\.cache/scratch/|hack/tmp/)"""
+    r"""(?:(?!\.\.)[\w.~/-])*\.sh['"]?(?=\s|$)"""
+)
+
+# Rules that exist to avoid legacy Bash permission prompts or steer away from
+# Bash file-inspection/editing idioms that Claude Code's built-in auto-mode
+# prompt explicitly recommends. Skipped when permission_mode == "auto"; safety,
+# correctness, and hang-prevention rules stay active.
+_AUTO_MODE_SKIP_RULES: frozenset[str] = frozenset(
+    {
+        "cat-file",
+        "head-file",
+        "tail-file",
+        "sed-i",
+        "awk-redir",
+        "echo-redir",
+        "cat-heredoc",
+        "echo-noop",
+        "printf-noop",
+    }
+)
+
+
 # Pattern matches → candidate for blocking.
 # Exception matches → allow (skip the block).
 RULES: list[CommandRule] = [
@@ -231,17 +258,16 @@ RULES: list[CommandRule] = [
     CommandRule(
         "bash-script",
         re.compile(r"^\s*(bash|sh)\s+\S+\.sh\b"),
-        # Allow flag forms (bash -c/-e ...) and installed plugin hooks, which are
-        # invoked by their own commands/hooks and have no make target.
-        re.compile(r"^\s*(bash|sh)\s+-|\.claude/plugins/"),
+        # Allow flag forms (bash -c/-e ...), installed plugin hooks, and scratch
+        # scripts, which have no make target.
+        re.compile(rf"^\s*(?:\S+=\S*\s+)*(?:bash|sh)\s+(?:-|{_EXEMPT_SCRIPT_PATH})"),
         "Check for a `make` target that wraps this script. If none exists, consider creating one.",
     ),
     CommandRule(
         "direct-script",
         re.compile(r"^\s*[\w.~/-]+\.sh\b"),
-        # Installed plugin hooks (under ~/.claude/plugins/) are invoked directly
-        # by their own commands/hooks and have no make target -- exempt them.
-        re.compile(r"\.claude/plugins/"),
+        # Installed plugin hooks and scratch scripts have no make target -- exempt them.
+        re.compile(rf"^\s*(?:\S+=\S*\s+)*{_EXEMPT_SCRIPT_PATH}"),
         "Check for a `make` target that wraps this script. If none exists, consider creating one.",
     ),
     CommandRule(
@@ -301,7 +327,15 @@ _UNIFIED_CONFIG_PATH = Path(
 )
 _session_id = None
 _tool_use_id = None
+_permission_mode: str = ""
+_effective_git_cwd: Path | None = None
 _TRUSTED_GIT_DIRS: list[Path] = []
+
+
+def _is_auto_mode() -> bool:
+    """Return True when Claude Code reports permission_mode == 'auto'."""
+    return _permission_mode == "auto"
+
 
 _RTK_BINARY = shutil.which("rtk")
 # rtk (Rust dirs crate) uses platform-specific data dirs
@@ -1560,13 +1594,54 @@ def _parse_branch_creation(cmd: str) -> tuple[str, str | None] | None:
     return None
 
 
+def _extract_cd_target(subcmd: str) -> str | None:
+    """Extract the target directory if `subcmd` is a `cd` command, else None.
+
+    Returns ``"~"`` for bare ``cd`` (home directory), the target path string
+    for ``cd <path>``, or ``None`` if not a ``cd`` command or ``cd -``.
+    """
+    stripped = strip_env_prefix(strip_shell_keyword(subcmd)).strip()
+    m = re.match(r"^cd(?:\s+(.*))?$", stripped)
+    if not m:
+        return None
+    rest = (m.group(1) or "").strip()
+    if not rest:
+        return "~"
+    cleaned = re.sub(r"\d*>>?&\d+|\d*>>?\s*\S+", "", rest).strip()
+    try:
+        tokens = shlex.split(cleaned)
+    except ValueError:
+        tokens = cleaned.split()
+    for tok in tokens:
+        if tok == "-":
+            return None
+        if tok == "--" or tok.startswith("-"):
+            continue
+        return tok
+    return "~"
+
+
+def _update_effective_git_cwd(subcmd: str) -> None:
+    """Advance `_effective_git_cwd` when a subcommand changes directory via `cd`."""
+    global _effective_git_cwd
+    target = _extract_cd_target(subcmd)
+    if target is None:
+        return
+    base = _effective_git_cwd or Path.cwd()
+    _effective_git_cwd = (base / Path(target).expanduser()).resolve()
+
+
 def _check_cd_git_compound(subcmds: list[str], full_command: str) -> None:
     """Block compound commands that cd into a directory then run git.
 
     Prevents bare repository attacks where a malicious .git directory
     could execute hooks when git commands are run from that directory.
     Redirects to ``git -C <path>`` which is safer and avoids directory changes.
+    Skipped in auto mode; `_check_git_trusted_dirs` still enforces
+    `git_trusted_dirs` using the tracked `cd` target directory.
     """
+    if _is_auto_mode():
+        return
     cd_path: str | None = None
     for subcmd in subcmds:
         stripped = strip_shell_keyword(subcmd).strip()
@@ -2436,7 +2511,11 @@ def _check_git_trusted_dirs(cmd: str) -> None:
         return
 
     git_c_path = _extract_git_c_path(cmd)
-    effective_dir = Path(git_c_path).expanduser().resolve() if git_c_path else Path.cwd().resolve()
+    if git_c_path:
+        base = _effective_git_cwd or Path.cwd()
+        effective_dir = (base / Path(git_c_path).expanduser()).resolve()
+    else:
+        effective_dir = _effective_git_cwd or Path.cwd().resolve()
 
     for trusted in _TRUSTED_GIT_DIRS:
         try:
@@ -2931,6 +3010,8 @@ def _check_rules(cmd: str, fetch_seen: bool, skip_rules: frozenset[str] | None =
     for rule in RULES:
         if skip_rules and rule.name in skip_rules:
             continue
+        if _is_auto_mode() and rule.name in _AUTO_MODE_SKIP_RULES:
+            continue
         m = rule.pattern.search(normalized)
         if m:
             # Exceptions match the raw command (before env stripping) so that
@@ -3010,9 +3091,9 @@ def _check_subcmd(subcmd: str, fetch_seen: bool) -> tuple[bool, bool]:
         sys.exit(2)
 
     # Process substitution <(...) triggers Claude Code's built-in shell-operator
-    # detector ("false positive").  Block early with actionable guidance so the
-    # user never sees the cryptic built-in message.
-    if re.search(r"<\(", subcmd):
+    # detector ("false positive") in non-auto modes.  Block early with actionable
+    # guidance so the user never sees the cryptic built-in message.
+    if not _is_auto_mode() and re.search(r"<\(", subcmd):
         _exit_with_decision(
             "Process substitution `<(...)` triggers a Claude Code permission prompt. "
             "Run each command separately and diff the output files instead:\n"
@@ -3023,9 +3104,13 @@ def _check_subcmd(subcmd: str, fetch_seen: bool) -> tuple[bool, bool]:
         )
 
     # Multiline `python -c` triggers Claude Code's "empty quotes before dash"
-    # heuristic when the inline code contains flag-like strings (e.g. --scope).
-    # Block and redirect to a temp-file workflow.
-    if re.match(r"^\s*(?:uv\s+run\s+)?python[3]?\s+-c\s+", subcmd) and "\n" in subcmd:
+    # heuristic in non-auto modes when the inline code contains flag-like strings
+    # (e.g. --scope).  Block and redirect to a temp-file workflow.
+    if (
+        not _is_auto_mode()
+        and re.match(r"^\s*(?:uv\s+run\s+)?python[3]?\s+-c\s+", subcmd)
+        and "\n" in subcmd
+    ):
         _exit_with_decision(
             "Multiline `python -c` triggers a Claude Code permission prompt "
             "(inline flags hit the built-in argument validator). "
@@ -3043,42 +3128,52 @@ def _check_subcmd(subcmd: str, fetch_seen: bool) -> tuple[bool, bool]:
     pipes_covered = _check_pipes(subcmd_no_subshells, fetch_seen)
     pipes_matched = len(_pending_decisions) > before_pipes
 
+    global _effective_git_cwd
     subshells_covered = True
     for raw_inner in extract_subshells(subcmd):
-        for inner in split_commands(raw_inner):
-            if _FETCH_PATTERN.search(inner):
-                fetch_seen = True
-            inner_no_subshells = strip_subshells(inner)
-            inner_skip = frozenset({"cat-heredoc"}) if ">" not in inner else None
-            if inner_no_subshells != inner:
-                saved_pending = list(_pending_decisions)
-                _check_rules(inner, fetch_seen, skip_rules=inner_skip)
-                _pending_decisions[:] = saved_pending
-            inner_pipes = split_pipes(inner_no_subshells)
-            before_inner_pipes = len(_pending_decisions)
-            inner_pipes_covered = _check_pipes(inner_no_subshells, fetch_seen)
-            inner_pipes_matched = len(_pending_decisions) > before_inner_pipes
-            inner_fetch = _check_fetch_command(
-                inner_pipes[0] if inner_pipes else inner_no_subshells
-            )
-            before_inner_outer = len(_pending_decisions)
-            if len(inner_pipes) > 1 and inner_pipes_matched:
-                saved_pending = list(_pending_decisions)
-                _check_rules(inner_no_subshells, fetch_seen, skip_rules=inner_skip)
-                _pending_decisions[:] = saved_pending
-                inner_rule_matched = _check_rules(inner_pipes[0], fetch_seen, skip_rules=inner_skip)
-            else:
-                inner_rule_matched = _check_rules(
-                    inner_no_subshells, fetch_seen, skip_rules=inner_skip
+        saved_cwd = _effective_git_cwd
+        try:
+            for inner in split_commands(raw_inner):
+                _update_effective_git_cwd(inner)
+                if _FETCH_PATTERN.search(inner):
+                    fetch_seen = True
+                inner_no_subshells = strip_subshells(inner)
+                inner_skip = frozenset({"cat-heredoc"}) if ">" not in inner else None
+                if inner_no_subshells != inner:
+                    saved_pending = list(_pending_decisions)
+                    _check_rules(inner, fetch_seen, skip_rules=inner_skip)
+                    _pending_decisions[:] = saved_pending
+                inner_pipes = split_pipes(inner_no_subshells)
+                before_inner_pipes = len(_pending_decisions)
+                inner_pipes_covered = _check_pipes(inner_no_subshells, fetch_seen)
+                inner_pipes_matched = len(_pending_decisions) > before_inner_pipes
+                inner_fetch = _check_fetch_command(
+                    inner_pipes[0] if inner_pipes else inner_no_subshells
                 )
-            inner_outer_matched = (
-                inner_fetch or inner_rule_matched or (len(_pending_decisions) > before_inner_outer)
-            )
-            inner_has_explicit_allow = any(
-                d.action == "allow" for d in _pending_decisions[before_inner_outer:]
-            )
-            if not (inner_outer_matched and (inner_pipes_covered or inner_has_explicit_allow)):
-                subshells_covered = False
+                before_inner_outer = len(_pending_decisions)
+                if len(inner_pipes) > 1 and inner_pipes_matched:
+                    saved_pending = list(_pending_decisions)
+                    _check_rules(inner_no_subshells, fetch_seen, skip_rules=inner_skip)
+                    _pending_decisions[:] = saved_pending
+                    inner_rule_matched = _check_rules(
+                        inner_pipes[0], fetch_seen, skip_rules=inner_skip
+                    )
+                else:
+                    inner_rule_matched = _check_rules(
+                        inner_no_subshells, fetch_seen, skip_rules=inner_skip
+                    )
+                inner_outer_matched = (
+                    inner_fetch
+                    or inner_rule_matched
+                    or (len(_pending_decisions) > before_inner_outer)
+                )
+                inner_has_explicit_allow = any(
+                    d.action == "allow" for d in _pending_decisions[before_inner_outer:]
+                )
+                if not (inner_outer_matched and (inner_pipes_covered or inner_has_explicit_allow)):
+                    subshells_covered = False
+        finally:
+            _effective_git_cwd = saved_cwd
 
     # Check curl/wget on the leading segment (with subshells stripped) so piped
     # or subshell-bearing fetches require all segments and subshells to be covered.
@@ -3360,19 +3455,26 @@ def _parse_kill_args(rest: str) -> tuple[str, list[int], list[str]] | None:
     tokens = rest.split()
     pids: list[int] = []
     job_refs: list[str] = []
+    signals: list[str] = []
+    seen_double_dash = False
     i = 0
     while i < len(tokens):
         tok = tokens[i]
-        if tok == "--":
+        if not seen_double_dash and tok == "--":
+            seen_double_dash = True
             i += 1
             continue
-        # Signal flags: -9, -SIGTERM, -TERM, -s TERM
-        if tok == "-s" and i + 1 < len(tokens):
-            i += 2  # skip -s and signal name
-            continue
-        if re.match(r"^-[A-Za-z]", tok) or re.match(r"^-\d+$", tok):
-            i += 1
-            continue
+        if not seen_double_dash:
+            # Signal flags: -s TERM, -n 0
+            if tok in ("-s", "-n") and i + 1 < len(tokens):
+                signals.append(tokens[i + 1])
+                i += 2  # skip flag and signal name
+                continue
+            # Signal flags: -9, -0, -SIGTERM, -TERM
+            if re.match(r"^-[A-Za-z]", tok) or re.match(r"^-\d+$", tok):
+                signals.append(tok[1:])
+                i += 1
+                continue
         # Job reference: %N
         if tok.startswith("%"):
             job_refs.append(tok)
@@ -3382,6 +3484,11 @@ def _parse_kill_args(rest: str) -> tuple[str, list[int], list[str]] | None:
         with contextlib.suppress(ValueError):
             pids.append(int(tok))  # ignore unrecognized tokens
         i += 1
+
+    # Signal 0 (kill -0 / kill -s 0 / kill -n 0) is a read-only liveness check
+    # that delivers no signal — allow through unless another signal was also given.
+    if signals == ["0"]:
+        return None
 
     return ("kill", pids, job_refs)
 
@@ -4816,7 +4923,8 @@ def _handle_websearch(tool_input: dict) -> NoReturn:
 
 def _handle_bash_command(command: str) -> NoReturn:
     """Process a Bash command through all guard checks. Always exits."""
-    global _defer_decisions
+    global _defer_decisions, _effective_git_cwd
+    _effective_git_cwd = None
     if not command:
         sys.exit(0)
 
@@ -4872,6 +4980,7 @@ def _handle_bash_command(command: str) -> NoReturn:
     fetch_seen = False
     covered_subcmds = 0
     for subcmd in subcmds:
+        _update_effective_git_cwd(subcmd)
         fetch_seen, subcmd_covered = _check_subcmd(subcmd, fetch_seen)
         if subcmd_covered:
             covered_subcmds += 1
@@ -5012,7 +5121,7 @@ def _handle_mcp_tool(tool_name: str, tool_input: dict) -> NoReturn:
 
 
 def main() -> None:
-    global _session_id, _tool_use_id
+    global _session_id, _tool_use_id, _permission_mode
 
     # Load user-defined extra rules (deferred from module level to avoid
     # side effects during import and to keep rule loading in one place).
@@ -5049,9 +5158,11 @@ def main() -> None:
 
     data = _parse_hook_input()
 
-    # Extract session/tool context for logging
+    # Extract session/tool context for logging and mode-aware rules
     _session_id = data.get("session_id")
     _tool_use_id = data.get("tool_use_id")
+    raw_perm_mode = data.get("permission_mode")
+    _permission_mode = raw_perm_mode if isinstance(raw_perm_mode, str) else ""
 
     # PostToolUse: observational logging only (no blocking)
     hook_event = data.get("hook_event_name", _HOOK_EVENT_NAME)
