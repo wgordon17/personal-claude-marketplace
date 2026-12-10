@@ -14,7 +14,9 @@ Development environment policy enforcement: tool selection guard, commit validat
 ### PreToolUse: Tool Selection Guard
 
 **tool-selection-guard.py** — Enforces tool and command best practices:
-- **Native tool redirections** — Redirects `grep`/`find`/`cat`/`sed` to Grep/Glob/Read/Edit tools
+- **Native tool redirections** — Redirects `cat`/`head`/`tail`/`sed -i`/`awk`/redirections/heredocs to Read/Edit/Write tools
+- **Auto-mode relaxation** — When Claude Code reports `permission_mode == "auto"`, skips legacy prompt-avoidance rules (`cat-file`, `head-file`, `tail-file`, `sed-i`, `awk-redir`, `echo-redir`, `cat-heredoc`, `echo-noop`, `printf-noop`, `process-substitution`, `multiline-python-c`, `cd-git-compound`) while keeping all safety, correctness, `git_trusted_dirs`, `commit-to-main`, worktree stash, and interactive-hang rules enforced
+- **Scratch/tmp script exemptions** — Exempts `.claude/plugins/`, `.t3/scratch/`, `.cache/scratch/`, and `hack/tmp/` helper scripts from `bash-script`/`direct-script` (blocking `..` traversal and trailing-arg spoofing)
 - **Python tooling** — Enforces `uv run`/`uvx` over bare `python`/`pip`
 - **Git safety** — Blocks force pushes, branch deletions, commits to main, and other destructive operations
 - **SafeDep PMG bypass blocking** — Hard-blocks (`PMG_DENY_RULES`) setting any `PMG_*` config override (as `VAR=x cmd`, `env`, `export`/`declare -x`, fish `set -x`, `launchctl setenv`, or written to a file), except the stricter `PMG_PARANOID=true` and `PMG_PROXY_INSTALL_ONLY=false`; `--skip-dependency-cooldown` on PMG-guarded commands; package managers run by path outside the PMG shim and `~/.config/fish/bin` wrapper directories, or with `PATH` overridden; pip installs that skip PMG's bare-name `pip`/`pip3` shim (`python -m pip`, `.venv/bin/pip`, `pip3.12`, `uv run pip`); and `pmg remove`, `pmg setup remove`, `pmg setup cert uninstall`, and `pmg config set|edit`. Reading the variables (`grep`, `echo $VAR`, `printenv`) and `uv pip install`/`uv add` stay allowed
@@ -396,6 +398,7 @@ Validates `kill`, `killall`, and `pkill` commands against the Claude Code sessio
 | PID is external (not Claude child) | Ask prompt with context |
 | Job reference (`kill %1`) | Allow silently (always Claude-spawned) |
 | Informational flags (`kill -l`, `kill -L`) | Allow silently |
+| Signal-0 liveness checks (`kill -0`, `kill -s 0`, `kill -n 0`) | Allow silently |
 | `xargs kill` or pipe-to-kill | Ask prompt (can't verify statically) |
 | 50+ resolved PIDs | Ask prompt (DoS protection) |
 | Mixed ownership (some Claude, some external) | Ask prompt showing both lists |
