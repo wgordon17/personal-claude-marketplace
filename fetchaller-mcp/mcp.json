@@ -10,7 +10,7 @@
         "--from",
         "git+https://github.com/Averyy/fetchaller-mcp@500078f7f349d080de1fb7f231cd5d11f3fc42d2",
         "--with",
-        "wafer-py[browser]==0.7.14",
+        "wafer-py[browser]==0.7.19",
         "fetchaller-mcp"
       ],
       "env": {
