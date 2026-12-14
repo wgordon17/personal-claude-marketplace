@@ -57,15 +57,14 @@ in all `getJiraIssue`, `searchJiraIssuesUsingJql`, `createJiraIssue`, `editJiraI
 Jira MCP tool requires `cloudId` — missing it returns an error.
 
 **The account ID is required for self-assignment.** Store the account ID for use in the
-`assignee_account_id` parameter during issue creation. If the account ID is empty after capture, halt and report the error — do not proceed with issue creation without a valid assignee.
+`assignee_account_id` parameter during issue creation. If the account ID is empty after capture, halt and report the error.
 
 ## Default OSAC Scope
 
 Unless the user asks about other projects, apply these defaults to all queries and creates:
 - `project = OSAC`
 - Label: `OSAC` (optional — some issues use it, many don't; include when creating issues for consistency)
-- Sprint naming: `OSAC Sprint <N>` (sequential numbering; use current open sprint when creating in-sprint issues)
-- Board: `4269`
+- Sprint and board: each team has its own (e.g. `Storage-2612` on board 15735); read the active sprint from one of the team's issues
 
 When the user says "my work" without project context, use OSAC defaults.
 When the user asks about another project or "everything", drop the OSAC filter.
@@ -120,12 +119,16 @@ create/update confirmations, and any context where an issue is referenced. URLs 
 
 ### Creating Issues
 
-**Self-assignment is mandatory.** Always pass the user's Atlassian account ID (captured
-during bootstrap) as `assignee_account_id` in every `createJiraIssue` call.
+**Self-assign by default.** Pass the user's Atlassian account ID (captured during bootstrap)
+as `assignee_account_id` in every `createJiraIssue` call. An unassigned card on the team's
+sprint board or backlog is an open invitation for another developer to pick it up — even when
+the work is already in progress locally. The only exception is an OSAC Bug the user wants
+unassigned or is not fixing; Team must still be set.
 
-**Never create unassigned cards.** An unassigned card on the team's sprint board or backlog
-is an open invitation for another developer to pick it up — even when the work is already
-in progress locally. This creates duplicate effort and conflicting implementations.
+**OSAC required fields.** Every issue needs Team and Component. Bugs also need Severity and
+Affects versions. Values and field formats are under Required Fields in
+`[{skill_dir}/../../references/osac-conventions.md](../../references/osac-conventions.md)`.
+If one is unclear, ask the user before creating the issue. Do not guess.
 
 When creating an OSAC issue, always pass:
 - `projectKey`: `"OSAC"`
@@ -135,6 +138,7 @@ When creating an OSAC issue, always pass:
 - `contentFormat`: `"markdown"`
 - `responseContentFormat`: `"markdown"`
 - `assignee_account_id`: `"<account-id-from-bootstrap>"` (self-assign)
+- `additional_fields`: the required fields above
 
 When creating Stories/Tasks/Bugs under an epic, add `"customfield_10014": "OSAC-12345"` (Epic Link) to `additional_fields`.
 
@@ -149,11 +153,10 @@ to `additional_fields` (typically the same as `summary`). Epic descriptions must
 structured template from `[{skill_dir}/../../references/osac-conventions.md](../../references/osac-conventions.md)` (Summary → Use Cases →
 Capabilities → Implementation Notes → optional Scope → optional Deliverables).
 
-**Post-create assignee verification:** After every issue creation, verify the assignee on
-the created issue matches the user's account ID. Call `getJiraIssue` with the new key and
-check `fields.assignee.accountId`. If empty or mismatched, call `editJiraIssue` to set
-`assignee` explicitly and re-verify. If the second verification also fails, report the
-mismatch to the user — do not silently leave an unassigned or mis-assigned card.
+**Post-create verification:** After every issue creation, call `getJiraIssue` with the new key.
+For OSAC, include `customfield_10001`, `customfield_10840`, `versions` and `components` in
+`fields`. Check that the assignee is the one intended and that every required field is set. Fix
+any gap with `editJiraIssue` and check again. If the second check also fails, tell the user.
 
 ### Custom Field Validation (First CRUD Operation Each Session)
 

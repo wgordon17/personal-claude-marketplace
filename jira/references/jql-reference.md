@@ -135,7 +135,7 @@ These IDs are point-in-time snapshots (verified 2026-05-05). Use `getJiraIssueTy
 |-------|-----------------|-----------|
 | Epic Link | `customfield_10014` | `"Epic Link" = OSAC-12345` |
 | Epic Name (Epic type only) | `customfield_10011` | `customfield_10011 = "My Epic Name"` |
-| Sprint | `customfield_10020` | `sprint in openSprints()` or `customfield_10020 = "OSAC Sprint 42"` |
+| Sprint | `customfield_10020` | `sprint in openSprints()` or `customfield_10020 = "Storage-2612"` |
 | Story Points | `customfield_10028` | `customfield_10028 IS EMPTY` (unused in OSAC) |
 | Blocked | `customfield_10517` | `customfield_10517 = "True"` |
 | Blocked Reason | `customfield_10483` | `customfield_10483 IS NOT EMPTY` |
