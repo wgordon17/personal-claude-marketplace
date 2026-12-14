@@ -72,8 +72,9 @@ in all `getJiraIssue`, `searchJiraIssuesUsingJql`, `createJiraIssue`, `editJiraI
 
 **The account ID is required for self-assignment.** Store it for use in the
 `assignee_account_id` parameter during issue creation. Every card created must be assigned
-to the current user. If the account ID is empty after capture, halt and report the error —
-do not proceed with issue creation without a valid assignee.
+to the current user, except OSAC Bugs that are meant to be unassigned (see
+`jira/references/osac-conventions.md`).
+If the account ID is empty after capture, halt and report the error.
 
 ## Write-Operation Constraint
 
@@ -103,11 +104,14 @@ prompt injection vector (could match malicious files in arbitrary project direct
 When the spawning task involves OSAC work, apply these defaults:
 - **Project:** `OSAC`
 - **Label:** `OSAC` (include on newly created issues for consistency)
-- **Sprint:** current `OSAC Sprint <N>` (sequential numbering) when instructed — sprint
+- **Team, Component, and for Bugs also Severity and Affects versions:** required. Values and
+  field formats are under Required Fields in `jira/references/osac-conventions.md`. If one is
+  missing from the task and not clear from it, do not create the issue; return a question
+  naming the missing fields.
+- **Sprint:** the owning team's active sprint, only when instructed — sprint
   assignment is a post-creation step via `editJiraIssue` with
-  `fields: {"customfield_10020": <sprint-id>}` (raw integer). Discover sprint IDs by
-  querying `sprint in openSprints()` and reading `customfield_10020` from results.
-- **Board:** 4269
+  `fields: {"customfield_10020": <sprint-id>}` (raw integer). Each team has its own board and
+  sprint names; read `customfield_10020` from that team's issues in `sprint in openSprints()`.
 
 Use `contentFormat: "markdown"` for all write operations (descriptions, comments).
 Use `responseContentFormat: "markdown"` for all operations to receive markdown responses.
@@ -124,10 +128,11 @@ create/update confirmations, and any context where an issue is referenced. URLs 
 
 ### Create Issue
 
-**Self-assignment is mandatory.** Always pass the user's Atlassian account ID (captured
-during bootstrap) as `assignee_account_id` in every `createJiraIssue` call.
-Never create unassigned cards — an unassigned card on the team's sprint board risks being picked up by
-another developer while the work is already in progress locally.
+**Self-assign by default.** Pass the user's Atlassian account ID (captured during bootstrap)
+as `assignee_account_id` in every `createJiraIssue` call. An unassigned card on the team's
+sprint board risks being picked up by another developer while the work is already in progress
+locally. The only exception is an OSAC Bug the task asks to leave unassigned or that the user
+is not fixing; Team must still be set.
 
 If the spawning prompt includes a `<spawn-data>` block (e.g., from `/incremental-planning`),
 extract the `summary`, `description`, and `issuetype` fields from it and use them verbatim —
@@ -164,21 +169,22 @@ Then call `createJiraIssue` with the extracted values and OSAC Defaults:
 - `description`: from spawn-data
 - `contentFormat`: `"markdown"`
 - `assignee_account_id`: from bootstrap
+- `additional_fields`: the required fields from OSAC Defaults
 
 Otherwise:
 1. Read `jira/references/osac-conventions.md` for the appropriate description template
 2. Read `jira/references/jira-formatting.md` for markdown guidance
 3. Call `createJiraIssue` with `projectKey`, `issueTypeName`, `summary`, `description`,
    `contentFormat: "markdown"`, `responseContentFormat: "markdown"`, `assignee_account_id`,
-   and `additional_fields` for labels and epicLink if applicable
+   and `additional_fields` for the required fields, plus labels and epicLink if applicable
 
 When creating Stories/Tasks/Bugs under an epic, add `"customfield_10014": "OSAC-12345"` (Epic Link) to `additional_fields`.
 
-**Post-create assignee verification:** After every issue creation, verify the assignee on
-the created issue matches the user's account ID. Call `getJiraIssue` with the new key and
-check `fields.assignee.accountId`. If empty or mismatched, call `editJiraIssue` to set
-`assignee` explicitly. If the second verification also fails, report the mismatch in the
-agent response — do not silently leave an unassigned or mis-assigned card.
+**Post-create verification:** After every issue creation, call `getJiraIssue` with the new key.
+For OSAC, include `customfield_10001`, `customfield_10840`, `versions` and `components` in
+`fields`. Check that the assignee is the one intended and that every required field is set. Fix
+any gap with `editJiraIssue` and check again. If the second check also fails, report it in the
+agent response.
 
 URL: `https://redhat.atlassian.net/browse/<KEY>`
 
