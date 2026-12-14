@@ -1,4 +1,8 @@
-"""Tests for the merge-conflict check in git-tools/git-hooks/prepare-commit-msg.sh."""
+"""Tests that merge-conflict markers are caught by the hook and across the repository.
+
+The hook (git-tools/git-hooks/prepare-commit-msg.sh) only protects machines that install it.
+The repository scan runs in CI, so it also covers commits made without the hook.
+"""
 
 import hashlib
 import os
@@ -8,7 +12,8 @@ from pathlib import Path
 
 import pytest
 
-HOOK = Path(__file__).parents[2] / "git-tools" / "git-hooks" / "prepare-commit-msg.sh"
+REPO_ROOT = Path(__file__).parents[2]
+HOOK = REPO_ROOT / "git-tools" / "git-hooks" / "prepare-commit-msg.sh"
 CONFLICT = "<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> other\n"
 
 
@@ -39,6 +44,20 @@ def git(repo_dir: Path, *args: str) -> str:
     return res.stdout.strip()
 
 
+def find_conflict_markers(repo_dir: Path) -> list[str]:
+    """Return `file:line:text` for every conflict marker in the repo's tracked files."""
+    res = subprocess.run(
+        ["git", "grep", "-nIE", r"^(<<<<<<<|>>>>>>>|\|\|\|\|\|\|\|) "],
+        cwd=repo_dir,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    # git grep exits 0 on a match and 1 on no match; anything else means the scan did not run.
+    assert res.returncode in (0, 1), f"git grep failed: {res.stderr}"
+    return res.stdout.splitlines()
+
+
 def run_hook(repo_dir: Path) -> subprocess.CompletedProcess[str]:
     """Run the hook as if pre-commit had just passed (a fresh marker exists)."""
     root = git(repo_dir, "rev-parse", "--show-toplevel")
@@ -64,6 +83,20 @@ def test_conflict_markers_block_commit(repo: Path, delete_file: bool) -> None:
     assert res.returncode == 1
     assert "Unresolved merge conflicts detected" in res.stderr
     assert "  - kept.txt" in res.stderr
+
+
+def test_scan_finds_committed_markers(repo: Path) -> None:
+    """The repository scan sees markers that reached a commit without the hook."""
+    assert find_conflict_markers(repo) == []
+    (repo / "kept.txt").write_text(CONFLICT)
+    git(repo, "rm", "-q", "removed.txt")
+    git(repo, "commit", "-q", "-am", "feat: adds conflict")
+    assert find_conflict_markers(repo) == ["kept.txt:1:<<<<<<< HEAD", "kept.txt:5:>>>>>>> other"]
+
+
+def test_repository_has_no_conflict_markers() -> None:
+    markers = find_conflict_markers(REPO_ROOT)
+    assert not markers, "Unresolved merge conflict markers:\n" + "\n".join(markers)
 
 
 @pytest.mark.parametrize("delete_file", [False, True])
