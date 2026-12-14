@@ -132,8 +132,10 @@ if [[ "$CURRENT_BRANCH" == "main" ]] || [[ "$CURRENT_BRANCH" == "master" ]]; the
 fi
 
 # Check 2: Block commits with unresolved merge conflicts
-if git diff --cached --name-only | xargs grep -l "^<<<<<<< HEAD" 2>/dev/null | head -1 | grep -q .; then
-    CONFLICT_FILES=$(git diff --cached --name-only | xargs grep -l "^<<<<<<< HEAD" 2>/dev/null || true)
+# Judge by the file list, not the exit status: grep also exits non-zero when a staged path
+# no longer exists (a deleted file), even if it found markers in another file.
+CONFLICT_FILES=$(git diff --cached --name-only | xargs grep -l "^<<<<<<< HEAD" 2>/dev/null || true)
+if [[ -n "$CONFLICT_FILES" ]]; then
     echo -e "${RED}❌ BLOCKED: Unresolved merge conflicts detected${NC}" >&2
     echo "" >&2
     echo "Files with conflict markers:" >&2
@@ -154,7 +156,7 @@ if [ "$PRE_COMMIT_BYPASSED" = true ]; then
 
     # Check Conventional Commits format: type(scope): description
     # Allow: feat, fix, docs, chore, refactor, test, perf, style, build, ci
-    if ! echo "$FIRST_LINE" | grep -qE "^(feat|fix|docs|chore|refactor|test|perf|style|build|ci)(\(.+\))?!?:[[:space:]].+"; then
+    if ! grep -qE "^(feat|fix|docs|chore|refactor|test|perf|style|build|ci)(\(.+\))?!?:[[:space:]].+" < <(echo "$FIRST_LINE"); then
         echo -e "${RED}❌ BLOCKED: Invalid commit message format${NC}" >&2
         echo "" >&2
         echo "Conventional Commits format required:" >&2
