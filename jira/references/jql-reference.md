@@ -244,7 +244,7 @@ The following functions existed on Jira Server but are **absent on Atlassian Clo
 - `epicsOf()` / `issuesInEpics()` — epic hierarchy
 - `portfolioChildrenOf()` / `portfolioParentsOf()` — Advanced Roadmaps hierarchy (Cloud has `portfolioChildIssuesOf()` instead — see Issue Functions above)
 
-For link traversal on Cloud, use `linkedIssues()` function in JQL, or `getJiraIssueRemoteIssueLinks` and `getIssueLinkTypes` MCP tools for programmatic access.
+For link traversal on Cloud, use `linkedIssues()` function in JQL, or `listJiraIssueRemoteIssueLinks` and `listJiraIssueLinkTypes` MCP tools for programmatic access.
 
 ## OSAC Query Patterns
 

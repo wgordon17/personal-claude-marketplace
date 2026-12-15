@@ -6,10 +6,10 @@ Markdown style guide for writing Jira issue descriptions and comments via the MC
 
 The Atlassian Rovo MCP server converts between formats automatically:
 
-- **Write operations** (`createJiraIssue`, `editJiraIssue`, `addCommentToJiraIssue`): Pass `contentFormat: "markdown"` — the server converts markdown to Atlassian Document Format (ADF)
-- **Read operations** (`getJiraIssue`, `searchJiraIssuesUsingJql`): Pass `responseContentFormat: "markdown"` — the server converts ADF back to markdown
+- **Write operations** (`createJiraIssue`, `editJiraIssue`, `addOrEditJiraIssueComment`): `contentFormat` defaults to `"markdown"` — the server converts markdown to Atlassian Document Format (ADF)
+- **Read operations** (`getJiraIssue`, `searchJiraIssuesUsingJql`, `listJiraIssueComments`): `responseContentFormat` defaults to `"markdown"` — the server converts ADF back to markdown
 
-Always use these parameters. Without `responseContentFormat: "markdown"`, read responses return verbose nested ADF JSON that wastes tokens.
+Bodies that markdown cannot represent (inline media, panels, expands, status lozenges, @mentions) come back as HTML instead, and `appliedContentFormat` in the response says which format you got. Edit those bodies with `contentFormat: "html"`, or the media is dropped.
 
 ## Write Standard Markdown
 
@@ -94,18 +94,18 @@ Avoid the old `{code}...{code}` wiki syntax — it is not valid markdown.
 
 Follow the templates in `jira/references/osac-conventions.md` for OSAC issue types. Write them in standard markdown — the MCP server handles the conversion.
 
-## Always Pass Content Format Parameters
+## Content Format Parameters
 
-Both `contentFormat` and `responseContentFormat` are top-level parameters on MCP tool calls
-(not nested under `fields` or `body`). Pass them on every call that reads or writes content:
+`contentFormat` and `responseContentFormat` are top-level parameters on MCP tool calls
+(not nested under `fields`). Both default to `"markdown"`, so pass them only to switch to
+`"html"`:
 
-| Tool | Write parameter | `contentFormat` | `responseContentFormat` |
+| Tool | Body parameter | `contentFormat` | `responseContentFormat` |
 |------|----------------|-----------------|------------------------|
-| `createJiraIssue` | `description` (string) | `"markdown"` | `"markdown"` |
-| `editJiraIssue` | `fields` (object with Jira field names) | `"markdown"` | `"markdown"` |
-| `addCommentToJiraIssue` | `commentBody` (string) | `"markdown"` | `"markdown"` |
-| `addWorklogToJiraIssue` | `commentBody` (string, optional) | `"markdown"` | — |
-| `getJiraIssue` | — | — | `"markdown"` |
-| `searchJiraIssuesUsingJql` | — | — | `"markdown"` |
-
-Missing `responseContentFormat: "markdown"` returns ADF JSON — verbose, deeply nested, and token-expensive.
+| `createJiraIssue` | `description` (string) | yes | — |
+| `editJiraIssue` | `fields` list, e.g. `{"name": "Description", "value": "..."}` | yes | yes |
+| `addOrEditJiraIssueComment` | `commentBody` (string) | yes | yes |
+| `addOrEditJiraIssueWorklog` | `comment` (string, optional) | yes | — |
+| `getJiraIssue` | — | — | yes |
+| `searchJiraIssuesUsingJql` | — | — | yes |
+| `listJiraIssueComments` | — | — | yes |
