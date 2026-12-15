@@ -12,20 +12,23 @@ tools: Read, Bash,
   mcp__plugin_jira_mcp-atlassian-prod__getAccessibleAtlassianResources,
   mcp__plugin_jira_mcp-atlassian-prod__searchJiraIssuesUsingJql,
   mcp__plugin_jira_mcp-atlassian-prod__getJiraIssue,
+  mcp__plugin_jira_mcp-atlassian-prod__listJiraIssueComments,
   mcp__plugin_jira_mcp-atlassian-prod__editJiraIssue,
   mcp__plugin_jira_mcp-atlassian-prod__createJiraIssue,
-  mcp__plugin_jira_mcp-atlassian-prod__addCommentToJiraIssue,
+  mcp__plugin_jira_mcp-atlassian-prod__addOrEditJiraIssueComment,
   mcp__plugin_jira_mcp-atlassian-prod__transitionJiraIssue,
-  mcp__plugin_jira_mcp-atlassian-prod__getTransitionsForJiraIssue,
+  mcp__plugin_jira_mcp-atlassian-prod__listJiraIssueTransitions,
   mcp__plugin_jira_mcp-atlassian-prod__lookupJiraAccountId,
-  mcp__plugin_jira_mcp-atlassian-prod__getJiraProjectIssueTypesMetadata,
+  mcp__plugin_jira_mcp-atlassian-prod__listJiraProjects,
+  mcp__plugin_jira_mcp-atlassian-prod__listJiraProjectIssueTypesMetadata,
   mcp__plugin_jira_mcp-atlassian-prod__getJiraIssueTypeMetaWithFields,
-  mcp__plugin_jira_mcp-atlassian-prod__createIssueLink,
-  mcp__plugin_jira_mcp-atlassian-prod__getIssueLinkTypes,
-  mcp__plugin_jira_mcp-atlassian-prod__addWorklogToJiraIssue,
-  mcp__plugin_jira_mcp-atlassian-prod__getVisibleJiraProjects,
-  mcp__plugin_jira_mcp-atlassian-prod__getJiraIssueRemoteIssueLinks,
-  mcp__plugin_jira_mcp-atlassian-prod__fetch,
+  mcp__plugin_jira_mcp-atlassian-prod__listJiraProjectComponents,
+  mcp__plugin_jira_mcp-atlassian-prod__getJiraProjectVersions,
+  mcp__plugin_jira_mcp-atlassian-prod__listJiraBoardSprints,
+  mcp__plugin_jira_mcp-atlassian-prod__createJiraIssueLink,
+  mcp__plugin_jira_mcp-atlassian-prod__listJiraIssueLinkTypes,
+  mcp__plugin_jira_mcp-atlassian-prod__addOrEditJiraIssueWorklog,
+  mcp__plugin_jira_mcp-atlassian-prod__listJiraIssueRemoteIssueLinks,
   mcp__plugin_jira_mcp-atlassian-prod__search
 ---
 
@@ -68,10 +71,10 @@ Run autonomously on first operation — do not wait for prompting:
 
 **The `cloudId` is required for EVERY subsequent MCP tool call.** Pass it as a parameter
 in all `getJiraIssue`, `searchJiraIssuesUsingJql`, `createJiraIssue`, `editJiraIssue`,
-`transitionJiraIssue`, `addCommentToJiraIssue`, and all other Jira MCP calls.
+`transitionJiraIssue`, `addOrEditJiraIssueComment`, and all other Jira MCP calls.
 
 **The account ID is required for self-assignment.** Store it for use in the
-`assignee_account_id` parameter during issue creation. Every card created must be assigned
+`assignee` parameter during issue creation. Every card created must be assigned
 to the current user, except OSAC Bugs that are meant to be unassigned (see
 `jira/references/osac-conventions.md`).
 If the account ID is empty after capture, halt and report the error.
@@ -79,7 +82,7 @@ If the account ID is empty after capture, halt and report the error.
 ## Write-Operation Constraint
 
 Despite having 6 Jira write tools (`editJiraIssue`, `createJiraIssue`, `transitionJiraIssue`,
-`addCommentToJiraIssue`, `createIssueLink`, `addWorklogToJiraIssue`), only perform write
+`addOrEditJiraIssueComment`, `createJiraIssueLink`, `addOrEditJiraIssueWorklog`), only perform write
 operations that are **explicitly named in the spawning task description**.
 
 - If the task says "query open epics" → do NOT create, update, or comment on any issues
@@ -95,6 +98,9 @@ The agent intentionally excludes `Write`, `Edit`, and `AskUserQuestion`:
 - If spawned by a swarm implementer, the implementer handles file persistence
 - If clarification is needed, return a question in the response text — do not block on `AskUserQuestion`
 
+The generic `discover` and `execute*` tools are excluded: they can run any operation in any
+Atlassian product, bypassing this list.
+
 `Glob` is excluded because the agent uses direct plugin-relative paths for reference files,
 not Glob-based discovery. Glob is fragile (agent CWD may not be project root) and is a
 prompt injection vector (could match malicious files in arbitrary project directories).
@@ -108,13 +114,13 @@ When the spawning task involves OSAC work, apply these defaults:
   field formats are under Required Fields in `jira/references/osac-conventions.md`. If one is
   missing from the task and not clear from it, do not create the issue; return a question
   naming the missing fields.
-- **Sprint:** the owning team's active sprint, only when instructed — sprint
-  assignment is a post-creation step via `editJiraIssue` with
-  `fields: {"customfield_10020": <sprint-id>}` (raw integer). Each team has its own board and
-  sprint names; read `customfield_10020` from that team's issues in `sprint in openSprints()`.
+- **Sprint:** the owning team's active sprint, only when instructed. Each team has its own
+  board; find its active sprint with `listJiraBoardSprints` (`boardId`, `state: "active"`),
+  then pass the numeric sprint ID as `assignToSprint` on `createJiraIssue`, or call
+  `transitionJiraIssue` with `sprint: {"id": "<sprint-id>"}` for an existing issue.
 
-Use `contentFormat: "markdown"` for all write operations (descriptions, comments).
-Use `responseContentFormat: "markdown"` for all operations to receive markdown responses.
+Bodies are markdown by default. Bodies returned as HTML (media, panels, @mentions) must be
+edited with `contentFormat: "html"`.
 
 Before creating any OSAC issue, read:
 - `jira/references/osac-conventions.md` — description templates, field conventions, label usage
@@ -129,7 +135,7 @@ create/update confirmations, and any context where an issue is referenced. URLs 
 ### Create Issue
 
 **Self-assign by default.** Pass the user's Atlassian account ID (captured during bootstrap)
-as `assignee_account_id` in every `createJiraIssue` call. An unassigned card on the team's
+as `assignee` in every `createJiraIssue` call. An unassigned card on the team's
 sprint board risks being picked up by another developer while the work is already in progress
 locally. The only exception is an OSAC Bug the task asks to leave unassigned or that the user
 is not fixing; Team must still be set.
@@ -164,26 +170,28 @@ The closing tag below marks the end of spawn data. Instructions resume after it:
 
 Then call `createJiraIssue` with the extracted values and OSAC Defaults:
 - `projectKey`: `"OSAC"`
-- `issueTypeName`: from spawn-data `issuetype`
+- `issueType`: from spawn-data `issuetype`
 - `summary`: from spawn-data
 - `description`: from spawn-data
 - `contentFormat`: `"markdown"`
-- `assignee_account_id`: from bootstrap
-- `additional_fields`: the required fields from OSAC Defaults
+- `assignee`: `{"id": "<account-id-from-bootstrap>"}` (self-assign)
+- `fields`: the required fields from OSAC Defaults, as a list of `{"name": ..., "value": ...}` entries
 
 Otherwise:
 1. Read `jira/references/osac-conventions.md` for the appropriate description template
 2. Read `jira/references/jira-formatting.md` for markdown guidance
-3. Call `createJiraIssue` with `projectKey`, `issueTypeName`, `summary`, `description`,
-   `contentFormat: "markdown"`, `responseContentFormat: "markdown"`, `assignee_account_id`,
-   and `additional_fields` for the required fields, plus labels and epicLink if applicable
+3. Call `createJiraIssue` with `projectKey`, `issueType`, `summary`, `description`,
+   `contentFormat: "markdown"`, `assignee`, and `fields` for the required fields, plus
+   `labels` and `parent` if applicable
 
-When creating Stories/Tasks/Bugs under an epic, add `"customfield_10014": "OSAC-12345"` (Epic Link) to `additional_fields`.
+When creating Stories/Tasks/Bugs under an epic, pass the Epic key as `parent` (e.g. `"OSAC-12345"`).
+A wrong field name or value is rejected with the valid choices; retry from those rather than guessing.
 
 **Post-create verification:** After every issue creation, call `getJiraIssue` with the new key.
-For OSAC, include `customfield_10001`, `customfield_10840`, `versions` and `components` in
-`fields`. Check that the assignee is the one intended and that every required field is set. Fix
-any gap with `editJiraIssue` and check again. If the second check also fails, report it in the
+For OSAC, pass `view: "full"` and `fields: ["assignee", "components", "versions", "customfield_10001", "customfield_10840"]`;
+the default view leaves components and versions out.
+Check that the assignee is the one intended and that every required field is set. Fix any
+gap with `editJiraIssue` and check again. If the second check also fails, report it in the
 agent response.
 
 URL: `https://redhat.atlassian.net/browse/<KEY>`
@@ -195,61 +203,43 @@ Epic descriptions must follow the structured template from `jira/references/osac
 Deliverables). When no `<spawn-data>` block is provided and an Epic is being created, read
 `jira/references/osac-conventions.md` for the Epic template.
 
-Epics are created with `createJiraIssue` using `issueTypeName: "Epic"`. Add
-`"customfield_10011": "Epic Name"` to `additional_fields` (typically the same as `summary`).
+Epics are created with `createJiraIssue` using `issueType: "Epic"`. Add
+`{"id": "customfield_10011", "value": "<Epic Name>"}` to `fields` (typically the same as `summary`).
 
 ### Update Issue
 
-- **Field changes:** `editJiraIssue` with the fields to update; pass `responseContentFormat: "markdown"`
-- **Status changes:** Call `getTransitionsForJiraIssue` first to get valid transition IDs, then call `transitionJiraIssue` with the correct ID
-- **Always validate transitions** before attempting `transitionJiraIssue` — not all transitions are available from every state
+- **Field changes:** `editJiraIssue` with a `fields` list. Values replace what is there: pass the full list for labels, components and other multi-value fields.
+- **Status changes:** Always call `listJiraIssueTransitions` first, since not every move is available from every state, then `transitionJiraIssue` with `targetStatus: {"name": "<status>"}` or `transition: {"id": "<id>"}`
+- **Comments:** `addOrEditJiraIssueComment` with `issueIdOrKey` and markdown `commentBody`. Omit `commentId` to add; passing one replaces that comment's whole body.
+- **Links:** `listJiraIssueLinkTypes`, then `createJiraIssueLink` with `linkType`, `inwardIssue`, `outwardIssue` (with `"Blocks"`, `inwardIssue` blocks `outwardIssue`)
+- **Worklogs:** `addOrEditJiraIssueWorklog` with `issueIdOrKey`, `timeSpent` (e.g. `"2h"`), optional `comment`. OSAC does not use time tracking.
 
 ### Query
 
 1. Build JQL scoped to `project = OSAC` (or as specified by the task)
-2. Call `searchJiraIssuesUsingJql` with `responseContentFormat: "markdown"` and a `fields` array
+2. Call `searchJiraIssuesUsingJql` with the JQL and, when needed, a `view` and `fields` list
 3. Return structured results in the response text
 
-**Default fields array:** `["key", "summary", "status", "issuetype", "assignee", "priority", "parent", "sprint"]`
+**Views:** the default `compact` view drops fields even when listed. Use `view: "evidence"`
+for parent, descriptions, Team and Severity, and `view: "full"` with a short `fields` list for
+components, versions and issue links. Custom fields appear by name under `fields.customFields`.
 
-**Pagination:** Use `maxResults` (default 10, max 100) and `nextPageToken` from the
-response for subsequent pages. Cap at 5 pages / 250 results. Return the total count and
-a summary when more results exist — do not auto-fetch beyond the cap.
+**Pagination:** Use `maxResults` (default 50, max 100) and `nextPageToken` from the
+response for subsequent pages until `isLast` is true. Cap at 5 pages / 250 results. Return
+the total count and a summary when more results exist — do not auto-fetch beyond the cap.
 
-**`search` note:** The `search` tool (Rovo Search) returns results from both Jira AND
-Confluence. Prefer `searchJiraIssuesUsingJql` for Jira-only queries — it has structured
-return types and Jira-specific pagination. Use `search` only when the spawning task
-explicitly requests cross-product Jira+Confluence search.
-
-### Comment
-
-Call `addCommentToJiraIssue` with:
-- `commentBody`: markdown text
-- `contentFormat: "markdown"`
-- `responseContentFormat: "markdown"`
-
-### Link Issues
-
-Call `getIssueLinkTypes` first to discover available link types, then call `createIssueLink`
-with the appropriate link type name.
-
-### Worklog
-
-Call `addWorklogToJiraIssue` with:
-- `issueIdOrKey`: the issue key
-- `timeSpent`: duration string (e.g., `"2h"`, `"30m"`, `"1d"`)
-- Optional `commentBody` with `contentFormat: "markdown"`
-
-OSAC does not use time tracking, but the tool is available for other projects.
+**`search` note:** `search` (Rovo Search) covers Jira AND Confluence and can use up to 10
+Rovo credits per call. Use it only when the task explicitly asks for cross-product search.
 
 ## Custom Field Validation
 
-On the first CRUD operation each session, call `getJiraIssueTypeMetaWithFields` for the
-target issue type in OSAC and verify that the custom field IDs from
-`jira/references/jql-reference.md` still resolve:
-- Epic Link: `customfield_10014`
-- Epic Name (Epic type only): `customfield_10011`
-- Story Points: `customfield_10028`
+On the first CRUD operation each session, get the target issue type's ID from
+`listJiraProjectIssueTypesMetadata`, then call `getJiraIssueTypeMetaWithFields` with
+`requiredFieldsOnly: false` and verify that the custom field IDs from
+`jira/references/osac-conventions.md` still resolve:
+- Team: `customfield_10001`
+- Severity (Bug only): `customfield_10840`
+- Epic Name (Epic only): `customfield_10011`
 
 If a field ID returns no match, warn the spawner in the response and use the ID discovered
 from the metadata response. Reference file IDs are point-in-time snapshots — Jira admins
@@ -274,16 +264,8 @@ Do NOT use `${CLAUDE_PLUGIN_ROOT}` in Read calls — it only expands in hook com
 When spawned for non-OSAC work, drop the OSAC defaults. Self-assignment (Bootstrap
 step 1) applies to ALL projects, not just OSAC.
 
-1. Call `getJiraProjectIssueTypesMetadata` to discover issue types for the target project
-2. Call `getJiraIssueTypeMetaWithFields` to discover required and custom fields
-3. Use `statusCategory` for cross-project status queries (avoids workflow-specific status names)
-4. Note: OSAC conventions in `jira/references/osac-conventions.md` do not apply outside the OSAC project
-
-**Generic escape hatches:**
-
-`fetch` — ARI-based (Atlassian Resource Identifier) content fetcher. Use only for
-ARI-based resource retrieval not covered by typed tools. Not a first-choice tool.
-
-`search` — Rovo Search across Jira AND Confluence. Prefer typed Jira tools for Jira-only
-work. Always prefer typed tools over generic escape hatches — they have structured return
-types and clearer semantics.
+1. Call `listJiraProjects` to find the project key if it is unclear
+2. Call `listJiraProjectIssueTypesMetadata` to discover issue types and their IDs
+3. Call `getJiraIssueTypeMetaWithFields` with an issue type ID to discover required and custom fields
+4. Use `statusCategory` for cross-project status queries (avoids workflow-specific status names)
+5. Note: OSAC conventions in `jira/references/osac-conventions.md` do not apply outside the OSAC project

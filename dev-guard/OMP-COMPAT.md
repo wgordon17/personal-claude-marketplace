@@ -234,7 +234,7 @@ cross-referencing this document and naming which of its own listed tools have no
 | `code-reviewer.md`, `code-simplifier.md`, `performance.md`, `qa.md`, `security.md` | none — every listed tool has a direct equivalent |
 | `plan-adherence.md` | `AskUserQuestion` (no built-in; only reachable via dev-guard's bridge), `SendMessage` (no equivalent at all) |
 | `test-runner.md` | `TaskCreate, TaskUpdate, TaskList` (nominal `todo` equivalent exists but is not actually granted, per the finding above) |
-| `jira-agent.md` | 19 MCP identifiers using OMP's differently-shaped `mcp__<server>_<tool>` re-encoding — the Jira/Atlassian server mapping is unverified against a live OMP install (not one of the 6 live-verified servers above) |
+| `jira-agent.md` | 22 MCP identifiers using OMP's differently-shaped `mcp__<server>_<tool>` re-encoding — the Jira/Atlassian server mapping is unverified against a live OMP install (not one of the 6 live-verified servers above) |
 
 `model:` frontmatter (`opus`/`sonnet`/`haiku`) is unaffected by any of this — confirmed live
 that OMP's model-alias resolution recognizes and maps these bare Claude Code aliases correctly

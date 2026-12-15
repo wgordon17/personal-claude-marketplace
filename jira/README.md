@@ -26,12 +26,20 @@ The agent carries full OSAC conventions and returns the created issue URL.
 
 ## MCP Server Setup
 
-This plugin uses the Atlassian Rovo MCP server (`mcp-atlassian-prod`).
+This plugin uses the Atlassian Rovo MCP server (`mcp-atlassian-prod`) at
+`https://mcp.atlassian.com/v2/mcp?tools=all`. The `?tools=all` query lists every Atlassian
+tool under its own name instead of behind Atlassian's generic `discover` and `execute*`
+tools, so the skill and agent can allow exact Jira tools and dev-guard can auto-approve Jira
+reads by name.
 
 **First-time setup:**
 1. Run `/mcp` in Claude Code
 2. Authenticate the `mcp-atlassian-prod` server via Atlassian Rovo OAuth
 3. Complete the OAuth flow in your browser
+
+**Upgrading from the v1 endpoint:** v2 is a separate OAuth resource, so a sign-in made for
+`https://mcp.atlassian.com/v1/mcp` does not carry over. After updating the plugin, run `/mcp`
+and authenticate `mcp-atlassian-prod` again.
 
 **Important:** OAuth credentials are keyed by plugin name. Even if you previously authenticated via `hcm-jira-administrator-agent`, you must re-authenticate for the `jira` plugin — it uses a separate credential entry (`plugin:jira:mcp-atlassian-prod`).
 
@@ -65,15 +73,15 @@ To auto-approve write operations, add to your existing `permissions.allow` array
       "mcp__plugin_jira_mcp-atlassian-prod__editJiraIssue",
       "mcp__plugin_jira_mcp-atlassian-prod__createJiraIssue",
       "mcp__plugin_jira_mcp-atlassian-prod__transitionJiraIssue",
-      "mcp__plugin_jira_mcp-atlassian-prod__addCommentToJiraIssue",
-      "mcp__plugin_jira_mcp-atlassian-prod__createIssueLink",
-      "mcp__plugin_jira_mcp-atlassian-prod__addWorklogToJiraIssue"
+      "mcp__plugin_jira_mcp-atlassian-prod__addOrEditJiraIssueComment",
+      "mcp__plugin_jira_mcp-atlassian-prod__createJiraIssueLink",
+      "mcp__plugin_jira_mcp-atlassian-prod__addOrEditJiraIssueWorklog"
     ]
   }
 }
 ```
 
-The most commonly needed are `editJiraIssue`, `createJiraIssue`, `transitionJiraIssue`, and `addCommentToJiraIssue`. Add individual entries as needed — you need not auto-approve all six.
+The most commonly needed are `editJiraIssue`, `createJiraIssue`, `transitionJiraIssue`, and `addOrEditJiraIssueComment`. Add individual entries as needed — you need not auto-approve all six.
 
 ## Installation
 
