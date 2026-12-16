@@ -218,7 +218,7 @@ class TestSyncBetterleaksOverlayUnit:
         (cache_dir / "leaktk-public-8.27.0.toml").write_text(lt_toml, encoding="utf-8")
         (cache_dir / "veles.yml").write_text(veles_yaml, encoding="utf-8")
 
-        ver_str = "betterleaks version 2.0.1" if is_v2 else "betterleaks version 1.9.0"
+        ver_str = "2.0.1" if is_v2 else "betterleaks version 1.9.0"
         builtin_cfg = tomli_w.dumps(
             {
                 "title": "Built-in",
@@ -241,27 +241,49 @@ class TestSyncBetterleaksOverlayUnit:
             raise AssertionError(f"Unexpected check_output: {cmd}")
 
         captured_inputs: list[str | None] = []
+        captured_stdin_cmds: list[list[str]] = []
 
         def fake_run(cmd, **kwargs):
             if cmd[:3] in (["betterleaks", "config", "check"], ["betterleaks", "config", "show"]):
                 return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
             if cmd[:2] == ["betterleaks", "stdin"]:
                 captured_inputs.append(kwargs.get("input"))
-                rule_key = "rule_id" if is_v2 else "RuleID"
-                secret_key = "secret" if is_v2 else "Secret"
-                smoke_findings = [
-                    {rule_key: "veles.secrets/denopatorg", secret_key: "ddo_smoke"},
-                    {rule_key: "leaktk-flag", secret_key: "secret"},
-                    {rule_key: "leaktk-authorization-header", secret_key: "auth_smoke"},
-                    {rule_key: "leaktk-generic-secret-quoted", secret_key: "tok_smoke"},
-                    # Extra built-in overlap on a positive line must not fail closed
-                    {rule_key: "generic-api-key", secret_key: "tok_smoke"},
-                ]
-                out = (
-                    json.dumps({"findings": smoke_findings})
-                    if is_v2
-                    else json.dumps(smoke_findings)
-                )
+                captured_stdin_cmds.append(list(cmd))
+                if is_v2:
+                    smoke_findings = [
+                        {
+                            "rule_id": "veles.secrets/denopatorg",
+                            "match": {"value": "ddo_smoke", "full": "ddo_smoke"},
+                        },
+                        {
+                            "rule_id": "leaktk-flag",
+                            "match": {"value": "secret", "full": "LTKF{" + "secret}"},
+                        },
+                        {
+                            "rule_id": "leaktk-authorization-header",
+                            "match": {"value": "auth_smoke", "full": "Basic auth_smoke"},
+                        },
+                        {
+                            "rule_id": "leaktk-generic-secret-quoted",
+                            "match": {"value": "tok_smoke", "full": 'access_token: "tok_smoke"'},
+                        },
+                        # Extra built-in overlap on a positive line must not fail closed
+                        {
+                            "rule_id": "generic-api-key",
+                            "match": {"value": "tok_smoke", "full": 'access_token: "tok_smoke"'},
+                        },
+                    ]
+                    out = json.dumps({"schema_version": "1", "findings": smoke_findings})
+                else:
+                    smoke_findings = [
+                        {"RuleID": "veles.secrets/denopatorg", "Secret": "ddo_smoke"},
+                        {"RuleID": "leaktk-flag", "Secret": "secret"},
+                        {"RuleID": "leaktk-authorization-header", "Secret": "auth_smoke"},
+                        {"RuleID": "leaktk-generic-secret-quoted", "Secret": "tok_smoke"},
+                        # Extra built-in overlap on a positive line must not fail closed
+                        {"RuleID": "generic-api-key", "Secret": "tok_smoke"},
+                    ]
+                    out = json.dumps(smoke_findings)
                 return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
             raise AssertionError(f"Unexpected run: {cmd}")
 
@@ -270,6 +292,14 @@ class TestSyncBetterleaksOverlayUnit:
 
         summary = sync_mod.sync_all(offline=True)
         assert len(captured_inputs) == 1
+        assert len(captured_stdin_cmds) == 1
+        if is_v2:
+            assert "--format" not in captured_stdin_cmds[0]
+            assert "--silent" in captured_stdin_cmds[0]
+            assert "--output" in captured_stdin_cmds[0]
+        else:
+            assert "--report-format" in captured_stdin_cmds[0]
+            assert "--report-path" in captured_stdin_cmds[0]
         smoke_lines = (captured_inputs[0] or "").splitlines()
         deno_tok = "ddo_" + "9Km4Lp7Qr2Vx8Bn5Ct1Zy6Wd3Jf0HgSqW8eA"
         ghp_tok = "ghp_" + "9Km4Lp7Qr2Vx8Bn5Ct1Zy6Wd3Jf0HgSqW8eA"
@@ -301,29 +331,64 @@ class TestSyncBetterleaksOverlayUnit:
         "bad_findings, expected_err",
         [
             (
-                [{"rule_id": "leaktk-flag", "secret": "secret"}],
+                [
+                    {
+                        "rule_id": "leaktk-flag",
+                        "match": {"value": "secret", "full": "LTKF{" + "secret}"},
+                    }
+                ],
                 "Smoke test missing expected findings",
             ),
             (
                 [
-                    {"rule_id": "veles.secrets/denopatorg", "secret": "ddo_smoke"},
-                    {"rule_id": "leaktk-flag", "secret": "secret"},
-                    {"rule_id": "leaktk-authorization-header", "secret": "auth_smoke"},
-                    {"rule_id": "leaktk-generic-secret-quoted", "secret": "tok_smoke"},
+                    {
+                        "rule_id": "veles.secrets/denopatorg",
+                        "match": {"value": "ddo_smoke", "full": "ddo_smoke"},
+                    },
+                    {
+                        "rule_id": "leaktk-flag",
+                        "match": {"value": "secret", "full": "LTKF{" + "secret}"},
+                    },
+                    {
+                        "rule_id": "leaktk-authorization-header",
+                        "match": {"value": "auth_smoke", "full": "Basic auth_smoke"},
+                    },
+                    {
+                        "rule_id": "leaktk-generic-secret-quoted",
+                        "match": {"value": "tok_smoke", "full": 'access_token: "tok_smoke"'},
+                    },
                     {
                         "rule_id": "github-pat",
-                        "secret": "ghp_" + "9Km4Lp7Qr2Vx8Bn5Ct1Zy6Wd3Jf0HgSqW8eA",
+                        "match": {
+                            "value": "ghp_" + "9Km4Lp7Qr2Vx8Bn5Ct1Zy6Wd3Jf0HgSqW8eA",
+                            "full": "ghp_" + "9Km4Lp7Qr2Vx8Bn5Ct1Zy6Wd3Jf0HgSqW8eA",
+                        },
                     },
                 ],
                 "Smoke test triggered on negative-control lines",
             ),
             (
                 [
-                    {"rule_id": "veles.secrets/denopatorg", "secret": "ddo_smoke"},
-                    {"rule_id": "leaktk-flag", "secret": "secret"},
-                    {"rule_id": "leaktk-flag", "secret": "public"},
-                    {"rule_id": "leaktk-authorization-header", "secret": "auth_smoke"},
-                    {"rule_id": "leaktk-generic-secret-quoted", "secret": "tok_smoke"},
+                    {
+                        "rule_id": "veles.secrets/denopatorg",
+                        "match": {"value": "ddo_smoke", "full": "ddo_smoke"},
+                    },
+                    {
+                        "rule_id": "leaktk-flag",
+                        "match": {"value": "secret", "full": "LTKF{" + "secret}"},
+                    },
+                    {
+                        "rule_id": "leaktk-flag",
+                        "match": {"value": "public", "full": "LTKF{" + "public}"},
+                    },
+                    {
+                        "rule_id": "leaktk-authorization-header",
+                        "match": {"value": "auth_smoke", "full": "Basic auth_smoke"},
+                    },
+                    {
+                        "rule_id": "leaktk-generic-secret-quoted",
+                        "match": {"value": "tok_smoke", "full": 'access_token: "tok_smoke"'},
+                    },
                 ],
                 "Smoke test triggered on negative-control lines",
             ),
@@ -353,7 +418,7 @@ class TestSyncBetterleaksOverlayUnit:
         monkeypatch.setattr(
             subprocess,
             "check_output",
-            lambda cmd, **kw: "betterleaks version 2.0.1\n",
+            lambda cmd, **kw: "2.0.1\n",
         )
 
         def fake_run_bad_smoke(cmd, **kw):
@@ -436,6 +501,9 @@ class TestBetterleaksHookSubprocess:
     @pytest.mark.parametrize(
         "version_out, ignore_file, expected_flag",
         [
+            ("2.0.1", None, None),
+            ("2.0.1", ".betterleaksignore", ".betterleaksignore"),
+            ("2.0.1", ".gitleaksignore", None),
             ("betterleaks version 2.1.0", None, None),
             ("betterleaks version 1.9.0", None, None),
             ("betterleaks version 1.9.0", ".betterleaksignore", ".betterleaksignore"),
@@ -452,6 +520,7 @@ class TestBetterleaksHookSubprocess:
         bin_dir = tmp_path / "bin"
         bin_dir.mkdir()
         args_log = tmp_path / "args.json"
+        stdin_log = tmp_path / "stdin.diff"
         self._make_executable(
             bin_dir / "betterleaks",
             f"""#!/bin/bash
@@ -460,6 +529,9 @@ if [ "$1" = "--version" ]; then
     exit 0
 fi
 printf '%s\\n' "$@" > "{args_log}"
+if [ "$1" = "stdin" ]; then
+    cat > "{stdin_log}"
+fi
 exit 0
 """,
         )
@@ -472,6 +544,8 @@ exit 0
         repo_dir = tmp_path / "repo"
         repo_dir.mkdir()
         subprocess.run(["git", "init", "-q"], cwd=repo_dir, check=True)
+        (repo_dir / "staged.txt").write_text("staged-content-marker\n", encoding="utf-8")
+        subprocess.run(["git", "add", "staged.txt"], cwd=repo_dir, check=True)
         if ignore_file:
             (repo_dir / ignore_file).write_text("", encoding="utf-8")
 
@@ -487,19 +561,31 @@ exit 0
         )
         assert proc.returncode == 0, proc.stderr
         recorded = args_log.read_text(encoding="utf-8").splitlines()
-        assert recorded[0] == "git"
-        assert "--staged" in recorded
         assert "--redact" in recorded
-        if "2.1.0" in version_out:
+        assert "--no-banner" in recorded
+        if "2." in version_out:
+            assert recorded[0] == "stdin"
+            assert "--git-diff" in recorded
+            assert "--staged" not in recorded
             assert "--pre-commit" not in recorded
             assert "--gitleaks-ignore-path" not in recorded
-        elif expected_flag is None:
-            assert "--pre-commit" in recorded
-            assert "--gitleaks-ignore-path" not in recorded
+            if expected_flag is None:
+                assert "--ignore-file" not in recorded
+            else:
+                assert "--ignore-file" in recorded
+                assert any(line.endswith(expected_flag) for line in recorded)
+            diff_text = stdin_log.read_text(encoding="utf-8")
+            assert "diff --git a/staged.txt b/staged.txt" in diff_text
+            assert "+staged-content-marker" in diff_text
         else:
+            assert recorded[0] == "git"
+            assert "--staged" in recorded
             assert "--pre-commit" in recorded
-            assert "--gitleaks-ignore-path" in recorded
-            assert any(line.endswith(expected_flag) for line in recorded)
+            if expected_flag is None:
+                assert "--gitleaks-ignore-path" not in recorded
+            else:
+                assert "--gitleaks-ignore-path" in recorded
+                assert any(line.endswith(expected_flag) for line in recorded)
 
     def test_version_mismatch_triggers_sync_offline_fallback_and_prefers_repo_script(
         self, tmp_path: Path
@@ -509,6 +595,9 @@ exit 0
         sync_log = tmp_path / "sync_invocations.log"
         cfg_dir = tmp_path / "cfg"
         cfg_dir.mkdir()
+        repo_dir = tmp_path / "repo"
+        repo_dir.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=repo_dir, check=True)
 
         # Poisoned $CONFIG_DIR/sync_overlay.py must not shadow the repo script
         (cfg_dir / "sync_overlay.py").write_text("raise SystemExit(99)\n", encoding="utf-8")
@@ -522,7 +611,7 @@ if [[ "$*" == *"--offline"* ]]; then
 fi
 mkdir -p "{cfg_dir}"
 echo "rules = []" > "{cfg_dir}/betterleaks-unified.toml"
-echo "betterleaks version 2.0.0" > "{cfg_dir}/.compiled-for-version"
+echo "2.0.1" > "{cfg_dir}/.compiled-for-version"
 exit 0
 """,
         )
@@ -530,7 +619,7 @@ exit 0
             bin_dir / "betterleaks",
             """#!/bin/bash
 if [ "$1" = "--version" ]; then
-    echo "betterleaks version 2.0.0"
+    echo "2.0.1"
     exit 0
 fi
 exit 0
@@ -542,7 +631,7 @@ exit 0
 
         proc = subprocess.run(
             ["bash", str(HOOK_SCRIPT_PATH)],
-            cwd=tmp_path,
+            cwd=repo_dir,
             env=env,
             capture_output=True,
             text=True,

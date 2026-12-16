@@ -350,7 +350,7 @@ def _validate_and_smoke_test(config_path: Path, is_v2: bool) -> None:
         str(config_path),
     ]
     if is_v2:
-        cmd.extend(["--format", "json", "--output", "-"])
+        cmd.extend(["--silent", "--output", "-"])
     else:
         cmd.extend(["--report-format", "json", "--report-path", "-"])
 
@@ -372,10 +372,17 @@ def _validate_and_smoke_test(config_path: Path, is_v2: bool) -> None:
         rule_id = str(f.get("RuleID") or f.get("rule_id") or f.get("ruleID") or f.get("id") or "")
         if rule_id:
             found_rule_ids.add(rule_id)
-        secret_val = str(f.get("Secret") or f.get("secret") or "")
-        match_val = str(f.get("Match") or f.get("match") or "")
+        match_obj = f.get("match")
+        if isinstance(match_obj, dict):
+            secret_val = str(match_obj.get("value") or "")
+            match_val = str(match_obj.get("full") or "")
+            context_val = str(match_obj.get("context") or "")
+        else:
+            secret_val = str(f.get("Secret") or f.get("secret") or "")
+            match_val = str(f.get("Match") or f.get("match") or "")
+            context_val = ""
         line_val = str(f.get("Line") or f.get("line") or "")
-        haystack = f"{secret_val} {match_val} {line_val}"
+        haystack = f"{secret_val} {match_val} {context_val} {line_val}"
         if (
             secret_val == "public"
             or flag_pub in haystack

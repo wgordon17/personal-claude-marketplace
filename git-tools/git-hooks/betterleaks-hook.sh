@@ -50,8 +50,15 @@ fi
 REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
 
 if [[ "$CURRENT_VER" =~ (^|[^0-9])2\.[0-9]+\.[0-9]+ ]]; then
-    # Betterleaks v2.x CLI syntax
-    exec betterleaks git --staged --redact --confidence medium --config "$ACTIVE_CONFIG" "$REPO_ROOT"
+    # Betterleaks v2.x CLI syntax: pipe staged diff to `stdin --git-diff`
+    IGNORE_ARGS=()
+    if [ -f "$REPO_ROOT/.betterleaksignore" ]; then
+        IGNORE_ARGS=(--ignore-file "$REPO_ROOT/.betterleaksignore")
+    fi
+    git -C "$REPO_ROOT" diff --cached --no-ext-diff --no-textconv --no-color \
+        --src-prefix=a/ --dst-prefix=b/ | \
+        betterleaks stdin --git-diff --redact --no-banner --confidence medium \
+            --config "$ACTIVE_CONFIG" ${IGNORE_ARGS[@]+"${IGNORE_ARGS[@]}"}
 else
     # Betterleaks v1.x (v1.9.0) CLI syntax
     IGNORE_ARGS=()
