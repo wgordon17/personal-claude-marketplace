@@ -17,6 +17,65 @@ install_atomic_executable() {
         return 0
     fi
     rm -f "$tmp" 2>/dev/null || true
+    return 1
+}
+
+read_plugin_version() {
+    local plugin_root="$1"
+    local manifest="$plugin_root/.claude-plugin/plugin.json"
+    local ver=""
+    local semver_re='^[0-9]+\.[0-9]+\.[0-9]+$'
+
+    if [ -f "$manifest" ]; then
+        ver=$(sed -nE 's/.*"version"[[:space:]]*:[[:space:]]*"([0-9]+\.[0-9]+\.[0-9]+)".*/\1/p' "$manifest" 2>/dev/null | head -n 1)
+    fi
+    if [ -z "$ver" ]; then
+        local base
+        base="$(basename "$plugin_root")"
+        if [[ "$base" =~ $semver_re ]]; then
+            ver="$base"
+        fi
+    fi
+    echo "$ver"
+}
+
+semver_gt() {
+    local a="$1" b="$2"
+    local semver_re='^[0-9]+\.[0-9]+\.[0-9]+$'
+    [[ "$a" =~ $semver_re ]] && [[ "$b" =~ $semver_re ]] || return 1
+
+    local a1 a2 a3 b1 b2 b3
+    IFS=. read -r a1 a2 a3 <<< "$a"
+    IFS=. read -r b1 b2 b3 <<< "$b"
+
+    if [ $((10#$a1)) -ne $((10#$b1)) ]; then
+        [ $((10#$a1)) -gt $((10#$b1)) ]
+        return
+    fi
+    if [ $((10#$a2)) -ne $((10#$b2)) ]; then
+        [ $((10#$a2)) -gt $((10#$b2)) ]
+        return
+    fi
+    [ $((10#$a3)) -gt $((10#$b3)) ]
+}
+
+write_atomic_stamp() {
+    local content="$1"
+    local dst="$2"
+    local tmp="${dst}.$$.tmp"
+
+    if [ -f "$dst" ] && [ ! -L "$dst" ]; then
+        local existing=""
+        IFS= read -r existing < "$dst" 2>/dev/null || existing=""
+        if [ "$existing" = "$content" ]; then
+            return 0
+        fi
+    fi
+    if printf '%s\n' "$content" > "$tmp" 2>/dev/null && chmod 600 "$tmp" 2>/dev/null && mv -f "$tmp" "$dst" 2>/dev/null; then
+        return 0
+    fi
+    rm -f "$tmp" 2>/dev/null || true
+    return 1
 }
 
 ensure_betterleaks_hook() {
@@ -33,6 +92,7 @@ ensure_betterleaks_hook() {
     fi
 
     local script_dir plugin_root config_dir hook_src sync_src hook_dst sync_dst hook_cmd
+    local version_stamp this_ver installed_ver skip_install
     script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)" || return 0
     plugin_root="${CLAUDE_PLUGIN_ROOT:-$(cd "$script_dir/.." 2>/dev/null && pwd)}" || return 0
     config_dir="${BETTERLEAKS_CONFIG_DIR:-$HOME/.config/betterleaks}"
@@ -40,6 +100,7 @@ ensure_betterleaks_hook() {
     sync_src="$plugin_root/scripts/sync-betterleaks-overlay.py"
     hook_dst="$config_dir/git-hook.sh"
     sync_dst="$config_dir/sync_overlay.py"
+    version_stamp="$config_dir/.hook-plugin-version"
     if [ -n "${BETTERLEAKS_CONFIG_DIR:-}" ]; then
         hook_cmd="$hook_dst"
     else
@@ -52,8 +113,30 @@ ensure_betterleaks_hook() {
     mkdir -p "$config_dir" 2>/dev/null || return 0
     chmod 700 "$config_dir" 2>/dev/null || true
 
-    install_atomic_executable "$hook_src" "$hook_dst"
-    install_atomic_executable "$sync_src" "$sync_dst"
+    this_ver="$(read_plugin_version "$plugin_root")"
+    installed_ver=""
+    if [ -f "$version_stamp" ] && [ ! -L "$version_stamp" ]; then
+        IFS= read -r installed_ver < "$version_stamp" 2>/dev/null || installed_ver=""
+        installed_ver="${installed_ver%$'\r'}"
+        installed_ver="${installed_ver#"${installed_ver%%[![:space:]]*}"}"
+        installed_ver="${installed_ver%"${installed_ver##*[![:space:]]}"}"
+    fi
+
+    skip_install=0
+    if [ -n "$this_ver" ] \
+        && semver_gt "$installed_ver" "$this_ver" \
+        && [ -f "$hook_dst" ] && [ ! -L "$hook_dst" ] && [ -x "$hook_dst" ] \
+        && [ -f "$sync_dst" ] && [ ! -L "$sync_dst" ] && [ -x "$sync_dst" ]; then
+        skip_install=1
+    fi
+
+    if [ "$skip_install" -eq 0 ]; then
+        if install_atomic_executable "$hook_src" "$hook_dst" \
+            && install_atomic_executable "$sync_src" "$sync_dst" \
+            && [ -n "$this_ver" ] && [ -f "$hook_dst" ] && [ -f "$sync_dst" ]; then
+            write_atomic_stamp "$this_ver" "$version_stamp"
+        fi
+    fi
 
     if [ "$(git config --global --get hook.betterleaks.event 2>/dev/null || true)" != "prepare-commit-msg" ]; then
         git config --global hook.betterleaks.event prepare-commit-msg 2>/dev/null || true
