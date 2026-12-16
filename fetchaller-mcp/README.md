@@ -68,7 +68,7 @@ that instead.
 ## Pinned version
 
 Pinned to
-[`v3.8.12`](https://github.com/Averyy/fetchaller-mcp/commit/500078f7f349d080de1fb7f231cd5d11f3fc42d2)
+[`v3.8.20`](https://github.com/Averyy/fetchaller-mcp/commit/e145e789ec6cdbeefb1bec073df613cbccd31d12)
 rather than tracking `main`,
 because:
 - Solo maintainer, fast-moving scraper/WAF surface
