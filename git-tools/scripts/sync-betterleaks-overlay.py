@@ -8,12 +8,13 @@
 # ///
 """Automated Betterleaks v1/v2 unified rule-overlay compiler and validator.
 
-Fetches public LeakTK (`leaktk/patterns`) and Google OSV-SCALIBR Veles (`veles.yml`)
-rules, keeps curated LeakTK `alert:repo-owner` and Veles rules not covered (or filtered
-more strictly) by Betterleaks built-ins, normalizes all capture groups to group 1 (so
-neither v1 `secretGroup` nor v2 `valueGroup` is required), translates legacy
-allowlists/entropy to pure Betterleaks v2 `Expr` `filter` expressions, validates with
-`betterleaks`, and atomically writes:
+Fetches commit-SHA-pinned LeakTK (`leaktk/patterns`) and Google OSV-SCALIBR Veles
+(`mongodb/kingfisher` `veles.yml`) rules over HTTPS-only `curl`, verifies each feed's
+SHA-256 digest before parsing, keeps curated LeakTK `alert:repo-owner` and Veles rules
+not covered (or filtered more strictly) by Betterleaks built-ins, normalizes all capture
+groups to group 1 (so neither v1 `secretGroup` nor v2 `valueGroup` is required),
+translates legacy allowlists/entropy to pure Betterleaks v2 `Expr` `filter` expressions,
+validates with `betterleaks`, and atomically writes:
   - ~/.config/betterleaks/overlay-v2.toml (pure `[extend] useDefault = true` v2 config)
   - ~/.config/betterleaks/betterleaks-unified.toml (active runtime config for installed v1/v2)
 """
@@ -24,6 +25,7 @@ import argparse
 import concurrent.futures
 import copy
 import fcntl
+import hashlib
 import json
 import math
 import os
@@ -48,10 +50,20 @@ def _resolve_config_dir(config_dir: Path | None = None) -> Path:
     return Path.home() / ".config" / "betterleaks"
 
 
+LEAKTK_PUBLIC_COMMIT = "c4a7d93998f61c87cca5794a16b055ad57b22f8d"
+LEAKTK_PUBLIC_SHA256 = "be63ee678290bcaa9e6a183ac3b2f90ffeed07c9dda4565bc7180ad9391583a7"
 LEAKTK_PUBLIC_URL = (
-    "https://raw.githubusercontent.com/leaktk/patterns/main/target/patterns/gitleaks/8.27.0"
+    f"https://raw.githubusercontent.com/leaktk/patterns/{LEAKTK_PUBLIC_COMMIT}"
+    "/target/patterns/gitleaks/8.27.0"
 )
-VELES_YAML_URL = "https://raw.githubusercontent.com/mongodb/kingfisher/main/crates/kingfisher-rules/generated/rules/veles.yml"
+
+VELES_YAML_VERSION = "v2.22.0"
+VELES_YAML_COMMIT = "9d7a4bb40e839ef3a33fd51026f507e486832295"
+VELES_YAML_SHA256 = "60402de361c9512b392122e5cef9f2f7eba8eaa1fcf93e39369e33c361737ad2"
+VELES_YAML_URL = (
+    f"https://raw.githubusercontent.com/mongodb/kingfisher/{VELES_YAML_COMMIT}"
+    "/crates/kingfisher-rules/generated/rules/veles.yml"
+)
 
 CURATED_LEAKTK_RULE_IDS: dict[str, str] = {
     "KWxkfMbO7cM": "leaktk-flag",
@@ -132,33 +144,79 @@ def _write_secure(path: Path, content: str) -> None:
         raise
 
 
-def _fetch_or_cache(url: str, cache_file: Path, offline: bool = False) -> str:
+def _verify_sha256(data: bytes, expected_sha256: str | None, source: str) -> None:
+    if expected_sha256 is None:
+        return
+    actual = hashlib.sha256(data).hexdigest()
+    if actual != expected_sha256:
+        raise ValueError(f"SHA-256 mismatch for {source}: expected {expected_sha256}, got {actual}")
+
+
+def _read_verified_cache(cache_file: Path, expected_sha256: str | None) -> str:
+    raw = cache_file.read_bytes()
+    _verify_sha256(raw, expected_sha256, str(cache_file))
+    return raw.decode("utf-8")
+
+
+def _fetch_or_cache(
+    url: str,
+    cache_file: Path,
+    offline: bool = False,
+    expected_sha256: str | None = None,
+) -> str:
     cache_dir = cache_file.parent
     cache_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chmod(cache_dir, 0o700)
     if not offline:
+        if expected_sha256 is not None and cache_file.is_file():
+            try:
+                return _read_verified_cache(cache_file, expected_sha256)
+            except ValueError:
+                pass
         try:
             proc = subprocess.run(
-                ["curl", "-fsSL", "--connect-timeout", "10", "--max-time", "30", url],
+                [
+                    "curl",
+                    "-fsSL",
+                    "--proto",
+                    "=https",
+                    "--proto-redir",
+                    "=https",
+                    "--connect-timeout",
+                    "10",
+                    "--max-time",
+                    "30",
+                    url,
+                ],
                 capture_output=True,
-                text=True,
                 check=True,
             )
-            if proc.stdout.strip():
-                _write_secure(cache_file, proc.stdout)
-                return proc.stdout
-            raise RuntimeError(f"Empty response from {url}")
-        except Exception:
+            raw_bytes = proc.stdout.encode("utf-8") if isinstance(proc.stdout, str) else proc.stdout
+            if not raw_bytes.strip():
+                raise RuntimeError(f"Empty response from {url}")
+            _verify_sha256(raw_bytes, expected_sha256, url)
+            text = raw_bytes.decode("utf-8")
+            _write_secure(cache_file, text)
+            return text
+        except (subprocess.SubprocessError, OSError, RuntimeError):
             if cache_file.is_file():
-                return cache_file.read_text(encoding="utf-8")
+                return _read_verified_cache(cache_file, expected_sha256)
             raise
     if cache_file.is_file():
-        return cache_file.read_text(encoding="utf-8")
+        return _read_verified_cache(cache_file, expected_sha256)
     raise FileNotFoundError(f"Offline mode requested and cache missing: {cache_file}")
 
 
 def _quote_expr_regex(pattern: str) -> str:
+    if not isinstance(pattern, str):
+        raise TypeError(f"Expected string regex pattern, got {type(pattern).__name__}")
     return f"`{pattern}`" if "`" not in pattern else json.dumps(pattern)
+
+
+def _require_str_list(value: Any, field: str, rule_id: Any) -> list[str]:
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        raise TypeError(f"Allowlist {field!r} in rule {rule_id!r} must be a list of strings")
+    return value
 
 
 def _translate_allowlist_to_v2_expr(rule: dict[str, Any]) -> str | None:
@@ -177,20 +235,21 @@ def _translate_allowlist_to_v2_expr(rule: dict[str, Any]) -> str | None:
     if isinstance(rule.get("allowlists"), list):
         als.extend(x for x in rule["allowlists"] if isinstance(x, dict))
 
+    rule_id = rule.get("id")
     for al in als:
         clauses: list[str] = []
-        paths = al.get("paths", [])
+        paths = _require_str_list(al.get("paths", []), "paths", rule_id)
         if paths:
             items = ",\n  ".join(_quote_expr_regex(p) for p in paths)
             clauses.append(f'matchesAny(attributes["path"], [\n  {items}\n])')
-        regexes = al.get("regexes", [])
+        regexes = _require_str_list(al.get("regexes", []), "regexes", rule_id)
         if regexes:
             target = str(al.get("regexTarget", "secret")).lower()
             if target not in {"secret", "match", "line"}:
                 target = "secret"
             items = ",\n  ".join(_quote_expr_regex(r) for r in regexes)
             clauses.append(f'matchesAny(finding["{target}"], [\n  {items}\n])')
-        stopwords = al.get("stopwords", [])
+        stopwords = _require_str_list(al.get("stopwords", []), "stopwords", rule_id)
         if stopwords:
             items = ",\n  ".join(json.dumps(s) for s in stopwords)
             clauses.append(f'containsAny(finding["secret"], [\n  {items}\n])')
@@ -214,12 +273,34 @@ def build_v2_compatible_overlay_rules(
     veles_cache = cache_dir / "veles.yml"
 
     if offline:
-        lt_text = _fetch_or_cache(LEAKTK_PUBLIC_URL, lt_cache, offline=True)
-        veles_text = _fetch_or_cache(VELES_YAML_URL, veles_cache, offline=True)
+        lt_text = _fetch_or_cache(
+            LEAKTK_PUBLIC_URL,
+            lt_cache,
+            offline=True,
+            expected_sha256=LEAKTK_PUBLIC_SHA256,
+        )
+        veles_text = _fetch_or_cache(
+            VELES_YAML_URL,
+            veles_cache,
+            offline=True,
+            expected_sha256=VELES_YAML_SHA256,
+        )
     else:
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-            lt_future = pool.submit(_fetch_or_cache, LEAKTK_PUBLIC_URL, lt_cache, False)
-            veles_future = pool.submit(_fetch_or_cache, VELES_YAML_URL, veles_cache, False)
+            lt_future = pool.submit(
+                _fetch_or_cache,
+                LEAKTK_PUBLIC_URL,
+                lt_cache,
+                False,
+                LEAKTK_PUBLIC_SHA256,
+            )
+            veles_future = pool.submit(
+                _fetch_or_cache,
+                VELES_YAML_URL,
+                veles_cache,
+                False,
+                VELES_YAML_SHA256,
+            )
             lt_text = lt_future.result()
             veles_text = veles_future.result()
 
@@ -300,7 +381,7 @@ def build_v2_compatible_overlay_rules(
 
 def _installed_betterleaks_info() -> tuple[str, bool, dict[str, Any]]:
     ver_out = subprocess.check_output(["betterleaks", "--version"], text=True).strip()
-    is_v2 = bool(re.search(r"(?:^|[^0-9])2\.\d+\.\d+", ver_out))
+    is_v2 = bool(re.search(r"(?:^|[^0-9.])2\.\d+\.\d+", ver_out))
     if is_v2:
         return ver_out, True, {}
     cfg_out = subprocess.check_output(["betterleaks", "config", "show"], text=True)
@@ -350,13 +431,16 @@ def _validate_and_smoke_test(config_path: Path, is_v2: bool) -> None:
         str(config_path),
     ]
     if is_v2:
-        cmd.extend(["--format", "json", "--output", "-"])
+        cmd.extend(
+            ["--silent", "--validate=false", "--analyze=false", "--ignore-file=", "--output", "-"]
+        )
     else:
         cmd.extend(["--report-format", "json", "--report-path", "-"])
 
     proc = subprocess.run(cmd, input=sample, capture_output=True, text=True, check=True)
     parsed = json.loads(proc.stdout)
-    findings = parsed.get("findings", []) if isinstance(parsed, dict) else parsed
+    raw_findings = parsed.get("findings") if isinstance(parsed, dict) else parsed
+    findings = raw_findings if isinstance(raw_findings, list) else []
 
     expected_rule_ids = {
         "veles.secrets/denopatorg",
@@ -372,10 +456,17 @@ def _validate_and_smoke_test(config_path: Path, is_v2: bool) -> None:
         rule_id = str(f.get("RuleID") or f.get("rule_id") or f.get("ruleID") or f.get("id") or "")
         if rule_id:
             found_rule_ids.add(rule_id)
-        secret_val = str(f.get("Secret") or f.get("secret") or "")
-        match_val = str(f.get("Match") or f.get("match") or "")
+        match_obj = f.get("match")
+        if isinstance(match_obj, dict):
+            secret_val = str(match_obj.get("value") or "")
+            match_val = str(match_obj.get("full") or "")
+            context_val = str(match_obj.get("context") or "")
+        else:
+            secret_val = str(f.get("Secret") or f.get("secret") or "")
+            match_val = str(f.get("Match") or f.get("match") or "")
+            context_val = ""
         line_val = str(f.get("Line") or f.get("line") or "")
-        haystack = f"{secret_val} {match_val} {line_val}"
+        haystack = f"{secret_val} {match_val} {context_val} {line_val}"
         if (
             secret_val == "public"
             or flag_pub in haystack
@@ -417,7 +508,6 @@ def sync_all(offline: bool = False, config_dir: Path | None = None) -> dict[str,
             "rules": overlay_rules,
         }
         v2_overlay_toml = tomli_w.dumps(v2_overlay_doc, multiline_strings=True)
-        _write_secure(overlay_v2_path, v2_overlay_toml)
 
         staging_path = unified_active_path.with_name(
             f"{unified_active_path.name}.{os.getpid()}.staging"
@@ -443,6 +533,7 @@ def sync_all(offline: bool = False, config_dir: Path | None = None) -> dict[str,
                 _write_secure(staging_path, tomli_w.dumps(merged_doc, multiline_strings=True))
 
             _validate_and_smoke_test(staging_path, is_v2=is_v2)
+            _write_secure(overlay_v2_path, v2_overlay_toml)
             os.replace(staging_path, unified_active_path)
         except BaseException:
             staging_path.unlink(missing_ok=True)

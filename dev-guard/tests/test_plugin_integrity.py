@@ -1910,3 +1910,92 @@ class TestRenovateConfig:
         assert self._rule_can_match_dep(
             {"matchFileNames": ["!fetchaller-mcp/{.mcp.json,mcp.json}"]}, **wafer_target
         )
+
+    def test_betterleaks_overlay_feeds_renovate_tracking_and_audit_guard(self):
+        """renovate.json must track pinned leaktk/patterns and mongodb/kingfisher feeds
+        in git-tools/scripts/sync-betterleaks-overlay.py under a monthly non-automerged
+        audit-trigger group."""
+        cfg = self._load_renovate_config()
+        custom_managers = cfg.get("customManagers", [])
+        sync_rel = "git-tools/scripts/sync-betterleaks-overlay.py"
+        sync_text = (REPO_ROOT / sync_rel).read_text(encoding="utf-8")
+
+        leaktk_mgrs = [m for m in custom_managers if m.get("depNameTemplate") == "leaktk/patterns"]
+        assert len(leaktk_mgrs) == 1
+        leaktk_mgr = leaktk_mgrs[0]
+        assert leaktk_mgr.get("customType") == "regex"
+        assert leaktk_mgr.get("datasourceTemplate") == "git-refs"
+        assert leaktk_mgr.get("packageNameTemplate") == "https://github.com/leaktk/patterns.git"
+        assert leaktk_mgr.get("currentValueTemplate") == "main"
+        assert any(
+            self._pattern_matches(p, sync_rel, is_path=True)
+            for p in leaktk_mgr.get("managerFilePatterns", [])
+        )
+        leaktk_rxs = [
+            re.compile(ms.replace("(?<currentDigest>", "(?P<currentDigest>"))
+            for ms in leaktk_mgr.get("matchStrings", [])
+        ]
+        leaktk_hits = [m for rx in leaktk_rxs for m in rx.finditer(sync_text)]
+        assert len(leaktk_hits) == 1
+        assert re.fullmatch(r"[0-9a-f]{40}", leaktk_hits[0].group("currentDigest"))
+
+        kingfisher_mgrs = [
+            m for m in custom_managers if m.get("depNameTemplate") == "mongodb/kingfisher"
+        ]
+        assert len(kingfisher_mgrs) == 1
+        kf_mgr = kingfisher_mgrs[0]
+        assert kf_mgr.get("customType") == "regex"
+        assert kf_mgr.get("datasourceTemplate") == "github-tags"
+        assert any(
+            self._pattern_matches(p, sync_rel, is_path=True)
+            for p in kf_mgr.get("managerFilePatterns", [])
+        )
+        kf_rxs = [
+            re.compile(
+                ms.replace("(?<currentValue>", "(?P<currentValue>").replace(
+                    "(?<currentDigest>", "(?P<currentDigest>"
+                )
+            )
+            for ms in kf_mgr.get("matchStrings", [])
+        ]
+        kf_hits = [m for rx in kf_rxs for m in rx.finditer(sync_text)]
+        assert len(kf_hits) == 1
+        assert re.fullmatch(r"v\d+\.\d+\.\d+", kf_hits[0].group("currentValue"))
+        assert re.fullmatch(r"[0-9a-f]{40}", kf_hits[0].group("currentDigest"))
+
+        package_rules = cfg.get("packageRules", [])
+        feed_rules = [
+            (idx, r)
+            for idx, r in enumerate(package_rules)
+            if set(r.get("matchPackageNames", [])) == {"leaktk/patterns", "mongodb/kingfisher"}
+        ]
+        assert len(feed_rules) == 1
+        feed_rule_idx, feed_rule = feed_rules[0]
+        assert feed_rule.get("groupName") == "betterleaks-overlay-feeds"
+        assert feed_rule.get("automerge") is False
+        assert feed_rule.get("schedule") == ["* 0-8 1-7 * 1"]
+        assert feed_rule.get("prBodyNotes")
+
+        feed_targets = (
+            ("leaktk/patterns", sync_rel, "git-refs"),
+            ("mongodb/kingfisher", sync_rel, "github-tags"),
+        )
+        protected_keys = {
+            "automerge",
+            "schedule",
+            "groupName",
+            "groupSlug",
+            "prBodyNotes",
+            "enabled",
+        }
+        for idx, candidate in enumerate(package_rules):
+            if idx <= feed_rule_idx:
+                continue
+            if not any(
+                self._rule_can_match_dep(candidate, pkg=pkg, rel_file=rel, datasource=ds)
+                for pkg, rel, ds in feed_targets
+            ):
+                continue
+            assert not (protected_keys & candidate.keys()), (
+                f"packageRules[{idx}] overrides betterleaks-overlay-feeds settings"
+            )

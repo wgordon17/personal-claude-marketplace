@@ -67,10 +67,8 @@ ensure_betterleaks_hook() {
 
     if [ -z "${PYTEST_CURRENT_TEST:-}" ] && [ -x "$sync_dst" ] && command -v uv >/dev/null 2>&1; then
         local active_cfg="$config_dir/betterleaks-unified.toml"
-        if [ ! -f "$active_cfg" ] || [ -n "$(find "$active_cfg" -mtime +7 2>/dev/null)" ]; then
-            (uv run "$sync_dst" </dev/null >/dev/null 2>&1 &)
-        elif [ "$sync_dst" -nt "$active_cfg" ]; then
-            ({ uv run "$sync_dst" --offline || uv run "$sync_dst"; } </dev/null >/dev/null 2>&1 &)
+        if [ ! -f "$active_cfg" ] || [ "$sync_dst" -nt "$active_cfg" ]; then
+            ({ uv run --no-config "$sync_dst" --offline || uv run --no-config "$sync_dst"; } </dev/null >/dev/null 2>&1 &)
         fi
     fi
 }
