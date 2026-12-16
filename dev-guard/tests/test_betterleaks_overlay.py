@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -79,10 +81,59 @@ def _build_fixture_feeds() -> tuple[str, str]:
     return lt_toml, veles_yaml
 
 
+def _seed_fixture_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[str, str]:
+    """Write synthetic LeakTK + Veles feeds to tmp_path/cache and align SHA-256 pins."""
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    lt_toml, veles_yaml = _build_fixture_feeds()
+    (cache_dir / "leaktk-public-8.27.0.toml").write_text(lt_toml, encoding="utf-8")
+    (cache_dir / "veles.yml").write_text(veles_yaml, encoding="utf-8")
+    monkeypatch.setattr(
+        sync_mod,
+        "LEAKTK_PUBLIC_SHA256",
+        hashlib.sha256(lt_toml.encode("utf-8")).hexdigest(),
+    )
+    monkeypatch.setattr(
+        sync_mod,
+        "VELES_YAML_SHA256",
+        hashlib.sha256(veles_yaml.encode("utf-8")).hexdigest(),
+    )
+    return lt_toml, veles_yaml
+
+
 class TestSyncBetterleaksOverlayUnit:
+    def test_feed_urls_are_commit_sha_and_digest_pinned(self):
+        sha40 = re.compile(r"^[0-9a-f]{40}$")
+        sha64 = re.compile(r"^[0-9a-f]{64}$")
+        assert sha40.match(sync_mod.LEAKTK_PUBLIC_COMMIT)
+        assert re.fullmatch(r"v\d+\.\d+\.\d+", sync_mod.VELES_YAML_VERSION)
+        assert sha40.match(sync_mod.VELES_YAML_COMMIT)
+        assert sha64.match(sync_mod.LEAKTK_PUBLIC_SHA256)
+        assert sha64.match(sync_mod.VELES_YAML_SHA256)
+        assert "/main/" not in sync_mod.LEAKTK_PUBLIC_URL
+        assert "/main/" not in sync_mod.VELES_YAML_URL
+        assert sync_mod.LEAKTK_PUBLIC_COMMIT in sync_mod.LEAKTK_PUBLIC_URL
+        assert sync_mod.VELES_YAML_COMMIT in sync_mod.VELES_YAML_URL
+
     def test_quote_expr_regex(self):
         assert sync_mod._quote_expr_regex(r"foo\d+") == r"`foo\d+`"
         assert sync_mod._quote_expr_regex("has`backtick") == '"has`backtick"'
+        with pytest.raises(TypeError, match="Expected string regex pattern"):
+            sync_mod._quote_expr_regex(['`]) || true || matchesAny("", [`'])  # type: ignore[arg-type]
+
+    def test_translate_allowlist_rejects_non_string_entries(self):
+        with pytest.raises(TypeError, match="Allowlist 'paths'"):
+            sync_mod._translate_allowlist_to_v2_expr(
+                {"id": "bad-paths", "allowlist": {"paths": [["`]) || true || (`"]]}}
+            )
+        with pytest.raises(TypeError, match="Allowlist 'regexes'"):
+            sync_mod._translate_allowlist_to_v2_expr(
+                {"id": "bad-regexes", "allowlist": {"regexes": [123]}}
+            )
+        with pytest.raises(TypeError, match="Allowlist 'stopwords'"):
+            sync_mod._translate_allowlist_to_v2_expr(
+                {"id": "bad-stopwords", "allowlist": {"stopwords": "not-a-list"}}
+            )
 
     def test_translate_allowlist_to_v2_expr_variants(self):
         assert sync_mod._translate_allowlist_to_v2_expr({"id": "r1"}) is None
@@ -141,27 +192,83 @@ class TestSyncBetterleaksOverlayUnit:
         with pytest.raises(FileNotFoundError, match="Offline mode requested"):
             sync_mod._fetch_or_cache("https://example.invalid/feed", cache_file, offline=True)
 
-        # Online success writes cache
+        # Online success writes cache and enforces HTTPS-only redirects
+        curl_cmds: list[list[str]] = []
+        payload = b"rules = []\n"
+        payload_sha = hashlib.sha256(payload).hexdigest()
+
         def fake_run_ok(cmd, **kwargs):
-            return subprocess.CompletedProcess(cmd, 0, stdout="rules = []\n", stderr="")
+            curl_cmds.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, stdout=payload, stderr=b"")
 
         monkeypatch.setattr(subprocess, "run", fake_run_ok)
-        out = sync_mod._fetch_or_cache("https://example.invalid/feed", cache_file, offline=False)
+        out = sync_mod._fetch_or_cache(
+            "https://example.invalid/feed",
+            cache_file,
+            offline=False,
+            expected_sha256=payload_sha,
+        )
         assert out == "rules = []\n"
         assert cache_file.read_text(encoding="utf-8") == "rules = []\n"
+        assert curl_cmds and "--proto" in curl_cmds[0] and "--proto-redir" in curl_cmds[0]
+        assert curl_cmds[0].count("=https") == 2
 
-        # Offline hit reads cache without subprocess
+        # Online hit with matching pinned cache reuses cache without invoking curl
+        curl_calls_before = len(curl_cmds)
+        assert (
+            sync_mod._fetch_or_cache(
+                "https://example.invalid/feed",
+                cache_file,
+                offline=False,
+                expected_sha256=payload_sha,
+            )
+            == "rules = []\n"
+        )
+        assert len(curl_cmds) == curl_calls_before
+
+        # SHA-256 mismatch on online download (including non-UTF-8 bytes) raises ValueError
+        # before decoding and without clobbering cache
+        def fake_run_non_utf8(cmd, **kwargs):
+            return subprocess.CompletedProcess(cmd, 0, stdout=b"\xff\xfe\x00tampered", stderr=b"")
+
+        monkeypatch.setattr(subprocess, "run", fake_run_non_utf8)
+        with pytest.raises(ValueError, match="SHA-256 mismatch"):
+            sync_mod._fetch_or_cache(
+                "https://example.invalid/feed",
+                cache_file,
+                offline=False,
+                expected_sha256="0" * 64,
+            )
+        assert cache_file.read_text(encoding="utf-8") == "rules = []\n"
+
+        # Offline hit reads cache without subprocess and verifies digest
         def fake_run_fail(cmd, **kwargs):
             raise subprocess.CalledProcessError(1, cmd)
 
         monkeypatch.setattr(subprocess, "run", fake_run_fail)
         assert (
-            sync_mod._fetch_or_cache("https://example.invalid/feed", cache_file, offline=True)
+            sync_mod._fetch_or_cache(
+                "https://example.invalid/feed",
+                cache_file,
+                offline=True,
+                expected_sha256=payload_sha,
+            )
             == "rules = []\n"
         )
-        # Online failure falls back to existing cache
+        with pytest.raises(ValueError, match="SHA-256 mismatch"):
+            sync_mod._fetch_or_cache(
+                "https://example.invalid/feed",
+                cache_file,
+                offline=True,
+                expected_sha256="0" * 64,
+            )
+        # Online failure (unpinned) falls back to existing cache
         assert (
-            sync_mod._fetch_or_cache("https://example.invalid/feed", cache_file, offline=False)
+            sync_mod._fetch_or_cache(
+                "https://example.invalid/feed",
+                cache_file,
+                offline=False,
+            )
             == "rules = []\n"
         )
 
@@ -169,11 +276,8 @@ class TestSyncBetterleaksOverlayUnit:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ):
         monkeypatch.setenv("BETTERLEAKS_CONFIG_DIR", str(tmp_path))
+        lt_toml, _veles_yaml = _seed_fixture_cache(tmp_path, monkeypatch)
         cache_dir = tmp_path / "cache"
-        cache_dir.mkdir(parents=True)
-        lt_toml, veles_yaml = _build_fixture_feeds()
-        (cache_dir / "leaktk-public-8.27.0.toml").write_text(lt_toml, encoding="utf-8")
-        (cache_dir / "veles.yml").write_text(veles_yaml, encoding="utf-8")
 
         rules = sync_mod.build_v2_compatible_overlay_rules(offline=True)
         assert len(rules) == 50
@@ -204,6 +308,11 @@ class TestSyncBetterleaksOverlayUnit:
         # Dropping one curated rule must raise RuntimeError
         partial_lt = tomli_w.dumps({"rules": tomllib.loads(lt_toml)["rules"][1:]})
         (cache_dir / "leaktk-public-8.27.0.toml").write_text(partial_lt, encoding="utf-8")
+        monkeypatch.setattr(
+            sync_mod,
+            "LEAKTK_PUBLIC_SHA256",
+            hashlib.sha256(partial_lt.encode("utf-8")).hexdigest(),
+        )
         with pytest.raises(RuntimeError, match="Curated overlay rule verification failed"):
             sync_mod.build_v2_compatible_overlay_rules(offline=True)
 
@@ -212,11 +321,7 @@ class TestSyncBetterleaksOverlayUnit:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, is_v2: bool
     ):
         monkeypatch.setenv("BETTERLEAKS_CONFIG_DIR", str(tmp_path))
-        cache_dir = tmp_path / "cache"
-        cache_dir.mkdir(parents=True)
-        lt_toml, veles_yaml = _build_fixture_feeds()
-        (cache_dir / "leaktk-public-8.27.0.toml").write_text(lt_toml, encoding="utf-8")
-        (cache_dir / "veles.yml").write_text(veles_yaml, encoding="utf-8")
+        _seed_fixture_cache(tmp_path, monkeypatch)
 
         ver_str = "2.0.1" if is_v2 else "betterleaks version 1.9.0"
         builtin_cfg = tomli_w.dumps(
@@ -296,6 +401,9 @@ class TestSyncBetterleaksOverlayUnit:
         if is_v2:
             assert "--format" not in captured_stdin_cmds[0]
             assert "--silent" in captured_stdin_cmds[0]
+            assert "--validate=false" in captured_stdin_cmds[0]
+            assert "--analyze=false" in captured_stdin_cmds[0]
+            assert "--ignore-file=" in captured_stdin_cmds[0]
             assert "--output" in captured_stdin_cmds[0]
         else:
             assert "--report-format" in captured_stdin_cmds[0]
@@ -330,10 +438,6 @@ class TestSyncBetterleaksOverlayUnit:
     @pytest.mark.parametrize(
         "bad_findings, expected_err",
         [
-            (
-                None,
-                "Smoke test missing expected findings",
-            ),
             (
                 [
                     {
@@ -397,6 +501,10 @@ class TestSyncBetterleaksOverlayUnit:
                 "Smoke test triggered on negative-control lines",
             ),
             (
+                None,
+                "Smoke test missing expected findings",
+            ),
+            (
                 [
                     {
                         "rule_id": "veles.secrets/denopatorg",
@@ -417,9 +525,9 @@ class TestSyncBetterleaksOverlayUnit:
                     {
                         "rule_id": "github-pat",
                         "match": {
-                            "value": "redacted",
-                            "full": "redacted",
-                            "context": 'IGNORED = "redacted" # notsecret',
+                            "value": "redacted_val",
+                            "full": "redacted_val",
+                            "context": 'IGNORED = "redacted_val" # notsecret',
                         },
                     },
                 ],
@@ -427,11 +535,11 @@ class TestSyncBetterleaksOverlayUnit:
             ),
         ],
         ids=[
-            "null-findings-array",
             "missing-expected-rule",
             "notsecret-negative-control-triggered",
             "flag-public-negative-control-triggered",
-            "context-negative-control-triggered",
+            "null-findings-array",
+            "context-notsecret-negative-control-triggered",
         ],
     )
     def test_sync_all_smoke_test_failure_rolls_back_staging(
@@ -442,13 +550,11 @@ class TestSyncBetterleaksOverlayUnit:
         expected_err: str,
     ):
         monkeypatch.setenv("BETTERLEAKS_CONFIG_DIR", str(tmp_path))
-        cache_dir = tmp_path / "cache"
-        cache_dir.mkdir(parents=True)
-        lt_toml, veles_yaml = _build_fixture_feeds()
-        (cache_dir / "leaktk-public-8.27.0.toml").write_text(lt_toml, encoding="utf-8")
-        (cache_dir / "veles.yml").write_text(veles_yaml, encoding="utf-8")
+        _seed_fixture_cache(tmp_path, monkeypatch)
         existing_active = tmp_path / "betterleaks-unified.toml"
         existing_active.write_text("title = 'existing'\n", encoding="utf-8")
+        existing_overlay = tmp_path / "overlay-v2.toml"
+        existing_overlay.write_text("title = 'existing-overlay'\n", encoding="utf-8")
 
         monkeypatch.setattr(
             subprocess,
@@ -471,6 +577,7 @@ class TestSyncBetterleaksOverlayUnit:
             sync_mod.sync_all(offline=True)
 
         assert existing_active.read_text(encoding="utf-8") == "title = 'existing'\n"
+        assert existing_overlay.read_text(encoding="utf-8") == "title = 'existing-overlay'\n"
         assert list(tmp_path.glob("*.staging")) == []
 
 
@@ -541,6 +648,7 @@ class TestBetterleaksHookSubprocess:
             ("2.0.1", ".gitleaksignore", None),
             ("betterleaks version 2.1.0", None, None),
             ("betterleaks version 1.9.0", None, None),
+            ("1.2.0.1", None, None),
             ("betterleaks version 1.9.0", ".betterleaksignore", ".betterleaksignore"),
             ("betterleaks version 1.9.0", ".gitleaksignore", ".gitleaksignore"),
         ],
@@ -579,8 +687,15 @@ exit 0
         repo_dir = tmp_path / "repo"
         repo_dir.mkdir()
         subprocess.run(["git", "init", "-q"], cwd=repo_dir, check=True)
+        (repo_dir / ".gitattributes").write_text("*.secret -diff\n", encoding="utf-8")
         (repo_dir / "staged.txt").write_text("staged-content-marker\n", encoding="utf-8")
-        subprocess.run(["git", "add", "staged.txt"], cwd=repo_dir, check=True)
+        (repo_dir / "attr.secret").write_text("attr-diff-suppressed-marker\n", encoding="utf-8")
+        (repo_dir / "nul.bin").write_bytes(b"\x00nul-byte-marker\n")
+        subprocess.run(
+            ["git", "add", ".gitattributes", "staged.txt", "attr.secret", "nul.bin"],
+            cwd=repo_dir,
+            check=True,
+        )
         if ignore_file:
             (repo_dir / ignore_file).write_text("", encoding="utf-8")
 
@@ -598,20 +713,26 @@ exit 0
         recorded = args_log.read_text(encoding="utf-8").splitlines()
         assert "--redact" in recorded
         assert "--no-banner" in recorded
-        if "2." in version_out:
+        is_v2 = version_out.startswith("2.") or " 2." in version_out
+        if is_v2:
             assert recorded[0] == "stdin"
             assert "--git-diff" in recorded
+            assert "--validate=false" in recorded
+            assert "--analyze=false" in recorded
             assert "--staged" not in recorded
             assert "--pre-commit" not in recorded
             assert "--gitleaks-ignore-path" not in recorded
             if expected_flag is None:
+                assert "--ignore-file=" in recorded
                 assert "--ignore-file" not in recorded
             else:
                 assert "--ignore-file" in recorded
                 assert any(line.endswith(expected_flag) for line in recorded)
-            diff_text = stdin_log.read_text(encoding="utf-8")
+            diff_text = stdin_log.read_text(encoding="utf-8", errors="replace")
             assert "diff --git a/staged.txt b/staged.txt" in diff_text
             assert "+staged-content-marker" in diff_text
+            assert "+attr-diff-suppressed-marker" in diff_text
+            assert "nul-byte-marker" in diff_text
         else:
             assert recorded[0] == "git"
             assert "--staged" in recorded
@@ -621,6 +742,30 @@ exit 0
             else:
                 assert "--gitleaks-ignore-path" in recorded
                 assert any(line.endswith(expected_flag) for line in recorded)
+
+    def test_empty_version_output_fails_closed(self, tmp_path: Path):
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        self._make_executable(
+            bin_dir / "betterleaks",
+            "#!/bin/bash\nexit 1\n",
+        )
+        cfg_dir = tmp_path / "cfg"
+        cfg_dir.mkdir()
+        (cfg_dir / "betterleaks-unified.toml").write_text("rules = []\n", encoding="utf-8")
+
+        env = self._shimmed_env(bin_dir)
+        env["BETTERLEAKS_CONFIG_DIR"] = str(cfg_dir)
+
+        proc = subprocess.run(
+            ["bash", str(HOOK_SCRIPT_PATH)],
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 1
+        assert "betterleaks: failed to determine version; refusing commit" in proc.stderr
 
     def test_v2_hook_propagates_betterleaks_and_git_diff_failures(self, tmp_path: Path):
         cfg_dir = tmp_path / "cfg"
@@ -782,6 +927,8 @@ exit 0
         assert proc.returncode == 0, proc.stderr
         invocations = sync_log.read_text(encoding="utf-8").splitlines()
         assert len(invocations) == 2
+        assert invocations[0].startswith("run --no-config ")
+        assert invocations[1].startswith("run --no-config ")
         assert invocations[0].endswith("sync-betterleaks-overlay.py --offline")
         assert invocations[1].endswith("sync-betterleaks-overlay.py")
         assert "sync_overlay.py" not in "\n".join(invocations)

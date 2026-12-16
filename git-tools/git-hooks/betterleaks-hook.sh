@@ -20,6 +20,10 @@ if ! command -v betterleaks >/dev/null 2>&1; then
 fi
 
 CURRENT_VER="$(betterleaks --version 2>/dev/null || true)"
+if [ -z "$CURRENT_VER" ]; then
+    echo "betterleaks: failed to determine version; refusing commit" >&2
+    exit 1
+fi
 STAMP_VER=""
 if [ -f "$STAMP_FILE" ]; then
     STAMP_VER="$(tr -d '\r\n' < "$STAMP_FILE")"
@@ -28,17 +32,12 @@ fi
 # Auto-recompile config in <0.3s if betterleaks was upgraded (e.g. v1.9.0 -> v2.0.0 via brew)
 if [ ! -f "$ACTIVE_CONFIG" ] || [ "$CURRENT_VER" != "$STAMP_VER" ]; then
     if command -v uv >/dev/null 2>&1 && [ -f "$SYNC_SCRIPT" ]; then
-        if ! uv run "$SYNC_SCRIPT" --offline >/dev/null 2>&1; then
-            uv run "$SYNC_SCRIPT" >/dev/null || true
+        if ! uv run --no-config "$SYNC_SCRIPT" --offline >/dev/null 2>&1; then
+            uv run --no-config "$SYNC_SCRIPT" >/dev/null || true
         fi
     fi
     if [ -f "$STAMP_FILE" ]; then
         STAMP_VER="$(tr -d '\r\n' < "$STAMP_FILE")"
-    fi
-elif [ -n "$(find "$ACTIVE_CONFIG" -mtime +7 2>/dev/null)" ]; then
-    # Non-blocking background refresh when overlay cache is >7 days old
-    if command -v uv >/dev/null 2>&1 && [ -f "$SYNC_SCRIPT" ]; then
-        (uv run "$SYNC_SCRIPT" </dev/null >/dev/null 2>&1 &)
     fi
 fi
 
@@ -49,16 +48,17 @@ fi
 
 REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
 
-if [[ "$CURRENT_VER" =~ (^|[^0-9])2\.[0-9]+\.[0-9]+ ]]; then
+if [[ "$CURRENT_VER" =~ (^|[^0-9.])2\.[0-9]+\.[0-9]+ ]]; then
     # Betterleaks v2.x CLI syntax: pipe staged diff to `stdin --git-diff`
-    IGNORE_ARGS=()
+    IGNORE_ARGS=(--ignore-file=)
     if [ -f "$REPO_ROOT/.betterleaksignore" ]; then
         IGNORE_ARGS=(--ignore-file "$REPO_ROOT/.betterleaksignore")
     fi
-    git -C "$REPO_ROOT" diff --cached --no-ext-diff --no-textconv --no-color \
+    git -C "$REPO_ROOT" diff --cached --text --no-ext-diff --no-textconv --no-color \
         --src-prefix=a/ --dst-prefix=b/ | \
         betterleaks stdin --git-diff --redact --no-banner --confidence medium \
-            --config "$ACTIVE_CONFIG" ${IGNORE_ARGS[@]+"${IGNORE_ARGS[@]}"}
+            --validate=false --analyze=false --config "$ACTIVE_CONFIG" \
+            "${IGNORE_ARGS[@]}"
 else
     # Betterleaks v1.x (v1.9.0) CLI syntax
     IGNORE_ARGS=()

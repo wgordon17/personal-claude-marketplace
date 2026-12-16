@@ -54,6 +54,32 @@
       ],
       "depNameTemplate": "wafer-py",
       "datasourceTemplate": "pypi"
+    },
+    {
+      "customType": "regex",
+      "description": "Track pinned leaktk/patterns commit SHA in git-tools/scripts/sync-betterleaks-overlay.py",
+      "managerFilePatterns": [
+        "/^git-tools/scripts/sync-betterleaks-overlay\\.py$/"
+      ],
+      "matchStrings": [
+        "LEAKTK_PUBLIC_COMMIT = \"(?<currentDigest>[0-9a-f]{40})\""
+      ],
+      "depNameTemplate": "leaktk/patterns",
+      "packageNameTemplate": "https://github.com/leaktk/patterns.git",
+      "currentValueTemplate": "main",
+      "datasourceTemplate": "git-refs"
+    },
+    {
+      "customType": "regex",
+      "description": "Track tagged mongodb/kingfisher release and commit digest for Veles rules in git-tools/scripts/sync-betterleaks-overlay.py",
+      "managerFilePatterns": [
+        "/^git-tools/scripts/sync-betterleaks-overlay\\.py$/"
+      ],
+      "matchStrings": [
+        "VELES_YAML_VERSION = \"(?<currentValue>v\\d+\\.\\d+\\.\\d+)\"\\nVELES_YAML_COMMIT = \"(?<currentDigest>[0-9a-f]{40})\""
+      ],
+      "depNameTemplate": "mongodb/kingfisher",
+      "datasourceTemplate": "github-tags"
     }
   ],
   "packageRules": [
@@ -77,6 +103,21 @@
       ],
       "prBodyNotes": [
         "**Security audit required before merge (CI fails closed by design):** Follow `fetchaller-mcp/README.md` (`Manual update process`) — review every upstream commit and `uv.lock` diff, align `.mcp.json` / `mcp.json` / `README.md` pins, re-audit all MCP tools and update attested commit SHAs in `fetchaller-mcp/README.md` (`Tool capability audit`) and `dev-guard/hooks/mcp_constants.py` (`MCP_READ_ONLY` + `fetch` parameter names), run `uv run --no-project python -I .github/scripts/skillsaw_custom_rules.py --fix` and `make test-live`, and update `TestFetchallerMcpConfigSecurity` in `dev-guard/tests/test_plugin_integrity.py`."
+      ]
+    },
+    {
+      "description": "Group Betterleaks overlay feed pins into a monthly, non-automerged audit-trigger PR",
+      "matchPackageNames": [
+        "leaktk/patterns",
+        "mongodb/kingfisher"
+      ],
+      "groupName": "betterleaks-overlay-feeds",
+      "automerge": false,
+      "schedule": [
+        "* 0-8 1-7 * 1"
+      ],
+      "prBodyNotes": [
+        "**Security audit required before merge (SHA-256 verification fails closed by design):** Review the upstream diff for `target/patterns/gitleaks/8.27.0` (`leaktk/patterns`) and `crates/kingfisher-rules/generated/rules/veles.yml` (`mongodb/kingfisher`), verify no curated rules in `CURATED_LEAKTK_RULE_IDS` / `CURATED_VELES_RULES` were weakened or dropped, update `LEAKTK_PUBLIC_SHA256` and/or `VELES_YAML_SHA256` in `git-tools/scripts/sync-betterleaks-overlay.py`, run `uv run --no-config git-tools/scripts/sync-betterleaks-overlay.py`, `uv run --no-project python -I .github/scripts/skillsaw_custom_rules.py --fix`, and `make all`."
       ]
     },
     {
