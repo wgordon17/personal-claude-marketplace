@@ -24,19 +24,29 @@ read_plugin_version() {
     local plugin_root="$1"
     local manifest="$plugin_root/.claude-plugin/plugin.json"
     local ver=""
+    local ver_re='"version"[[:space:]]*:[[:space:]]*"([0-9]+\.[0-9]+\.[0-9]+)"'
     local semver_re='^[0-9]+\.[0-9]+\.[0-9]+$'
 
     if [ -f "$manifest" ]; then
-        ver=$(sed -nE 's/.*"version"[[:space:]]*:[[:space:]]*"([0-9]+\.[0-9]+\.[0-9]+)".*/\1/p' "$manifest" 2>/dev/null | head -n 1)
+        local line=""
+        while IFS= read -r line || [ -n "$line" ]; do
+            if [[ "$line" =~ $ver_re ]]; then
+                ver="${BASH_REMATCH[1]}"
+                break
+            fi
+        done < "$manifest" 2>/dev/null
     fi
     if [ -z "$ver" ]; then
-        local base
-        base="$(basename "$plugin_root")"
+        local base="$plugin_root"
+        while [ "$base" != "/" ] && [ "${base%/}" != "$base" ]; do
+            base="${base%/}"
+        done
+        base="${base##*/}"
         if [[ "$base" =~ $semver_re ]]; then
             ver="$base"
         fi
     fi
-    echo "$ver"
+    REPLY="$ver"
 }
 
 semver_gt() {
@@ -113,7 +123,9 @@ ensure_betterleaks_hook() {
     mkdir -p "$config_dir" 2>/dev/null || return 0
     chmod 700 "$config_dir" 2>/dev/null || true
 
-    this_ver="$(read_plugin_version "$plugin_root")"
+    local REPLY=""
+    read_plugin_version "$plugin_root"
+    this_ver="$REPLY"
     installed_ver=""
     if [ -f "$version_stamp" ] && [ ! -L "$version_stamp" ]; then
         IFS= read -r installed_ver < "$version_stamp" 2>/dev/null || installed_ver=""
