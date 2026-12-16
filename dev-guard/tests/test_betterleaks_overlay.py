@@ -331,6 +331,10 @@ class TestSyncBetterleaksOverlayUnit:
         "bad_findings, expected_err",
         [
             (
+                None,
+                "Smoke test missing expected findings",
+            ),
+            (
                 [
                     {
                         "rule_id": "leaktk-flag",
@@ -392,18 +396,49 @@ class TestSyncBetterleaksOverlayUnit:
                 ],
                 "Smoke test triggered on negative-control lines",
             ),
+            (
+                [
+                    {
+                        "rule_id": "veles.secrets/denopatorg",
+                        "match": {"value": "ddo_smoke", "full": "ddo_smoke"},
+                    },
+                    {
+                        "rule_id": "leaktk-flag",
+                        "match": {"value": "secret", "full": "LTKF{" + "secret}"},
+                    },
+                    {
+                        "rule_id": "leaktk-authorization-header",
+                        "match": {"value": "auth_smoke", "full": "Basic auth_smoke"},
+                    },
+                    {
+                        "rule_id": "leaktk-generic-secret-quoted",
+                        "match": {"value": "tok_smoke", "full": 'access_token: "tok_smoke"'},
+                    },
+                    {
+                        "rule_id": "github-pat",
+                        "match": {
+                            "value": "redacted",
+                            "full": "redacted",
+                            "context": 'IGNORED = "redacted" # notsecret',
+                        },
+                    },
+                ],
+                "Smoke test triggered on negative-control lines",
+            ),
         ],
         ids=[
+            "null-findings-array",
             "missing-expected-rule",
             "notsecret-negative-control-triggered",
             "flag-public-negative-control-triggered",
+            "context-negative-control-triggered",
         ],
     )
     def test_sync_all_smoke_test_failure_rolls_back_staging(
         self,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
-        bad_findings: list[dict[str, Any]],
+        bad_findings: list[dict[str, Any]] | None,
         expected_err: str,
     ):
         monkeypatch.setenv("BETTERLEAKS_CONFIG_DIR", str(tmp_path))
@@ -586,6 +621,114 @@ exit 0
             else:
                 assert "--gitleaks-ignore-path" in recorded
                 assert any(line.endswith(expected_flag) for line in recorded)
+
+    def test_v2_hook_propagates_betterleaks_and_git_diff_failures(self, tmp_path: Path):
+        cfg_dir = tmp_path / "cfg"
+        cfg_dir.mkdir()
+        (cfg_dir / "betterleaks-unified.toml").write_text("rules = []\n", encoding="utf-8")
+        (cfg_dir / ".compiled-for-version").write_text("2.0.1\n", encoding="utf-8")
+
+        repo_dir = tmp_path / "repo"
+        repo_dir.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=repo_dir, check=True)
+        (repo_dir / "staged.txt").write_text("secret-marker\n", encoding="utf-8")
+        subprocess.run(["git", "add", "staged.txt"], cwd=repo_dir, check=True)
+
+        # Case 1: betterleaks stdin exits non-zero (secret detected) -> hook fails closed
+        bin_fail_bl = tmp_path / "bin_fail_bl"
+        bin_fail_bl.mkdir()
+        self._make_executable(
+            bin_fail_bl / "betterleaks",
+            "#!/bin/bash\n"
+            'if [ "$1" = "--version" ]; then echo "2.0.1"; exit 0; fi\n'
+            "cat >/dev/null\n"
+            "exit 1\n",
+        )
+        env_bl = self._shimmed_env(bin_fail_bl)
+        env_bl["BETTERLEAKS_CONFIG_DIR"] = str(cfg_dir)
+        proc_bl = subprocess.run(
+            ["bash", str(HOOK_SCRIPT_PATH)],
+            cwd=repo_dir,
+            env=env_bl,
+            capture_output=True,
+            text=True,
+        )
+        assert proc_bl.returncode == 1
+
+        # Case 2: git diff --cached fails while betterleaks exits 0 -> pipefail fails closed
+        bin_fail_git = tmp_path / "bin_fail_git"
+        bin_fail_git.mkdir()
+        self._make_executable(
+            bin_fail_git / "betterleaks",
+            "#!/bin/bash\n"
+            'if [ "$1" = "--version" ]; then echo "2.0.1"; exit 0; fi\n'
+            "cat >/dev/null\n"
+            "exit 0\n",
+        )
+        self._make_executable(
+            bin_fail_git / "git",
+            f"#!/bin/bash\n"
+            f'if [ "$1" = "rev-parse" ]; then echo "{repo_dir}"; exit 0; fi\n'
+            f"exit 128\n",
+        )
+        env_git = self._shimmed_env(bin_fail_git)
+        env_git["BETTERLEAKS_CONFIG_DIR"] = str(cfg_dir)
+        proc_git = subprocess.run(
+            ["bash", str(HOOK_SCRIPT_PATH)],
+            cwd=repo_dir,
+            env=env_git,
+            capture_output=True,
+            text=True,
+        )
+        assert proc_git.returncode == 128
+
+    def test_v2_hook_handles_spaces_in_repo_and_staged_paths(self, tmp_path: Path):
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        args_log = tmp_path / "args.txt"
+        stdin_log = tmp_path / "stdin.diff"
+        self._make_executable(
+            bin_dir / "betterleaks",
+            f"""#!/bin/bash
+if [ "$1" = "--version" ]; then
+    echo "2.0.1"
+    exit 0
+fi
+printf '%s\\n' "$@" > "{args_log}"
+cat > "{stdin_log}"
+exit 0
+""",
+        )
+
+        cfg_dir = tmp_path / "cfg"
+        cfg_dir.mkdir()
+        (cfg_dir / "betterleaks-unified.toml").write_text("rules = []\n", encoding="utf-8")
+        (cfg_dir / ".compiled-for-version").write_text("2.0.1\n", encoding="utf-8")
+
+        repo_dir = tmp_path / "my repo"
+        repo_dir.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=repo_dir, check=True)
+        (repo_dir / "my staged file.txt").write_text("space-path-marker\n", encoding="utf-8")
+        subprocess.run(["git", "add", "my staged file.txt"], cwd=repo_dir, check=True)
+        ignore_path = repo_dir / ".betterleaksignore"
+        ignore_path.write_text("", encoding="utf-8")
+
+        env = self._shimmed_env(bin_dir)
+        env["BETTERLEAKS_CONFIG_DIR"] = str(cfg_dir)
+        proc = subprocess.run(
+            ["bash", str(HOOK_SCRIPT_PATH)],
+            cwd=repo_dir,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 0, proc.stderr
+        recorded = args_log.read_text(encoding="utf-8").splitlines()
+        ignore_idx = recorded.index("--ignore-file")
+        assert recorded[ignore_idx + 1] == str(ignore_path.resolve())
+        diff_text = stdin_log.read_text(encoding="utf-8")
+        assert "diff --git a/my staged file.txt b/my staged file.txt" in diff_text
+        assert "+space-path-marker" in diff_text
 
     def test_version_mismatch_triggers_sync_offline_fallback_and_prefers_repo_script(
         self, tmp_path: Path

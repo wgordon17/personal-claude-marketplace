@@ -356,7 +356,8 @@ def _validate_and_smoke_test(config_path: Path, is_v2: bool) -> None:
 
     proc = subprocess.run(cmd, input=sample, capture_output=True, text=True, check=True)
     parsed = json.loads(proc.stdout)
-    findings = parsed.get("findings", []) if isinstance(parsed, dict) else parsed
+    raw_findings = parsed.get("findings") if isinstance(parsed, dict) else parsed
+    findings = raw_findings if isinstance(raw_findings, list) else []
 
     expected_rule_ids = {
         "veles.secrets/denopatorg",
