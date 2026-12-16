@@ -7018,7 +7018,19 @@ class TestMCPReadOnlyFrozenset:
     def test_confluence_read_tool_present(self):
         from mcp_constants import MCP_READ_ONLY
 
-        assert "plugin_jira_mcp-atlassian-prod__getConfluencePage" in MCP_READ_ONLY
+        assert "plugin_jira_mcp-atlassian-prod__getConfluenceContent" in MCP_READ_ONLY
+
+    def test_jira_v1_tool_names_absent(self):
+        """The plugin's server is Atlassian MCP v2; v1-only names must not be auto-approved."""
+        from mcp_constants import MCP_READ_ONLY
+
+        for name in ("getTransitionsForJiraIssue", "getConfluencePage", "fetch"):
+            assert f"plugin_jira_mcp-atlassian-prod__{name}" not in MCP_READ_ONLY
+
+    def test_jira_credit_spending_search_not_auto_approved(self):
+        from mcp_constants import MCP_READ_ONLY
+
+        assert "plugin_jira_mcp-atlassian-prod__search" not in MCP_READ_ONLY
 
     def test_bare_name_not_present(self):
         """Bare function names should NOT match — must be server-qualified."""

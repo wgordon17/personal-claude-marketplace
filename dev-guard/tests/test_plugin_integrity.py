@@ -9,8 +9,9 @@ Verifies that:
 6. Shared reference files (github-label-definitions.md, tracker-field-spec.md) exist
    on disk and are referenced by their consumer SKILL.md files.
 7. Jira self-assignment rules: account ID capture via atlassianUserInfo,
-   assignee_account_id param, never-unassigned rule, halt-on-empty guard,
-   and post-create verification are present in both files.
+   assignee param, self-assign rule with its OSAC Bug exception,
+   halt-on-empty guard, and post-create verification are present in both files.
+   Both use Atlassian MCP v2 tool names, and neither lists v2's generic tools.
 8. MGMT→OSAC migration regression: neither SKILL.md nor jira-agent.md may
    reference 'project = MGMT' or 'component = OSAC'.
 
@@ -39,6 +40,33 @@ DEV_GUARD_PLUGIN_JSON = REPO_ROOT / "dev-guard" / ".claude-plugin" / "plugin.jso
 
 URL_DIRECTIVE = "redhat.atlassian.net/browse"
 OLD_PHRASE = "After every create or update operation"
+UNASSIGNED_RULE_PHRASES = (
+    "**Self-assign by default.**",
+    "The only exception is an OSAC Bug",
+    "Team must still be set",
+)
+POST_CREATE_PHRASES = (
+    "**Post-create verification:**",
+    "Check that the assignee is the one intended and that every required field is set",
+)
+SELF_ASSIGN_PARAM = '`assignee`: `{"id": "<account-id-from-bootstrap>"}`'
+JIRA_MCP_CONFIGS = (REPO_ROOT / "jira" / ".mcp.json", REPO_ROOT / "jira" / "mcp.json")
+JIRA_MCP_URL = "https://mcp.atlassian.com/v2/mcp?tools=all"
+JIRA_TOOL_PREFIX = "mcp__plugin_jira_mcp-atlassian-prod__"
+# Atlassian MCP v1 tool names that v2 renamed or removed.
+JIRA_V1_ONLY_TOOLS = (
+    "addCommentToJiraIssue",
+    "addWorklogToJiraIssue",
+    "createIssueLink",
+    "getIssueLinkTypes",
+    "getJiraIssueRemoteIssueLinks",
+    "getJiraProjectIssueTypesMetadata",
+    "getTransitionsForJiraIssue",
+    "getVisibleJiraProjects",
+)
+# v2's generic tools can run any operation in any Atlassian product, which would bypass the
+# per-tool lists in the skill and agent.
+JIRA_GENERIC_TOOLS = ("discover", "executeRead", "executeWrite", "executeDestructive")
 
 
 class TestJiraPluginIntegrity:
@@ -113,20 +141,21 @@ class TestJiraPluginIntegrity:
         )
 
     def test_skill_contains_self_assignment_param(self):
-        """jira/skills/jira/SKILL.md must use assignee_account_id in issue create."""
+        """jira/skills/jira/SKILL.md must pass the bootstrap account ID as assignee."""
         content = JIRA_SKILL.read_text()
-        assert "assignee_account_id" in content, (
-            f"{JIRA_SKILL} does not contain 'assignee_account_id'. "
+        assert SELF_ASSIGN_PARAM in content, (
+            f"{JIRA_SKILL} does not contain {SELF_ASSIGN_PARAM}. "
             "The self-assignment parameter was removed from issue create guidance."
         )
 
-    def test_skill_contains_never_create_unassigned(self):
-        """jira/skills/jira/SKILL.md must contain the 'Never create unassigned cards' rule."""
+    def test_skill_allows_unassigned_only_for_osac_bugs(self):
+        """jira/skills/jira/SKILL.md must self-assign, except OSAC Bugs that have a Team."""
         content = JIRA_SKILL.read_text()
-        assert "Never create unassigned cards" in content, (
-            f"{JIRA_SKILL} does not contain 'Never create unassigned cards'. "
-            "The unassigned-card prohibition was deleted or altered."
-        )
+        for phrase in UNASSIGNED_RULE_PHRASES:
+            assert phrase in content, (
+                f"{JIRA_SKILL} does not contain '{phrase}'. "
+                "The self-assignment rule or its OSAC Bug exception was deleted or altered."
+            )
 
     def test_skill_contains_halt_on_empty_account_id(self):
         """jira/skills/jira/SKILL.md must halt if account ID is empty."""
@@ -145,20 +174,45 @@ class TestJiraPluginIntegrity:
         )
 
     def test_agent_contains_self_assignment_param(self):
-        """jira/agents/jira-agent.md must use assignee_account_id in issue create."""
+        """jira/agents/jira-agent.md must pass the bootstrap account ID as assignee."""
         content = JIRA_AGENT.read_text()
-        assert "assignee_account_id" in content, (
-            f"{JIRA_AGENT} does not contain 'assignee_account_id'. "
+        assert SELF_ASSIGN_PARAM in content, (
+            f"{JIRA_AGENT} does not contain {SELF_ASSIGN_PARAM}. "
             "The self-assignment parameter was removed from issue create guidance."
         )
 
-    def test_agent_contains_never_create_unassigned(self):
-        """jira/agents/jira-agent.md must contain the 'Never create unassigned cards' rule."""
+    @pytest.mark.parametrize("config", JIRA_MCP_CONFIGS, ids=lambda p: p.name)
+    def test_mcp_config_uses_v2_flat_tool_list(self, config):
+        """The plugin must use the v2 endpoint with every tool exposed under its own name."""
+        servers = json.loads(config.read_text())["mcpServers"]
+        assert servers["mcp-atlassian-prod"]["url"] == JIRA_MCP_URL
+
+    @pytest.mark.parametrize("path", (JIRA_SKILL, JIRA_AGENT), ids=lambda p: p.name)
+    def test_no_v1_only_or_generic_jira_tools(self, path):
+        """Skill and agent must not name v1-only tools or allow v2's generic tools."""
+        content = path.read_text()
+        for name in JIRA_V1_ONLY_TOOLS:
+            assert name not in content, f"{path} still names the v1-only tool {name}"
+        for name in JIRA_GENERIC_TOOLS:
+            assert f"{JIRA_TOOL_PREFIX}{name}" not in content, (
+                f"{path} allows {name}, which can run any Atlassian operation"
+            )
+
+    def test_skill_and_agent_allow_the_same_jira_tools(self):
+        """The interactive skill and the spawnable agent must expose the same Jira tools."""
+        pattern = re.compile(re.escape(JIRA_TOOL_PREFIX) + r"(\w+)")
+        skill_front = JIRA_SKILL.read_text().split("\n---\n", 1)[0]
+        agent_front = JIRA_AGENT.read_text().split("\n---\n", 1)[0]
+        assert set(pattern.findall(skill_front)) == set(pattern.findall(agent_front))
+
+    def test_agent_allows_unassigned_only_for_osac_bugs(self):
+        """jira/agents/jira-agent.md must self-assign, except OSAC Bugs that have a Team."""
         content = JIRA_AGENT.read_text()
-        assert "Never create unassigned cards" in content, (
-            f"{JIRA_AGENT} does not contain 'Never create unassigned cards'. "
-            "The unassigned-card prohibition was deleted or altered."
-        )
+        for phrase in UNASSIGNED_RULE_PHRASES:
+            assert phrase in content, (
+                f"{JIRA_AGENT} does not contain '{phrase}'. "
+                "The self-assignment rule or its OSAC Bug exception was deleted or altered."
+            )
 
     def test_agent_contains_halt_on_empty_account_id(self):
         """jira/agents/jira-agent.md must halt if account ID is empty."""
@@ -169,20 +223,22 @@ class TestJiraPluginIntegrity:
         )
 
     def test_skill_contains_post_create_verification(self):
-        """jira/skills/jira/SKILL.md must contain the post-create assignee verification step."""
+        """jira/skills/jira/SKILL.md must check assignee and required fields after creation."""
         content = JIRA_SKILL.read_text()
-        assert "Post-create assignee verification" in content, (
-            f"{JIRA_SKILL} does not contain 'Post-create assignee verification'. "
-            "The post-create assignee verification step was deleted or altered."
-        )
+        for phrase in POST_CREATE_PHRASES:
+            assert phrase in content, (
+                f"{JIRA_SKILL} does not contain '{phrase}'. "
+                "The post-create verification step was deleted or altered."
+            )
 
     def test_agent_contains_post_create_verification(self):
-        """jira/agents/jira-agent.md must contain the post-create assignee verification step."""
+        """jira/agents/jira-agent.md must check assignee and required fields after creation."""
         content = JIRA_AGENT.read_text()
-        assert "Post-create assignee verification" in content, (
-            f"{JIRA_AGENT} does not contain 'Post-create assignee verification'. "
-            "The post-create assignee verification step was deleted or altered."
-        )
+        for phrase in POST_CREATE_PHRASES:
+            assert phrase in content, (
+                f"{JIRA_AGENT} does not contain '{phrase}'. "
+                "The post-create verification step was deleted or altered."
+            )
 
     def test_skill_does_not_contain_mgmt_project_key(self):
         """jira/skills/jira/SKILL.md must not reference the old MGMT project key in JQL."""
