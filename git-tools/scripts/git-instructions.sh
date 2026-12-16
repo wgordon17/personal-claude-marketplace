@@ -9,7 +9,7 @@ install_atomic_executable() {
     local dst="$2"
     local tmp="${dst}.$$.tmp"
 
-    [ -f "$src" ] || return 0
+    [ -f "$src" ] || return 1
     if [ -f "$dst" ] && [ ! -L "$dst" ] && [ -x "$dst" ] && cmp -s "$src" "$dst" 2>/dev/null; then
         return 0
     fi
@@ -22,20 +22,23 @@ install_atomic_executable() {
 
 read_plugin_version() {
     local plugin_root="$1"
-    local manifest="$plugin_root/.claude-plugin/plugin.json"
+    local manifest=""
     local ver=""
     local ver_re='"version"[[:space:]]*:[[:space:]]*"([0-9]+\.[0-9]+\.[0-9]+)"'
     local semver_re='^[0-9]+\.[0-9]+\.[0-9]+$'
 
-    if [ -f "$manifest" ]; then
-        local line=""
-        while IFS= read -r line || [ -n "$line" ]; do
-            if [[ "$line" =~ $ver_re ]]; then
-                ver="${BASH_REMATCH[1]}"
-                break
-            fi
-        done < "$manifest" 2>/dev/null
-    fi
+    for manifest in "$plugin_root/.claude-plugin/plugin.json" "$plugin_root/plugin.json"; do
+        if [ -f "$manifest" ] && [ -r "$manifest" ]; then
+            local line=""
+            while IFS= read -r line || [ -n "$line" ]; do
+                if [[ "$line" =~ $ver_re ]]; then
+                    ver="${BASH_REMATCH[1]}"
+                    break
+                fi
+            done 2>/dev/null < "$manifest"
+            [ -n "$ver" ] && break
+        fi
+    done
     if [ -z "$ver" ]; then
         local base="$plugin_root"
         while [ "$base" != "/" ] && [ "${base%/}" != "$base" ]; do
@@ -74,9 +77,9 @@ write_atomic_stamp() {
     local dst="$2"
     local tmp="${dst}.$$.tmp"
 
-    if [ -f "$dst" ] && [ ! -L "$dst" ]; then
+    if [ -f "$dst" ] && [ ! -L "$dst" ] && [ -r "$dst" ]; then
         local existing=""
-        IFS= read -r existing < "$dst" 2>/dev/null || existing=""
+        IFS= read -r existing 2>/dev/null < "$dst" || true
         if [ "$existing" = "$content" ]; then
             return 0
         fi
@@ -127,8 +130,8 @@ ensure_betterleaks_hook() {
     read_plugin_version "$plugin_root"
     this_ver="$REPLY"
     installed_ver=""
-    if [ -f "$version_stamp" ] && [ ! -L "$version_stamp" ]; then
-        IFS= read -r installed_ver < "$version_stamp" 2>/dev/null || installed_ver=""
+    if [ -f "$version_stamp" ] && [ ! -L "$version_stamp" ] && [ -r "$version_stamp" ]; then
+        IFS= read -r installed_ver 2>/dev/null < "$version_stamp" || true
         installed_ver="${installed_ver%$'\r'}"
         installed_ver="${installed_ver#"${installed_ver%%[![:space:]]*}"}"
         installed_ver="${installed_ver%"${installed_ver##*[![:space:]]}"}"

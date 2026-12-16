@@ -1417,3 +1417,79 @@ exit 0
         ) == "#!/bin/sh\n# hook unversioned\n"
         assert (cfg_dir / "sync_overlay.py").read_text(encoding="utf-8") == "# sync unversioned\n"
         assert not (cfg_dir / ".hook-plugin-version").exists()
+
+    def test_version_guard_stamp_without_trailing_newline_blocks_downgrade(self, tmp_path: Path):
+        cfg_dir = tmp_path / "betterleaks"
+        cfg_dir.mkdir()
+        (cfg_dir / "betterleaks-unified.toml").write_text("rules = []\n", encoding="utf-8")
+        self._make_executable(cfg_dir / "git-hook.sh", "#!/bin/sh\n# hook 2.8.2\n")
+        self._make_executable(cfg_dir / "sync_overlay.py", "# sync 2.8.2\n")
+        (cfg_dir / ".hook-plugin-version").write_text("2.8.2", encoding="utf-8")
+        gitconfig = tmp_path / ".gitconfig"
+        gitconfig.write_text("", encoding="utf-8")
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        self._make_executable(bin_dir / "betterleaks", "#!/bin/sh\necho '2.0.1'\n")
+
+        old_root = self._make_fake_plugin_root(
+            tmp_path, "2.8.1", "#!/bin/sh\n# hook 2.8.1\n", "# sync 2.8.1\n"
+        )
+        proc = self._run_git_instructions(old_root, cfg_dir, gitconfig, bin_dir, tmp_path)
+        assert proc.returncode == 0, proc.stderr
+        assert (cfg_dir / "git-hook.sh").read_text(encoding="utf-8") == "#!/bin/sh\n# hook 2.8.2\n"
+        assert (cfg_dir / "sync_overlay.py").read_text(encoding="utf-8") == "# sync 2.8.2\n"
+        assert (cfg_dir / ".hook-plugin-version").read_text(encoding="utf-8") == "2.8.2"
+
+    def test_version_guard_missing_source_does_not_advance_stamp(self, tmp_path: Path):
+        cfg_dir = tmp_path / "betterleaks"
+        cfg_dir.mkdir()
+        (cfg_dir / "betterleaks-unified.toml").write_text("rules = []\n", encoding="utf-8")
+        gitconfig = tmp_path / ".gitconfig"
+        gitconfig.write_text("", encoding="utf-8")
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        self._make_executable(bin_dir / "betterleaks", "#!/bin/sh\necho '2.0.1'\n")
+
+        old_root = self._make_fake_plugin_root(
+            tmp_path, "2.8.1", "#!/bin/sh\n# hook 2.8.1\n", "# sync 2.8.1\n"
+        )
+        broken_new_root = self._make_fake_plugin_root(
+            tmp_path, "2.8.2", "#!/bin/sh\n# hook 2.8.2\n", "# sync 2.8.2\n"
+        )
+        (broken_new_root / "scripts" / "sync-betterleaks-overlay.py").unlink()
+
+        proc_old = self._run_git_instructions(old_root, cfg_dir, gitconfig, bin_dir, tmp_path)
+        assert proc_old.returncode == 0, proc_old.stderr
+        assert (cfg_dir / ".hook-plugin-version").read_text(encoding="utf-8").strip() == "2.8.1"
+
+        proc_new = self._run_git_instructions(
+            broken_new_root, cfg_dir, gitconfig, bin_dir, tmp_path
+        )
+        assert proc_new.returncode == 0, proc_new.stderr
+        assert (cfg_dir / ".hook-plugin-version").read_text(encoding="utf-8").strip() == "2.8.1"
+
+    def test_version_guard_root_plugin_json_fallback(self, tmp_path: Path):
+        cfg_dir = tmp_path / "betterleaks"
+        cfg_dir.mkdir()
+        (cfg_dir / "betterleaks-unified.toml").write_text("rules = []\n", encoding="utf-8")
+        gitconfig = tmp_path / ".gitconfig"
+        gitconfig.write_text("", encoding="utf-8")
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        self._make_executable(bin_dir / "betterleaks", "#!/bin/sh\necho '2.0.1'\n")
+
+        root = self._make_fake_plugin_root(
+            tmp_path,
+            "2.9.0",
+            "#!/bin/sh\n# hook 2.9.0\n",
+            "# sync 2.9.0\n",
+            include_manifest=False,
+            dir_name="git-tools",
+        )
+        (root / "plugin.json").write_text(
+            json.dumps({"name": "git-tools", "version": "2.9.0"}) + "\n",
+            encoding="utf-8",
+        )
+        proc = self._run_git_instructions(root, cfg_dir, gitconfig, bin_dir, tmp_path)
+        assert proc.returncode == 0, proc.stderr
+        assert (cfg_dir / ".hook-plugin-version").read_text(encoding="utf-8").strip() == "2.9.0"
