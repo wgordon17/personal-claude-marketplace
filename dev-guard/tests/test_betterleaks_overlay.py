@@ -1114,8 +1114,9 @@ exit 0
         env["BETTERLEAKS_CONFIG_DIR"] = str(cfg_dir)
         env["GIT_CONFIG_GLOBAL"] = str(gitconfig)
         env["GIT_CONFIG_NOSYSTEM"] = "1"
+        bash_bin = "/bin/bash" if Path("/bin/bash").exists() else "bash"
         return subprocess.run(
-            ["bash", str(plugin_root / "scripts" / "git-instructions.sh")],
+            [bash_bin, str(plugin_root / "scripts" / "git-instructions.sh")],
             cwd=cwd,
             env=env,
             capture_output=True,
