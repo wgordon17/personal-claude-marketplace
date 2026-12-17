@@ -702,6 +702,45 @@ class TestMCPWriteToolSignals:
         assert result.returncode == 0
 
 
+class TestT3CodeMcpWriteClassification:
+    """Unit tests for t3-code MCP read-only vs mcp_write classification in stop-hook."""
+
+    def setup_method(self):
+        self.mod = _load_stop_hook_module()
+
+    @pytest.mark.parametrize(
+        "tool",
+        [
+            "list_scheduled_tasks",
+            "orchestrator_capabilities",
+            "t3_environment_read",
+            "t3_project_list",
+            "t3_thread_list",
+            "t3_thread_read",
+            "t3_thread_wait",
+        ],
+    )
+    def test_t3_code_readonly_not_mcp_write(self, tool):
+        full_name = f"mcp__t3-code__{tool}"
+        assert self.mod._is_mcp_write_tool(full_name) is False
+        assert "mcp_write" not in self.mod._detect_write_signals([full_name])
+
+    @pytest.mark.parametrize(
+        "tool",
+        [
+            "t3_pending_request",
+            "html_render",
+            "t3_thread_launch",
+            "t3_thread_send",
+            "t3_thread_organize",
+        ],
+    )
+    def test_t3_code_mutating_classified_as_mcp_write(self, tool):
+        full_name = f"mcp__t3-code__{tool}"
+        assert self.mod._is_mcp_write_tool(full_name) is True
+        assert "mcp_write" in self.mod._detect_write_signals([full_name])
+
+
 # ── Signal detection: completion claims ───────────────────────────────────────
 
 

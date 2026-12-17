@@ -7200,6 +7200,45 @@ class TestMCPReadOnlyFrozenset:
         assert "plugin_chai-bot_ship-help__ask_persona" not in MCP_READ_ONLY
         assert mcp_key("mcp__plugin_chai-bot_ship-help__ask_persona") not in MCP_READ_ONLY
 
+    @pytest.mark.parametrize(
+        "tool",
+        [
+            "list_scheduled_tasks",
+            "orchestrator_capabilities",
+            "t3_environment_read",
+            "t3_project_list",
+            "t3_thread_list",
+            "t3_thread_read",
+            "t3_thread_wait",
+        ],
+    )
+    def test_t3_code_readonly_tools_present(self, tool):
+        """Audited read-only t3-code tools must be in MCP_READ_ONLY."""
+        from mcp_constants import MCP_READ_ONLY, mcp_key
+
+        assert mcp_key(f"mcp__t3-code__{tool}") in MCP_READ_ONLY
+
+    @pytest.mark.parametrize(
+        "tool",
+        [
+            "t3_pending_request",
+            "html_render",
+            "html_preview",
+            "t3_thread_launch",
+            "t3_thread_send",
+            "t3_thread_organize",
+            "t3_thread_update",
+            "schedule_task",
+            "watch_pull_request",
+            "link_pull_request",
+        ],
+    )
+    def test_t3_code_mutating_and_ui_tools_absent(self, tool):
+        """Mutating, UI-rendering, and preview t3-code tools must stay out of MCP_READ_ONLY."""
+        from mcp_constants import MCP_READ_ONLY, mcp_key
+
+        assert mcp_key(f"mcp__t3-code__{tool}") not in MCP_READ_ONLY
+
 
 class TestMCPGuardIntegration:
     """Integration tests: run the guard with MCP tool names and verify output."""
@@ -7246,6 +7285,26 @@ class TestMCPGuardIntegration:
             {},
             env=env,
         )
+        assert result.returncode == 0
+        assert "permissionDecision" in result.stdout
+        assert '"allow"' in result.stdout
+
+    @pytest.mark.parametrize(
+        "tool",
+        [
+            "list_scheduled_tasks",
+            "orchestrator_capabilities",
+            "t3_environment_read",
+            "t3_project_list",
+            "t3_thread_list",
+            "t3_thread_read",
+            "t3_thread_wait",
+        ],
+    )
+    def test_t3_code_readonly_mcp_tools_approved(self, session_db, tool):
+        """Audited read-only t3-code MCP tools should get permissionDecision: allow."""
+        env, _ = session_db
+        result = run_guard(f"mcp__t3-code__{tool}", {}, env=env)
         assert result.returncode == 0
         assert "permissionDecision" in result.stdout
         assert '"allow"' in result.stdout
