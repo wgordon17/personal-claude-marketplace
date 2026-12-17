@@ -4,11 +4,13 @@ Black-box tests: each test invokes the guard script via subprocess,
 feeding it JSON on stdin and asserting exit code + stderr content.
 """
 
+import contextlib
 import datetime
 import importlib.util
 import json
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -414,6 +416,23 @@ class TestProjectConventions:
             ("VERTEX_LOG_FORCE=1 /home/u/.claude/plugins/cache/p/0.1.0/hooks/refresh.sh", 0, None),
             ("/root/.claude/plugins/cache/p/hooks/status.sh --plain", 0, None),
             ("bash /home/u/.claude/plugins/cache/p/hooks/refresh.sh", 0, None),
+            # Scratch/tmp helper scripts have no make target -- exempt them.
+            ("/Users/u/.t3/scratch/doctor-watch.sh", 0, None),
+            ("bash /Users/u/.t3/scratch/doctor-watch.sh", 0, None),
+            ('bash "/Users/u/.t3/scratch/doctor-watch.sh"', 0, None),
+            ("FOO=1 bash /Users/u/.t3/scratch/doctor-watch.sh", 0, None),
+            ('MSG="hello world" bash /Users/u/.t3/scratch/doctor-watch.sh', 0, None),
+            ("bash /proj/tools/.cache/scratch/run/cycle-host.sh", 0, None),
+            ("./hack/tmp/probe.sh --check", 0, None),
+            ("sh hack/tmp/probe.sh", 0, None),
+            # Traversal, missing segment boundary, and trailing-arg spoofing stay blocked.
+            ("bash /Users/u/.t3/scratch/../scripts/deploy.sh", 2, "make"),
+            ("bash scripts/deploy.sh /Users/u/.t3/scratch/foo.sh", 2, "make"),
+            ("/Users/u/.t3/scratch/../scripts/deploy.sh", 2, "make"),
+            ("../.t3/scratch/foo.sh", 2, "make"),
+            ("./scripts/deploy.sh /Users/u/.t3/scratch/foo.sh", 2, "make"),
+            ("bash myhack/tmp/evil.sh", 2, "make"),
+            ("bash foo.t3/scratch/evil.sh", 2, "make"),
         ],
         ids=[
             "bash-script",
@@ -438,6 +457,21 @@ class TestProjectConventions:
             "plugin-hook-env-prefix-allow",
             "plugin-hook-direct-allow",
             "plugin-hook-bash-allow",
+            "t3-scratch-direct-allow",
+            "t3-scratch-bash-allow",
+            "t3-scratch-bash-quoted-allow",
+            "t3-scratch-bash-env-prefix-allow",
+            "t3-scratch-bash-quoted-env-allow",
+            "cache-scratch-bash-allow",
+            "hack-tmp-direct-allow",
+            "hack-tmp-sh-allow",
+            "scratch-traversal-blocked",
+            "scratch-trailing-arg-spoof-blocked",
+            "direct-scratch-traversal-blocked",
+            "direct-pre-scratch-traversal-blocked",
+            "direct-scratch-trailing-arg-spoof-blocked",
+            "missing-segment-boundary-myhack-blocked",
+            "missing-segment-boundary-t3-blocked",
         ],
     )
     def test_conventions(self, command, expected_exit, expected_msg):
@@ -4609,11 +4643,58 @@ class TestKillCommandGuard:
         [
             "kill -l",
             "kill -L",
+            "kill -0 1234",
+            "kill -s 0 1234",
+            "kill -n 0 1234",
+            "kill -0 -- 1234",
+            "while kill -0 59362 2>/dev/null",
         ],
-        ids=["kill-l", "kill-L"],
+        ids=[
+            "kill-l",
+            "kill-L",
+            "kill-0",
+            "kill-s-0",
+            "kill-n-0",
+            "kill-0-double-dash",
+            "while-kill-0",
+        ],
     )
     def test_extract_kill_targets_informational_returns_none(self, cmd):
         assert _mod._extract_kill_targets(cmd) is None
+
+    @pytest.mark.parametrize(
+        "cmd, expected_pids",
+        [
+            ("kill -0 -9 1234", [1234]),
+            ("kill -9 -0 1234", [1234]),
+            ("kill -n 9 1234", [1234]),
+            ("kill -s 0 -s 9 1234", [1234]),
+            ("kill -s 0 -n 9 1234", [1234]),
+            ("kill -- -0 1234", [0, 1234]),
+            ("kill -0 -0 1234", [1234]),
+            ("kill -00 1234", [1234]),
+            ("kill -0 --signal=9 1234", [1234]),
+            ("kill -0 --signal 9 1234", [1234]),
+            ("kill -0 --unknown-flag 1234", [1234]),
+        ],
+        ids=[
+            "zero-then-nine",
+            "nine-then-zero",
+            "n-nine",
+            "s-zero-then-s-nine",
+            "s-zero-then-n-nine",
+            "double-dash-before-zero",
+            "repeated-zero",
+            "zero-padded-00",
+            "zero-then-long-signal-eq",
+            "zero-then-long-signal-space",
+            "zero-then-unknown-long-flag",
+        ],
+    )
+    def test_extract_kill_targets_non_liveness_signals_not_exempt(self, cmd, expected_pids):
+        """Mixed, non-zero, post-`--`, or non-canonical signals must NOT bypass the kill guard."""
+        result = _mod._extract_kill_targets(cmd)
+        assert result == ("kill", expected_pids, [])
 
     def test_extract_kill_targets_killall_command_type(self):
         result = _mod._extract_kill_targets("killall python3")
@@ -4677,9 +4758,45 @@ class TestKillCommandGuard:
         result = run_bash("kill 999999999")
         assert_ask_decision(result, "kill-non-claude-process")
 
-    def test_kill_zero_nonexistent_pid_triggers_ask(self):
-        """`kill -0 999999999` (existence check) still triggers ask."""
-        result = run_bash("kill -0 999999999")
+    @pytest.mark.parametrize(
+        "cmd",
+        [
+            "kill -0 999999999",
+            "kill -s 0 999999999",
+            "kill -n 0 999999999",
+            "kill -0 -- 999999999",
+            "while kill -0 999999999 2>/dev/null; do break; done",
+        ],
+        ids=["kill-0", "kill-s-0", "kill-n-0", "kill-0-double-dash", "while-kill-0"],
+    )
+    def test_kill_zero_liveness_check_passes_through(self, cmd):
+        """Signal 0 is a read-only liveness check — guard allows it (exit 0, no ask)."""
+        result = run_bash(cmd)
+        assert_guard(result, 0)
+        assert result.stdout.strip() == ""
+
+    @pytest.mark.parametrize(
+        "cmd",
+        [
+            "kill -0 -9 999999999",
+            "kill -9 -0 999999999",
+            "kill -n 9 999999999",
+            "kill -s 0 -s 9 999999999",
+            "kill -- -0 999999999",
+            "kill -00 999999999",
+        ],
+        ids=[
+            "zero-then-nine",
+            "nine-then-zero",
+            "n-nine",
+            "s-zero-then-s-nine",
+            "double-dash-before-zero",
+            "zero-padded-00",
+        ],
+    )
+    def test_kill_non_liveness_signal_triggers_ask(self, cmd):
+        """Mixed, non-zero, post-`--`, or non-canonical signals must still trigger ask."""
+        result = run_bash(cmd)
         assert_ask_decision(result, "kill-non-claude-process")
 
     def test_kill_with_guard_bypass_allowed(self):
@@ -7245,3 +7362,748 @@ class TestFetchallerFetchGate:
             env=env,
         )
         assert_ask_decision(result, "example.com/webhook", test_id="fetchaller-post-url-in-reason")
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Auto-mode relaxation (permission_mode == "auto")
+# ═══════════════════════════════════════════════════════════════════════════════
+
+
+class TestAutoModeRelaxation:
+    """When permission_mode == 'auto', skip legacy prompt-avoidance rules while
+    keeping all safety, correctness, and hang-prevention rules enforced."""
+
+    @pytest.mark.parametrize(
+        "cmd",
+        [
+            "cat README.md",
+            "head -n 20 README.md",
+            "tail -n 20 README.md",
+            "sed -i '' 's/a/b/' foo.txt",
+            "awk '{print $1}' foo.txt > out.txt",
+            "echo hello > out.txt",
+            "cat <<'EOF'\nhello\nEOF",
+            "echo '--- section ---'",
+            "printf 'done\\n'",
+            "ls | echo done",
+            "diff <(ls a) <(ls b)",
+            "uv run python -c '\nimport sys\nprint(sys.version)\n'",
+            "cd /some/dir && git status",
+        ],
+        ids=[
+            "cat-file",
+            "head-file",
+            "tail-file",
+            "sed-i",
+            "awk-redir",
+            "echo-redir",
+            "cat-heredoc",
+            "echo-noop",
+            "printf-noop",
+            "pipe-terminal-echo-noop",
+            "process-substitution",
+            "multiline-python-c",
+            "cd-git-compound",
+        ],
+    )
+    def test_prompt_avoidance_rules_relaxed_in_auto_mode(self, cmd, tmp_path):
+        env = os.environ.copy()
+        env["GUARD_DB_PATH"] = str(tmp_path / "test.db")
+        env["DEV_GUARD_CONFIG"] = str(tmp_path / "missing-config.json")
+        env.pop("GIT_TRUSTED_DIRS", None)
+
+        # Still blocked in default mode
+        default_res = run_guard(
+            "Bash",
+            {"command": cmd},
+            env=env,
+            payload_extra={"permission_mode": "default"},
+        )
+        assert default_res.returncode == 2, (
+            f"Expected default mode to block {cmd!r}, got rc={default_res.returncode}"
+        )
+
+        # Allowed in auto mode
+        auto_res = run_guard(
+            "Bash",
+            {"command": cmd},
+            env=env,
+            payload_extra={"permission_mode": "auto"},
+        )
+        assert_guard(auto_res, 0, test_id=f"auto-allow:{cmd[:30]}")
+
+    @pytest.mark.parametrize(
+        "cmd, expected_fragment",
+        [
+            ("git push --force origin feat", "force"),
+            ("git commit --no-verify -m 'msg'", "no-verify"),
+            ("python script.py", "uv run"),
+            ("vim foo.txt", "Edit tool"),
+            ("less README.md", "Read tool"),
+            ("git rebase -i HEAD~2", "Interactive rebase"),
+            ("cat /tmp/foo.txt", "hack/tmp/"),
+        ],
+        ids=[
+            "git-push-force",
+            "git-no-verify",
+            "bare-python",
+            "vim-interactive",
+            "less-pager",
+            "git-rebase-i",
+            "tmp-path",
+        ],
+    )
+    def test_safety_and_correctness_rules_still_block_in_auto_mode(
+        self, cmd, expected_fragment, tmp_path
+    ):
+        env = os.environ.copy()
+        env["GUARD_DB_PATH"] = str(tmp_path / "test.db")
+        env["DEV_GUARD_CONFIG"] = str(tmp_path / "missing-config.json")
+        res = run_guard(
+            "Bash",
+            {"command": cmd},
+            env=env,
+            payload_extra={"permission_mode": "auto"},
+        )
+        assert_guard(res, 2, expected_fragment, test_id=f"auto-still-block:{cmd[:30]}")
+
+    def test_cd_git_in_auto_mode_enforces_git_trusted_dirs(self, tmp_path):
+        # Avoid tmp_path in the command string: on Linux CI tmp_path is under
+        # /tmp/, which triggers the tmp-path rule before git-untrusted-dir.
+        trusted_dir = "/nonexistent/trusted"
+        untrusted_dir = "/nonexistent/untrusted"
+        config_file = tmp_path / "dev-guard.json"
+        config_file.write_text(json.dumps({"git_trusted_dirs": [trusted_dir]}))
+
+        env = os.environ.copy()
+        env["GUARD_DB_PATH"] = str(tmp_path / "test.db")
+        env["DEV_GUARD_CONFIG"] = str(config_file)
+        env.pop("GIT_TRUSTED_DIRS", None)
+
+        # Untrusted dir + mutating git stays blocked in auto mode
+        blocked = run_guard(
+            "Bash",
+            {"command": f"cd {untrusted_dir} && git commit -m 'x'"},
+            env=env,
+            payload_extra={"permission_mode": "auto"},
+        )
+        assert_guard(blocked, 2, "untrusted directory", test_id="auto-cd-git-untrusted")
+
+        # Trusted dir + git (with stderr redirect on cd) is allowed in auto mode
+        allowed = run_guard(
+            "Bash",
+            {"command": f"cd {trusted_dir} 2>/dev/null; git status"},
+            env=env,
+            payload_extra={"permission_mode": "auto"},
+        )
+        assert_guard(allowed, 0, test_id="auto-cd-git-trusted")
+
+        # Sequential relative cd stays within trusted dir
+        allowed_sub = run_guard(
+            "Bash",
+            {"command": f"cd {trusted_dir} && cd sub && git status"},
+            env=env,
+            payload_extra={"permission_mode": "auto"},
+        )
+        assert_guard(allowed_sub, 0, test_id="auto-cd-relative-trusted")
+
+        # Relative git -C escaping trusted dir via tracked cd stays blocked
+        blocked_rel_c = run_guard(
+            "Bash",
+            {"command": f"cd {trusted_dir} && git -C ../untrusted commit -m 'x'"},
+            env=env,
+            payload_extra={"permission_mode": "auto"},
+        )
+        assert_guard(blocked_rel_c, 2, "untrusted directory", test_id="auto-cd-git-c-escape")
+
+        # Explicit absolute cd / git -C recovers after an unresolvable cd
+        recovered_cd = run_guard(
+            "Bash",
+            {"command": f"cd - && cd {trusted_dir} && git status"},
+            env=env,
+            payload_extra={"permission_mode": "auto"},
+        )
+        assert_guard(recovered_cd, 0, test_id="auto-cd-dash-then-trusted")
+
+        recovered_git_c = run_guard(
+            "Bash",
+            {"command": f'cd "$SOME_DIR" && git -C {trusted_dir} status'},
+            env=env,
+            payload_extra={"permission_mode": "auto"},
+        )
+        assert_guard(recovered_git_c, 0, test_id="auto-cd-var-then-abs-git-c")
+
+    @pytest.mark.parametrize(
+        "cmd",
+        [
+            "(cd /nonexistent/untrusted && git commit -m 'x')",
+            "{ cd /nonexistent/untrusted; git commit -m 'x'; }",
+            "pushd /nonexistent/untrusted && git commit -m 'x'",
+            "builtin cd /nonexistent/untrusted && git commit -m 'x'",
+            "command cd /nonexistent/untrusted && git commit -m 'x'",
+            "cd \"$UNTRUSTED_DIR\" && git commit -m 'x'",
+            "cd $(pwd) && git commit -m 'x'",
+            "cd - && git commit -m 'x'",
+            "cd - && cd sub && git commit -m 'x'",
+            "cd - && git -C sub commit -m 'x'",
+            "popd && git commit -m 'x'",
+            "git -C \"$UNTRUSTED_DIR\" commit -m 'x'",
+            "cd /nonexistent/trusted/{../untrusted,sub} && git commit -m 'x'",
+            "echo $(cd /nonexistent/untrusted && git commit -m 'x')",
+            "diff <(git -C /nonexistent/untrusted status) /dev/null",
+            "cat <(cd /nonexistent/untrusted && git commit -m 'x')",
+            'cat <(echo ")" && cd /nonexistent/untrusted && git commit -m x)',
+            'cat <(echo "(" && cd /nonexistent/untrusted && git commit -m x)',
+            'echo "$(echo "don\'t")" && cat <(cd /nonexistent/untrusted && git commit -m x)',
+            "echo $(cd /nonexistent/untrusted && echo $(git commit -m x))",
+            "cat <(cd /nonexistent/untrusted && cat <(git commit -m x))",
+            'echo "$(echo ok)" && cd /nonexistent/untrusted && git commit -m x',
+            "echo hi | (cd /nonexistent/untrusted && git commit -m x)",
+            "echo hi | { cd /nonexistent/untrusted && git commit -m x; }",
+            "time cd /nonexistent/untrusted && git commit -m x",
+            "2>/dev/null cd /nonexistent/untrusted && git commit -m x",
+            "cd </dev/null /nonexistent/untrusted && git commit -m x",
+            "cd &>/dev/null /nonexistent/untrusted && git commit -m x",
+            "HOME=/nonexistent/untrusted cd && git commit -m x",
+            "CDPATH=/nonexistent cd untrusted && git commit -m x",
+            "cd /nonexistent/untrusted || exit 1; git commit -m x",
+            "cd /nonexistent/untrusted || exit 1\ngit commit -m x",
+            "cd -- - && git commit -m x",
+            "echo hi | ! { cd /nonexistent/untrusted && git commit -m x; }",
+            "echo $(echo `echo '\"'` && cd /nonexistent/untrusted && git commit -m x)",
+            (
+                "cat <<EOF > notes.txt\ndon't forget\n"
+                "$(cd /nonexistent/untrusted && git commit -m x)\nEOF"
+            ),
+        ],
+        ids=[
+            "subshell-cd",
+            "brace-group-cd",
+            "pushd",
+            "builtin-cd",
+            "command-cd",
+            "var-cd",
+            "cmdsub-cd",
+            "cd-dash",
+            "cd-dash-then-rel-cd",
+            "cd-dash-then-rel-git-c",
+            "popd",
+            "git-c-var",
+            "brace-expansion-cd",
+            "cmdsub-inner-git",
+            "procsub-git-c-untrusted",
+            "procsub-cd-git-untrusted",
+            "procsub-quoted-close-paren",
+            "procsub-quoted-open-paren",
+            "quoted-cmdsub-apostrophe-then-procsub",
+            "nested-cmdsub-cd",
+            "nested-procsub-cd",
+            "quoted-cmdsub-then-cd-git",
+            "pipe-into-subshell-cd",
+            "pipe-into-brace-cd",
+            "time-cd",
+            "prefix-redir-cd",
+            "stdin-redir-cd",
+            "amp-redir-cd",
+            "home-env-cd",
+            "cdpath-env-cd",
+            "cd-or-exit-semicolon",
+            "cd-or-exit-newline",
+            "cd-double-dash-minus",
+            "pipe-bang-brace-cd",
+            "backtick-double-quote-cmdsub",
+            "unquoted-heredoc-apostrophe-cmdsub",
+        ],
+    )
+    def test_cd_git_bypass_forms_blocked_in_auto_mode(self, cmd, tmp_path):
+        """Subshell/brace/pushd/builtin/command/dynamic cd forms fail closed on git_trusted_dirs."""
+        cwd = os.getcwd()
+        config_file = tmp_path / "dev-guard.json"
+        config_file.write_text(json.dumps({"git_trusted_dirs": [cwd]}))
+
+        env = os.environ.copy()
+        env["GUARD_DB_PATH"] = str(tmp_path / "test.db")
+        env["DEV_GUARD_CONFIG"] = str(config_file)
+        env.pop("GIT_TRUSTED_DIRS", None)
+
+        res = run_guard(
+            "Bash",
+            {"command": cmd},
+            env=env,
+            payload_extra={"permission_mode": "auto"},
+        )
+        assert_guard(res, 2, "untrusted directory", test_id=f"auto-cd-bypass:{cmd[:30]}")
+
+    def test_cd_subshell_cwd_isolation_in_auto_mode(self, tmp_path):
+        """Subshell cd restores outer CWD so neither untrusted nor trusted dirs leak out."""
+        cwd = os.getcwd()
+        # Case 1: CWD is trusted; $(cd /untrusted ...) restores trusted CWD for outer git
+        trusted_cfg = tmp_path / "trusted-cwd.json"
+        trusted_cfg.write_text(json.dumps({"git_trusted_dirs": [cwd]}))
+        env_trusted = os.environ.copy()
+        env_trusted["GUARD_DB_PATH"] = str(tmp_path / "test1.db")
+        env_trusted["DEV_GUARD_CONFIG"] = str(trusted_cfg)
+        env_trusted.pop("GIT_TRUSTED_DIRS", None)
+
+        res_cmdsub = run_guard(
+            "Bash",
+            {"command": "echo $(cd /nonexistent/untrusted && echo ok) && git status"},
+            env=env_trusted,
+            payload_extra={"permission_mode": "auto"},
+        )
+        assert_guard(res_cmdsub, 0, test_id="auto-cmdsub-cwd-restored")
+
+        # Case 2: CWD is untrusted; (cd /trusted && echo ok); git commit must NOT inherit /trusted
+        untrusted_cfg = tmp_path / "untrusted-cwd.json"
+        untrusted_cfg.write_text(json.dumps({"git_trusted_dirs": ["/nonexistent/trusted"]}))
+        env_untrusted = os.environ.copy()
+        env_untrusted["GUARD_DB_PATH"] = str(tmp_path / "test2.db")
+        env_untrusted["DEV_GUARD_CONFIG"] = str(untrusted_cfg)
+        env_untrusted.pop("GIT_TRUSTED_DIRS", None)
+
+        res_leak = run_guard(
+            "Bash",
+            {"command": "(cd /nonexistent/trusted && echo ok); git commit -m 'x'"},
+            env=env_untrusted,
+            payload_extra={"permission_mode": "auto"},
+        )
+        assert_guard(res_leak, 2, "untrusted directory", test_id="auto-subshell-no-trusted-leak")
+
+        # Subshell containing double-quoted $(...) must still balance parens and restore CWD
+        res_leak_quoted_cmdsub = run_guard(
+            "Bash",
+            {"command": "(cd /nonexistent/trusted && echo \"$(echo ok)\"); git commit -m 'x'"},
+            env=env_untrusted,
+            payload_extra={"permission_mode": "auto"},
+        )
+        assert_guard(
+            res_leak_quoted_cmdsub,
+            2,
+            "untrusted directory",
+            test_id="auto-subshell-quoted-cmdsub-no-leak",
+        )
+
+        # Case 3: CWD is untrusted; cd /trusted && cd - && git commit must NOT stay at /trusted
+        res_cd_dash = run_guard(
+            "Bash",
+            {"command": "cd /nonexistent/trusted && cd - && git commit -m 'x'"},
+            env=env_untrusted,
+            payload_extra={"permission_mode": "auto"},
+        )
+        assert_guard(res_cd_dash, 2, "untrusted directory", test_id="auto-trusted-then-cd-dash")
+
+        # Case 4: quoted paren inside $(...) inside subshell must not leak /trusted
+        res_paren_in_cmdsub = run_guard(
+            "Bash",
+            {"command": '(cd /nonexistent/trusted && echo $(echo "(")); git commit -m x'},
+            env=env_untrusted,
+            payload_extra={"permission_mode": "auto"},
+        )
+        assert_guard(
+            res_paren_in_cmdsub, 2, "untrusted directory", test_id="auto-subshell-quoted-paren-leak"
+        )
+
+        # Case 5: pushd -n does not change CWD in bash; must not grant /trusted
+        res_pushd_n = run_guard(
+            "Bash",
+            {"command": "pushd -n /nonexistent/trusted && git commit -m x"},
+            env=env_untrusted,
+            payload_extra={"permission_mode": "auto"},
+        )
+        assert_guard(res_pushd_n, 2, "untrusted directory", test_id="auto-pushd-n-no-cwd-change")
+
+        # Case 6: cd /trusted || git commit only runs git if cd failed (stays in untrusted CWD)
+        res_or_git = run_guard(
+            "Bash",
+            {"command": "cd /nonexistent/trusted || git commit -m x"},
+            env=env_untrusted,
+            payload_extra={"permission_mode": "auto"},
+        )
+        assert_guard(res_or_git, 2, "untrusted directory", test_id="auto-cd-or-git-stays-untrusted")
+
+        # Case 7: quoted heredoc body containing `cd /trusted` must not poison _effective_git_cwds
+        res_heredoc_poison = run_guard(
+            "Bash",
+            {"command": "cat <<'EOF' >/dev/null\ncd /nonexistent/trusted\nEOF\ngit commit -m x"},
+            env=env_untrusted,
+            payload_extra={"permission_mode": "auto"},
+        )
+        assert_guard(
+            res_heredoc_poison, 2, "untrusted directory", test_id="auto-heredoc-no-cd-poison"
+        )
+
+        # Case 8: literal `(` inside quoted heredoc inside subshell must not leak /trusted
+        res_heredoc_paren = run_guard(
+            "Bash",
+            {"command": "(cd /nonexistent/trusted; cat <<'EOF'\n(\nEOF\n); git commit -m x"},
+            env=env_untrusted,
+            payload_extra={"permission_mode": "auto"},
+        )
+        assert_guard(
+            res_heredoc_paren, 2, "untrusted directory", test_id="auto-heredoc-paren-no-leak"
+        )
+
+        # Case 9: conditional `false && cd /trusted; git commit` must fail closed (untrusted CWD)
+        res_cond_cd = run_guard(
+            "Bash",
+            {"command": "false && cd /nonexistent/trusted; git commit -m x"},
+            env=env_untrusted,
+            payload_extra={"permission_mode": "auto"},
+        )
+        assert_guard(res_cond_cd, 2, "untrusted directory", test_id="auto-cond-and-cd-semicolon")
+
+        # Case 10: chained `git -C <trusted> -C /nonexistent/untrusted commit` must block
+        res_chained_c = run_guard(
+            "Bash",
+            {"command": f"git -C {cwd} -C /nonexistent/untrusted commit -m x"},
+            env=env_trusted,
+            payload_extra={"permission_mode": "auto"},
+        )
+        assert_guard(res_chained_c, 2, "untrusted directory", test_id="auto-chained-git-c")
+
+        # Case 11: standalone `HOME=/untrusted; cd && git commit` must fail closed even if ~ trusted
+        home_cfg = tmp_path / "home-trusted.json"
+        home_cfg.write_text(json.dumps({"git_trusted_dirs": ["~"]}))
+        env_home = os.environ.copy()
+        env_home["GUARD_DB_PATH"] = str(tmp_path / "test3.db")
+        env_home["DEV_GUARD_CONFIG"] = str(home_cfg)
+        env_home.pop("GIT_TRUSTED_DIRS", None)
+        res_home_assign = run_guard(
+            "Bash",
+            {"command": "HOME=/nonexistent/untrusted; cd && git commit -m x"},
+            env=env_home,
+            payload_extra={"permission_mode": "auto"},
+        )
+        assert_guard(res_home_assign, 2, "untrusted directory", test_id="auto-standalone-home-cd")
+
+    @pytest.mark.parametrize(
+        "perm_mode",
+        ["plan", "acceptEdits", "bypassPermissions", None, 123, True],
+        ids=["plan", "acceptEdits", "bypassPermissions", "none", "int", "bool"],
+    )
+    def test_non_auto_and_non_string_permission_modes_stay_strict(self, perm_mode, tmp_path):
+        """Only permission_mode == 'auto' relaxes prompt-avoidance rules."""
+        env = os.environ.copy()
+        env["GUARD_DB_PATH"] = str(tmp_path / "test.db")
+        env["DEV_GUARD_CONFIG"] = str(tmp_path / "missing-config.json")
+        res = run_guard(
+            "Bash",
+            {"command": "cat README.md"},
+            env=env,
+            payload_extra={"permission_mode": perm_mode},
+        )
+        assert_guard(res, 2, test_id=f"non-auto-mode:{perm_mode!r}")
+
+    @pytest.mark.parametrize(
+        "subcmd, expected",
+        [
+            ("cd", "~"),
+            ("cd ~", "~"),
+            ("cd ~/repo", "~/repo"),
+            ("cd -- /nonexistent/dir", "/nonexistent/dir"),
+            ("cd -- -weird-dir", "-weird-dir"),
+            ("cd -P /nonexistent/dir", "/nonexistent/dir"),
+            ('cd "/dir with spaces"', "/dir with spaces"),
+            ('cd "/unclosed', '"/unclosed'),
+            ("(cd /nonexistent/untrusted", "/nonexistent/untrusted"),
+            ("(cd /nonexistent/untrusted)", "/nonexistent/untrusted"),
+            ("{ cd /nonexistent/untrusted", "/nonexistent/untrusted"),
+            ("pushd /nonexistent/untrusted", "/nonexistent/untrusted"),
+            ("builtin cd /nonexistent/untrusted", "/nonexistent/untrusted"),
+            ("command cd /nonexistent/untrusted", "/nonexistent/untrusted"),
+            ("command -v cd", None),
+            ("cd /nonexistent/trusted | git status", None),
+            ("echo hello", None),
+        ],
+        ids=[
+            "bare-cd",
+            "cd-tilde",
+            "cd-tilde-subpath",
+            "cd-double-dash",
+            "cd-double-dash-leading-hyphen",
+            "cd-flag-P",
+            "cd-quoted-spaces",
+            "cd-unclosed-quote-fallback",
+            "subshell-open-cd",
+            "subshell-closed-cd",
+            "brace-group-cd",
+            "pushd-dir",
+            "builtin-cd",
+            "command-cd",
+            "command-v-cd-ignored",
+            "piped-cd-ignored",
+            "non-cd",
+        ],
+    )
+    def test_extract_cd_target_unit(self, subcmd, expected):
+        assert _mod._extract_cd_target(subcmd) == expected
+
+    @pytest.mark.parametrize(
+        "subcmd",
+        [
+            "cd -",
+            "popd",
+            "pushd",
+            "pushd +1",
+            'cd "$UNTRUSTED_DIR"',
+            "cd $(pwd)",
+            "cd ~-",
+            "cd /nonexistent/*",
+            "cd /nonexistent/trusted/{../untrusted,sub}",
+        ],
+        ids=[
+            "cd-dash",
+            "popd",
+            "bare-pushd",
+            "pushd-plus-1",
+            "cd-var",
+            "cd-cmdsub",
+            "cd-tilde-minus",
+            "cd-glob",
+            "cd-brace-expansion",
+        ],
+    )
+    def test_extract_cd_target_unresolved_unit(self, subcmd):
+        assert _mod._extract_cd_target(subcmd) is _mod._UNRESOLVED_GIT_CWD
+
+    def test_process_substitution_enforces_guards_in_auto_mode(self, tmp_path):
+        """Process substitutions <(...) / >(...) still run safety, tmp-path, and kill guards."""
+        env = os.environ.copy()
+        env["GUARD_DB_PATH"] = str(tmp_path / "test.db")
+        env["DEV_GUARD_CONFIG"] = str(tmp_path / "missing-config.json")
+        env["COMMAND_GUARD_EXTRA_RULES"] = str(tmp_path / "missing-extra.json")
+        env.pop("GIT_TRUSTED_DIRS", None)
+
+        res_git = run_guard(
+            "Bash",
+            {"command": "cat <(git reset --hard)"},
+            env=env,
+            payload_extra={"permission_mode": "auto"},
+        )
+        assert_guard(res_git, 2, "reset --hard", test_id="auto-procsub-git-reset")
+
+        res_out = run_guard(
+            "Bash",
+            {"command": "tee >(git reset --hard)"},
+            env=env,
+            payload_extra={"permission_mode": "auto"},
+        )
+        assert_guard(res_out, 2, "reset --hard", test_id="auto-procsub-out-git-reset")
+
+        res_tmp = run_guard(
+            "Bash",
+            {"command": "cat <(cat /tmp/foo.txt)"},
+            env=env,
+            payload_extra={"permission_mode": "auto"},
+        )
+        assert_guard(res_tmp, 2, "hack/tmp/", test_id="auto-procsub-tmp-path")
+
+        res_kill = run_guard(
+            "Bash",
+            {"command": "cat <(kill -9 999999999)"},
+            env=env,
+            payload_extra={"permission_mode": "auto"},
+        )
+        assert_ask_decision(res_kill, "kill-non-claude-process", test_id="auto-procsub-kill")
+
+        res_kill_quoted_paren = run_guard(
+            "Bash",
+            {"command": 'cat <(echo ")" && kill -9 999999999)'},
+            env=env,
+            payload_extra={"permission_mode": "auto"},
+        )
+        assert_ask_decision(
+            res_kill_quoted_paren,
+            "kill-non-claude-process",
+            test_id="auto-procsub-quoted-paren-kill",
+        )
+
+        res_oc = run_guard(
+            "Bash",
+            {"command": "cat <(oc delete secret my-secret)"},
+            env=env,
+            payload_extra={"permission_mode": "auto"},
+        )
+        assert_ask_decision(res_oc, "oc-high", test_id="auto-procsub-oc-delete")
+
+        res_case_kill = run_guard(
+            "Bash",
+            {"command": "cat <(case x in foo) kill -9 999999999;; esac)"},
+            env=env,
+            payload_extra={"permission_mode": "auto"},
+        )
+        assert_ask_decision(
+            res_case_kill, "kill-non-claude-process", test_id="auto-procsub-case-kill"
+        )
+
+        # Nested substitutions under GUARD_BYPASS=1 still enforce hard deny & URL rules
+        res_bypass_url = run_guard(
+            "Bash",
+            {"command": "GUARD_BYPASS=1 echo $(echo $(curl https://api.github.com/user))"},
+            env=env,
+            payload_extra={"permission_mode": "auto"},
+        )
+        assert_guard(res_bypass_url, 2, test_id="bypass-nested-cmdsub-url")
+
+        res_bypass_git = run_guard(
+            "Bash",
+            {"command": "GUARD_BYPASS=1 echo $(echo $(git switch -c feat))"},
+            env=env,
+            payload_extra={"permission_mode": "auto"},
+        )
+        assert_guard(res_bypass_git, 2, test_id="bypass-nested-cmdsub-git")
+
+    def test_top_level_heredocs_in_auto_mode(self, tmp_path):
+        """Top-level quoted heredoc bodies are data (no false positives); unquoted still scanned."""
+        env = os.environ.copy()
+        env["GUARD_DB_PATH"] = str(tmp_path / "test.db")
+        env["DEV_GUARD_CONFIG"] = str(tmp_path / "missing-config.json")
+        env["COMMAND_GUARD_EXTRA_RULES"] = str(tmp_path / "missing-extra.json")
+        env.pop("GIT_TRUSTED_DIRS", None)
+
+        for body_cmd, label in [
+            ("cat <<'EOF' > notes.txt\nmore details here\nEOF", "heredoc-more-line"),
+            ("cat <<'EOF' > notes.txt\npytest tests/\nEOF", "heredoc-pytest-line"),
+            ("cat <<'EOF' > notes.txt\n$(git reset --hard)\nEOF", "heredoc-quoted-cmdsub-literal"),
+            (
+                "cat <<'EOF' > doc.md\n| tool | notes |\n| less | pager |\nEOF",
+                "heredoc-markdown-table-less",
+            ),
+            ("cat <<'EOF' > doc.md\n| pytest | runner |\nEOF", "heredoc-markdown-table-pytest"),
+            ("cat <<'EOF' > notes.txt\nexample: git reset --hard\nEOF", "heredoc-git-example-text"),
+        ]:
+            res = run_guard(
+                "Bash",
+                {"command": body_cmd},
+                env=env,
+                payload_extra={"permission_mode": "auto"},
+            )
+            assert_guard(res, 0, test_id=label)
+
+        # Unquoted <<EOF still executes $(...) in bash — even after an apostrophe
+        res_unquoted = run_guard(
+            "Bash",
+            {"command": "cat <<EOF > out.txt\n$(git reset --hard)\nEOF"},
+            env=env,
+            payload_extra={"permission_mode": "auto"},
+        )
+        assert_guard(res_unquoted, 2, "reset --hard", test_id="heredoc-unquoted-cmdsub-blocked")
+
+        res_apos_kill = run_guard(
+            "Bash",
+            {"command": "cat <<EOF > out.txt\ndon't forget\n$(kill -9 999999999)\nEOF"},
+            env=env,
+            payload_extra={"permission_mode": "auto"},
+        )
+        assert_ask_decision(
+            res_apos_kill, "kill-non-claude-process", test_id="heredoc-unquoted-apos-kill"
+        )
+
+        res_apos_oc = run_guard(
+            "Bash",
+            {"command": "cat <<EOF > out.txt\ndon't forget\n$(oc delete secret my-secret)\nEOF"},
+            env=env,
+            payload_extra={"permission_mode": "auto"},
+        )
+        assert_ask_decision(res_apos_oc, "oc-high", test_id="heredoc-unquoted-apos-oc")
+
+    def test_cd_commit_to_main_and_worktree_stash_blocked_in_auto_mode(self, tmp_path):
+        """`cd` to main repo or worktree enforces commit-to-main and worktree-stash in auto mode."""
+        hack_tmp = Path.cwd() / "hack" / "tmp"
+        existed = hack_tmp.exists()
+        hack_tmp.mkdir(parents=True, exist_ok=True)
+        base_dir = hack_tmp / f"test-git-auto-{os.getpid()}-{tmp_path.name}"
+        repo_dir = base_dir / "main-repo"
+        wt_dir = base_dir / "wt-feat"
+        try:
+            subprocess.run(
+                ["git", "init", "-b", "main", str(repo_dir)],
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(repo_dir),
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "--allow-empty",
+                    "-m",
+                    "init",
+                ],
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(
+                ["git", "-C", str(repo_dir), "worktree", "add", "-b", "feat/wt", str(wt_dir)],
+                check=True,
+                capture_output=True,
+            )
+            env = os.environ.copy()
+            env["GUARD_DB_PATH"] = str(tmp_path / "test.db")
+            env["DEV_GUARD_CONFIG"] = str(tmp_path / "missing-config.json")
+            env.pop("GIT_TRUSTED_DIRS", None)
+            env.pop("_GUARD_TEST_BRANCH", None)
+            env.pop("_GUARD_TEST_WORKTREE", None)
+
+            res = run_guard(
+                "Bash",
+                {"command": f"cd {repo_dir} && git commit --allow-empty -m 'oops'"},
+                env=env,
+                payload_extra={"permission_mode": "auto"},
+            )
+            assert_guard(res, 2, "FORBIDDEN", test_id="auto-cd-commit-to-main")
+
+            res_or_exit = run_guard(
+                "Bash",
+                {"command": f"cd {repo_dir} || exit 1\ngit commit --allow-empty -m 'oops'"},
+                env=env,
+                payload_extra={"permission_mode": "auto"},
+            )
+            assert_guard(res_or_exit, 2, "FORBIDDEN", test_id="auto-cd-or-exit-commit-to-main")
+
+            res_wt_stash = run_guard(
+                "Bash",
+                {"command": f"cd {wt_dir} && git stash"},
+                env=env,
+                payload_extra={"permission_mode": "auto"},
+            )
+            assert_guard(res_wt_stash, 2, "namespaced", test_id="auto-cd-worktree-stash")
+        finally:
+            shutil.rmtree(base_dir, ignore_errors=True)
+            if not existed:
+                with contextlib.suppress(OSError):
+                    hack_tmp.rmdir()
+
+    def test_extra_user_rules_still_enforced_in_auto_mode(self, tmp_path):
+        extra_rules = tmp_path / "extra.json"
+        extra_rules.write_text(
+            json.dumps(
+                [
+                    {
+                        "name": "custom-block",
+                        "pattern": r"^\s*forbidden-cmd\b",
+                        "message": "Blocked by custom rule",
+                        "action": "block",
+                    }
+                ]
+            )
+        )
+        env = os.environ.copy()
+        env["GUARD_DB_PATH"] = str(tmp_path / "test.db")
+        env["DEV_GUARD_CONFIG"] = str(tmp_path / "missing-config.json")
+        env["COMMAND_GUARD_EXTRA_RULES"] = str(extra_rules)
+
+        res = run_guard(
+            "Bash",
+            {"command": "forbidden-cmd --flag"},
+            env=env,
+            payload_extra={"permission_mode": "auto"},
+        )
+        assert_guard(res, 2, "Blocked by custom rule", test_id="auto-custom-block")

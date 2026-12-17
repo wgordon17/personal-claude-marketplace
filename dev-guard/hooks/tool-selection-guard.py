@@ -54,6 +54,35 @@ class GitRule(NamedTuple):
     message: str
 
 
+_ENV_ASSIGN_PREFIX = r"""(?:[A-Za-z_]\w*=(?:'[^']*'|"[^"]*"|\S*)\s+)*"""
+
+# Exempt script path pattern for bash-script / direct-script:
+# installed plugin hooks and scratch/tmp helper scripts have no make target.
+_EXEMPT_SCRIPT_PATH = (
+    r"""['"]?(?:(?:(?!\.\.)[\w.~/-])*/)?"""
+    r"""(?:\.claude/plugins/|\.t3/scratch/|\.cache/scratch/|hack/tmp/)"""
+    r"""(?:(?!\.\.)[\w.~/-])*\.sh['"]?(?=\s|$)"""
+)
+
+# Rules that exist to avoid legacy Bash permission prompts or steer away from
+# Bash file-inspection/editing idioms that Claude Code's built-in auto-mode
+# prompt explicitly recommends. Skipped when permission_mode == "auto"; safety,
+# correctness, and hang-prevention rules stay active.
+_AUTO_MODE_SKIP_RULES: frozenset[str] = frozenset(
+    {
+        "cat-file",
+        "head-file",
+        "tail-file",
+        "sed-i",
+        "awk-redir",
+        "echo-redir",
+        "cat-heredoc",
+        "echo-noop",
+        "printf-noop",
+    }
+)
+
+
 # Pattern matches → candidate for blocking.
 # Exception matches → allow (skip the block).
 RULES: list[CommandRule] = [
@@ -231,17 +260,16 @@ RULES: list[CommandRule] = [
     CommandRule(
         "bash-script",
         re.compile(r"^\s*(bash|sh)\s+\S+\.sh\b"),
-        # Allow flag forms (bash -c/-e ...) and installed plugin hooks, which are
-        # invoked by their own commands/hooks and have no make target.
-        re.compile(r"^\s*(bash|sh)\s+-|\.claude/plugins/"),
+        # Allow flag forms (bash -c/-e ...), installed plugin hooks, and scratch
+        # scripts, which have no make target.
+        re.compile(rf"^\s*{_ENV_ASSIGN_PREFIX}(?:bash|sh)\s+(?:-|{_EXEMPT_SCRIPT_PATH})"),
         "Check for a `make` target that wraps this script. If none exists, consider creating one.",
     ),
     CommandRule(
         "direct-script",
         re.compile(r"^\s*[\w.~/-]+\.sh\b"),
-        # Installed plugin hooks (under ~/.claude/plugins/) are invoked directly
-        # by their own commands/hooks and have no make target -- exempt them.
-        re.compile(r"\.claude/plugins/"),
+        # Installed plugin hooks and scratch scripts have no make target -- exempt them.
+        re.compile(rf"^\s*{_ENV_ASSIGN_PREFIX}{_EXEMPT_SCRIPT_PATH}"),
         "Check for a `make` target that wraps this script. If none exists, consider creating one.",
     ),
     CommandRule(
@@ -299,9 +327,28 @@ _GUARD_LOG_LEVEL = os.environ.get("GUARD_LOG_LEVEL", "actions").lower()
 _UNIFIED_CONFIG_PATH = Path(
     os.environ.get("DEV_GUARD_CONFIG", str(Path.home() / ".claude" / "dev-guard.json"))
 )
+
+
+class _UnresolvedCwd:
+    """Sentinel indicating `_effective_git_cwd` followed an unresolvable cd/pushd/popd."""
+
+
+_UNRESOLVED_GIT_CWD = _UnresolvedCwd()
+
 _session_id = None
 _tool_use_id = None
+_permission_mode: str = ""
+# Empty set means the hook process's CWD (`{Path.cwd().resolve()}`).
+# Tracking a set of possible CWDs models conditional branches (`&&`/`||`/`;`) conservatively.
+_effective_git_cwds: set[Path | _UnresolvedCwd] = set()
+_track_git_cwd: bool = False
 _TRUSTED_GIT_DIRS: list[Path] = []
+
+
+def _is_auto_mode() -> bool:
+    """Return True when Claude Code reports permission_mode == 'auto'."""
+    return _permission_mode == "auto"
+
 
 _RTK_BINARY = shutil.which("rtk")
 # rtk (Rust dirs crate) uses platform-specific data dirs
@@ -1199,7 +1246,9 @@ _PIPE_SEGMENT_SKIP = frozenset(
 )
 
 
-_SHELL_KEYWORD_PREFIX = re.compile(r"^\s*(do|then|else|elif|if|while|until)\s+")
+_SHELL_KEYWORD_PREFIX = re.compile(
+    r"^\s*(?:do|then|else|elif|if|while|until|case\s+\S+\s+in\s+\(?[^)]+\))\s+"
+)
 
 
 def strip_shell_keyword(cmd: str) -> str:
@@ -1271,34 +1320,320 @@ _HEREDOC_UNQUOTED_SUBSHELL_RE = re.compile(
 )
 
 
-def extract_subshells(cmd: str) -> list[str]:
-    """Extract commands inside $() and `` substitutions for rule checking.
+def _find_matching_paren(cmd: str, open_pos: int) -> int:
+    """Return index of the matching ``)`` for an opening ``(`` at *open_pos*, or ``-1``.
 
-    Returns a list of inner commands found in subshell substitutions.
+    Tracks nested ``$(...)``, ``<(...)``, ``>(...)``, bare ``(...)``, POSIX ``case``
+    pattern closers, backslash escapes, and per-level single/double/backtick quoting
+    so quoted parens, double quotes inside backticks, or ``case`` arms inside
+    command/process substitutions never corrupt scanner state.
     """
-    inner = []
-    # $(...) — handles cat <<'EOF' heredoc subshells first so inner ')' or lines
-    # inside literal heredoc bodies are not misparsed as executable commands.
-    # For unquoted <<EOF heredocs, any nested $(...) or `...` inside the heredoc
-    # body is still extracted and checked below.
-    heredoc_spans = [hm.span() for hm in _HEREDOC_SUBSHELL_RE.finditer(cmd)]
-    for um in _HEREDOC_UNQUOTED_SUBSHELL_RE.finditer(cmd):
-        inner.extend(extract_subshells(um.group(2)))
-    for m in re.finditer(r"\$\(", cmd):
-        if any(hs <= m.start() < he for hs, he in heredoc_spans):
+    n = len(cmd)
+    # Each frame: [in_single, in_double, in_backtick, case_depth, awaiting_case_in, in_case_pat]
+    stack: list[list[int]] = [[0, 0, 0, 0, 0, 0]]
+    pos = open_pos + 1
+    while pos < n:
+        c = cmd[pos]
+        frame = stack[-1]
+        in_s, in_d, in_bt = frame[0], frame[1], frame[2]
+        if c == "\\" and not in_s and pos + 1 < n:
+            pos += 2
             continue
-        start = m.end()
-        depth = 1
-        pos = start
-        while pos < len(cmd) and depth > 0:
-            if cmd[pos] == "(":
-                depth += 1
-            elif cmd[pos] == ")":
-                depth -= 1
+        if c == "'" and not in_d and not in_bt:
+            frame[0] = 0 if in_s else 1
             pos += 1
-        if depth == 0:
-            inner.append(cmd[start : pos - 1].strip())
-    # `...` backticks (no nesting) — skip literal backticks inside quoted <<'EOF' heredocs
+            continue
+        if c == '"' and not in_s and not in_bt:
+            frame[1] = 0 if in_d else 1
+            pos += 1
+            continue
+        if c == "`" and not in_s:
+            frame[2] = 0 if in_bt else 1
+            pos += 1
+            continue
+        if not in_s and not in_bt:
+            pair = cmd[pos : pos + 2]
+            if pair == "$(":
+                hm = _HEREDOC_SUBSHELL_RE.match(cmd, pos)
+                if hm:
+                    pos = hm.end()
+                    continue
+                stack.append([0, 0, 0, 0, 0, 0])
+                pos += 2
+                continue
+            if not in_d and pair in ("<(", ">("):
+                stack.append([0, 0, 0, 0, 0, 0])
+                pos += 2
+                continue
+            if not in_d:
+                # Track bash `case WORD in pat) ... ;; esac` so pattern `)` does not pop stack.
+                if frame[3] > 0 and pair in (";;", ";&"):
+                    frame[5] = 1
+                    pos += 2
+                    continue
+                if c.isalpha() and (pos == open_pos + 1 or cmd[pos - 1] in " \t\n;&|({"):
+                    end_w = pos + 1
+                    while end_w < n and (cmd[end_w].isalnum() or cmd[end_w] == "_"):
+                        end_w += 1
+                    word = cmd[pos:end_w]
+                    after = cmd[end_w] if end_w < n else " "
+                    if after in " \t\n;&|)}":
+                        if word == "case":
+                            frame[4] = 1
+                            pos = end_w
+                            continue
+                        if word == "in" and frame[4]:
+                            frame[4] = 0
+                            frame[3] += 1
+                            frame[5] = 1
+                            pos = end_w
+                            continue
+                        if word == "esac" and frame[3] > 0:
+                            frame[3] -= 1
+                            frame[5] = 0
+                            pos = end_w
+                            continue
+                if c == "(":
+                    if frame[5]:
+                        # Optional leading `(` in POSIX case pattern `(foo|bar)`
+                        pos += 1
+                        continue
+                    stack.append([0, 0, 0, 0, 0, 0])
+                    pos += 1
+                    continue
+                if c == ")":
+                    if frame[5]:
+                        frame[5] = 0
+                        pos += 1
+                        continue
+                    stack.pop()
+                    if not stack:
+                        return pos
+                    pos += 1
+                    continue
+        pos += 1
+    return -1
+
+
+def _parse_heredoc_op(text: str, pos: int) -> tuple[str, bool, bool, int] | None:
+    """Parse a bash heredoc operator starting at ``<<`` at *pos*.
+
+    Returns ``(delimiter, strip_tabs, is_quoted, end_pos)`` or ``None`` if not a heredoc
+    (e.g. ``<<<`` here-string or empty delimiter).
+    """
+    n = len(text)
+    if text[pos : pos + 2] != "<<" or text[pos : pos + 3] == "<<<":
+        return None
+    if pos > 0 and text[pos - 1] == "<":
+        return None
+    i = pos + 2
+    strip_tabs = False
+    if i < n and text[i] == "-":
+        strip_tabs = True
+        i += 1
+    while i < n and text[i] in (" ", "\t"):
+        i += 1
+    delim_chars: list[str] = []
+    is_quoted = False
+    while i < n and text[i] not in " \t\r\n;&|()<>#":
+        c = text[i]
+        if c == "\\" and i + 1 < n:
+            is_quoted = True
+            delim_chars.append(text[i + 1])
+            i += 2
+        elif c in ("'", '"'):
+            is_quoted = True
+            quote = c
+            i += 1
+            while i < n and text[i] != quote:
+                if quote == '"' and text[i] == "\\" and i + 1 < n:
+                    delim_chars.append(text[i + 1])
+                    i += 2
+                else:
+                    delim_chars.append(text[i])
+                    i += 1
+            if i < n and text[i] == quote:
+                i += 1
+        else:
+            delim_chars.append(c)
+            i += 1
+    delim = "".join(delim_chars)
+    if not delim:
+        return None
+    return delim, strip_tabs, is_quoted, i
+
+
+def _consume_heredoc_body(text: str, start: int, delim: str, strip_tabs: bool) -> int:
+    """Advance past a heredoc body starting at *start*, returning the index after its delimiter."""
+    n = len(text)
+    pos = start
+    while pos < n:
+        nl = text.find("\n", pos)
+        line_end = n if nl == -1 else nl
+        line = text[pos:line_end].rstrip("\r")
+        check = line.lstrip("\t") if strip_tabs else line
+        next_pos = n if nl == -1 else nl + 1
+        if check == delim:
+            return next_pos
+        pos = next_pos
+    return n
+
+
+def _find_top_level_heredoc_spans(cmd: str) -> list[tuple[int, int, bool]]:
+    """Return ``(body_start, body_end, is_quoted)`` spans for top-level heredocs in *cmd*."""
+    if "<<" not in cmd or "\n" not in cmd:
+        return []
+    spans: list[tuple[int, int, bool]] = []
+    pending: list[tuple[str, bool, bool]] = []
+    in_single = False
+    in_double = False
+    in_backtick = False
+    i = 0
+    n = len(cmd)
+    while i < n:
+        c = cmd[i]
+        if c == "\\" and not in_single and i + 1 < n:
+            i += 2
+            continue
+        if c == "'" and not in_double and not in_backtick:
+            in_single = not in_single
+        elif c == '"' and not in_single and not in_backtick:
+            in_double = not in_double
+        elif c == "`" and not in_single:
+            in_backtick = not in_backtick
+        elif not in_single and not in_backtick:
+            pair = cmd[i : i + 2]
+            if pair == "$(" or (not in_double and pair in ("<(", ">(")):
+                close_pos = _find_matching_paren(cmd, i + 1)
+                if close_pos != -1:
+                    i = close_pos + 1
+                    continue
+            if not in_double and pair == "<<":
+                hd = _parse_heredoc_op(cmd, i)
+                if hd is not None:
+                    delim, strip_tabs, is_quoted, end_pos = hd
+                    pending.append((delim, strip_tabs, is_quoted))
+                    i = end_pos
+                    continue
+            if not in_double and c == "\n" and pending:
+                pos = i + 1
+                for delim, strip_tabs, is_quoted in pending:
+                    body_start = pos
+                    pos = _consume_heredoc_body(cmd, pos, delim, strip_tabs)
+                    spans.append((body_start, pos, is_quoted))
+                pending.clear()
+                i = pos
+                continue
+        i += 1
+    return spans
+
+
+def _strip_top_level_heredoc_bodies(cmd: str) -> str:
+    """Remove top-level heredoc body spans from *cmd* while keeping the header line intact."""
+    spans = _find_top_level_heredoc_spans(cmd)
+    if not spans:
+        return cmd
+    out: list[str] = []
+    cursor = 0
+    for body_start, body_end, _ in spans:
+        # Also trim the newline immediately preceding the body when adjacent to header.
+        cut_start = (
+            body_start - 1 if body_start > cursor and cmd[body_start - 1] == "\n" else body_start
+        )
+        out.append(cmd[cursor:cut_start])
+        cursor = body_end
+    out.append(cmd[cursor:])
+    return "".join(out)
+
+
+def _extract_heredoc_substitutions(body: str) -> list[str]:
+    """Extract `$(...)` and `` `...` `` from an unquoted bash heredoc body.
+
+    In bash, quotes (`'` and `"`) inside an unquoted heredoc body are literal text
+    and do NOT suppress command substitution — only `\\$` and `` \\` `` escape them.
+    """
+    inner: list[str] = []
+    i = 0
+    n = len(body)
+    while i < n:
+        c = body[i]
+        if c == "\\" and i + 1 < n and body[i + 1] in ("$", "`", "\\"):
+            i += 2
+            continue
+        if body[i : i + 2] == "$(":
+            close_pos = _find_matching_paren(body, i + 1)
+            if close_pos != -1:
+                inner.append(body[i + 2 : close_pos].strip())
+                i = close_pos + 1
+                continue
+        if c == "`":
+            pos = i + 1
+            while pos < n:
+                if body[pos] == "\\" and pos + 1 < n:
+                    pos += 2
+                    continue
+                if body[pos] == "`":
+                    break
+                pos += 1
+            if pos < n and body[pos] == "`":
+                inner.append(body[i + 1 : pos].strip())
+                i = pos + 1
+                continue
+        i += 1
+    return inner
+
+
+def extract_subshells(cmd: str) -> list[str]:
+    """Extract top-level commands inside $(), <(), >(), and `` substitutions for rule checking.
+
+    Returns a list of top-level inner commands (nested substitutions are checked
+    recursively by `_check_extracted_subshells` so enclosing `cd` state propagates).
+    Unquoted heredoc bodies are scanned using bash unquoted-heredoc expansion rules
+    (ignoring literal apostrophes/quotes); quoted heredoc bodies are skipped.
+    """
+    inner: list[str] = []
+    # $(cat <<'EOF' ...) heredoc subshells: skip literal body in quoted heredocs;
+    # for unquoted <<EOF heredocs, extract any nested $(...) / `...` using heredoc rules.
+    heredoc_spans = [hm.span() for hm in _HEREDOC_SUBSHELL_RE.finditer(cmd)]
+    top_heredoc_spans = _find_top_level_heredoc_spans(cmd)
+    for body_start, body_end, is_quoted in top_heredoc_spans:
+        if not is_quoted:
+            inner.extend(_extract_heredoc_substitutions(cmd[body_start:body_end]))
+    top_all_spans = [(bs, be) for bs, be, _ in top_heredoc_spans]
+    skip_spans = heredoc_spans + top_all_spans
+    for um in _HEREDOC_UNQUOTED_SUBSHELL_RE.finditer(cmd):
+        inner.extend(_extract_heredoc_substitutions(um.group(2)))
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(cmd)
+    while i < n:
+        if any(hs <= i < he for hs, he in skip_spans):
+            i += 1
+            continue
+        c = cmd[i]
+        if c == "\\" and not in_single and i + 1 < n:
+            i += 2
+            continue
+        if c == "'" and not in_double:
+            in_single = not in_single
+            i += 1
+            continue
+        if c == '"' and not in_single:
+            in_double = not in_double
+            i += 1
+            continue
+        pair = cmd[i : i + 2]
+        is_cmdsub = not in_single and pair == "$("
+        is_procsub = not in_single and not in_double and pair in ("<(", ">(")
+        if is_cmdsub or is_procsub:
+            close_pos = _find_matching_paren(cmd, i + 1)
+            if close_pos != -1:
+                inner.append(cmd[i + 2 : close_pos].strip())
+                i = close_pos + 1
+                continue
+        i += 1
+    # `...` backticks (no nesting) — skip heredoc bodies (unquoted handled above, quoted skipped)
     quoted_heredoc_spans = [
         hm.span()
         for hm in re.finditer(
@@ -1306,7 +1641,7 @@ def extract_subshells(cmd: str) -> list[str]:
             cmd,
             re.DOTALL,
         )
-    ]
+    ] + top_all_spans
     for m in re.finditer(r"`([^`]+)`", cmd):
         if any(hs <= m.start() < he for hs, he in quoted_heredoc_spans):
             continue
@@ -1315,65 +1650,95 @@ def extract_subshells(cmd: str) -> list[str]:
 
 
 def strip_subshells(cmd: str) -> str:
-    """Replace top-level $(...) and `...` subshell spans with $() / ``.
+    """Replace top-level $(...), <(...), >(...), and `...` spans with empty placeholders.
 
     Prevents already-evaluated subshell contents (such as inner pipes, URLs,
     or unanchored git/custom rules) from bleeding into outer command and pipe
-    coverage evaluation while preserving the $ / ` markers for echo-noop.
+    coverage evaluation while preserving the $ / < / > / ` markers.
     """
     out: list[str] = []
+    top_all_spans = [(bs, be) for bs, be, _ in _find_top_level_heredoc_spans(cmd)]
+    in_single = False
+    in_double = False
     i = 0
-    while i < len(cmd):
-        if cmd[i : i + 2] == "$(":
-            hm = _HEREDOC_SUBSHELL_RE.match(cmd, i)
-            if hm:
-                out.append("$()")
-                i = hm.end()
+    n = len(cmd)
+    while i < n:
+        if any(hs <= i < he for hs, he in top_all_spans):
+            out.append(cmd[i])
+            i += 1
+            continue
+        c = cmd[i]
+        if c == "\\" and not in_single and i + 1 < n:
+            out.append(cmd[i : i + 2])
+            i += 2
+            continue
+        if c == "'" and not in_double:
+            in_single = not in_single
+            out.append(c)
+            i += 1
+            continue
+        if c == '"' and not in_single:
+            in_double = not in_double
+            out.append(c)
+            i += 1
+            continue
+        pair = cmd[i : i + 2]
+        is_cmdsub = not in_single and pair == "$("
+        is_procsub = not in_single and not in_double and pair in ("<(", ">(")
+        if is_cmdsub or is_procsub:
+            if is_cmdsub:
+                hm = _HEREDOC_SUBSHELL_RE.match(cmd, i)
+                if hm:
+                    out.append("$()")
+                    i = hm.end()
+                    continue
+            close_pos = _find_matching_paren(cmd, i + 1)
+            if close_pos != -1:
+                out.append(f"{pair[0]}()")
+                i = close_pos + 1
                 continue
-            depth = 1
-            pos = i + 2
-            while pos < len(cmd) and depth > 0:
-                if cmd[pos] == "(":
-                    depth += 1
-                elif cmd[pos] == ")":
-                    depth -= 1
-                pos += 1
-            if depth == 0:
-                out.append("$()")
-                i = pos
-                continue
-        if cmd[i] == "`":
+        if c == "`" and not in_single:
             end = cmd.find("`", i + 1)
             if end != -1:
                 out.append("``")
                 i = end + 1
                 continue
-        out.append(cmd[i])
+        out.append(c)
         i += 1
     return "".join(out)
 
 
-def _split_respecting_quotes(
+def _split_respecting_quotes_with_delims(
     text: str,
     is_delimiter: Callable[[str, int, list[str]], int | None],
-) -> list[str]:
-    """Split text on unquoted, top-level delimiters while respecting quotes and subshells.
+    *,
+    allow_heredocs: bool = False,
+) -> list[tuple[str, str]]:
+    """Split *text* on unquoted, top-level delimiters, returning ``(segment, prev_delim)``.
 
-    is_delimiter(text, i, current) -> int or None:
-        Return the number of chars to skip (the delimiter width) if position i
-        is a delimiter, or None if it is not. ``current`` is the accumulated
-        characters for the segment being built (mutable list), allowing
-        callers to implement backslash-continuation by inspecting/modifying it.
+    Respects quotes, backslash escapes, nested ``$(...)`` / ``<(...)`` / ``>(...)``
+    substitutions (via `_find_matching_paren`), backticks, and (when *allow_heredocs*
+    is True) top-level bash heredoc bodies so body lines are never split as commands.
     """
-    parts = []
-    current = []
+    parts: list[tuple[str, str]] = []
+    current: list[str] = []
+    pending_heredocs: list[tuple[str, bool, int | None]] = []
+    prev_delim = ""
     in_single = False
     in_double = False
     in_backtick = False
-    subshell_depth = 0
     i = 0
-    while i < len(text):
+    n = len(text)
+    while i < n:
         c = text[i]
+        if allow_heredocs and c == "\\" and not in_single and text[i : i + 2] == "\\\n":
+            current.append(" ")
+            i += 2
+            continue
+        if c == "\\" and not in_single and i + 1 < n:
+            current.append(text[i : i + 2])
+            i += 2
+            continue
         if c == "$" and not in_single and text[i : i + 2] == "$(":
             hm = _HEREDOC_SUBSHELL_RE.match(text, i)
             if hm:
@@ -1383,38 +1748,86 @@ def _split_respecting_quotes(
         if c == "'" and not in_double and not in_backtick:
             in_single = not in_single
             current.append(c)
-        elif c == '"' and not in_single:
+            i += 1
+            continue
+        if c == '"' and not in_single and not in_backtick:
             in_double = not in_double
             current.append(c)
-        elif not in_single and text[i : i + 2] == "$(":
-            subshell_depth += 1
-            current.append("$(")
-            i += 2
+            i += 1
             continue
-        elif subshell_depth > 0 and not in_single and not in_double:
-            if c == "(":
-                subshell_depth += 1
-            elif c == ")":
-                subshell_depth -= 1
-            current.append(c)
-        elif c == "`" and not in_single:
+        if c == "`" and not in_single:
             in_backtick = not in_backtick
             current.append(c)
-        elif not in_single and not in_double and subshell_depth == 0 and not in_backtick:
-            skip = is_delimiter(text, i, current)
-            if skip is not None:
-                parts.append("".join(current).strip())
-                current = []
-                i += skip
-                continue
-            else:
-                current.append(c)
-        else:
-            current.append(c)
+            i += 1
+            continue
+        if not in_single and not in_backtick:
+            pair = text[i : i + 2]
+            if pair == "$(" or (not in_double and pair in ("<(", ">(")):
+                close_pos = _find_matching_paren(text, i + 1)
+                if close_pos != -1:
+                    current.append(text[i : close_pos + 1])
+                    i = close_pos + 1
+                    continue
+            if allow_heredocs and not in_double and pair == "<<":
+                hd = _parse_heredoc_op(text, i)
+                if hd is not None:
+                    delim, strip_tabs, _is_quoted, end_pos = hd
+                    current.append(text[i:end_pos])
+                    pending_heredocs.append((delim, strip_tabs, None))
+                    i = end_pos
+                    continue
+            if not in_double:
+                if allow_heredocs and c == "\n" and pending_heredocs:
+                    seg = "".join(current).strip()
+                    cur_idx: int | None = None
+                    if seg:
+                        parts.append((seg, prev_delim))
+                        cur_idx = len(parts) - 1
+                        prev_delim = "\n"
+                    current = []
+                    pos = i + 1
+                    for delim, strip_tabs, owner_idx in pending_heredocs:
+                        body_start = pos
+                        pos = _consume_heredoc_body(text, pos, delim, strip_tabs)
+                        body = text[body_start:pos].rstrip("\n")
+                        target_idx = owner_idx if owner_idx is not None else cur_idx
+                        if target_idx is not None and body:
+                            old_seg, old_delim = parts[target_idx]
+                            parts[target_idx] = (f"{old_seg}\n{body}", old_delim)
+                    pending_heredocs.clear()
+                    i = pos
+                    continue
+                skip = is_delimiter(text, i, current)
+                if skip is not None:
+                    delim_str = text[i : i + skip]
+                    seg = "".join(current).strip()
+                    if seg:
+                        parts.append((seg, prev_delim))
+                        if pending_heredocs:
+                            owner = len(parts) - 1
+                            pending_heredocs = [
+                                (d, st, owner if oi is None else oi)
+                                for d, st, oi in pending_heredocs
+                            ]
+                    current = []
+                    prev_delim = delim_str
+                    i += skip
+                    continue
+        current.append(c)
         i += 1
     if current:
-        parts.append("".join(current).strip())
-    return [p for p in parts if p]
+        seg = "".join(current).strip()
+        if seg:
+            parts.append((seg, prev_delim))
+    return parts
+
+
+def _split_respecting_quotes(
+    text: str,
+    is_delimiter: Callable[[str, int, list[str]], int | None],
+) -> list[str]:
+    """Split text on unquoted, top-level delimiters while respecting quotes and subshells."""
+    return [seg for seg, _ in _split_respecting_quotes_with_delims(text, is_delimiter)]
 
 
 def _is_pipe_delimiter(text: str, i: int, _current: list[str]) -> int | None:
@@ -1560,13 +1973,332 @@ def _parse_branch_creation(cmd: str) -> tuple[str, str | None] | None:
     return None
 
 
+_CD_WRAPPER_PREFIX = re.compile(
+    r"^(?:\(\s*|\{\s+|!\s+|time(?:\s+-p)?\s+|(?:builtin|command)(?:\s+(?:--|-p))*\s+)"
+)
+_LEADING_REDIR_PREFIX = re.compile(
+    r"^(?:&>>?\s*\S+|\d*>>?&\d+|\d*<&\d+|\d*<>?\s*\S+|\d*>>?\s*\S+)\s+"
+)
+_INLINE_REDIR_RE = re.compile(r"&>>?\s*\S+|\d*>>?&\d+|\d*<&\d+|\d*<>?\s*\S+|\d*>>?\s*\S+")
+_ENV_ASSIGN_SINGLE = re.compile(r"""^\s*([A-Za-z_]\w*)=(?:'[^']*'|"[^"]*"|\S*)\s+""")
+_STANDALONE_ENV_TAINT_RE = re.compile(
+    r"""(?:^|\s)(?:export\s+|declare\s+(?:-\S+\s+)*)?(HOME|CDPATH)="""
+)
+_TERMINATING_CMD_RE = re.compile(r"^\s*(?:builtin\s+)?(?:exit|return)\b")
+
+
+def _count_unquoted_subshell_parens(subcmd: str) -> tuple[int, int]:
+    """Count top-level unquoted bare ``(`` and ``)`` subshell delimiters in *subcmd*.
+
+    Strips top-level heredoc bodies and ignores quoted characters, escaped parens,
+    and command/process substitutions (``$(...)``, ``<(...)``, ``>(...)``).
+    """
+    if "<<" in subcmd and "\n" in subcmd:
+        subcmd = _strip_top_level_heredoc_bodies(subcmd)
+    in_single = False
+    in_double = False
+    in_backtick = False
+    opens = 0
+    closes = 0
+    i = 0
+    n = len(subcmd)
+    while i < n:
+        c = subcmd[i]
+        if c == "\\" and not in_single and i + 1 < n:
+            i += 2
+            continue
+        if c == "'" and not in_double and not in_backtick:
+            in_single = not in_single
+        elif c == '"' and not in_single and not in_backtick:
+            in_double = not in_double
+        elif c == "`" and not in_single:
+            in_backtick = not in_backtick
+        elif not in_single and not in_backtick:
+            pair = subcmd[i : i + 2]
+            if pair == "$(" or (not in_double and pair in ("<(", ">(")):
+                close_pos = _find_matching_paren(subcmd, i + 1)
+                if close_pos != -1:
+                    i = close_pos + 1
+                    continue
+            if not in_double:
+                if c == "(":
+                    opens += 1
+                elif c == ")":
+                    closes += 1
+        i += 1
+    return opens, closes
+
+
+def _is_dynamic_path(path_str: str) -> bool:
+    """Return True if *path_str* has shell expansions/globs that cannot be resolved statically."""
+    if any(ch in path_str for ch in ("$", "`", "*", "?", "[", "{")):
+        return True
+    if path_str in ("~+", "~-") or path_str.startswith(("~+/", "~-/")):
+        return True
+    return path_str.startswith("~") and str(Path(path_str).expanduser()).startswith("~")
+
+
+def _extract_cd_target(
+    subcmd: str,
+    *,
+    subshell_closes: int | None = None,
+    home_tainted: bool = False,
+    cdpath_tainted: bool = False,
+) -> str | _UnresolvedCwd | None:
+    """Extract the target directory if *subcmd* changes directory, else ``None``.
+
+    Handles ``cd``, ``pushd``, and ``popd``, including leading subshell/brace
+    group delimiters (``(``, ``{``), shell keywords, ``time``/``builtin``/``command``
+    wrappers, leading redirections, and env prefixes (failing closed on ``HOME=`` /
+    ``CDPATH=`` overrides that affect target resolution).
+    """
+    if "cd" not in subcmd and "pushd" not in subcmd and "popd" not in subcmd:
+        return None
+    if "<<" in subcmd and "\n" in subcmd:
+        subcmd = _strip_top_level_heredoc_bodies(subcmd)
+    pipe_parts = split_pipes(subcmd)
+    if len(pipe_parts) > 1:
+        last_part = pipe_parts[-1].strip()
+        last_opens, last_closes = _count_unquoted_subshell_parens(last_part)
+        # Strip leading wrappers (`!`, `time`) before checking for an unclosed `{` group.
+        unwrapped_last = last_part
+        while True:
+            nxt = re.sub(r"^(?:!\s+|time(?:\s+-p)?\s+)", "", unwrapped_last).strip()
+            if nxt == unwrapped_last:
+                break
+            unwrapped_last = nxt
+        if last_opens > last_closes or (
+            unwrapped_last.startswith("{")
+            and len(unwrapped_last) > 1
+            and unwrapped_last[1].isspace()
+            and not unwrapped_last.rstrip().endswith("}")
+        ):
+            subcmd = last_part
+            subshell_closes = last_closes
+        else:
+            return None
+
+    if subshell_closes is None:
+        _, subshell_closes = _count_unquoted_subshell_parens(subcmd)
+    stripped = subcmd.strip()
+    stripped_brace = False
+    has_home_override = home_tainted
+    has_cdpath_override = cdpath_tainted
+    while True:
+        prev = stripped
+        stripped = strip_shell_keyword(stripped).strip()
+        while True:
+            env_m = _ENV_ASSIGN_SINGLE.match(stripped)
+            if not env_m:
+                break
+            var_name = env_m.group(1)
+            if var_name == "HOME":
+                has_home_override = True
+            elif var_name == "CDPATH":
+                has_cdpath_override = True
+            stripped = stripped[env_m.end() :].strip()
+        if stripped.startswith("{") and len(stripped) > 1 and stripped[1].isspace():
+            stripped_brace = True
+        stripped = _CD_WRAPPER_PREFIX.sub("", stripped).strip()
+        stripped = _LEADING_REDIR_PREFIX.sub("", stripped).strip()
+        if stripped == prev:
+            break
+
+    remaining_closes = subshell_closes
+    while remaining_closes > 0 and stripped.endswith(")"):
+        stripped = stripped[:-1].rstrip()
+        remaining_closes -= 1
+    if stripped_brace and stripped.endswith("}"):
+        stripped = stripped[:-1].rstrip()
+
+    m = re.match(r"^(cd|pushd|popd)(?:\s+(.*))?$", stripped)
+    if not m:
+        return None
+    verb = m.group(1)
+    if verb == "popd":
+        return _UNRESOLVED_GIT_CWD
+
+    rest = (m.group(2) or "").strip()
+    if not rest:
+        if verb == "cd":
+            return _UNRESOLVED_GIT_CWD if has_home_override else "~"
+        return _UNRESOLVED_GIT_CWD
+
+    cleaned = _INLINE_REDIR_RE.sub("", rest).strip()
+    try:
+        tokens = shlex.split(cleaned)
+    except ValueError:
+        tokens = cleaned.split()
+
+    seen_double_dash = False
+    for tok in tokens:
+        if not seen_double_dash:
+            if tok == "--":
+                seen_double_dash = True
+                continue
+            if tok == "-":
+                return _UNRESOLVED_GIT_CWD
+            if verb == "pushd":
+                if tok == "-n":
+                    return None  # pushd -n pushes to stack without changing CWD
+                if re.match(r"^[+-]\d+$", tok):
+                    return _UNRESOLVED_GIT_CWD
+            if tok.startswith("-"):
+                continue
+        elif verb == "cd" and tok == "-":
+            # Per POSIX/bash, `cd -- -` still switches to $OLDPWD.
+            return _UNRESOLVED_GIT_CWD
+        if _is_dynamic_path(tok):
+            return _UNRESOLVED_GIT_CWD
+        if has_cdpath_override and not tok.startswith(("/", ".", "~")):
+            return _UNRESOLVED_GIT_CWD
+        return tok
+    if verb == "cd":
+        return _UNRESOLVED_GIT_CWD if has_home_override else "~"
+    return _UNRESOLVED_GIT_CWD
+
+
+def _current_git_cwds() -> set[Path | _UnresolvedCwd]:
+    """Return the non-empty set of possible current git working directories."""
+    return set(_effective_git_cwds) if _effective_git_cwds else {Path.cwd().resolve()}
+
+
+def _resolve_git_paths_from(
+    bases: set[Path | _UnresolvedCwd], path_str: str
+) -> set[Path | _UnresolvedCwd]:
+    """Resolve *path_str* against every possible directory in *bases*."""
+    if _is_dynamic_path(path_str):
+        return {_UNRESOLVED_GIT_CWD}
+    target_path = Path(path_str).expanduser()
+    if target_path.is_absolute():
+        return {target_path.resolve()}
+    out: set[Path | _UnresolvedCwd] = set()
+    for base in bases:
+        if isinstance(base, _UnresolvedCwd):
+            out.add(_UNRESOLVED_GIT_CWD)
+        else:
+            out.add((base / target_path).resolve())
+    return out
+
+
+def _resolve_git_targets(cmd: str) -> set[Path | _UnresolvedCwd]:
+    """Return all possible target directories for a git command (honoring chained ``-C``)."""
+    targets = _current_git_cwds()
+    for git_c_path in _extract_git_c_paths(cmd):
+        targets = _resolve_git_paths_from(targets, git_c_path)
+    return targets
+
+
+def _effective_git_subprocess_cwds(cmd: str) -> list[str | None]:
+    """Return concrete existing directories for git subprocess probes (or ``[None]``)."""
+    git_c_paths = _extract_git_c_paths(cmd)
+    if not git_c_paths and not _effective_git_cwds:
+        return [None]
+    dirs: list[str | None] = [
+        str(p) for p in _resolve_git_targets(cmd) if isinstance(p, Path) and p.is_dir()
+    ]
+    return dirs if dirs else [None]
+
+
+class _CwdFlowState:
+    """Tracks conservative set-of-possible-CWDs across `&&`, `||`, `;`, `\\n`, and subshells."""
+
+    def __init__(self) -> None:
+        self.cwd_stack: list[set[Path | _UnresolvedCwd]] = []
+        self.pre_cond_cwds: set[Path | _UnresolvedCwd] | None = None
+        self.or_succeeded_cwds: set[Path | _UnresolvedCwd] | None = None
+        self.or_fallback_exits: bool = False
+        self.pre_cd_cwds: set[Path | _UnresolvedCwd] = set()
+        self.last_changed_cwd: bool = False
+        self.home_tainted: bool = False
+        self.cdpath_tainted: bool = False
+
+
+def _enter_cwd_scopes(subcmd: str, state: _CwdFlowState, *, prev_delim: str = "") -> int:
+    """Track subshell scopes, conditional CWD branches, and `HOME`/`CDPATH` taint."""
+    global _effective_git_cwds
+    if not _track_git_cwd:
+        return 0
+
+    # At statement boundaries (`;` / `\n`), merge any conditional branches conservatively.
+    if prev_delim in (";", "\n"):
+        if state.or_succeeded_cwds is not None:
+            if state.or_fallback_exits:
+                _effective_git_cwds = set(state.or_succeeded_cwds)
+            else:
+                _effective_git_cwds = _current_git_cwds() | state.or_succeeded_cwds
+            state.or_succeeded_cwds = None
+            state.or_fallback_exits = False
+        if state.pre_cond_cwds is not None:
+            _effective_git_cwds = _current_git_cwds() | state.pre_cond_cwds
+            state.pre_cond_cwds = None
+    elif prev_delim == "||" and state.last_changed_cwd:
+        # `cd X || Y`: Y runs only when `cd X` failed, so Y sees `pre_cd_cwds`.
+        # Save X so the next `;`/`\n` can restore X (if Y exits) or union {X, Y_cwd}.
+        state.or_succeeded_cwds = _current_git_cwds()
+        state.or_fallback_exits = bool(_TERMINATING_CMD_RE.match(strip_shell_keyword(subcmd)))
+        _effective_git_cwds = set(state.pre_cd_cwds)
+
+    # Detect standalone HOME= / CDPATH= assignments (including `export HOME=...`).
+    clean_subcmd = (
+        _strip_top_level_heredoc_bodies(subcmd) if "<<" in subcmd and "\n" in subcmd else subcmd
+    )
+    for taint_m in _STANDALONE_ENV_TAINT_RE.finditer(clean_subcmd):
+        # Only taint when assignment is standalone (not an inline prefix of a non-cd command).
+        if re.match(
+            r"""^\s*(?:export\s+|declare\s+(?:-\S+\s+)*)?(?:[A-Za-z_]\w*=(?:'[^']*'|"[^"]*"|\S*)\s*)+$""",
+            strip_shell_keyword(clean_subcmd),
+        ):
+            if taint_m.group(1) == "HOME":
+                state.home_tainted = True
+            elif taint_m.group(1) == "CDPATH":
+                state.cdpath_tainted = True
+
+    opens, closes = _count_unquoted_subshell_parens(clean_subcmd)
+    for _ in range(opens):
+        state.cwd_stack.append(set(_effective_git_cwds))
+
+    before_cwds = _current_git_cwds()
+    target = _extract_cd_target(
+        clean_subcmd,
+        subshell_closes=closes,
+        home_tainted=state.home_tainted,
+        cdpath_tainted=state.cdpath_tainted,
+    )
+    if target is not None:
+        state.pre_cd_cwds = before_cwds
+        if prev_delim in ("&&", "||") and state.pre_cond_cwds is None:
+            # Conditional `cmd && cd X; next`: `next` can observe either before_cwds or X.
+            state.pre_cond_cwds = before_cwds
+        if isinstance(target, _UnresolvedCwd):
+            _effective_git_cwds = {_UNRESOLVED_GIT_CWD}
+        else:
+            _effective_git_cwds = _resolve_git_paths_from(before_cwds, target)
+        state.last_changed_cwd = True
+    else:
+        state.last_changed_cwd = False
+    return closes
+
+
+def _exit_cwd_scopes(closes: int, state: _CwdFlowState) -> None:
+    """Restore `_effective_git_cwds` for each subshell closed by *subcmd*."""
+    global _effective_git_cwds
+    for _ in range(closes):
+        if state.cwd_stack:
+            _effective_git_cwds = state.cwd_stack.pop()
+
+
 def _check_cd_git_compound(subcmds: list[str], full_command: str) -> None:
     """Block compound commands that cd into a directory then run git.
 
     Prevents bare repository attacks where a malicious .git directory
     could execute hooks when git commands are run from that directory.
     Redirects to ``git -C <path>`` which is safer and avoids directory changes.
+    Skipped in auto mode; `_check_git_trusted_dirs` still enforces
+    `git_trusted_dirs` using the tracked `cd` target directory.
     """
+    if _is_auto_mode():
+        return
     cd_path: str | None = None
     for subcmd in subcmds:
         stripped = strip_shell_keyword(subcmd).strip()
@@ -2397,15 +3129,20 @@ def check_pmg_safety(cmd: str) -> None:
             _exit_with_decision(message, "block", rule_name=name, matched_segment=cmd)
 
 
-_GIT_C_PATTERN = re.compile(r"\bgit\s+-C\s+(?:\"([^\"]+)\"|'([^']+)'|(\S+))")
+_GIT_LEADING_OPTS_RE = re.compile(
+    r"""\bgit((?:\s+(?:-C\s+(?:"[^"]+"|'[^']+'|\S+)|--no-pager|-c\s+\S+|--git-dir(?:=\S+|\s+\S+)|--work-tree(?:=\S+|\s+\S+)))+)"""
+)
+_GIT_C_SINGLE_RE = re.compile(r"""-C\s+(?:"([^"]+)"|'([^']+)'|(\S+))""")
 
 
-def _extract_git_c_path(cmd: str) -> str | None:
-    """Extract the directory path from ``git -C <path>`` if present."""
-    m = _GIT_C_PATTERN.search(cmd)
-    if m:
-        return m.group(1) or m.group(2) or m.group(3)
-    return None
+def _extract_git_c_paths(cmd: str) -> list[str]:
+    """Extract all leading ``git -C <path>`` directory arguments in sequential order."""
+    m = _GIT_LEADING_OPTS_RE.search(cmd)
+    if not m:
+        return []
+    return [
+        cm.group(1) or cm.group(2) or cm.group(3) for cm in _GIT_C_SINGLE_RE.finditer(m.group(1))
+    ]
 
 
 def _is_git_informational(cmd: str) -> bool:
@@ -2423,8 +3160,8 @@ def _check_git_trusted_dirs(cmd: str) -> None:
     """Block git commands operating outside configured trusted directories.
 
     Opt-in: does nothing if GIT_TRUSTED_DIRS is not configured.
-    For ``git -C <path>``, resolves the path and checks containment.
-    For plain ``git`` commands, checks the current working directory.
+    Evaluates every possible target directory across tracked conditional `cd` branches
+    and chained `git -C` flags, failing closed if any branch is unresolved or untrusted.
     """
     if not _TRUSTED_GIT_DIRS:
         return
@@ -2435,57 +3172,76 @@ def _check_git_trusted_dirs(cmd: str) -> None:
     if _is_git_informational(cmd):
         return
 
-    git_c_path = _extract_git_c_path(cmd)
-    effective_dir = Path(git_c_path).expanduser().resolve() if git_c_path else Path.cwd().resolve()
-
-    for trusted in _TRUSTED_GIT_DIRS:
-        try:
-            effective_dir.relative_to(trusted)
-            return  # Within a trusted dir — allow
-        except ValueError:
-            continue
-
     trusted_display = ", ".join(str(d) for d in _TRUSTED_GIT_DIRS)
-    _exit_with_decision(
-        f"Git operation targets an untrusted directory: {effective_dir}\n"
-        f"Trusted directories: {trusted_display}\n"
-        f"Add this path to git_trusted_dirs in {_UNIFIED_CONFIG_PATH}.",
-        "block",
-        rule_name="git-untrusted-dir",
-        matched_segment=cmd[:200],
-    )
+    for effective_dir in _resolve_git_targets(cmd):
+        if isinstance(effective_dir, _UnresolvedCwd):
+            _exit_with_decision(
+                f"Git operation targets an untrusted directory: <unresolved dynamic path>\n"
+                f"Trusted directories: {trusted_display}\n"
+                f"Use an explicit literal path within git_trusted_dirs ({_UNIFIED_CONFIG_PATH}).",
+                "block",
+                rule_name="git-untrusted-dir",
+                matched_segment=cmd[:200],
+            )
+            return
+
+        in_trusted = False
+        for trusted in _TRUSTED_GIT_DIRS:
+            try:
+                effective_dir.relative_to(trusted)
+                in_trusted = True
+                break
+            except ValueError:
+                continue
+        if not in_trusted:
+            _exit_with_decision(
+                f"Git operation targets an untrusted directory: {effective_dir}\n"
+                f"Trusted directories: {trusted_display}\n"
+                f"Add this path to git_trusted_dirs in {_UNIFIED_CONFIG_PATH}.",
+                "block",
+                rule_name="git-untrusted-dir",
+                matched_segment=cmd[:200],
+            )
+            return
 
 
-def _get_worktree_name() -> str | None:
-    """Return the worktree directory name if CWD is inside a git worktree, else None.
+def _get_worktree_name(git_cwd: str | None = None) -> str | None:
+    """Return the worktree directory name if the target git directory is inside a worktree.
 
     A git worktree has --git-dir pointing to .git/worktrees/<name> while
     --git-common-dir points to the main repo's .git.  When they differ,
     we're in a worktree and the name is the last path component of --git-dir.
 
     During tests (PYTEST_CURRENT_TEST set), uses _GUARD_TEST_WORKTREE env var
-    exclusively.  If unset, returns None (non-worktree) — real CWD is never probed.
+    when set, and never probes the test runner's own CWD. When *git_cwd* points
+    to a distinct directory (e.g. a temp worktree), probes that directory.
     """
     if os.environ.get("PYTEST_CURRENT_TEST"):
         wt = os.environ.get("_GUARD_TEST_WORKTREE")
-        # In tests: explicit env var controls worktree detection.
-        # If unset, treat as non-worktree to avoid real CWD leaking into tests.
-        return wt or None
+        if wt is not None:
+            return wt or None
+        if git_cwd is None or Path(git_cwd).resolve() == Path.cwd().resolve():
+            return None
     try:
         git_dir = subprocess.run(
             ["git", "rev-parse", "--git-dir"],
             capture_output=True,
             text=True,
             timeout=_SUBPROCESS_TIMEOUT_SEC,
+            cwd=git_cwd,
         ).stdout.strip()
         git_common = subprocess.run(
             ["git", "rev-parse", "--git-common-dir"],
             capture_output=True,
             text=True,
             timeout=_SUBPROCESS_TIMEOUT_SEC,
+            cwd=git_cwd,
         ).stdout.strip()
-        git_dir_abs = str(Path(git_dir).resolve())
-        git_common_abs = str(Path(git_common).resolve())
+        if not git_dir or not git_common:
+            return None
+        base = Path(git_cwd) if git_cwd else Path.cwd()
+        git_dir_abs = str((base / git_dir).resolve())
+        git_common_abs = str((base / git_common).resolve())
         if git_dir_abs != git_common_abs:
             return Path(git_dir_abs).name
     except (subprocess.SubprocessError, FileNotFoundError, OSError):
@@ -2518,7 +3274,15 @@ def _check_worktree_stash(cmd: str) -> None:
     if subcmd in _STASH_READ_SUBCMDS:
         return
 
-    wt_name = _get_worktree_name()
+    # Check worktree stash safety across all possible target git directories.
+    git_cwd: str | None = None
+    wt_name: str | None = None
+    for candidate_cwd in _effective_git_subprocess_cwds(cmd):
+        candidate_wt = _get_worktree_name(git_cwd=candidate_cwd)
+        if candidate_wt is not None:
+            git_cwd = candidate_cwd
+            wt_name = candidate_wt
+            break
     if wt_name is None:
         return  # Not in a worktree — regular stash rules apply
 
@@ -2569,6 +3333,7 @@ def _check_worktree_stash(cmd: str) -> None:
                         capture_output=True,
                         text=True,
                         timeout=_SUBPROCESS_TIMEOUT_SEC,
+                        cwd=git_cwd,
                     )
                     stash_output = r.stdout if r.returncode == 0 else ""
                 lines = stash_output.strip().splitlines()
@@ -2628,28 +3393,39 @@ def check_git_safety(cmd: str, fetch_seen: bool = False) -> bool:
             _exit_with_decision(message, "block", rule_name=name, matched_segment=cmd)
 
     # Special case: commit to main/master (requires git rev-parse)
-    # Strip env prefix so FOO=bar git commit still matches
-    if re.search(r"^\s*git\s+commit", strip_env_prefix(cmd)):
+    # Strip env prefix so FOO=bar git commit still matches; also handle git -C <path> commit.
+    if re.search(
+        r"""^\s*git\s+(?:-C\s+(?:"[^"]+"|'[^']+'|\S+)\s+)*commit\b""",
+        strip_env_prefix(cmd),
+    ):
         try:
             # _GUARD_TEST_BRANCH is only honoured during test runs
             _test_branch = None
             if os.environ.get("PYTEST_CURRENT_TEST"):
                 _test_branch = os.environ.get("_GUARD_TEST_BRANCH")
-            branch = (
-                _test_branch
-                or subprocess.run(
-                    ["git", "rev-parse", "--abbrev-ref", "HEAD"],
-                    capture_output=True,
-                    text=True,
-                    timeout=_SUBPROCESS_TIMEOUT_SEC,
-                ).stdout.strip()
+            candidate_branches = (
+                [_test_branch]
+                if _test_branch
+                else [
+                    subprocess.run(
+                        ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+                        capture_output=True,
+                        text=True,
+                        timeout=_SUBPROCESS_TIMEOUT_SEC,
+                        cwd=probe_cwd,
+                    ).stdout.strip()
+                    for probe_cwd in _effective_git_subprocess_cwds(cmd)
+                ]
             )
-            if branch in _PROTECTED_BRANCHES:
-                msg = (
-                    f"Committing directly to {branch} is FORBIDDEN. "
-                    "Create a feature branch: git switch -c feature/name"
-                )
-                _exit_with_decision(msg, "block", rule_name="commit-to-main", matched_segment=cmd)
+            for branch in candidate_branches:
+                if branch in _PROTECTED_BRANCHES:
+                    msg = (
+                        f"Committing directly to {branch} is FORBIDDEN. "
+                        "Create a feature branch: git switch -c feature/name"
+                    )
+                    _exit_with_decision(
+                        msg, "block", rule_name="commit-to-main", matched_segment=cmd
+                    )
         except (subprocess.SubprocessError, FileNotFoundError, OSError):
             pass  # If we can't determine branch, allow (fail open)
 
@@ -2696,19 +3472,23 @@ def _is_command_delimiter(text: str, i: int, current: list[str]) -> int | None:
     return None
 
 
-def _resolve_backslash_continuations(text: str) -> str:
-    """Replace backslash + newline with a space (bash line continuation)."""
-    return text.replace("\\\n", " ")
+def _split_commands_with_delims(text: str) -> list[tuple[str, str]]:
+    """Split a command string on unquoted delimiters (&&, ||, ;, newline) with prior delimiter.
+
+    Respects top-level heredoc bodies and resolves backslash continuations outside heredocs.
+    """
+    return _split_respecting_quotes_with_delims(
+        text, is_delimiter=_is_command_delimiter, allow_heredocs=True
+    )
 
 
 def split_commands(text: str) -> list[str]:
     """Split a command string on unquoted delimiters (&&, ||, ;, newline).
 
-    Backslash continuations are resolved first so that a command spanning
-    multiple lines is treated as a single subcommand — matching bash semantics.
+    Backslash continuations are resolved outside heredoc bodies so that a command
+    spanning multiple lines is treated as a single subcommand — matching bash semantics.
     """
-    resolved = _resolve_backslash_continuations(text)
-    return _split_respecting_quotes(resolved, is_delimiter=_is_command_delimiter)
+    return [seg for seg, _ in _split_commands_with_delims(text)]
 
 
 def _guard_tmp_path(tool_name: str, tool_input: dict) -> None:
@@ -2931,6 +3711,8 @@ def _check_rules(cmd: str, fetch_seen: bool, skip_rules: frozenset[str] | None =
     for rule in RULES:
         if skip_rules and rule.name in skip_rules:
             continue
+        if _is_auto_mode() and rule.name in _AUTO_MODE_SKIP_RULES:
+            continue
         m = rule.pattern.search(normalized)
         if m:
             # Exceptions match the raw command (before env stripping) so that
@@ -2987,6 +3769,83 @@ def _check_pipes(
     return all_covered
 
 
+def _check_extracted_subshells(cmd: str, fetch_seen: bool, *, depth: int = 0) -> tuple[bool, bool]:
+    """Recursively evaluate top-level `$(...)`, `<(...)`, `>(...)`, and `` `...` `` bodies.
+
+    Evaluates nested substitutions while `_effective_git_cwds` reflects the enclosing
+    substitution's `cd` state, and restores `_effective_git_cwds` on exit from each scope.
+    """
+    global _effective_git_cwds
+    if depth > 8:
+        return fetch_seen, False
+    subshells_covered = True
+    for raw_inner in extract_subshells(cmd):
+        saved_cwds = set(_effective_git_cwds)
+        inner_state = _CwdFlowState()
+        try:
+            for inner, inner_prev_delim in _split_commands_with_delims(raw_inner):
+                inner_closes = _enter_cwd_scopes(inner, inner_state, prev_delim=inner_prev_delim)
+                if _FETCH_PATTERN.search(inner):
+                    fetch_seen = True
+                inner_eval = _strip_top_level_heredoc_bodies(inner)
+                if inner_eval != inner and "PMG_" in inner:
+                    check_pmg_safety(inner)
+                inner_no_subshells = strip_subshells(inner_eval)
+                inner_skip = frozenset({"cat-heredoc"}) if ">" not in inner_eval else None
+                nested_covered = True
+                if inner_no_subshells != inner_eval or inner_eval != inner:
+                    fetch_seen, nested_covered = _check_extracted_subshells(
+                        inner, fetch_seen, depth=depth + 1
+                    )
+                    if inner_no_subshells != inner_eval:
+                        saved_pending = list(_pending_decisions)
+                        _check_rules(inner_eval, fetch_seen, skip_rules=inner_skip)
+                        _pending_decisions[:] = saved_pending
+                inner_pipes = split_pipes(inner_no_subshells)
+                before_inner_pipes = len(_pending_decisions)
+                inner_pipes_covered = _check_pipes(inner_no_subshells, fetch_seen)
+                inner_pipes_matched = len(_pending_decisions) > before_inner_pipes
+                inner_fetch = _check_fetch_command(
+                    inner_pipes[0] if inner_pipes else inner_no_subshells
+                )
+                before_inner_outer = len(_pending_decisions)
+                if len(inner_pipes) > 1 and inner_pipes_matched:
+                    saved_pending = list(_pending_decisions)
+                    _check_rules(inner_no_subshells, fetch_seen, skip_rules=inner_skip)
+                    _pending_decisions[:] = saved_pending
+                    inner_rule_matched = _check_rules(
+                        inner_pipes[0], fetch_seen, skip_rules=inner_skip
+                    )
+                else:
+                    inner_rule_matched = _check_rules(
+                        inner_no_subshells, fetch_seen, skip_rules=inner_skip
+                    )
+                if not inner_rule_matched:
+                    inner_normalized = strip_env_prefix(strip_shell_keyword(inner_no_subshells))
+                    if re.match(r"^\s*(oc|kubectl)\b", inner_normalized):
+                        _check_oc_introspection(inner_no_subshells)
+                    if re.match(r"^\s*(kill|killall|pkill)\b", inner_normalized):
+                        _check_kill_command(inner_no_subshells)
+                inner_outer_matched = (
+                    inner_fetch
+                    or inner_rule_matched
+                    or (len(_pending_decisions) > before_inner_outer)
+                )
+                inner_has_explicit_allow = any(
+                    d.action == "allow" for d in _pending_decisions[before_inner_outer:]
+                )
+                if not (
+                    inner_outer_matched
+                    and (inner_pipes_covered or inner_has_explicit_allow)
+                    and nested_covered
+                ):
+                    subshells_covered = False
+                _exit_cwd_scopes(inner_closes, inner_state)
+        finally:
+            _effective_git_cwds = saved_cwds
+    return fetch_seen, subshells_covered
+
+
 def _check_subcmd(subcmd: str, fetch_seen: bool) -> tuple[bool, bool]:
     """Analyze one subcommand: unwrap bash -c, check pipes, check subshells.
 
@@ -3010,9 +3869,9 @@ def _check_subcmd(subcmd: str, fetch_seen: bool) -> tuple[bool, bool]:
         sys.exit(2)
 
     # Process substitution <(...) triggers Claude Code's built-in shell-operator
-    # detector ("false positive").  Block early with actionable guidance so the
-    # user never sees the cryptic built-in message.
-    if re.search(r"<\(", subcmd):
+    # detector ("false positive") in non-auto modes.  Block early with actionable
+    # guidance so the user never sees the cryptic built-in message.
+    if not _is_auto_mode() and re.search(r"<\(", subcmd):
         _exit_with_decision(
             "Process substitution `<(...)` triggers a Claude Code permission prompt. "
             "Run each command separately and diff the output files instead:\n"
@@ -3023,9 +3882,13 @@ def _check_subcmd(subcmd: str, fetch_seen: bool) -> tuple[bool, bool]:
         )
 
     # Multiline `python -c` triggers Claude Code's "empty quotes before dash"
-    # heuristic when the inline code contains flag-like strings (e.g. --scope).
-    # Block and redirect to a temp-file workflow.
-    if re.match(r"^\s*(?:uv\s+run\s+)?python[3]?\s+-c\s+", subcmd) and "\n" in subcmd:
+    # heuristic in non-auto modes when the inline code contains flag-like strings
+    # (e.g. --scope).  Block and redirect to a temp-file workflow.
+    if (
+        not _is_auto_mode()
+        and re.match(r"^\s*(?:uv\s+run\s+)?python[3]?\s+-c\s+", subcmd)
+        and "\n" in subcmd
+    ):
         _exit_with_decision(
             "Multiline `python -c` triggers a Claude Code permission prompt "
             "(inline flags hit the built-in argument validator). "
@@ -3035,62 +3898,34 @@ def _check_subcmd(subcmd: str, fetch_seen: bool) -> tuple[bool, bool]:
             matched_segment=subcmd[:200],
         )
 
+    # Strip top-level heredoc bodies once so pipes and rule checks never inspect
+    # literal heredoc data (Markdown tables, code examples, etc.). PMG rules still
+    # check raw heredoc bodies for PMG_* config overrides written to shell profiles.
+    subcmd_eval = _strip_top_level_heredoc_bodies(subcmd)
+    if subcmd_eval != subcmd and "PMG_" in subcmd:
+        check_pmg_safety(subcmd)
+
     # Check pipe segments and subshells FIRST — deny/ask on dangerous segments
     # must happen before any "allow" rule on the full command can short-circuit.
-    subcmd_no_subshells = strip_subshells(subcmd)
+    subcmd_no_subshells = strip_subshells(subcmd_eval)
     pipe_segments = split_pipes(subcmd_no_subshells)
     before_pipes = len(_pending_decisions)
     pipes_covered = _check_pipes(subcmd_no_subshells, fetch_seen)
     pipes_matched = len(_pending_decisions) > before_pipes
 
-    subshells_covered = True
-    for raw_inner in extract_subshells(subcmd):
-        for inner in split_commands(raw_inner):
-            if _FETCH_PATTERN.search(inner):
-                fetch_seen = True
-            inner_no_subshells = strip_subshells(inner)
-            inner_skip = frozenset({"cat-heredoc"}) if ">" not in inner else None
-            if inner_no_subshells != inner:
-                saved_pending = list(_pending_decisions)
-                _check_rules(inner, fetch_seen, skip_rules=inner_skip)
-                _pending_decisions[:] = saved_pending
-            inner_pipes = split_pipes(inner_no_subshells)
-            before_inner_pipes = len(_pending_decisions)
-            inner_pipes_covered = _check_pipes(inner_no_subshells, fetch_seen)
-            inner_pipes_matched = len(_pending_decisions) > before_inner_pipes
-            inner_fetch = _check_fetch_command(
-                inner_pipes[0] if inner_pipes else inner_no_subshells
-            )
-            before_inner_outer = len(_pending_decisions)
-            if len(inner_pipes) > 1 and inner_pipes_matched:
-                saved_pending = list(_pending_decisions)
-                _check_rules(inner_no_subshells, fetch_seen, skip_rules=inner_skip)
-                _pending_decisions[:] = saved_pending
-                inner_rule_matched = _check_rules(inner_pipes[0], fetch_seen, skip_rules=inner_skip)
-            else:
-                inner_rule_matched = _check_rules(
-                    inner_no_subshells, fetch_seen, skip_rules=inner_skip
-                )
-            inner_outer_matched = (
-                inner_fetch or inner_rule_matched or (len(_pending_decisions) > before_inner_outer)
-            )
-            inner_has_explicit_allow = any(
-                d.action == "allow" for d in _pending_decisions[before_inner_outer:]
-            )
-            if not (inner_outer_matched and (inner_pipes_covered or inner_has_explicit_allow)):
-                subshells_covered = False
+    fetch_seen, subshells_covered = _check_extracted_subshells(subcmd, fetch_seen)
 
     # Check curl/wget on the leading segment (with subshells stripped) so piped
     # or subshell-bearing fetches require all segments and subshells to be covered.
     fetch_matched = _check_fetch_command(pipe_segments[0] if pipe_segments else subcmd_no_subshells)
 
-    # Ensure whole-subcommand block rules still run on the raw subcmd when
-    # subshells were stripped or when pipes_matched is True, while evaluating
-    # non-block decisions and coverage on subcmd_no_subshells / pipe_segments[0].
+    # Ensure whole-subcommand block rules still run on subcmd_eval when subshells
+    # were stripped or when pipes_matched is True, while evaluating non-block
+    # decisions and coverage on subcmd_no_subshells / pipe_segments[0].
     before_outer = len(_pending_decisions)
-    if subcmd_no_subshells != subcmd or (len(pipe_segments) > 1 and pipes_matched):
+    if subcmd_no_subshells != subcmd_eval or (len(pipe_segments) > 1 and pipes_matched):
         saved_pending = list(_pending_decisions)
-        _check_rules(subcmd, fetch_seen)
+        _check_rules(subcmd_eval, fetch_seen)
         _pending_decisions[:] = saved_pending
     if len(pipe_segments) > 1 and pipes_matched:
         rule_matched = _check_rules(pipe_segments[0], fetch_seen)
@@ -3360,19 +4195,36 @@ def _parse_kill_args(rest: str) -> tuple[str, list[int], list[str]] | None:
     tokens = rest.split()
     pids: list[int] = []
     job_refs: list[str] = []
+    signals: list[str] = []
+    seen_double_dash = False
     i = 0
     while i < len(tokens):
         tok = tokens[i]
-        if tok == "--":
+        if not seen_double_dash and tok == "--":
+            seen_double_dash = True
             i += 1
             continue
-        # Signal flags: -9, -SIGTERM, -TERM, -s TERM
-        if tok == "-s" and i + 1 < len(tokens):
-            i += 2  # skip -s and signal name
-            continue
-        if re.match(r"^-[A-Za-z]", tok) or re.match(r"^-\d+$", tok):
-            i += 1
-            continue
+        if not seen_double_dash:
+            # Signal flags: -s TERM, -n 0, --signal TERM, --signal=TERM
+            if tok in ("-s", "-n", "--signal") and i + 1 < len(tokens):
+                signals.append(tokens[i + 1])
+                i += 2  # skip flag and signal name
+                continue
+            if tok.startswith("--signal="):
+                signals.append(tok.split("=", 1)[1])
+                i += 1
+                continue
+            # Signal flags: -9, -0, -SIGTERM, -TERM
+            if re.match(r"^-[A-Za-z]", tok) or re.match(r"^-\d+$", tok):
+                signals.append(tok[1:])
+                i += 1
+                continue
+            # Any other flag before `--` (e.g. --queue or unknown --long option):
+            # record it so it cannot masquerade as a pure signal-0 liveness check.
+            if tok.startswith("-"):
+                signals.append(tok)
+                i += 1
+                continue
         # Job reference: %N
         if tok.startswith("%"):
             job_refs.append(tok)
@@ -3382,6 +4234,11 @@ def _parse_kill_args(rest: str) -> tuple[str, list[int], list[str]] | None:
         with contextlib.suppress(ValueError):
             pids.append(int(tok))  # ignore unrecognized tokens
         i += 1
+
+    # Signal 0 (kill -0 / kill -s 0 / kill -n 0) is a read-only liveness check
+    # that delivers no signal — allow through unless another signal was also given.
+    if signals == ["0"]:
+        return None
 
     return ("kill", pids, job_refs)
 
@@ -4814,9 +5671,27 @@ def _handle_websearch(tool_input: dict) -> NoReturn:
     sys.exit(0)
 
 
+def _iter_bypass_segments(subcmd: str, *, depth: int = 0) -> list[str]:
+    """Recursively expand pipes and nested substitutions for `GUARD_BYPASS=1` checks."""
+    eval_cmd = _strip_top_level_heredoc_bodies(subcmd)
+    segments = [subcmd]
+    if eval_cmd != subcmd:
+        segments.append(eval_cmd)
+    segments.extend(split_pipes(strip_subshells(eval_cmd))[1:])
+    if depth < 8:
+        for raw_inner in extract_subshells(subcmd):
+            for inner_sub in split_commands(raw_inner):
+                segments.extend(_iter_bypass_segments(inner_sub, depth=depth + 1))
+    return segments
+
+
 def _handle_bash_command(command: str) -> NoReturn:
     """Process a Bash command through all guard checks. Always exits."""
-    global _defer_decisions
+    global _defer_decisions, _effective_git_cwds, _track_git_cwd
+    _effective_git_cwds = set()
+    _track_git_cwd = bool(_TRUSTED_GIT_DIRS) or (
+        "git" in command and ("cd" in command or "pushd" in command or "popd" in command)
+    )
     if not command:
         sys.exit(0)
 
@@ -4834,16 +5709,7 @@ def _handle_bash_command(command: str) -> NoReturn:
         _pending_decisions.clear()
         subcmds = split_commands(real_cmd)
         for subcmd in subcmds:
-            bypass_segments = [
-                subcmd,
-                *split_pipes(strip_subshells(subcmd))[1:],
-                *(
-                    inner_sub
-                    for raw_inner in extract_subshells(subcmd)
-                    for inner_sub in split_commands(raw_inner)
-                ),
-            ]
-            for seg in bypass_segments:
+            for seg in _iter_bypass_segments(subcmd):
                 _check_fetch_command(seg)
                 check_pmg_safety(strip_shell_keyword(seg))
                 stripped = strip_env_prefix(strip_shell_keyword(seg))
@@ -4862,7 +5728,8 @@ def _handle_bash_command(command: str) -> NoReturn:
             )
         sys.exit(0)
 
-    subcmds = split_commands(command)
+    subcmd_pairs = _split_commands_with_delims(command)
+    subcmds = [seg for seg, _ in subcmd_pairs]
 
     # Block cd && git compounds before processing individual subcommands
     _check_cd_git_compound(subcmds, command)
@@ -4871,10 +5738,13 @@ def _handle_bash_command(command: str) -> NoReturn:
     _pending_decisions.clear()
     fetch_seen = False
     covered_subcmds = 0
-    for subcmd in subcmds:
+    cwd_state = _CwdFlowState()
+    for subcmd, prev_delim in subcmd_pairs:
+        subshell_closes = _enter_cwd_scopes(subcmd, cwd_state, prev_delim=prev_delim)
         fetch_seen, subcmd_covered = _check_subcmd(subcmd, fetch_seen)
         if subcmd_covered:
             covered_subcmds += 1
+        _exit_cwd_scopes(subshell_closes, cwd_state)
 
     all_subcmds_covered = bool(subcmds) and (covered_subcmds == len(subcmds))
     had_pending = bool(_pending_decisions)
@@ -4882,6 +5752,8 @@ def _handle_bash_command(command: str) -> NoReturn:
         len(subcmds) == 1
         and len(split_pipes(command)) == 1
         and "$(" not in command
+        and "<(" not in command
+        and ">(" not in command
         and "`" not in command
         and "\n" not in command
     )
@@ -5012,7 +5884,7 @@ def _handle_mcp_tool(tool_name: str, tool_input: dict) -> NoReturn:
 
 
 def main() -> None:
-    global _session_id, _tool_use_id
+    global _session_id, _tool_use_id, _permission_mode
 
     # Load user-defined extra rules (deferred from module level to avoid
     # side effects during import and to keep rule loading in one place).
@@ -5049,9 +5921,11 @@ def main() -> None:
 
     data = _parse_hook_input()
 
-    # Extract session/tool context for logging
+    # Extract session/tool context for logging and mode-aware rules
     _session_id = data.get("session_id")
     _tool_use_id = data.get("tool_use_id")
+    raw_perm_mode = data.get("permission_mode")
+    _permission_mode = raw_perm_mode if isinstance(raw_perm_mode, str) else ""
 
     # PostToolUse: observational logging only (no blocking)
     hook_event = data.get("hook_event_name", _HOOK_EVENT_NAME)
