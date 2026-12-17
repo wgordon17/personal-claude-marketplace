@@ -634,3 +634,85 @@ def test_collect_resolves_mentions_in_initial_message_text(
     dm_results = [r for r in results if r["source"] == "dm"]
     assert len(dm_results) == 1
     assert dm_results[0]["messages"][0]["text"] == "hey Bo Sample can you review this?"
+
+
+@patch("standup_tool.collectors.slack_activity.time.sleep")
+def test_search_retries_on_http_429_and_succeeds(mock_sleep):
+    session = MagicMock()
+    resp_429 = MagicMock(status_code=429, headers={"Retry-After": "3"})
+    resp_200 = MagicMock(status_code=200)
+    resp_200.json.return_value = {
+        "ok": True,
+        "messages": {
+            "matches": [{"text": "after retry", "ts": "1"}],
+            "paging": {"pages": 1, "page": 1},
+        },
+    }
+    session.get.side_effect = [resp_429, resp_200]
+
+    results = slack_activity.search_messages(session, "test query")
+
+    assert len(results) == 1
+    assert results[0]["text"] == "after retry"
+    mock_sleep.assert_called_once_with(3)
+    assert session.get.call_count == 2
+
+
+@patch("standup_tool.collectors.slack_activity.time.sleep")
+def test_search_http_429_exhaustion_returns_empty_list(mock_sleep):
+    session = MagicMock()
+    resp_429 = MagicMock(status_code=429, headers={"Retry-After": "2"})
+    session.get.return_value = resp_429
+
+    results = slack_activity.search_messages(session, "test query")
+
+    assert results == []
+    assert session.get.call_count == slack_activity._MAX_RETRIES
+    assert mock_sleep.call_count == slack_activity._MAX_RETRIES
+    mock_sleep.assert_called_with(2)
+
+
+@pytest.mark.parametrize("status_code", [401, 403])
+def test_fetch_thread_raises_on_http_auth_error(status_code):
+    session = MagicMock()
+    session.get.return_value = MagicMock(status_code=status_code)
+
+    with pytest.raises(PermissionError, match=f"HTTP {status_code}"):
+        slack_activity._fetch_thread(session, "CEXAMPLE01", "1714000000.000100")
+
+
+@pytest.mark.parametrize("error_code", ["invalid_auth", "token_revoked", "account_inactive"])
+def test_fetch_thread_raises_on_json_auth_error(error_code):
+    session = MagicMock()
+    resp = MagicMock(status_code=200)
+    resp.json.return_value = {"ok": False, "error": error_code}
+    session.get.return_value = resp
+
+    with pytest.raises(PermissionError, match=error_code):
+        slack_activity._fetch_thread(session, "CEXAMPLE01", "1714000000.000100")
+
+
+def test_fetch_thread_fatal_error_propagates():
+    session = MagicMock()
+    session.get.side_effect = ConnectionError("network down")
+
+    with pytest.raises(ConnectionError, match="network down"):
+        slack_activity._fetch_thread(session, "CEXAMPLE01", "1714000000.000100")
+
+
+def test_fetch_thread_non_fatal_error_returns_empty():
+    session = MagicMock()
+    resp = MagicMock(status_code=200)
+    resp.json.side_effect = ValueError("malformed json")
+    session.get.return_value = resp
+
+    assert slack_activity._fetch_thread(session, "CEXAMPLE01", "1714000000.000100") == []
+
+
+def test_fetch_thread_non_auth_api_error_returns_empty():
+    session = MagicMock()
+    resp = MagicMock(status_code=200)
+    resp.json.return_value = {"ok": False, "error": "thread_not_found"}
+    session.get.return_value = resp
+
+    assert slack_activity._fetch_thread(session, "CEXAMPLE01", "1714000000.000100") == []

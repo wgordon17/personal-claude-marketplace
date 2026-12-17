@@ -4,10 +4,12 @@
 
 ```bash
 make all                     # Lint + test + typecheck (CI runs this)
-make format                  # Auto-fix: uv run ruff format . && uv run ruff check --fix .
+make format                  # Auto-fix: uv run ruff format . && uv run ruff check --fix . + make format-standup
 make test                    # uv run pytest + make test-review-rules + make test-standup
 make lint-review-rules       # uv lock --check + ruff check/format for code-quality/review-rules
+make lint-standup            # uv lock --check + ruff check/format for standup
 make typecheck-review-rules  # Pyright typecheck for code-quality/review-rules
+make typecheck-standup       # Pyright typecheck for standup
 make test-review-rules       # Run isolated uv project tests in code-quality/review-rules/tests/
 make test-standup            # Run standup plugin tests (cd standup && uv run --group dev pytest)
 ```

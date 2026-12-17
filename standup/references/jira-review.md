@@ -52,7 +52,7 @@ Only classify a failure as an infrastructure flake when you can cite a concrete 
   - `reviewer`: Record as completed review work and check whether follow-up re-review is needed.
 - **PR hygiene (all open PRs):**
   - **Age vs. review state:** Flag PRs created >3 days ago with `review_decision` empty or `REVIEW_REQUIRED`.
-  - **Missing reviewers:** Flag PRs needing review where `reviewRequests` is empty, and suggest reviewers from `team-members.yaml` or recent Slack/PR history.
+  - **Missing reviewers:** Flag PRs needing review where `reviewers` (in `.digest.json`) or `review_requests` (in `.collect-output.json`) is empty, and suggest reviewers from `team-members.yaml` or recent Slack/PR history.
   - **Non-draft PRs with no reviews:** Flag non-draft PRs that have zero reviews or requested reviewers.
   - **Blocking epics:** Flag parent epics marked complete while child stories remain in `Code Review` with stale PRs.
 - **Branch vs. PR title Jira key mismatch:**

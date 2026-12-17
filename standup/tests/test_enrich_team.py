@@ -472,9 +472,9 @@ def test_ldap_chain_walk_and_enrich_from_ldap_strategies() -> None:
 
 
 def test_enrich_from_ldap_does_not_guess_identity_without_social_url_attr() -> None:
-    """A GitHub login or display name is attacker-chosen; without a social-URL attribute to
-    verify against, neither may be used to pick a directory entry. An explicit directory_uid
-    is still trusted."""
+    """A GitHub login, display name, or public-email-derived uid is attacker-chosen; without a
+    social-URL attribute to verify against, none may be used to pick a directory entry. Only a
+    locally configured existing directory_uid is trusted."""
     ldap = dataclasses.replace(_enabled_ldap(), social_url_attr=None, worker_id_attr=None)
     queries: list[str] = []
 
@@ -484,20 +484,175 @@ def test_enrich_from_ldap_does_not_guess_identity_without_social_url_attr() -> N
 
     members = [
         {"github": "mallory", "name": "Victim Person"},
-        {"github": "trent", "directory_uid": "victim"},
+        {"github": "eve", "directory_uid": "victim"},
+        {"github": "trent"},
     ]
+    existing = {"trent": {"directory_uid": "victim"}}
     with (
         patch.object(enrich_team, "_ldap_available", return_value=True),
         patch.object(enrich_team, "_ldap_query", side_effect=fake_ldap_query),
     ):
-        result = enrich_from_ldap(members, {}, ldap)
+        result = enrich_from_ldap(members, existing, ldap)
 
     by_gh = {m["github"]: m for m in result}
     assert "jira_email" not in by_gh["mallory"]
     assert by_gh["mallory"]["name"] == "Victim Person"
     assert "directory_uid" not in by_gh["mallory"]
+    assert "jira_email" not in by_gh["eve"]
+    assert "directory_uid" not in by_gh["eve"]
     assert queries == ["(uid=victim)"]
     assert by_gh["trent"]["jira_email"] == "victim@example.com"
+
+
+def test_enrich_from_github_profiles_gates_directory_uid_on_social_url_attr_and_tolerates_timeout():
+    ldap_no_social = dataclasses.replace(_enabled_ldap(), social_url_attr=None)
+
+    def fake_run(cmd: list[str], **kwargs):
+        login = cmd[2].split("/", 1)[1]
+        if login == "slow-user":
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=10)
+        return MagicMock(returncode=0, stdout=f"Name {login}\t{login}@example.com\n", stderr="")
+
+    members = [{"github": "ada-example"}, {"github": "slow-user"}, {"github": "bo-sample"}]
+    with patch("subprocess.run", side_effect=fake_run):
+        res = enrich_from_github_profiles(members, {}, ldap_no_social)
+
+    assert [m["github"] for m in res] == ["ada-example", "slow-user", "bo-sample"]
+    assert res[0]["name"] == "Name ada-example"
+    assert "directory_uid" not in res[0]
+    assert "name" not in res[1]
+    assert res[2]["name"] == "Name bo-sample"
+    assert "directory_uid" not in res[2]
+
+
+def test_enrich_from_ldap_strips_unverified_directory_uid_on_miss_or_unavailable() -> None:
+    ldap = _enabled_ldap()
+
+    # When LDAP is unavailable, unverified member directory_uid is stripped
+    members_unavail = [{"github": "eve", "directory_uid": "victim"}]
+    with patch.object(enrich_team, "_ldap_available", return_value=False):
+        res_unavail = enrich_from_ldap(members_unavail, {}, ldap)
+    assert "directory_uid" not in res_unavail[0]
+
+    # When LDAP verification fails (no match / social URL mismatch), directory_uid is stripped
+    members_miss = [{"github": "eve", "directory_uid": "victim"}]
+    with (
+        patch.object(enrich_team, "_ldap_available", return_value=True),
+        patch.object(enrich_team, "_ldap_query", return_value=None),
+    ):
+        res_miss = enrich_from_ldap(members_miss, {}, ldap)
+    assert "directory_uid" not in res_miss[0]
+
+    # Non-LDAP-safe email local-part (e.g. '+' subaddressing) is ignored and falls back to gh_login
+    def fake_gh_plus(cmd: list[str], **kwargs):
+        return MagicMock(returncode=0, stdout="Ada Plus\tada+gh@example.com\n", stderr="")
+
+    with patch("subprocess.run", side_effect=fake_gh_plus):
+        res_plus = enrich_from_github_profiles([{"github": "ada-plus"}], {}, ldap)
+    assert "directory_uid" not in res_plus[0]
+
+    queries: list[str] = []
+
+    def fake_ldap_query(ldap_filter: str, attrs: list[str], cfg: LdapConfig) -> str | None:
+        queries.append(ldap_filter)
+        return (
+            "dn: uid=ada-plus\nuid: ada-plus\ncn: Ada Plus\nmail: ada@example.com\n"
+            "socialURL: Github->https://github.com/ada-plus\n"
+        )
+
+    with (
+        patch.object(enrich_team, "_ldap_available", return_value=True),
+        patch.object(enrich_team, "_ldap_query", side_effect=fake_ldap_query),
+    ):
+        res_fallback = enrich_from_ldap(
+            [{"github": "ada-plus", "directory_uid": "ada+gh"}], {}, ldap
+        )
+    assert queries == ["(uid=ada-plus)"]
+    assert res_fallback[0]["jira_email"] == "ada@example.com"
+
+
+def test_build_slack_email_map_exhausts_retries_on_exceptions_and_api_errors(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    target_emails: dict[str, dict] = {"ada@example.com": {"github": "ada-example"}}
+
+    # Case A: repeated exceptions exhaust max_retries
+    session_err = MagicMock()
+    session_err.get.side_effect = RuntimeError("network down")
+    with (
+        caplog.at_level(logging.WARNING),
+        patch("standup_tool.enrich_team.time.sleep") as mock_sleep,
+    ):
+        result_err = enrich_team._build_slack_email_map(session_err, target_emails)
+
+    assert result_err == {}
+    assert session_err.get.call_count == 4
+    assert [c.args[0] for c in mock_sleep.call_args_list] == [2, 4, 8]
+    assert "Slack users.list failed after 3 retries" in caplog.text
+
+    # Case B: non-auth / non-ratelimit ok=False errors exhaust retries
+    caplog.clear()
+    session_api = MagicMock()
+    resp_err = MagicMock(status_code=200)
+    resp_err.json.return_value = {"ok": False, "error": "internal_error"}
+    session_api.get.return_value = resp_err
+    with (
+        caplog.at_level(logging.WARNING),
+        patch("standup_tool.enrich_team.time.sleep") as mock_sleep_api,
+    ):
+        result_api = enrich_team._build_slack_email_map(session_api, target_emails)
+
+    assert result_api == {}
+    assert session_api.get.call_count == 4
+    assert [c.args[0] for c in mock_sleep_api.call_args_list] == [2, 4, 8]
+    assert "Slack users.list error after retries: internal_error" in caplog.text
+
+
+def test_run_enrichment_loads_existing_team_members_yaml_from_disk(
+    acme_config: Config,
+    cfg_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import yaml
+
+    monkeypatch.delenv("STANDUP_SLACK_COOKIE", raising=False)
+    existing_file = cfg_dir / "team-members.yaml"
+    existing_file.write_text(
+        yaml.safe_dump(
+            [
+                {
+                    "name": "Ada Custom",
+                    "github": "ada-example",
+                    "jira_email": "ada-custom@example.com",
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    gh_calls: list[list[str]] = []
+
+    def fake_gh(cmd: list[str], **kwargs):
+        gh_calls.append(cmd)
+        mock = MagicMock(returncode=0, stderr="")
+        if "orgs/acme/members" in cmd:
+            mock.stdout = "ada-example\nbo-sample\n"
+        elif "users/bo-sample" in cmd:
+            mock.stdout = "Bo Sample\tbo@example.com\n"
+        else:
+            mock.stdout = ""
+        return mock
+
+    with patch("subprocess.run", side_effect=fake_gh):
+        run_enrichment(acme_config)
+
+    # Fully enriched ada-example from disk is not re-fetched via users/ada-example
+    assert not any("users/ada-example" in cmd for cmd in gh_calls)
+    written = yaml.safe_load(existing_file.read_text(encoding="utf-8"))
+    by_gh = {m["github"]: m for m in written}
+    assert by_gh["ada-example"]["name"] == "Ada Custom"
+    assert by_gh["ada-example"]["jira_email"] == "ada-custom@example.com"
+    assert by_gh["bo-sample"]["name"] == "Bo Sample"
 
 
 def test_run_enrichment_dry_run_outputs_yaml_without_writing_file(

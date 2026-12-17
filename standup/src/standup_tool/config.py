@@ -141,35 +141,31 @@ def tighten_mode(path: Path) -> None:
         raise ConfigError(f"Failed to tighten permissions on {path}: {exc}") from exc
 
 
-def secret_path(name: str) -> Path:
-    """Resolve a bare secret filename inside config_dir(), rejecting symlinks and tightening."""
+def _resolve_bare_path(name: str, kind: str) -> Path:
+    """Resolve a bare *kind* filename inside config_dir(), rejecting symlinks."""
     if not is_bare_filename(name):
-        raise ConfigError(f"Invalid secret filename: {name!r}")
+        raise ConfigError(f"Invalid {kind} filename: {name!r}")
     p = config_dir() / name
     if p.is_symlink():
         raise ConfigError(f"Refusing symlink at {p}")
+    return p
+
+
+def secret_path(name: str) -> Path:
+    """Resolve a bare secret filename inside config_dir(), rejecting symlinks and tightening."""
+    p = _resolve_bare_path(name, "secret")
     tighten_mode(p)
     return p
 
 
 def config_path(name: str) -> Path:
     """Resolve a bare config filename inside config_dir(), rejecting symlinks."""
-    if not is_bare_filename(name):
-        raise ConfigError(f"Invalid config filename: {name!r}")
-    p = config_dir() / name
-    if p.is_symlink():
-        raise ConfigError(f"Refusing symlink at {p}")
-    return p
+    return _resolve_bare_path(name, "config")
 
 
 def state_path(name: str) -> Path:
     """Resolve a bare state filename inside config_dir(), rejecting symlinks."""
-    if not is_bare_filename(name):
-        raise ConfigError(f"Invalid state filename: {name!r}")
-    p = config_dir() / name
-    if p.is_symlink():
-        raise ConfigError(f"Refusing symlink at {p}")
-    return p
+    return _resolve_bare_path(name, "state")
 
 
 def write_private(path: Path, text: str) -> None:

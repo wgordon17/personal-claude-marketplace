@@ -1,7 +1,9 @@
 """Tests for gmail.py."""
 
 import base64
+from collections.abc import Callable
 from datetime import date
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -16,7 +18,7 @@ def _setup_batch_service(mock_service, raw_messages: list[dict]) -> None:
         "nextPageToken": None,
     }
 
-    def make_batch(callback=None):
+    def make_batch(callback: Callable[..., Any] | None = None):
         batch = MagicMock()
         requests: list = []
 
@@ -26,6 +28,7 @@ def _setup_batch_service(mock_service, raw_messages: list[dict]) -> None:
         batch.add = orig_add
 
         def do_execute():
+            assert callback is not None
             for i in range(len(requests)):
                 if i < len(raw_messages):
                     callback(str(i), raw_messages[i], None)
@@ -173,7 +176,7 @@ def test_collect_handles_batch_chunking_over_20_messages():
     delivered = [0]
     batch_call_count = [0]
 
-    def make_batch(callback=None):
+    def make_batch(callback: Callable[..., Any] | None = None):
         batch_call_count[0] += 1
         batch = MagicMock()
         reqs: list = []
@@ -182,6 +185,7 @@ def test_collect_handles_batch_chunking_over_20_messages():
             reqs.append(req)
 
         def execute():
+            assert callback is not None
             for _ in reqs:
                 if delivered[0] < len(raw_msgs):
                     callback(str(delivered[0]), raw_msgs[delivered[0]], None)
@@ -217,7 +221,7 @@ def test_collect_batch_partial_failure_skips_failed_message():
         "nextPageToken": None,
     }
 
-    def make_batch(callback=None):
+    def make_batch(callback: Callable[..., Any] | None = None):
         batch = MagicMock()
         requests: list = []
 
@@ -225,6 +229,7 @@ def test_collect_batch_partial_failure_skips_failed_message():
             requests.append(req)
 
         def execute():
+            assert callback is not None
             callback("0", good_msg, None)
             callback("1", None, Exception("fetch failed"))
 
@@ -242,3 +247,31 @@ def test_collect_batch_partial_failure_skips_failed_message():
 
     assert len(result) == 1
     assert result[0]["subject"] == "Good Message"
+
+
+def test_extract_body_multipart_picks_text_plain():
+    payload = {
+        "parts": [
+            {"mimeType": "text/html", "body": {"data": _encode("<p>HTML part</p>")}},
+            {"mimeType": "text/plain", "body": {"data": _encode("Plain text part")}},
+        ]
+    }
+    assert gmail._extract_body(payload) == "Plain text part"
+
+
+def test_collect_returns_empty_list_when_no_messages_match():
+    mock_creds = MagicMock()
+    mock_service = MagicMock()
+    mock_service.users().messages().list().execute.return_value = {
+        "messages": [],
+        "nextPageToken": None,
+    }
+
+    with (
+        patch("standup_tool.collectors.gmail.get_credentials", return_value=mock_creds),
+        patch("standup_tool.collectors.gmail.build", return_value=mock_service),
+    ):
+        result = gmail.collect(date(2026, 4, 20), date(2026, 4, 23))
+
+    assert result == []
+    mock_service.new_batch_http_request.assert_not_called()

@@ -20,7 +20,7 @@ from standup_tool.config import (
     RepoEntry,
 )
 from standup_tool.slack_auth import SlackAuthError, SlackCredentials
-from standup_tool.verify import VERIFY_NAMES, check_one, run_verify
+from standup_tool.verify import VERIFY_NAMES, VerifyStatus, check_one, run_verify
 
 
 def test_verify_names_cover_registry_plus_ldap_and_permissions():
@@ -370,7 +370,7 @@ def test_verify_edge_cases_unknown_check_google_cache_and_full_failure(
         check_one("unknown_collector", acme_config, cfg_dir)
 
     # Shared google_cache invokes get_credentials once across calendar, gmail, drive
-    cache: dict[str, tuple[str, str]] = {}
+    cache: dict[str, tuple[VerifyStatus, str]] = {}
     with patch("standup_tool.verify.get_credentials", return_value=MagicMock()) as mock_creds:
         assert check_one("calendar", acme_config, cfg_dir, google_cache=cache)[0] == "ok"
         assert check_one("gmail", acme_config, cfg_dir, google_cache=cache)[0] == "ok"

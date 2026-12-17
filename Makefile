@@ -1,4 +1,4 @@
-.PHONY: all lint lint-review-rules lint-standup format test test-review-rules test-standup test-llm test-live typecheck typecheck-review-rules prek prek-install eval eval-changed eval-update-baselines eval-coverage-check
+.PHONY: all lint lint-review-rules lint-standup format format-standup test test-review-rules test-standup test-llm test-live typecheck typecheck-review-rules typecheck-standup prek prek-install eval eval-changed eval-update-baselines eval-coverage-check
 
 all: lint test typecheck  ## Full check suite (lint + test + typecheck)
 
@@ -9,12 +9,15 @@ lint: lint-review-rules lint-standup  ## Ruff lint + format check
 lint-review-rules:  ## Lock check + Ruff lint/format check for code-quality/review-rules
 	cd code-quality/review-rules && uv lock --check && uv run --group dev ruff check . && uv run --group dev ruff format --check .
 
-lint-standup:  ## Ruff lint + format check for standup plugin
-	cd standup && uv run --group dev ruff check . && uv run --group dev ruff format --check .
+lint-standup:  ## Lock check + Ruff lint/format check for standup plugin
+	cd standup && uv lock --check && uv run --group dev ruff check . && uv run --group dev ruff format --check .
 
-format:  ## Auto-format with ruff
+format: format-standup  ## Auto-format with ruff
 	uv run ruff format .
 	uv run ruff check --fix .
+
+format-standup:  ## Auto-format standup plugin with ruff
+	cd standup && uv run --group dev ruff format . && uv run --group dev ruff check --fix .
 
 test: test-review-rules test-standup  ## Run pytest (excludes LLM integration and live/network tests)
 	uv run pytest -m "not llm and not eval and not slow"
@@ -31,11 +34,14 @@ test-llm:  ## Run LLM integration tests (requires Vertex AI credentials)
 test-live:  ## Run live/network-dependent smoke tests (requires network access)
 	RUN_LIVE_TESTS=1 uv run pytest -m slow -v
 
-typecheck: typecheck-review-rules  ## Pyright type checking (dev-guard/hooks)
+typecheck: typecheck-review-rules typecheck-standup  ## Pyright type checking
 	uv run pyright
 
 typecheck-review-rules:  ## Pyright typecheck for code-quality/review-rules
 	cd code-quality/review-rules && uv run --group dev pyright
+
+typecheck-standup:  ## Pyright typecheck for standup plugin
+	cd standup && uv run --group dev pyright
 
 prek:  ## Run pre-commit on all files
 	uvx prek run --all-files

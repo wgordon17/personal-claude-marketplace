@@ -12,6 +12,7 @@ import re
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import yaml
@@ -35,6 +36,7 @@ log = logging.getLogger(__name__)
 
 _GITHUB_NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _LDAP_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_MAX_ENRICH_WORKERS = 8
 
 
 def _escape_ldap_filter_value(val: str) -> str:
@@ -94,6 +96,35 @@ def _is_fully_enriched(member: dict) -> bool:
     return bool(member.get("name") and member.get("jira_email"))
 
 
+def _fetch_github_profile(gh_login: str) -> tuple[str, str] | None:
+    """Fetch ``(name, email)`` for a GitHub login via ``gh api``."""
+    try:
+        result = subprocess.run(
+            [
+                "gh",
+                "api",
+                f"users/{gh_login}",
+                "--jq",
+                r'[.name // "", .email // ""] | @tsv',
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    # tolerant: gh timeout skips profile fetch for this member
+    except subprocess.TimeoutExpired:
+        log.warning("gh api timed out for %s — skipping profile", gh_login)
+        return None
+
+    if result.returncode != 0:
+        return None
+
+    parts = result.stdout.strip().split("\t")
+    profile_name = parts[0].strip() if len(parts) > 0 else ""
+    profile_email = parts[1].strip() if len(parts) > 1 else ""
+    return profile_name, profile_email
+
+
 def enrich_from_github_profiles(
     members: list[dict],
     existing_by_gh: dict[str, dict],
@@ -104,37 +135,39 @@ def enrich_from_github_profiles(
     if not unenriched:
         return members
 
+    valid_unenriched: list[dict] = []
     for member in unenriched:
         gh_login = member["github"]
-        existing = existing_by_gh.get(gh_login, {})
         if not _GITHUB_NAME_RE.match(gh_login):
             log.warning("Skipping invalid GitHub login %r", gh_login)
             continue
+        valid_unenriched.append(member)
 
-        try:
-            result = subprocess.run(
-                [
-                    "gh",
-                    "api",
-                    f"users/{gh_login}",
-                    "--jq",
-                    r'[.name // "", .email // ""] | @tsv',
-                ],
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-        # tolerant: gh unavailable skips GitHub profile enrichment and returns members unchanged
-        except (FileNotFoundError, subprocess.TimeoutExpired):
-            log.warning("gh api unavailable — skipping GitHub profile enrichment")
-            return members
+    if not valid_unenriched:
+        return members
 
-        if result.returncode != 0:
+    fetched: dict[str, tuple[str, str] | None] = {}
+    with ThreadPoolExecutor(max_workers=min(_MAX_ENRICH_WORKERS, len(valid_unenriched))) as pool:
+        future_map = {
+            pool.submit(_fetch_github_profile, m["github"]): m["github"] for m in valid_unenriched
+        }
+        for future, gh_login in future_map.items():
+            try:
+                fetched[gh_login] = future.result()
+            # tolerant: missing gh binary aborts GitHub profile enrichment cleanly
+            except FileNotFoundError:
+                log.warning("gh api unavailable — skipping GitHub profile enrichment")
+                for pending in future_map:
+                    pending.cancel()
+                return members
+
+    for member in valid_unenriched:
+        profile = fetched.get(member["github"])
+        if not profile:
             continue
-
-        parts = result.stdout.strip().split("\t")
-        profile_name = parts[0].strip() if len(parts) > 0 else ""
-        profile_email = parts[1].strip() if len(parts) > 1 else ""
+        gh_login = member["github"]
+        existing = existing_by_gh.get(gh_login, {})
+        profile_name, profile_email = profile
 
         if profile_name and not existing.get("name"):
             member["name"] = profile_name
@@ -142,16 +175,31 @@ def enrich_from_github_profiles(
 
         if (
             ldap.enabled
+            and ldap.social_url_attr
             and ldap.email_domain
             and profile_email
             and profile_email.lower().endswith(f"@{ldap.email_domain.lower()}")
             and not existing.get("directory_uid")
         ):
             uid = profile_email.split("@")[0]
-            member["directory_uid"] = uid
-            sys.stderr.write(f"  GitHub email: {gh_login} -> {uid}\n")
+            if _LDAP_ID_RE.match(uid):
+                member["directory_uid"] = uid
+                sys.stderr.write(f"  GitHub email: {gh_login} -> {uid}\n")
 
     return members
+
+
+def _lookup_member_ldap(
+    gh_login: str,
+    uid_to_try: str | None,
+    cn_to_try: str | None,
+    ldap: LdapConfig,
+) -> dict | None:
+    """Resolve a single member's LDAP entry by uid then cn."""
+    ldap_data = _ldap_lookup_uid(uid_to_try, gh_login, ldap) if uid_to_try else None
+    if not ldap_data and cn_to_try:
+        ldap_data = _ldap_lookup_cn(cn_to_try, gh_login, ldap)
+    return ldap_data
 
 
 def enrich_from_ldap(
@@ -174,9 +222,52 @@ def enrich_from_ldap(
         return members
 
     if not _ldap_available(ldap):
+        for member in members:
+            member.pop("directory_uid", None)
         return members
 
     github_to_ldap = _build_chain_map(members, existing_by_gh, ldap)
+
+    pending: list[tuple[str, str | None, str | None]] = []
+    for member in members:
+        gh_login = member["github"]
+        existing = existing_by_gh.get(gh_login, {})
+        if _is_fully_enriched(existing) or github_to_ldap.get(gh_login.lower()):
+            continue
+
+        # Guessing a uid from the GitHub login or public email, or matching on display name,
+        # is only safe when the directory entry can be tied back to the GitHub account via
+        # social_url_attr. Only existing.get("directory_uid") is unconditionally trusted.
+        explicit_uid = existing.get("directory_uid")
+        raw_unverified_uid = member.get("directory_uid") if ldap.social_url_attr else None
+        unverified_uid = (
+            raw_unverified_uid
+            if raw_unverified_uid and _LDAP_ID_RE.match(raw_unverified_uid)
+            else None
+        )
+        uid_to_try = explicit_uid or unverified_uid or (gh_login if ldap.social_url_attr else None)
+        if uid_to_try and not _LDAP_ID_RE.match(uid_to_try):
+            log.warning("Skipping invalid LDAP uid %r", uid_to_try)
+            uid_to_try = None
+
+        cn_to_try = None
+        if ldap.social_url_attr:
+            real_name = existing.get("name") or member.get("name")
+            if real_name and real_name != gh_login:
+                cn_to_try = real_name
+
+        if uid_to_try or cn_to_try:
+            pending.append((gh_login, uid_to_try, cn_to_try))
+
+    looked_up: dict[str, dict | None] = {}
+    if pending:
+        with ThreadPoolExecutor(max_workers=min(_MAX_ENRICH_WORKERS, len(pending))) as pool:
+            future_map = {
+                pool.submit(_lookup_member_ldap, gh_login, uid_to_try, cn_to_try, ldap): gh_login
+                for gh_login, uid_to_try, cn_to_try in pending
+            }
+            for future, gh_login in future_map.items():
+                looked_up[gh_login] = future.result()
 
     for member in members:
         gh_login = member["github"]
@@ -184,24 +275,8 @@ def enrich_from_ldap(
         if _is_fully_enriched(existing):
             continue
 
-        ldap_data = github_to_ldap.get(gh_login.lower())
-        # Guessing a uid from the GitHub login, or matching on display name, is only safe when
-        # the directory entry can be tied back to the GitHub account via social_url_attr; a
-        # GitHub display name or login is attacker-chosen. An explicit directory_uid is trusted.
-        explicit_uid = existing.get("directory_uid") or member.get("directory_uid")
-        uid_to_try = explicit_uid or (gh_login if ldap.social_url_attr else None)
-
-        if not ldap_data and uid_to_try:
-            if _LDAP_ID_RE.match(uid_to_try):
-                ldap_data = _ldap_lookup_uid(uid_to_try, gh_login, ldap)
-            else:
-                log.warning("Skipping invalid LDAP uid %r", uid_to_try)
-
-        if not ldap_data and ldap.social_url_attr:
-            real_name = existing.get("name") or member.get("name")
-            if real_name and real_name != gh_login:
-                ldap_data = _ldap_lookup_cn(real_name, gh_login, ldap)
-
+        member.pop("directory_uid", None)
+        ldap_data = github_to_ldap.get(gh_login.lower()) or looked_up.get(gh_login)
         if not ldap_data:
             continue
 

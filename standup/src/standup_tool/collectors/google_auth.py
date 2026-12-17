@@ -6,6 +6,7 @@ import os
 import sys
 import threading
 from pathlib import Path
+from typing import cast
 
 import google_auth_httplib2
 import httplib2
@@ -106,9 +107,9 @@ def get_credentials(config_dir: Path | None = None, *, interactive: bool = False
             "Google OAuth required. Open the URL printed below in your browser, then re-run.",
             file=sys.stderr,
         )
-        creds = flow.run_local_server(port=0, open_browser=False)
-        _save_token(creds, token_path)
-        return creds
+        new_creds = cast(Credentials, flow.run_local_server(port=0, open_browser=False))
+        _save_token(new_creds, token_path)
+        return new_creds
 
 
 def _save_token(creds: Credentials, token_path: Path) -> None:

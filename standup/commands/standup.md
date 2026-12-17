@@ -134,7 +134,7 @@ If a spawned subagent (`standup:standup-draft`, `standup:standup-pr-review`, `st
    ```
    If `standup-history` fails, log the error and continue without history.
 2. **Edit-debrief loop:**
-   `Read` `${CLAUDE_PLUGIN_ROOT}/references/debrief.md` (Part 1) and run the edit-debrief loop on the most recent undebriefed `{date, draft, published}` pair (then `chmod 600 "<config_dir>/.standup-annotations.json"`).
+   `Read` `${CLAUDE_PLUGIN_ROOT}/references/debrief.md` (Part 1) and run the edit-debrief loop on the most recent undebriefed `{date, draft, published}` pair (if written, `chmod 600 "<config_dir>/.standup-annotations.json"`).
 3. **Prepare `<config>` block and spawn `standup:standup-draft`:**
    `Read` `<config_dir>/<standup.template_file>` verbatim (including all `<!-- criteria: ... -->` comments). Spawn `standup:standup-draft` with `<config>` placed **before** the data-boundary instruction:
    ```text

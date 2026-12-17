@@ -333,7 +333,7 @@ async def _async_collect(
     resolved_region = region or os.environ.get("CLOUD_ML_REGION", "us-east5")
 
     try:
-        from anthropic import AsyncAnthropicVertex
+        from anthropic import AsyncAnthropicVertex  # pyright: ignore[reportPrivateImportUsage]
     # fatal
     except ImportError:
         raise

@@ -7,11 +7,13 @@ import dataclasses
 import json
 import logging
 import stat
+import subprocess
 import sys
 import threading
 import urllib.error
 import urllib.request
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
+from http.client import HTTPMessage
 from io import BytesIO, StringIO
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -28,6 +30,7 @@ from standup_tool.cli import (
     _jira_basic_auth,
     _NoRedirectHandler,
     _parse_inline_elements,
+    _resolve_self_dm,
     _standup_to_blocks,
     _write_last_run_marker,
     build_parser,
@@ -612,7 +615,9 @@ def test_backlog_exits_on_http_error(
     argv = ["standup-tool", "backlog", "ACME-123"]
     err_fp = BytesIO(f"Bad Request with {token}".encode())
     mock_opener = MagicMock()
-    mock_opener.open.side_effect = urllib.error.HTTPError("url", 400, "Bad Request", {}, err_fp)
+    mock_opener.open.side_effect = urllib.error.HTTPError(
+        "url", 400, "Bad Request", HTTPMessage(), err_fp
+    )
 
     with (
         patch.object(sys, "argv", argv),
@@ -655,13 +660,15 @@ def test_backlog_exits_and_redacts_secrets_on_url_error(
 def test_backlog_no_redirect_handler_rejects_302_without_following():
     handler = _NoRedirectHandler()
     req = urllib.request.Request("https://acme.atlassian.net/rest/agile/1.0/backlog/issue")
+    redirect_hdrs = HTTPMessage()
+    redirect_hdrs["Location"] = "https://evil.example.com"
     with pytest.raises(urllib.error.HTTPError) as exc_info:
         handler.redirect_request(
             req,
-            None,
+            BytesIO(),
             302,
             "Found",
-            {"Location": "https://evil.example.com"},
+            redirect_hdrs,
             "https://evil.example.com",
         )
     assert exc_info.value.code == 302
@@ -1594,3 +1601,182 @@ def test_verify_cli_subcommand_invokes_run_verify(
     with pytest.raises(SystemExit) as exc_info:
         cli.main(["verify", "--only", "permissions"])
     assert exc_info.value.code == 1
+
+
+def test_resolve_self_dm_matches_author_identity_and_falls_back_to_git_user_name(
+    acme_config: Config,
+):
+    team = [
+        {"name": "Bo Colleague", "jira_email": "bo@example.com"},
+        {"name": "Ada Example", "jira_email": "ada@example.com"},
+    ]
+    cfg_no_self_dm = dataclasses.replace(
+        acme_config,
+        collectors=dataclasses.replace(
+            acme_config.collectors,
+            slack=dataclasses.replace(acme_config.collectors.slack, self_dm_name=None),
+        ),
+    )
+
+    # Matches author_email against team[1], not team[0]
+    assert _resolve_self_dm(None, cfg_no_self_dm, team) == "DM with Ada Example"
+
+    # Explicit --self-dm and config.collectors.slack.self_dm_name take precedence
+    assert _resolve_self_dm("DM with Override", cfg_no_self_dm, team) == "DM with Override"
+    assert _resolve_self_dm(None, acme_config, team) == "DM with Ada Example"
+
+    # Unmatched team falls back to git config user.name
+    other_team = [{"name": "Bo Colleague", "jira_email": "bo@example.com"}]
+    git_mock = MagicMock(returncode=0, stdout="Ada Git\n")
+    with patch("subprocess.run", return_value=git_mock) as mock_run:
+        assert _resolve_self_dm(None, cfg_no_self_dm, other_team) == "DM with Ada Git"
+    mock_run.assert_called_once()
+    assert mock_run.call_args.args[0] == ["git", "config", "user.name"]
+
+    # Returns empty string when neither team nor git user.name yields a name
+    cfg_no_repos = dataclasses.replace(
+        cfg_no_self_dm, identity=IdentityConfig(email=None), repos=()
+    )
+    assert _resolve_self_dm(None, cfg_no_repos, other_team) == ""
+
+    # Missing git binary or timeout falls back to empty string without crashing
+    with patch("subprocess.run", side_effect=FileNotFoundError("no git")):
+        assert _resolve_self_dm(None, cfg_no_self_dm, other_team) == ""
+    with patch(
+        "subprocess.run",
+        side_effect=subprocess.TimeoutExpired(cmd=["git", "config", "user.name"], timeout=10),
+    ):
+        assert _resolve_self_dm(None, cfg_no_self_dm, other_team) == ""
+
+
+def test_standup_history_uses_window_queries_and_buckets_by_local_date(
+    cfg_dir: Path, acme_config: Config, capsys: pytest.CaptureFixture[str]
+):
+    end = date.today()
+    day1 = end - timedelta(days=1)
+    day2 = end - timedelta(days=2)
+    day3 = end - timedelta(days=3)
+    out_of_range = end - timedelta(days=10)
+    ts_today = str(datetime(end.year, end.month, end.day, 9, 0).timestamp())
+    ts_day1 = str(datetime(day1.year, day1.month, day1.day, 9, 30).timestamp())
+    ts_day2 = str(datetime(day2.year, day2.month, day2.day, 9, 30).timestamp())
+    ts_day3 = str(datetime(day3.year, day3.month, day3.day, 10, 0).timestamp())
+    ts_old = str(
+        datetime(out_of_range.year, out_of_range.month, out_of_range.day, 9, 0).timestamp()
+    )
+
+    draft_d1 = ":dart: Key Effort\n• draft 1\n:rocket: Progress & Wins\n• done 1"
+    pub_d1 = ":dart: Key Effort\n• pub 1\n:rocket: Progress & Wins\n• done 1"
+    pub_d1_dup = ":dart: Key Effort\n• pub 1 dup\n:rocket: Progress & Wins\n• dup"
+    pub_d2_ops = ":dart: Key Effort\n• pub 2 ops\n:rocket: Progress & Wins\n• done 2"
+    pub_d3 = ":dart: Key Effort\n• pub 3\n:rocket: Progress & Wins\n• done 3"
+    today_pub = ":dart: Key Effort\n• today\n:rocket: Progress & Wins\n• today"
+    old_pub = ":dart: Key Effort\n• old\n:rocket: Progress & Wins\n• old"
+
+    searched_queries: list[str] = []
+
+    def fake_search(session, query, count=100):
+        searched_queries.append(query)
+        if "to:<@UEXAMPLE01>" in query and ":dart:" in query:
+            return [
+                {"text": draft_d1, "ts": ts_day1},
+                {"text": "not a standup", "ts": ts_day3},
+                {"text": draft_d1, "ts": "not-a-timestamp"},
+                {"text": today_pub, "ts": ts_today},
+                {"text": old_pub, "ts": ts_old},
+            ]
+        if "in:eng" in query and ":dart:" in query:
+            return [
+                {"text": pub_d3, "ts": ts_day3},
+                {"text": pub_d1, "ts": ts_day1},
+                {"text": pub_d1_dup, "ts": ts_day1},
+                {"text": today_pub, "ts": ts_today},
+            ]
+        if "in:ops" in query and ":dart:" in query:
+            return [
+                {"text": pub_d1_dup, "ts": ts_day1},
+                {"text": pub_d2_ops, "ts": ts_day2},
+            ]
+        return []
+
+    session = _make_mock_session()
+    argv = ["standup-tool", "standup-history", "--days", "7", "--output", "-"]
+    with (
+        patch.object(sys, "argv", argv),
+        patch(
+            "standup_tool.cli.get_slack_credentials",
+            return_value=SlackCredentials(token=_FAKE_SLACK_TOK, cookie=_FAKE_SLACK_COOKIE),
+        ),
+        patch("standup_tool.cli.make_session", return_value=session),
+        patch("standup_tool.collectors.slack_activity.search_messages", side_effect=fake_search),
+        patch("standup_tool.cli.time.sleep"),
+    ):
+        cli.main()
+
+    # Window queries use after:/before: once per scope/query — NOT multiplied by 7 days
+    assert all("after:" in q and "before:" in q and "on:" not in q for q in searched_queries)
+    headers = load_template(cfg_dir / acme_config.standup.template_file).headers
+    queries_per_scope = len(_build_standup_queries(headers))
+    num_scopes = 1 + len(acme_config.collectors.slack.standup_channels)
+    assert len(searched_queries) == queries_per_scope * num_scopes
+
+    pairs = json.loads(capsys.readouterr().out)
+    assert pairs == [
+        {"date": day1.isoformat(), "draft": draft_d1, "published": pub_d1},
+        {"date": day2.isoformat(), "draft": "", "published": pub_d2_ops},
+        {"date": day3.isoformat(), "draft": "", "published": pub_d3},
+    ]
+
+
+def test_standup_history_early_exits_when_all_days_matched_and_handles_auth_error(
+    cfg_dir: Path, acme_config: Config, capsys: pytest.CaptureFixture[str]
+):
+    end = date.today()
+    day1 = end - timedelta(days=1)
+    ts_day1 = str(datetime(day1.year, day1.month, day1.day, 9, 0).timestamp())
+    msg = ":dart: Key Effort\n• item\n:rocket: Progress & Wins\n• done"
+
+    searched_queries: list[str] = []
+
+    def fake_search(session, query, count=100):
+        searched_queries.append(query)
+        return [{"text": msg, "ts": ts_day1}]
+
+    session = _make_mock_session()
+    argv = ["standup-tool", "standup-history", "--days", "1", "--output", "-"]
+    with (
+        patch.object(sys, "argv", argv),
+        patch(
+            "standup_tool.cli.get_slack_credentials",
+            return_value=SlackCredentials(token=_FAKE_SLACK_TOK, cookie=_FAKE_SLACK_COOKIE),
+        ),
+        patch("standup_tool.cli.make_session", return_value=session),
+        patch("standup_tool.collectors.slack_activity.search_messages", side_effect=fake_search),
+        patch("standup_tool.cli.time.sleep"),
+    ):
+        cli.main()
+
+    # First query matches the single requested day for self-DM and first standup channel,
+    # skipping remaining queries and the second standup channel.
+    assert len(searched_queries) == 2
+
+    with (
+        patch.object(sys, "argv", argv),
+        patch(
+            "standup_tool.cli.get_slack_credentials",
+            return_value=SlackCredentials(token=_FAKE_SLACK_TOK, cookie=_FAKE_SLACK_COOKIE),
+        ),
+        patch("standup_tool.cli.make_session", return_value=session),
+        patch(
+            "standup_tool.collectors.slack_activity.search_messages",
+            side_effect=PermissionError("invalid_auth xox" + "c-secret123456789012345"),
+        ),
+        patch("standup_tool.cli.time.sleep"),
+        pytest.raises(SystemExit) as exc_info,
+    ):
+        cli.main()
+
+    assert exc_info.value.code == 1
+    err = capsys.readouterr().err
+    assert "xox" + "c-secret123456789012345" not in err
+    assert "xox*-[REDACTED]" in err

@@ -26,17 +26,17 @@ dev = [
     "pytest>=8",
     "pytest-cov",
     "ruff",
+    "pyright>=1.1.408",
 ]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 
+[tool.pyright]
+include = ["src", "tests"]
+pythonVersion = "3.13"
+typeCheckingMode = "standard"
+
 [tool.ruff]
-target-version = "py313"
-line-length = 100
-
-[tool.ruff.lint]
-select = ["E", "W", "F", "I", "UP", "B", "SIM"]
-
-[tool.ruff.format]
-quote-style = "double"
+extend = "../pyproject.toml"
+extend-exclude = []

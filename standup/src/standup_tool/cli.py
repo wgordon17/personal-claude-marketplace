@@ -17,7 +17,7 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Sequence
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -62,20 +62,54 @@ def _strip_secret_keys(obj: Any) -> Any:
     return obj
 
 
+def _get_git_config_value(config: Config, key: str) -> str:
+    """Return ``git config <key>`` from repos[0], or empty string if unavailable."""
+    if not config.repos:
+        return ""
+    try:
+        result = subprocess.run(
+            ["git", "config", key],
+            cwd=config.repos[0].path,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    # tolerant: missing git binary, timeout, or unreadable repo path returns empty string
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        return ""
+    return result.stdout.strip() if result.returncode == 0 else ""
+
+
 def _get_author_email(config: Config) -> str:
     """Return configured identity.email or fall back to `git config user.email` in repos[0]."""
     if config.identity.email:
         return config.identity.email
-    if not config.repos:
-        return ""
-    result = subprocess.run(
-        ["git", "config", "user.email"],
-        cwd=config.repos[0].path,
-        capture_output=True,
-        text=True,
-        timeout=10,
-    )
-    return result.stdout.strip() if result.returncode == 0 else ""
+    return _get_git_config_value(config, "user.email")
+
+
+def _resolve_self_dm(
+    explicit_self_dm: str | None,
+    config: Config,
+    team: Sequence[dict[str, Any]],
+) -> str:
+    """Resolve self-DM channel label from CLI/config, team identity match, or git user.name."""
+    configured = explicit_self_dm or config.collectors.slack.self_dm_name or ""
+    if configured:
+        return configured
+
+    author_email = _get_author_email(config).strip().lower()
+    if author_email and team:
+        for member in team:
+            emails = (
+                str(member.get(field) or "").strip().lower() for field in ("jira_email", "email")
+            )
+            if author_email in emails:
+                name = str(member.get("name") or "").strip()
+                if name:
+                    return f"DM with {name}"
+
+    git_name = _get_git_config_value(config, "user.name")
+    return f"DM with {git_name}" if git_name else ""
 
 
 _JIRA_CLI_CONFIG = Path("~/.config/.jira/.config.yml")
@@ -411,17 +445,52 @@ def _emit_json(payload: Any, out_arg: str | None, default_name: str) -> None:
         write_private(Path(out_arg) if out_arg else state_path(default_name), serialized)
 
 
-def _find_standup_text(
-    session: Any, scope: str, queries: Sequence[str], headers: Sequence[Header], day_str: str
-) -> str | None:
-    """Search one day under *scope* (e.g. ``from:<@U> in:#chan``) and return the text of the
-    first message that looks like a standup, pausing between unsuccessful queries."""
-    for sq in queries:
-        for m in slack_activity.search_messages(session, f"{scope} {sq} on:{day_str}", count=20):
-            if _is_standup(m.get("text", ""), headers):
-                return m["text"]
-        time.sleep(slack_activity.REQUEST_DELAY)
-    return None
+def _message_local_date(msg: dict[str, Any]) -> date | None:
+    """Return the local calendar date of a Slack search match from its ``ts`` field."""
+    raw_ts = msg.get("ts")
+    if not raw_ts or isinstance(raw_ts, bool):
+        return None
+    try:
+        return datetime.fromtimestamp(float(raw_ts)).date()
+    # tolerant: malformed or out-of-range Slack timestamps are skipped
+    except (TypeError, ValueError, OSError, OverflowError):
+        return None
+
+
+def _find_standups_in_range(
+    session: Any,
+    scope: str,
+    queries: Sequence[str],
+    headers: Sequence[Header],
+    start_date: date,
+    until_date: date,
+    existing_by_date: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Search *scope* once per query over ``[start_date, until_date]`` and bucket standups by
+    local calendar date (``YYYY-MM-DD``), keeping the first match per day."""
+    by_date: dict[str, str] = dict(existing_by_date) if existing_by_date else {}
+    target_days = (until_date - start_date).days + 1
+    after_str = (start_date - timedelta(days=2)).isoformat()
+    before_str = (until_date + timedelta(days=2)).isoformat()
+    delay = slack_activity.REQUEST_DELAY
+
+    for i, sq in enumerate(queries):
+        if len(by_date) >= target_days:
+            break
+        if i > 0:
+            time.sleep(delay)
+        query = f"{scope} {sq} after:{after_str} before:{before_str}"
+        for m in slack_activity.search_messages(session, query, count=100):
+            text = m.get("text", "")
+            if not _is_standup(text, headers):
+                continue
+            msg_date = _message_local_date(m)
+            if msg_date is None or msg_date < start_date or msg_date > until_date:
+                continue
+            day_str = msg_date.isoformat()
+            if day_str not in by_date:
+                by_date[day_str] = text
+    return by_date
 
 
 def _standup_history(args: argparse.Namespace, config: Config) -> None:
@@ -442,31 +511,34 @@ def _standup_history(args: argparse.Namespace, config: Config) -> None:
     session, user_id = _slack_auth(config)
 
     end = date.today()
-    drafts_by_date: dict[str, str] = {}
+    until_date = end - timedelta(days=1)
+    start_date = end - timedelta(days=days)
     published_by_date: dict[str, str] = {}
 
     delay = slack_activity.REQUEST_DELAY
     try:
-        for day_offset in range(days):
-            day_str = (end - timedelta(days=day_offset + 1)).isoformat()
+        drafts_by_date = _find_standups_in_range(
+            session,
+            f"from:<@{user_id}> to:<@{user_id}>",
+            standup_queries,
+            headers,
+            start_date,
+            until_date,
+        )
 
-            draft = _find_standup_text(
-                session, f"from:<@{user_id}> to:<@{user_id}>", standup_queries, headers, day_str
-            )
-            if draft:
-                drafts_by_date[day_str] = draft
+        for ch in standup_channels:
+            if len(published_by_date) >= days:
+                break
             time.sleep(delay)
-
-            for ch in standup_channels:
-                published = _find_standup_text(
-                    session, f"from:<@{user_id}> in:{ch}", standup_queries, headers, day_str
-                )
-                if published:
-                    published_by_date[day_str] = published
-                    break
-
-            if day_offset < days - 1:
-                time.sleep(delay)
+            published_by_date = _find_standups_in_range(
+                session,
+                f"from:<@{user_id}> in:{ch}",
+                standup_queries,
+                headers,
+                start_date,
+                until_date,
+                existing_by_date=published_by_date,
+            )
     # fatal
     except PermissionError as exc:
         sys.stderr.write(redact_secrets(f"ERROR: {exc}\n"))
@@ -550,11 +622,7 @@ def _digest(args: argparse.Namespace, config: Config) -> None:
     team = load_team(config_path("team-members.yaml"))
     since, until = _parse_date_range(args.since, args.until)
 
-    self_dm = args.self_dm or config.collectors.slack.self_dm_name or ""
-    if not self_dm and team:
-        first_name = team[0].get("name", "")
-        if first_name:
-            self_dm = f"DM with {first_name}"
+    self_dm = _resolve_self_dm(args.self_dm, config, team)
 
     digest = build_digest(parsed_json, team, since, until, self_dm=self_dm)
 

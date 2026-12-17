@@ -22,7 +22,7 @@ _BRANCH_RE = re.compile(r"\b[A-Z][A-Z0-9_]*-\d+-[a-z0-9][-a-z0-9]*\b")
 _EPOCH_STR_RE = re.compile(r"^\d+(\.\d+)?$")
 
 
-def extract_entities(text: str) -> set[str]:
+def extract_entities(text: str | None) -> set[str]:
     """Find Jira keys, PR refs, and branch names in *text*."""
     if not text:
         return set()
