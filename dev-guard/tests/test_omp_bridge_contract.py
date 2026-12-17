@@ -1390,6 +1390,7 @@ class TestMcpServerSyncContract:
             "playwright",
             "plugin_jira_mcp-atlassian-prod",
             "metadata-service",
+            "t3-code",
         }
     )
 
