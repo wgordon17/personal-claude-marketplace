@@ -1,0 +1,64 @@
+{
+  "data": {
+    "repository": {
+      "pullRequest": {
+        "number": 7,
+        "state": "OPEN",
+        "isDraft": false,
+        "headRefOid": "2222222222222222222222222222222222222222",
+        "mergedAt": null,
+        "closedAt": null,
+        "author": {"login": "operator", "__typename": "User"},
+        "commits": {
+          "nodes": [
+            {
+              "commit": {
+                "statusCheckRollup": null
+              }
+            }
+          ]
+        },
+        "reviews": {
+          "nodes": [
+            {
+              "databaseId": 1001,
+              "state": "COMMENTED",
+              "submittedAt": null,
+              "author": null,
+              "commit": null
+            },
+            {
+              "databaseId": 1002,
+              "state": "APPROVED",
+              "submittedAt": "2026-12-01T11:30:00Z",
+              "author": {"login": "review-bot", "__typename": "Bot"},
+              "commit": null
+            }
+          ]
+        },
+        "comments": {"nodes": []},
+        "reviewThreads": {
+          "nodes": [
+            {
+              "isResolved": false,
+              "firstComment": {
+                "nodes": [
+                  {"databaseId": 2001, "author": {"login": "reviewer-a", "__typename": "User"}}
+                ]
+              },
+              "lastComment": {
+                "nodes": [
+                  {
+                    "databaseId": 2002,
+                    "createdAt": "2026-12-01T11:45:00Z",
+                    "author": {"login": "reviewer-b", "__typename": "User"}
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      }
+    }
+  }
+}

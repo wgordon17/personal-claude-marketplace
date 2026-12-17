@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 12px 16px;
+    color: var(--foreground);
+    font-family: var(--font-sans);
+    font-size: 13px;
+    line-height: 1.45;
+  }
+  a { color: var(--primary); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  h2 {
+    font-size: 14px;
+    font-weight: 600;
+    margin: 14px 0 6px;
+    color: var(--foreground);
+  }
+  .banner {
+    padding: 8px 12px;
+    margin-bottom: 12px;
+    border: 1px solid var(--destructive);
+    border-radius: var(--radius);
+    background: var(--warning-surface);
+    color: var(--destructive);
+    font-weight: 600;
+  }
+  .needs-box {
+    padding: 8px 12px;
+    margin-bottom: 12px;
+    border: 1px solid var(--warning);
+    border-radius: var(--radius);
+    background: var(--warning-surface);
+  }
+  .needs-title { font-weight: 600; margin-bottom: 4px; }
+  .need-item { margin: 2px 0; }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    margin-bottom: 12px;
+  }
+  th, td {
+    border: 1px solid var(--border);
+    padding: 6px 8px;
+    text-align: left;
+    vertical-align: top;
+  }
+  th {
+    font-weight: 600;
+    color: var(--muted-foreground);
+  }
+  .muted { color: var(--muted-foreground); }
+  .line { margin-top: 2px; }
+  .pill {
+    display: inline-block;
+    padding: 1px 6px;
+    margin: 1px 2px 1px 0;
+    border-radius: var(--radius);
+    border: 1px solid var(--border);
+    font-size: 11px;
+    font-weight: 500;
+    white-space: nowrap;
+  }
+  .pill-neutral { color: var(--muted-foreground); border-color: var(--border); }
+  .pill-muted { color: var(--muted-foreground); border-color: var(--border); }
+  .pill-info { color: var(--info); border-color: var(--info); }
+  .pill-primary { color: var(--primary); border-color: var(--primary); }
+  .pill-success { color: var(--success); border-color: var(--success); }
+  .pill-warning {
+    color: var(--warning);
+    border-color: var(--warning);
+    background: var(--warning-surface);
+  }
+  .pill-destructive {
+    color: var(--destructive);
+    border-color: var(--destructive);
+    background: var(--warning-surface);
+  }
+  .legend {
+    margin-top: 8px;
+    font-size: 12px;
+    color: var(--muted-foreground);
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+</style>
+</head>
+<body>
+<div class="needs-box"><div class="needs-title">Needs you (2)</div><div class="need-item">N-1 (4h) [DEMO-12] Review UI copy <a href="https://github.com/example-org/example-repo/pull/8" target="_blank" rel="noopener noreferrer">#8</a></div><div class="need-item">N-2 (12m) [DEMO-11] Approve merge <a href="https://jira.example.com/browse/DEMO-11" target="_blank" rel="noopener noreferrer">DEMO-11</a></div></div>
+<table><thead><tr><th>Feature</th><th>Epic</th><th>Story / Task</th><th>Thread</th><th>PR</th><th>Notes</th></tr></thead><tbody><tr><td rowspan="3"><a href="https://jira.example.com/browse/DEMO-1" target="_blank" rel="noopener noreferrer">DEMO-1</a> Demo feature <span class="pill pill-neutral">In Progress</span></td><td rowspan="2"><a href="https://jira.example.com/browse/DEMO-2" target="_blank" rel="noopener noreferrer">DEMO-2</a> Core API <span class="pill pill-neutral">In Progress</span></td><td rowspan="1"><a href="https://jira.example.com/browse/DEMO-11" target="_blank" rel="noopener noreferrer">DEMO-11</a> Implement endpoint <span class="pill pill-neutral">In Progress</span><div class="line muted"><a href="https://t3.example.com/threads/env-demo/thr-build-11" target="_blank" rel="noopener noreferrer">build</a> done (4d)</div></td><td><a href="https://t3.example.com/threads/env-demo/thr-pr-7" target="_blank" rel="noopener noreferrer">post-ready</a> done (3h)</td><td><a href="https://github.com/example-org/example-repo/pull/7" target="_blank" rel="noopener noreferrer">#7</a> <span class="pill pill-info">Ready</span> <span class="pill pill-success">CR ✓</span> <span class="pill pill-success">CI green</span> <span class="pill pill-success">e2e pass</span> <span class="pill pill-success">merge ✓</span></td><td><div class="line">Ready for merge review <a href="https://github.com/example-org/example-repo/pull/7" target="_blank" rel="noopener noreferrer">#7</a></div><div class="line">Smoke suite passed <a href="https://t3.example.com/threads/env-demo/thr-e2e-1" target="_blank" rel="noopener noreferrer">thread</a></div><div class="line">Approve merge <a href="https://jira.example.com/browse/DEMO-11" target="_blank" rel="noopener noreferrer">DEMO-11</a></div></td></tr><tr><td rowspan="1"><a href="https://jira.example.com/browse/DEMO-12" target="_blank" rel="noopener noreferrer">DEMO-12</a> Add validation <span class="pill pill-neutral">In Progress</span><div class="line muted"><a href="https://t3.example.com/threads/env-demo/thr-build-12" target="_blank" rel="noopener noreferrer">build</a> done (4h)</div></td><td><a href="https://t3.example.com/threads/env-demo/thr-pr-8" target="_blank" rel="noopener noreferrer">pr-review</a> running (12m) <span class="pill pill-warning">question waiting</span></td><td><a href="https://github.com/example-org/example-repo/pull/8" target="_blank" rel="noopener noreferrer">#8</a> <span class="pill pill-muted">Draft</span> <span class="pill pill-destructive">CR changes</span> <span class="pill pill-destructive">CI red</span> <span class="pill pill-muted">e2e none</span> <span class="pill pill-primary">active</span> <span class="pill pill-warning">needs you</span></td><td><div class="line">Review UI copy <a href="https://github.com/example-org/example-repo/pull/8" target="_blank" rel="noopener noreferrer">#8</a></div><div class="line">restack needed</div></td></tr><tr><td rowspan="1"><a href="https://jira.example.com/browse/DEMO-3" target="_blank" rel="noopener noreferrer">DEMO-3</a> UI <span class="pill pill-neutral">To Do</span></td><td rowspan="1"><a href="https://jira.example.com/browse/DEMO-13" target="_blank" rel="noopener noreferrer">DEMO-13</a> Update docs <span class="pill pill-neutral">Closed</span><div class="line muted"><a href="https://t3.example.com/threads/env-demo/thr-build-13" target="_blank" rel="noopener noreferrer">build</a> done (24h)</div></td><td><a href="https://t3.example.com/threads/env-demo/thr-build-13" target="_blank" rel="noopener noreferrer">build</a> done (24h)</td><td class="muted">no PR needed</td><td><span class="muted">—</span></td></tr></tbody></table>
+<h2>Other people's PRs</h2><table><thead><tr><th>PR</th><th>Author</th><th>State</th><th>Overlaps</th><th>Note</th></tr></thead><tbody><tr><td><a href="https://github.com/example-org/other-repo/pull/42" target="_blank" rel="noopener noreferrer">example-org/other-repo#42</a></td><td>reviewer-a</td><td><span class="pill pill-info">Ready</span></td><td>DEMO-11</td><td>Touches shared schema <a href="https://t3.example.com/threads/env-demo/thr-peer-42" target="_blank" rel="noopener noreferrer">peer-review</a></td></tr></tbody></table>
+<div class="legend"><span>Updated 2026-12-01T12:00:00Z</span><a href="https://t3.example.com/threads/env-demo/thr-orch" target="_blank" rel="noopener noreferrer">orchestrator</a><a href="https://t3.example.com/threads/env-demo/thr-e2e-1" target="_blank" rel="noopener noreferrer">e2e</a><span>e2e: pass 11/13</span><span>Slack: monitored</span></div>
+</body>
+</html>
