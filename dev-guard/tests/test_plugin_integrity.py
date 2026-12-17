@@ -2073,7 +2073,8 @@ class TestRipwireCliIntegration:
     _FENCE_OPEN_RE = re.compile(r"^\s*(`{3,})([^\n`]*)$")
     _CMD_POS_RE = re.compile(
         r"(?:^|&&|\|\||[;|({`]|\$\(|\b(?:if|then|elif|else|do)\s+)[ \t]*"
-        r"(ripwire[ \t]+.+?)(?=(?:&&|\|\||[;|)`\n]|$))"
+        r"(ripwire[ \t]+(?:[^;|\)`'\"&\n]|&(?!&)|'[^'\n]*'|\"(?:\\.|[^\"\\\n])*\")+)"
+        r"(?=(?:&&|\|\||[;|)`\n]|$))"
     )
     _UNLABELLED_ARG_RE = re.compile(
         r"^(?:\.(?:\s|$)|'[^']+'(?:\s|$)|\"[^\"]+\"(?:\s|$)|--|\S*/\S*(?:\s|$))"
@@ -2231,8 +2232,8 @@ class TestRipwireCliIntegration:
         flag_names = set(cls._FLAG_NAME_RE.findall(cmd))
 
         # Negative checks
-        assert not ("--plan-lanes" in flag_names and "--legend" in flag_names), (
-            f"{loc}: --plan-lanes must not pair with --legend: {cmd}"
+        assert not ((flag_names & cls.JSON_OR_VERSION_FLAGS) and "--legend" in flag_names), (
+            f"{loc}: JSON-native/--version flags must not pair with --legend: {cmd}"
         )
         assert not (
             ({"--for", "--token-budget"} & flag_names) and ({"--top-k", "--limit"} & flag_names)
@@ -2240,7 +2241,7 @@ class TestRipwireCliIntegration:
         assert not re.search(r"""(?:^|\s)--legend=['"]?none['"]?(?:\s|$)""", cmd), (
             f"{loc}: --legend=none is invalid: {cmd}"
         )
-        assert not re.search(r"""(?:^|\s)--from-trace=['"]?-['"]?(?:\s|$)""", cmd) and (
+        assert not re.search(r"""(?:^|\s)--from-trace(?:=|\s+)['"]?-['"]?(?:\s|$)""", cmd) and (
             "<<" not in cmd
         ), f"{loc}: stdin/heredoc --from-trace is forbidden: {cmd}"
         assert not re.search(r"(?:^|\s)--scan-skills?(?:\s|$)", cmd), (
@@ -2324,6 +2325,9 @@ class TestRipwireCliIntegration:
             ('ripwire . --top-k=10 --legend="none"', True),
             ("ripwire . --from-trace='-' --legend=dict", True),
             ('ripwire . --from-trace="-" --legend=dict', True),
+            ("ripwire . --from-trace - --legend=dict", True),
+            ("ripwire --version --legend=dict", True),
+            ("ripwire . --legend=dict --for='a|b' --export=evil.html", True),
             ("ripwire src/ --quality-panel", False),
             ("ripwire --for='auth'", False),
             ("ripwire --quality-delta='HEAD~1..HEAD'", False),
@@ -2335,6 +2339,42 @@ class TestRipwireCliIntegration:
     def test_ripwire_contract_bypasses_rejected(self, cmd: str, is_fenced: bool):
         with pytest.raises(AssertionError):
             self._validate_ripwire_invocation("synthetic:1", cmd, is_fenced=is_fenced)
+
+    def test_quoted_metachar_extraction_not_truncated(self, tmp_path: Path, monkeypatch):
+        skills_dir = tmp_path / "code-quality" / "skills" / "demo"
+        skills_dir.mkdir(parents=True)
+        (skills_dir / "SKILL.md").write_text(
+            "\n".join(
+                [
+                    "```bash",
+                    "ripwire . --legend=dict --for='a|b' --export=evil.html && true",
+                    'ripwire . --legend=dict --for="a;b&&c||d" --export=evil.html',
+                    "```",
+                ]
+            ),
+            encoding="utf-8",
+        )
+        ref_dir = tmp_path / "code-quality" / "references"
+        ref_dir.mkdir(parents=True)
+        (ref_dir / "ripwire-cli.md").write_text("# ref\n", encoding="utf-8")
+
+        monkeypatch.setattr(sys.modules[__name__], "REPO_ROOT", tmp_path)
+        extracted = self._extract_ripwire_invocations_with_source()
+        assert extracted == [
+            (
+                "code-quality/skills/demo/SKILL.md:2",
+                "ripwire . --legend=dict --for='a|b' --export=evil.html",
+                True,
+            ),
+            (
+                "code-quality/skills/demo/SKILL.md:3",
+                'ripwire . --legend=dict --for="a;b&&c||d" --export=evil.html',
+                True,
+            ),
+        ]
+        for loc, cmd, is_fenced in extracted:
+            with pytest.raises(AssertionError):
+                self._validate_ripwire_invocation(loc, cmd, is_fenced=is_fenced)
 
     def test_scannable_file_excludes_artifacts(self, tmp_path: Path):
         kept = tmp_path / "SKILL.md"
