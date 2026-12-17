@@ -487,7 +487,7 @@ the winner back into `architect-plan.json`.
    test ! -L '{run_dir}/ripwire-lanes.json' \
      && rm -f -- '{run_dir}/ripwire-lanes.json' \
      && ripwire . --plan-lanes --brief='{run_dir}/ripwire-lanes.txt' > '{run_dir}/ripwire-lanes.json' \
-     && jq -c '{pairs: [.pairs[] | {a, b, conflicts: [.conflicts[]?.p], same_file_risk: [.same_file_risk[]?.p], contract_touch: (.contract_touch | length)}], landing_order, warnings: [.warnings[].code]}' '{run_dir}/ripwire-lanes.json'
+     && jq -c '{pairs: [.pairs[]? | {a, b, conflicts: [.conflicts[]?.p], same_file_risk: [.same_file_risk[]?.p], contract_touch: (.contract_touch | length)}], landing_order, warnings: [.warnings[]?.code]}' '{run_dir}/ripwire-lanes.json'
    ```
 3. **Map 0-indexed lanes & enforce grounded-only caution:** `ripwire` ignores `G1:` prefixes and assigns 0-indexed IDs `lane-0`, `lane-1`, ..., `lane-k` strictly by non-blank line order, so `lane-k` maps to `architect.independent_groups[k]` (line `k+1`). Read only `pairs[]`, `landing_order` (merge priority), and `warnings`; ignore `lanes[]` (including `lanes[].execution` advice). Strip leading `./` from each `p` path: a `pairs[].conflicts` or `pairs[].same_file_risk` row counts ONLY if `p` is a file declared by the Architect for one of the two groups. Grounded rows may keep that pair sequential in one pipeline; `contract_touch` and `landing_order` only adjust landing order. Record any ungrounded rows as unverified in `architect-plan.json` `pipeline_notes` (the context bundle has no such field). Signals only add caution and NEVER split or re-partition `architect.independent_groups`. Clean up both `{run_dir}/ripwire-lanes.txt` and `{run_dir}/ripwire-lanes.json` in Step 7.6.
 
