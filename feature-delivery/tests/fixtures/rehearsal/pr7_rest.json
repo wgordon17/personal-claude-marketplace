@@ -1,0 +1,12 @@
+{
+  "number": 7,
+  "state": "open",
+  "draft": true,
+  "user": {
+    "login": "operator",
+    "type": "User"
+  },
+  "head": {
+    "sha": "1111111111111111111111111111111111111111"
+  }
+}

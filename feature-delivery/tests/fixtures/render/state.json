@@ -1,0 +1,287 @@
+{
+  "schema_version": 1,
+  "rev": 5,
+  "feature": {
+    "key": "DEMO-1",
+    "kind": "feature",
+    "title": "Demo feature",
+    "jira_status": "In Progress"
+  },
+  "settings": {
+    "caps": {
+      "build": 2,
+      "total": 4
+    },
+    "e2e": {
+      "settle_hours": 2,
+      "rebuild": "warm",
+      "auto_include_authors": []
+    },
+    "need_age_dm_minutes": 120
+  },
+  "threads": {
+    "orchestrator": "thr-orch",
+    "tracker": "thr-track",
+    "e2e": [
+      "thr-e2e-1"
+    ]
+  },
+  "epics": [
+    {
+      "key": "DEMO-2",
+      "title": "Core API",
+      "jira_status": "In Progress"
+    },
+    {
+      "key": "DEMO-3",
+      "title": "UI",
+      "jira_status": "To Do"
+    }
+  ],
+  "stories": [
+    {
+      "key": "DEMO-11",
+      "epic": "DEMO-2",
+      "title": "Implement endpoint",
+      "jira_status": "In Progress",
+      "repo": "example-org/example-repo",
+      "deps": [],
+      "base": {
+        "kind": "main"
+      },
+      "plan_file": "",
+      "cycle": {
+        "kind": "build",
+        "thread": "thr-build-11",
+        "status": "done",
+        "since": "2026-11-27T12:00:00Z"
+      },
+      "cycles_done": [
+        "plan",
+        "plan-review",
+        "build"
+      ],
+      "no_pr": false,
+      "build_worktree": "",
+      "notes": {
+        "gate": {
+          "text": "Ready for merge review",
+          "at": "2026-12-01T11:00:00Z",
+          "links": [
+            {
+              "kind": "pr",
+              "repo": "example-org/example-repo",
+              "number": 7
+            }
+          ]
+        },
+        "e2e": {
+          "text": "Smoke suite passed",
+          "at": "2026-12-01T11:30:00Z",
+          "links": [
+            {
+              "kind": "thread",
+              "id": "thr-e2e-1"
+            }
+          ]
+        }
+      },
+      "prs": [
+        {
+          "number": 7,
+          "branch": "feat/demo-11",
+          "worktree": "",
+          "handler": "orchestrator",
+          "cycle": {
+            "kind": "post-ready",
+            "thread": "thr-pr-7",
+            "status": "done",
+            "since": "2026-12-01T09:00:00Z"
+          },
+          "cycles_done": [
+            "pr-review"
+          ],
+          "fix_head": {
+            "ci": "",
+            "bot": ""
+          },
+          "observed": {
+            "pr_state": "ready",
+            "head": "aaaaaaa",
+            "ci": "green",
+            "bot": "approved",
+            "bot_head": "aaaaaaa",
+            "bot_open_threads": 0,
+            "human_open": 0,
+            "restack_needed": false
+          }
+        }
+      ]
+    },
+    {
+      "key": "DEMO-12",
+      "epic": "DEMO-2",
+      "title": "Add validation",
+      "jira_status": "In Progress",
+      "repo": "example-org/example-repo",
+      "deps": [
+        "DEMO-11"
+      ],
+      "base": {
+        "kind": "story",
+        "key": "DEMO-11",
+        "at": "aaaaaaa"
+      },
+      "plan_file": "",
+      "cycle": {
+        "kind": "build",
+        "thread": "thr-build-12",
+        "status": "done",
+        "since": "2026-12-01T08:00:00Z"
+      },
+      "cycles_done": [
+        "plan",
+        "plan-review",
+        "build"
+      ],
+      "no_pr": false,
+      "build_worktree": "",
+      "notes": {},
+      "prs": [
+        {
+          "number": 8,
+          "branch": "feat/demo-12",
+          "worktree": "",
+          "handler": "orchestrator",
+          "cycle": {
+            "kind": "pr-review",
+            "thread": "thr-pr-8",
+            "status": "running",
+            "since": "2026-12-01T11:48:00Z"
+          },
+          "cycles_done": [],
+          "fix_head": {
+            "ci": "",
+            "bot": ""
+          },
+          "observed": {
+            "pr_state": "draft",
+            "head": "bbbbbbb",
+            "ci": "red",
+            "bot": "changes",
+            "bot_head": "bbbbbbb",
+            "bot_open_threads": 2,
+            "human_open": 1,
+            "restack_needed": true
+          }
+        }
+      ]
+    },
+    {
+      "key": "DEMO-13",
+      "epic": "DEMO-3",
+      "title": "Update docs",
+      "jira_status": "Closed",
+      "repo": "example-org/example-repo",
+      "deps": [],
+      "base": {
+        "kind": "main"
+      },
+      "plan_file": "",
+      "cycle": {
+        "kind": "build",
+        "thread": "thr-build-13",
+        "status": "done",
+        "since": "2026-11-30T12:00:00Z"
+      },
+      "cycles_done": [
+        "plan",
+        "plan-review",
+        "build"
+      ],
+      "no_pr": true,
+      "build_worktree": "",
+      "notes": {},
+      "prs": []
+    }
+  ],
+  "needs": [
+    {
+      "id": "N-2",
+      "since": "2026-12-01T11:48:00Z",
+      "ask": "Approve merge",
+      "story": "DEMO-11",
+      "link": {
+        "kind": "jira",
+        "key": "DEMO-11"
+      },
+      "until": "manual",
+      "resolved_at": null,
+      "dm_at": null
+    },
+    {
+      "id": "N-1",
+      "since": "2026-12-01T08:00:00Z",
+      "ask": "Review UI copy",
+      "story": "DEMO-12",
+      "link": {
+        "kind": "pr",
+        "repo": "example-org/example-repo",
+        "number": 8
+      },
+      "until": "reply",
+      "resolved_at": null,
+      "dm_at": null
+    }
+  ],
+  "watch": [
+    {
+      "repo": "example-org/other-repo",
+      "number": 42,
+      "overlaps": [
+        "DEMO-11"
+      ],
+      "note": "Touches shared schema",
+      "thread": "thr-peer-42",
+      "observed": {
+        "pr_state": "ready",
+        "head": "ccccccc",
+        "author": "reviewer-a"
+      }
+    }
+  ],
+  "manifests": [
+    {
+      "id": "M-1",
+      "at": "2026-12-01T11:25:00Z",
+      "heads": {
+        "example-org/example-repo#7": "aaaaaaa"
+      },
+      "result": "pass",
+      "criteria": {
+        "passed": 11,
+        "total": 13
+      }
+    }
+  ],
+  "thread_obs": {
+    "thr-pr-8": {
+      "status": "running",
+      "pending": 1
+    }
+  },
+  "cursors": {},
+  "unacked": [],
+  "meta": {
+    "last_pulse_ok_at": "2026-12-01T11:55:00Z",
+    "last_pulse_error": null,
+    "pulse_lock": null,
+    "pulse_failures": 0,
+    "render_hash": null,
+    "last_render_at": null,
+    "updated_at": "2026-12-01T11:55:00Z",
+    "rung": {},
+    "last_ring_at": null,
+    "last_dispatchable": []
+  }
+}

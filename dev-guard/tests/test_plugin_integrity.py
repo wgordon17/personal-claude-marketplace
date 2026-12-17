@@ -1528,6 +1528,7 @@ class TestRenovateConfig:
             *sorted(REPO_ROOT.glob("dev-guard/hooks/*.py")),
             *sorted(REPO_ROOT.glob("chai-bot/hooks/*.py")),
             *sorted(REPO_ROOT.glob("git-tools/scripts/*.py")),
+            *sorted(REPO_ROOT.glob("feature-delivery/scripts/*.py")),
         ]
         assert hook_scripts, "Expected hook Python scripts in dev-guard/hooks or chai-bot/hooks"
 

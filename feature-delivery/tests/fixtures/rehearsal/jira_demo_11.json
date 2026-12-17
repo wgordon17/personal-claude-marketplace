@@ -1,0 +1,10 @@
+{
+  "key": "DEMO-11",
+  "fields": {
+    "issuetype": {"name": "Story"},
+    "summary": "Demo story eleven",
+    "status": {"name": "In Progress"},
+    "assignee": {"displayName": "Operator Example"},
+    "description": "Synthetic rehearsal story."
+  }
+}

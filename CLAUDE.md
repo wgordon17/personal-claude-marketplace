@@ -14,7 +14,7 @@ make test-review-rules       # Run isolated uv project tests in code-quality/rev
 make test-standup            # Run standup plugin tests (cd standup && uv run --group dev pytest)
 ```
 
-Python 3.13+. Ruff line-length 100, select `E,W,F,I,UP,B,SIM`. Tests live in per-plugin `tests/` directories (see `pyproject.toml` `testpaths`): `dev-guard/tests/` and `chai-bot/tests/`, plus `code-quality/review-rules/tests/` (`make test-review-rules`) and `standup/tests/` (`make test-standup`) in their isolated `uv` projects (both wired into `make test` and `make all`).
+Python 3.13+. Ruff line-length 100, select `E,W,F,I,UP,B,SIM`. Tests live in per-plugin `tests/` directories (see `pyproject.toml` `testpaths`): `dev-guard/tests/`, `chai-bot/tests/`, and `feature-delivery/tests/`, plus `code-quality/review-rules/tests/` (`make test-review-rules`) and `standup/tests/` (`make test-standup`) in their isolated `uv` projects (both wired into `make test` and `make all`).
 
 ## Critical Rules
 
