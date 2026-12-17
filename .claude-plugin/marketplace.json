@@ -3,7 +3,7 @@
   "name": "personal-claude-marketplace",
   "metadata": {
     "description": "Personal Claude Code plugins: LSP servers (uvx/npx) and custom agents",
-    "version": "3.7.0"
+    "version": "3.8.0"
   },
   "owner": {
     "name": "wgordon17"
@@ -155,6 +155,17 @@
       "description": "Daily standup digest from git, PRs, Jira, Slack, Google Workspace, and project memory, with config-driven collectors and a Slack-ready draft",
       "category": "productivity",
       "tags": ["standup", "digest", "slack", "jira"],
+      "author": {
+        "name": "wgordon17"
+      }
+    },
+    {
+      "name": "feature-delivery",
+      "version": "0.1.0",
+      "source": "./feature-delivery",
+      "description": "Feature delivery across T3 Code threads: one orchestrator, single-cycle worker threads, a tracker thread and an end-to-end test thread, backed by a state and gate CLI",
+      "category": "productivity",
+      "tags": ["orchestration", "t3", "jira", "github"],
       "author": {
         "name": "wgordon17"
       }
