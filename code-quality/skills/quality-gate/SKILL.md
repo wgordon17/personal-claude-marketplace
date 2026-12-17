@@ -92,6 +92,8 @@ Findings for files outside the boundary are not collected, not reviewed, and not
 When invoked standalone (no `pr_boundary_files` context): existing behavior unchanged — review
 all changed files.
 
+**Optional Ripwire eligibility:** Step 0 decides eligibility only (`Code`/`Mixed`, or `Config/Artifact` with skill files) per `[{skill_dir}/references/gate-specifications.md](./references/gate-specifications.md)` (Optional Ripwire Pre-Review Signals) and `[{skill_dir}/../../references/ripwire-cli.md](../../references/ripwire-cli.md)`.
+
 ---
 
 ## Layer 1: Self-Review Loop
@@ -193,11 +195,7 @@ In scan-only mode:
 **Applies to: Code and Mixed work types only.** Skip for Research, Planning, Config, and
 Question work types.
 
-Domain reviewers catch categories of issues that self-review lenses systematically miss:
-security vulnerabilities require dedicated adversarial security reasoning; performance issues
-require cost-model thinking; QA issues require test coverage analysis; code review issues
-require holistic style and maintainability assessment. Layer 1 cannot replicate these because
-each domain has its own expert heuristics.
+Domain reviewers apply dedicated heuristics (adversarial security, cost-model performance, test coverage QA, holistic maintainability) that self-review lenses miss.
 
 **Layer 1.5 is NOT optional for code work.** Do not skip it because Layer 1 "seemed thorough."
 
@@ -213,6 +211,7 @@ Each reviewer receives:
 - `git diff` of all changes
 - The original user request (verbatim)
 - CLAUDE.md / CONTRIBUTING.md project rules (if they exist)
+- `{ripwire_signals}` — computed on the post-Layer-1 tree per `gate-specifications.md`; pass if non-empty
 
 ### Synthesis Protocol
 
@@ -336,6 +335,7 @@ Collect:
   did not load a test plan. Subagent B does NOT receive this context.
   When `{plan_test_plan}` is empty string, omit the `UAT TEST PLAN` section entirely from the
   Subagent A prompt — do not render the heading, label, or empty placeholder.
+- `{ripwire_signals}` — computed for Config/Artifact skill scans (or recomputed if tree changed); pass to Subagent B if non-empty
 
 ### Subagent Execution (2 passes each — BOTH mandatory)
 

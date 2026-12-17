@@ -193,6 +193,10 @@ Group 2:  Implementer-2 (sonnet, worktree) → Reviewer-2 (opus) → Test-Writer
 
 **Coordination:**
 - The Lead assigns merge priority per group (based on architect's merge order)
+- Optional Step 2.3 `--plan-lanes` check (`pairs[].conflicts`, `pairs[].same_file_risk`,
+  `pairs[].contract_touch`, `landing_order`) can only add caution — grounded rows may keep a
+  flagged group pair sequential or adjust landing order, and never split or re-partition
+  `independent_groups`
 - Groups merge sequentially by priority after all their components pass tests
 - If a merge conflict occurs between groups, the Lead resolves it or escalates to the user
 - The watchdog monitors all pipeline teams simultaneously (one CronCreate job)

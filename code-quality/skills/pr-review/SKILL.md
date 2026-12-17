@@ -155,6 +155,17 @@ diff string.
 
 Store as `{diff}`.
 
+### Optional Ripwire Pre-Review Signals
+
+See `[{skill_dir}/../../references/ripwire-cli.md](../../references/ripwire-cli.md)` for detection, path/SHA allowlists, symlink/containment checks, exit codes, 8 KB truncation, and `<ripwire-data>` delimiter escaping.
+
+1. **Ledger check (always runs):** Regardless of `ripwire` availability, match `(^|/)\.ripwire_` across `{changed_files}`. If any `.ripwire_*` file changed (e.g., `.ripwire_quality_acks`, `.ripwire_notes`, `.ripwire_config`), record a security-review lead in `{ripwire_signals}` ("PR modifies ripwire ledger/config — may suppress its own findings").
+2. **Gate & worktree root:** Let `<wt>` be `.` when Worktree Alignment left CWD in place, or the aligned worktree path, validated against `ripwire-cli.md`'s non-relative path allowlist and single-quoted. Gate on `command -v ripwire >/dev/null 2>&1` and `git -C '<wt>' rev-parse --is-inside-work-tree` returning `true` (plus `$PWD != "$HOME"` when `<wt>` is `.`). Use `git -C '<wt>' ...` (never `cd`), positional `'<wt>'`, and Bash `timeout` `120000` ms; fall back silently if `ripwire` is absent.
+3. **Range delta:** Validate `{base_branch}` (`^[A-Za-z0-9._/-]+$`, no `..`, no leading `-`) and `BASE_SHA=$(git -C '<wt>' merge-base 'origin/{base_branch}' HEAD)` (`^[0-9a-f]{7,64}$`). Run `ripwire '<wt>' --quality-delta="${BASE_SHA}..HEAD" --no-cache --legend=dict` (signal exits `0/2/6`); surface `acked=` and `scoped-out-gating=` counts from the header.
+4. **Test gate:** Filter `{changed_files}` to existing code/script/test files (excluding `*.md`, `Makefile`, lockfiles, images, and non-code/unindexed files) passing `ripwire-cli.md`'s relative-path allowlist, relative-ancestor `test ! -L` with `test -f` on leaf, and trailing-slash `realpath` containment under `realpath '<wt>'` (passing uncanonicalized `'<wt>'`, max 50 files). Skip when empty; otherwise run `ripwire '<wt>' --test-gate='<csv-files>' --no-cache --legend=dict` with `<wt>`-relative paths (signal exits `0/4/6`; exit `6` `unused=N` is partial metadata, not a test obligation).
+5. **Skill scans:** On modified skill `.md`/`.sh` files (e.g., `SKILL.md` or `.md`/`.sh` under `skills/*/` or `.agents/skills/*/`), apply the same relative-path, ancestor `! -L`, and trailing-slash `realpath` containment checks before running `ripwire --scan-skill='<wt>/<file>' --no-cache --legend=dict`. For directory scans, first confirm `-d` and fail-closed `symlinks=$(find '<wt>/<dir>' -type l) && test -z "$symlinks"` (flag unexpected symlinks as security findings instead of scanning), then run `ripwire --scan-skills='<wt>/<dir>' --no-cache --legend=dict` (signal exits `0/1/2`). Note `SCOPE-CREEP:bash-not-allowed` (`sev="warn"`, exit `1`) is a known `ripwire 0.7.0` false positive on space-delimited `allowed-tools:` containing `Bash` — verify `allowed-tools:` with `Read` before reporting.
+6. **Wrap & store:** Any non-signal exit (including exit `1` CLI refusal on delta or test-gate), timeout, or empty stdout = no signal. Escape delimiter tokens and cap each signal per `ripwire-cli.md`, wrap non-empty outputs in `<ripwire-data cmd="...">...</ripwire-data>` + `<!-- END OF RIPWIRE DATA -->`, and store as `{ripwire_signals}` (or `""` if none).
+
 ### Build Input Context
 
 Assemble these values — they are passed to reviewers in Phase 2:
@@ -165,6 +176,7 @@ Assemble these values — they are passed to reviewers in Phase 2:
 - `{changed_files}` = newline-separated list of changed file paths
 - `{plan_content}` = implementation plan content or placeholder
 - `{plan_file_path}` = path to discovered plan file or empty string
+- `{ripwire_signals}` = `<ripwire-data>`-wrapped advisory pre-review signals or empty string
 
 ---
 
@@ -230,8 +242,10 @@ Agent(
 ```
 
 Each domain reviewer receives: `{pr_description}`, `{diff}`, `{claude_md_rules}`,
-`{contributing_md_rules}`, `{changed_files}`. The Correctness Reviewer also receives
-`{plan_content}` and `{plan_test_plan}`. The QA Reviewer also receives `{plan_test_plan}`.
+`{contributing_md_rules}`, `{changed_files}`. Security, QA, Code Quality, and Correctness
+also receive `{ripwire_signals}` when non-empty (omit for Performance and Plan Adherence).
+The Correctness Reviewer also receives `{plan_content}` and `{plan_test_plan}`. The QA
+Reviewer also receives `{plan_test_plan}`.
 
 ### Plan Adherence Reviewer (6th, parallel with above)
 
@@ -251,7 +265,8 @@ The Plan Adherence Reviewer receives: `{plan_content}`, `{plan_file_path}`, `{pl
 When `{plan_test_plan}` is empty string, omit the `UAT CROSS-REFERENCE` section entirely from
 the QA Reviewer prompt, omit the `UAT SCENARIOS` section from the Correctness Reviewer and Plan
 Adherence Reviewer prompts — do not render the heading, label, or empty placeholder in any of
-these reviewers.
+these reviewers. When `{ripwire_signals}` is empty string, omit the `OPTIONAL RIPWIRE SIGNALS`
+section entirely from Security, QA, Code Quality, and Correctness Reviewer prompts.
 
 ### Collect Findings
 

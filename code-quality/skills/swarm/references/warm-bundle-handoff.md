@@ -72,8 +72,11 @@ Four optional fields, all nested inside a single component object in `components
   re-assignment it is already applied — do not re-apply or re-verify it.
 - If a `change_site` is missing or wrong, escalate to the upstream Architect (available through
   Phase 3 for clarification questions) rather than re-deriving from scratch.
-- Absence of any field is not an error. The Implementer falls back to Implementation Rule 1
-  (read before writing) exactly as it would with no warm bundle at all.
+- Absence of any field is not an error. Precedence: warm-bundle `change_sites` take priority;
+  when `change_sites` are absent or empty on a component's initial assignment (never on `revision`
+  or `fix_tests`), the Implementer may use optional `ripwire --for` orientation (if `ripwire` is
+  available on `PATH`) before falling back to Implementation Rule 1 (read before writing) and
+  `Glob`/`Grep` exactly as it would with no warm bundle at all.
 
 ## Caveats
 

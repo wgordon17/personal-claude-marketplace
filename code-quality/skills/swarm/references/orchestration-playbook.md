@@ -480,6 +480,17 @@ decision for those components until Phase 2.7 resolves. The winning approach may
 component's file scope, which affects dependency ordering. Re-evaluate after Phase 2.7 writes
 the winner back into `architect-plan.json`.
 
+**Optional Lead-run `--plan-lanes` check (Fan-Out Mode only):** When `command -v ripwire >/dev/null 2>&1` and `command -v jq >/dev/null 2>&1` succeed AND the `pipeline-model.md` Fan-Out condition holds (`architect.components.count > 3 AND architect.independent_groups.count > 1`, 2–16 groups; wait until Phase 2.7 resolves if Phase 2.7 applies), follow `[{skill_dir}/../../references/ripwire-cli.md](../../../references/ripwire-cli.md)`:
+1. **Write `{run_dir}/ripwire-lanes.txt`:** Verify `{run_dir}` matches `^[A-Za-z0-9._/@+~-]+$` (no `'`, whitespace, `..`, leading `-`, or control chars) and `test ! -L '{run_dir}/ripwire-lanes.txt'`. Using native `Write` (never `/tmp/` or `{memory_dir}/tmp/`), write strictly one non-blank line per `architect.independent_groups[k]` entry in index order (no blank lines, no multi-line entries). Each line MUST name that group's concrete target file paths from the Architect components (e.g., `G1: code-quality/skills/index-repo/SKILL.md code-quality/skills/file-audit/SKILL.md`) — never generic verb phrases, which trigger `ranking-pollution` and false `conflicts[]`/`same_file_risk[]`.
+2. **Run and extract with `jq`:** Verify `test ! -L '{run_dir}/ripwire-lanes.json'` and unlink any stale file before redirecting stdout (`rm -f -- '{run_dir}/ripwire-lanes.json'`). Run with Bash `timeout: 120000` ms (note: `--plan-lanes` is a JSON-native verb and omits `--legend`; never `Read` the raw JSON into the Lead's context and never write repo-root `.ripwire_lanes.json`):
+   ```bash
+   test ! -L '{run_dir}/ripwire-lanes.json' \
+     && rm -f -- '{run_dir}/ripwire-lanes.json' \
+     && ripwire . --plan-lanes --brief='{run_dir}/ripwire-lanes.txt' > '{run_dir}/ripwire-lanes.json' \
+     && jq -c '{pairs: [.pairs[] | {a, b, conflicts: [.conflicts[]?.p], same_file_risk: [.same_file_risk[]?.p], contract_touch: (.contract_touch | length)}], landing_order, warnings: [.warnings[].code]}' '{run_dir}/ripwire-lanes.json'
+   ```
+3. **Map 0-indexed lanes & enforce grounded-only caution:** `ripwire` ignores `G1:` prefixes and assigns 0-indexed IDs `lane-0`, `lane-1`, ..., `lane-k` strictly by non-blank line order, so `lane-k` maps to `architect.independent_groups[k]` (line `k+1`). Read only `pairs[]`, `landing_order` (merge priority), and `warnings`; ignore `lanes[]` (including `lanes[].execution` advice). Strip leading `./` from each `p` path: a `pairs[].conflicts` or `pairs[].same_file_risk` row counts ONLY if `p` is a file declared by the Architect for one of the two groups. Grounded rows may keep that pair sequential in one pipeline; `contract_touch` and `landing_order` only adjust landing order. Record any ungrounded rows as unverified in `architect-plan.json` `pipeline_notes` (the context bundle has no such field). Signals only add caution and NEVER split or re-partition `architect.independent_groups`. Clean up both `{run_dir}/ripwire-lanes.txt` and `{run_dir}/ripwire-lanes.json` in Step 7.6.
+
 ### Step 2.4: Keep Architect Available Through Phase 3
 
 Do NOT shut down the Architect after Phase 2. The Architect remains available throughout Phase 3
@@ -2116,6 +2127,10 @@ directory is not discoverable by future agents — project memory files are.
 
 ### Step 7.6: Shutdown and Cleanup
 
+```bash
+rm -f -- '{run_dir}/ripwire-lanes.txt' '{run_dir}/ripwire-lanes.json'
+```
+
 ```
 SendMessage(to="verifier", message={"type": "shutdown_request", "reason": "Swarm complete"})
 # ... send shutdown_request to each remaining active teammate individually ...
@@ -2766,7 +2781,7 @@ serializing all components through one Implementer:
 
 - Each mini-pipeline: Implementer (sonnet, worktree) → Reviewer (opus) → Test-Writer (sonnet)
   → Test-Runner (haiku)
-- The Lead coordinates merge order based on the architect's merge priority
+- The Lead coordinates merge order based on the architect's merge priority (and any optional Step 2.3 `--plan-lanes` pre-fan-out caution signals; grounded rows may keep a flagged pair sequential or adjust landing order without re-partitioning `independent_groups`)
 - Components with dependencies between them still flow through a single pipeline sequentially
 - Each mini-pipeline's Implementer stays within context limits — no lossy handoffs needed
 - Use single pipeline (current behavior)
