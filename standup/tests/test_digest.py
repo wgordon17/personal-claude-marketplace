@@ -683,8 +683,8 @@ def test_pr_activity_real_schema_and_relevance_scoring():
     wu_merged = by_entity["TEAM_A-101"]
     assert wu_merged["pr"]["number"] == 89
     assert wu_merged["pr"]["state"] == "MERGED"
-    # Open PR gets +1 relevance bonus over uppercase MERGED PR
-    assert wu_open["relevance_score"] == wu_merged["relevance_score"] + 1
+    # Open PR gets +1 for open state and +1 for team-member review_requests over merged PR
+    assert wu_open["relevance_score"] == wu_merged["relevance_score"] + 2
 
 
 def test_collector_to_digest_field_and_timestamp_mappings():
@@ -903,3 +903,54 @@ def test_extract_entities_is_linear_on_long_unbroken_tokens():
     entities = extract_entities(blob + " fixes acme/widgets#42")
     assert time.perf_counter() - start < 2.0
     assert any(e.endswith("#42") for e in entities)
+
+
+def test_digest_preserves_multiple_distinct_prs_and_deduplicates_same_pr():
+    """Work units with multiple distinct PRs emit a list instead of dropping src_items[1:]."""
+    data = {
+        "prs": [
+            {
+                "repo": "widgets",
+                "pr_number": 47,
+                "title": "ACME-101: part one",
+                "state": "MERGED",
+                "updated_at": "2026-05-04T08:00:00Z",
+            },
+            {
+                "repo": "widgets",
+                "pr_number": 52,
+                "title": "ACME-101: follow-up fix",
+                "state": "OPEN",
+                "updated_at": "2026-05-04T10:00:00Z",
+            },
+            {
+                "repo": "widgets",
+                "pr_number": 52,
+                "title": "ACME-101: follow-up fix",
+                "state": "OPEN",
+                "updated_at": "2026-05-04T10:00:00Z",
+            },
+        ]
+    }
+    digest = build_digest(data, TEAM, date(2026, 5, 4), date(2026, 5, 4))
+    wu = next(w for w in digest["work_units"] if w["entity"] == "ACME-101")
+    assert isinstance(wu["pr"], list)
+    assert [p["number"] for p in wu["pr"]] == [47, 52]
+
+
+def test_summarize_git_ignores_slashes_in_commit_subject_without_file_path():
+    """Commit subjects like feat/foo are not misread as file paths when file_path is absent."""
+    data = {
+        "git_commits": [
+            {
+                "subject": "ACME-101: feat/networking/cidrs support",
+                "author_email": "ada@example.com",
+                "date": "2026-05-04T10:00:00Z",
+            }
+        ]
+    }
+    digest = build_digest(data, TEAM, date(2026, 5, 4), date(2026, 5, 4))
+    wu = next(w for w in digest["work_units"] if w["entity"] == "ACME-101")
+    assert wu["git"] == "1 commits"
+    # author_email matches TEAM member jira_email, earning +1 team relevance bonus
+    assert wu["relevance_score"] == 2

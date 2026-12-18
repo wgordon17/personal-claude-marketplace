@@ -23,16 +23,16 @@ Interactive setup for the `standup` plugin (`/standup-onboard` or `/standup:stan
 
 1. Resolve `<plugin_root>` from `{skill_dir}/../..` and record `<config_dir>` by running:
    ```bash
-   uv run --directory "<plugin_root>" standup-tool config path
+   uv run --frozen --directory "<plugin_root>" standup-tool config path
    ```
 2. Validate existing configuration:
    ```bash
-   uv run --directory "<plugin_root>" standup-tool config validate
+   uv run --frozen --directory "<plugin_root>" standup-tool config validate
    ```
    - If `standup-tool config validate` exits `0` (`ok`), inform the user that `<config_dir>/config.yaml` is already valid and jump directly to **Step 6 (Verify)**.
    - If stderr begins with `No config at`, initialize the config directory from packaged examples:
      ```bash
-     uv run --directory "<plugin_root>" standup-tool init
+     uv run --frozen --directory "<plugin_root>" standup-tool init
      ```
      Then continue to **Step 2**.
    - For any other validation error (including the freshly copied example config whose placeholder org and repository path fail validation), continue to **Step 2** and fix the reported keys.
@@ -58,7 +58,7 @@ Ask the user one topic per `AskUserQuestion` call:
 Read `<config_dir>/config.yaml`, write the updated configuration using `Write`, then run:
 
 ```bash
-uv run --directory "<plugin_root>" standup-tool config validate
+uv run --frozen --directory "<plugin_root>" standup-tool config validate
 ```
 
 If validation reports any error, fix the reported key and re-run `standup-tool config validate` until it prints `ok`.
@@ -87,7 +87,7 @@ If validation reports any error, fix the reported key and re-run `standup-tool c
      Explain that `pbcopy < /dev/null` immediately clears the cookie from the macOS clipboard (on Linux, use `xclip -o` / `wl-paste` and `wl-copy --clear`), and remind the user to remove the entry from any clipboard-history manager.
    - **Google Workspace (`calendar`, `gmail`, `drive`):** Instruct the user to place their OAuth Desktop client secrets file at `<config_dir>/credentials.json` (`chmod 600 <config_dir>/credentials.json`) and run in their own terminal:
      ```bash
-     uv run --directory "<plugin_root>" standup-tool google-auth
+     uv run --frozen --directory "<plugin_root>" standup-tool google-auth
      ```
      Explain that `standup-tool google-auth` must be run in the user's own terminal because it prints a browser authorization URL.
    - **Jira (`jira`):** Instruct the user to run `jira init` in their terminal and add `export JIRA_API_TOKEN=...` by opening their shell profile in an editor (never by running an `export` or `echo` command with the token on the command line, which records the token in shell history).
@@ -98,26 +98,26 @@ If validation reports any error, fix the reported key and re-run `standup-tool c
 Run team enrichment:
 
 ```bash
-uv run --directory "<plugin_root>" standup-tool enrich-team
+uv run --frozen --directory "<plugin_root>" standup-tool enrich-team
 ```
 
-Then `Read` `<config_dir>/team-members.yaml` and report how many team member entries were written.
+Then check `test -f "<config_dir>/team-members.yaml"`: if present, `Read` it and report how many team member entries were written; if absent (for example because `gh` lacks `read:org` or the org returned no members), relay the stderr warning and offer to fix `gh auth` or continue without a team map.
 
 ## Step 6: Verify Setup
 
 Run the verification suite:
 
 ```bash
-uv run --directory "<plugin_root>" standup-tool verify
+uv run --frozen --directory "<plugin_root>" standup-tool verify
 ```
 
-Display the `check | status | hint` table (including the `permissions` row). For any row whose status is `missing` or `failed`, present its hint and offer to re-check after the user resolves it (for example `uv run --directory "<plugin_root>" standup-tool verify --only slack` or `uv run --directory "<plugin_root>" standup-tool verify --only permissions`). Loop until all enabled checks pass or the user chooses via `AskUserQuestion` to proceed with partial data.
+Display the `check | status | hint` table (including the `permissions` row). For any row whose status is `missing` or `failed`, present its hint and offer to re-check after the user resolves it (for example `uv run --frozen --directory "<plugin_root>" standup-tool verify --only slack` or `uv run --frozen --directory "<plugin_root>" standup-tool verify --only permissions`). Loop until all enabled checks pass or the user chooses via `AskUserQuestion` to proceed with partial data.
 
 ## Step 7: Dry-Run Collection
 
 1. Compute the calendar date **three days ago** directly from today's date in `YYYY-MM-DD` format (do not use shell `date` flags) and run:
    ```bash
-   uv run --directory "<plugin_root>" standup-tool collect --since YYYY-MM-DD --no-marker
+   uv run --frozen --directory "<plugin_root>" standup-tool collect --since YYYY-MM-DD --no-marker
    ```
    Output is written with mode `0600` to `<config_dir>/.collect-output.json` (never to stdout, keeping mail and messages out of the conversation).
 2. Inspect **only** the `_status` summary key from `<config_dir>/.collect-output.json`:

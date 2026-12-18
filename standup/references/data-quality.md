@@ -44,7 +44,7 @@ Before proceeding to synthesis or Jira review, sanity-check the collected result
    - Verify `slack` contains items across multiple sources (`channel`, `dm`, `mention`, `participation`).
    - **Zero DMs warning:** If `slack` is enabled and DMs show `0`, flag this explicitly to the user and inspect `<config_dir>/.collector-stderr.txt` for search errors, expired session cookies, or empty result sets.
    - Zero `participation` items is normal when no cross-channel thread replies occurred.
-   - If channel names contain raw user IDs (for example `UEXAMPLE01`) instead of display names, user resolution in `team-members.yaml` is incomplete; suggest running `uv run --directory "${CLAUDE_PLUGIN_ROOT}" standup-tool enrich-team`.
+   - If channel names contain raw user IDs (for example `UEXAMPLE01`) instead of display names, user resolution in `team-members.yaml` is incomplete; suggest running `uv run --frozen --directory "${CLAUDE_PLUGIN_ROOT}" standup-tool enrich-team`.
 
 3. **Author email consistency:**
    - Verify `git_commits` belong to the expected author email (`identity.email` from `config.yaml` or `git -C <repos[0]> config user.email`), not unrelated authors.
@@ -66,40 +66,40 @@ For every collector in state `failed` (or returning suspiciously empty data), ru
 
 - **`git`:**
   ```bash
-  uv run --directory "${CLAUDE_PLUGIN_ROOT}" standup-tool verify --only git
+  uv run --frozen --directory "${CLAUDE_PLUGIN_ROOT}" standup-tool verify --only git
   ```
   Verify every configured `repos[].path` exists and is a valid git repository.
 - **`pr`:**
   ```bash
   gh auth status
-  uv run --directory "${CLAUDE_PLUGIN_ROOT}" standup-tool verify --only pr
+  uv run --frozen --directory "${CLAUDE_PLUGIN_ROOT}" standup-tool verify --only pr
   ```
 - **`jira`:**
   ```bash
   command -v jira
   jira me
-  uv run --directory "${CLAUDE_PLUGIN_ROOT}" standup-tool verify --only jira
+  uv run --frozen --directory "${CLAUDE_PLUGIN_ROOT}" standup-tool verify --only jira
   ```
   If `jira` CLI is absent or fails, check whether the Atlassian MCP server (`atlassianUserInfo`) is reachable so Phase 4 can still run.
 - **`calendar`, `gmail`, `drive`:**
   ```bash
-  uv run --directory "${CLAUDE_PLUGIN_ROOT}" standup-tool verify --only calendar
+  uv run --frozen --directory "${CLAUDE_PLUGIN_ROOT}" standup-tool verify --only calendar
   ```
-  Reports whether `<config_dir>/credentials.json` is missing, `<config_dir>/token.json` is expired/missing (fixed by running `uv run --directory "${CLAUDE_PLUGIN_ROOT}" standup-tool google-auth` in the user's terminal), or OAuth scopes are incomplete.
+  Reports whether `<config_dir>/credentials.json` is missing, `<config_dir>/token.json` is expired/missing (fixed by running `uv run --frozen --directory "${CLAUDE_PLUGIN_ROOT}" standup-tool google-auth` in the user's terminal), or OAuth scopes are incomplete.
 - **`slack`:**
   ```bash
   test -f "<config_dir>/slack-token"
-  uv run --directory "${CLAUDE_PLUGIN_ROOT}" standup-tool verify --only slack
+  uv run --frozen --directory "${CLAUDE_PLUGIN_ROOT}" standup-tool verify --only slack
   ```
   Reports whether the browser `d` session cookie is missing, malformed, or expired (re-captured via `/standup-onboard`).
 - **`memory`:**
   ```bash
-  uv run --directory "${CLAUDE_PLUGIN_ROOT}" standup-tool verify --only memory
+  uv run --frozen --directory "${CLAUDE_PLUGIN_ROOT}" standup-tool verify --only memory
   ```
   Empty `memory_activity` is normal when no `plans/*.md` or `research/*.md` files were modified in `[since, until]`.
 - **`conversations`:**
   ```bash
-  uv run --directory "${CLAUDE_PLUGIN_ROOT}" standup-tool verify --only conversations
+  uv run --frozen --directory "${CLAUDE_PLUGIN_ROOT}" standup-tool verify --only conversations
   ```
   Checks Vertex AI project configuration (`collectors.conversations.vertex_project`, `ANTHROPIC_VERTEX_PROJECT_ID`, or `GOOGLE_CLOUD_PROJECT`) and `~/.claude/projects`.
 

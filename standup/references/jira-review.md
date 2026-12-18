@@ -100,7 +100,7 @@ Every write operation (`transitionJiraIssue`, `editJiraIssue`, `addCommentToJira
   - Add to sprint: `editJiraIssue` with `fields: {"customfield_10020": <sprint-id>}`.
   - Remove from sprint (move to backlog): try `editJiraIssue` with `fields: {"customfield_10020": null}`. If Jira rejects clearing the sprint field and `jira` CLI is available, confirm with the user via `AskUserQuestion` and run:
     ```bash
-    uv run --directory "${CLAUDE_PLUGIN_ROOT}" standup-tool backlog <KEY>
+    uv run --frozen --directory "${CLAUDE_PLUGIN_ROOT}" standup-tool backlog <KEY>
     ```
 
 ## 6. Summary Output

@@ -146,3 +146,23 @@ def test_list_repos_handles_nonexistent_repo_path_and_deduplicates(
 def test_parse_upstream_slug_returns_empty_on_timeout(tmp_path: Path) -> None:
     with patch("subprocess.run", side_effect=subprocess.TimeoutExpired(["git"], 10)):
         assert _parse_upstream_slug(tmp_path) == ""
+
+
+def test_list_repos_matches_github_org_case_insensitively(
+    tmp_path: Path,
+    acme_config: Config,
+) -> None:
+    root = tmp_path / "widgets"
+    child = root / "MixedCaseChild"
+    child.mkdir(parents=True)
+    (child / ".git").mkdir()
+
+    def fake_slug(path: Path, remote: str = "upstream") -> str:
+        if path == child:
+            return "ACME/mixed-case-child"
+        return "acme/widgets"
+
+    with patch("standup_tool.workspace._parse_remote_slug", side_effect=fake_slug):
+        repos = list_repos(acme_config)
+
+    assert "MixedCaseChild" in [r.name for r in repos]

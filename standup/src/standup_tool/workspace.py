@@ -90,7 +90,7 @@ def list_repos(config: Config) -> list[RepoInfo]:
             if child_resolved in seen:
                 continue
             child_slug = _parse_remote_slug(child, "upstream")
-            if child_slug.startswith(org_prefix):
+            if child_slug.lower().startswith(org_prefix.lower()):
                 seen.add(child_resolved)
                 repos.append(RepoInfo(name=child.name, path=child, upstream_slug=child_slug))
 

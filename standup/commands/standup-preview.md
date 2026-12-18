@@ -1,12 +1,15 @@
 ---
 description: Run standup guidance without advancing the last-run marker or drafting/posting Slack messages — surfaces what needs addressing, what needs follow-up, what to focus on, and what to chase next.
 allowed-tools:
-  - Bash(uv run --directory:*)
+  - Bash(uv run --frozen --directory:*)
   - Bash(chmod 600:*)
   - Bash(jq:*)
   - Bash(git -C:*)
   - Bash(gh pr checks:*)
   - Bash(gh run view:*)
+  - Bash(gh auth status:*)
+  - Bash(jira me:*)
+  - Bash(wc -l:*)
   - Bash(command -v:*)
   - Bash(test -f:*)
   - Read
@@ -54,8 +57,8 @@ Read-only-for-Slack preview variant of `/standup`. Runs collection with `--no-ma
    Record `JIRA_CLI=true` if `jira` is on `PATH`, else `false`.
 2. Validate and read configuration:
    ```bash
-   uv run --directory "${CLAUDE_PLUGIN_ROOT}" standup-tool config validate
-   uv run --directory "${CLAUDE_PLUGIN_ROOT}" standup-tool config show
+   uv run --frozen --directory "${CLAUDE_PLUGIN_ROOT}" standup-tool config validate
+   uv run --frozen --directory "${CLAUDE_PLUGIN_ROOT}" standup-tool config show
    ```
    If `config validate` fails with `No config at`, stop and instruct the user to run `/standup-onboard`. Otherwise store `<config_dir>`, `repos`, `collectors`, and `standup.audience`.
 3. **Atlassian MCP bootstrap (when `collectors.jira.enabled` is `true`):**
@@ -66,7 +69,7 @@ Read-only-for-Slack preview variant of `/standup`. Runs collection with `--no-ma
 1. Determine `<since>` by reading `<config_dir>/.last-run` if present (never writing or editing it), or falling back to the previous working day (3 days ago on Monday; yesterday on Tuesday through Sunday). Set `<until>` to `max(<since>, yesterday)` (`YYYY-MM-DD`, so same-day runs after `.last-run` advances to today keep `<until> == <since>`).
 2. Run collection with `--no-marker` and tighten stderr permissions:
    ```bash
-   uv run --directory "${CLAUDE_PLUGIN_ROOT}" standup-tool collect \
+   uv run --frozen --directory "${CLAUDE_PLUGIN_ROOT}" standup-tool collect \
      --since "<since>" \
      --until "<until>" \
      --no-marker \
@@ -84,13 +87,13 @@ Read-only-for-Slack preview variant of `/standup`. Runs collection with `--no-ma
    ```
 4. Build the digest:
    ```bash
-   uv run --directory "${CLAUDE_PLUGIN_ROOT}" standup-tool digest \
+   uv run --frozen --directory "${CLAUDE_PLUGIN_ROOT}" standup-tool digest \
      --file "<config_dir>/.collect-output.json" \
      --since "<since>" \
      --until "<until>" \
      --output "<config_dir>/.digest.json"
    ```
-5. `Read` `${CLAUDE_PLUGIN_ROOT}/references/data-quality.md` and run the data-quality checks and any `failed` collector diagnostics (`uv run --directory "${CLAUDE_PLUGIN_ROOT}" standup-tool verify --only slack`, `verify --only jira`, `verify --only calendar`, etc.). Report any anomalies to the user before proceeding.
+5. `Read` `${CLAUDE_PLUGIN_ROOT}/references/data-quality.md` and run the data-quality checks and any `failed` collector diagnostics (`uv run --frozen --directory "${CLAUDE_PLUGIN_ROOT}" standup-tool verify --only slack`, `verify --only jira`, `verify --only calendar`, etc.). Report any anomalies to the user before proceeding.
 
 ## Phase C: Non-Jira Signal Check (Agent)
 

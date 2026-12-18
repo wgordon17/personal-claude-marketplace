@@ -222,3 +222,29 @@ def test_collect_unassigned_pool_scoped_to_own_reports():
 
     unassigned = next(j for j in captured_jql if "assignee is EMPTY" in j)
     assert "reporter = currentUser()" in unassigned
+
+
+def test_collect_tolerates_sprint_query_failure_on_non_scrum_projects():
+    """Kanban/non-Scrum projects where openSprints() errors still return core Jira queries."""
+
+    def fake_run(cmd, **kwargs):
+        jql = cmd[cmd.index("--jql") + 1]
+        mock = MagicMock()
+        if "openSprints()" in jql:
+            mock.returncode = 1
+            mock.stdout = ""
+            mock.stderr = "Field 'sprint' does not exist or cannot be viewed"
+            return mock
+        mock.returncode = 0
+        mock.stdout = (
+            "ACME-1\tFix widget\tIn Progress\tTask\n" if "assignee = currentUser()" in jql else ""
+        )
+        mock.stderr = ""
+        return mock
+
+    with patch("subprocess.run", side_effect=fake_run):
+        result = collect(project="ACME")
+
+    assert [i["key"] for i in result["assigned"]] == ["ACME-1"]
+    assert result["in_sprint"] == []
+    assert result["unassigned_pool"] == []

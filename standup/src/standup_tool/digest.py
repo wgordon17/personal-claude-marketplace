@@ -232,7 +232,34 @@ def group_into_work_units(parsed_json: dict, self_dm: str = "") -> tuple[list[di
     return list(units.values()), uncorrelated
 
 
-def _compute_relevance(wu: dict, team_github_set: set[str]) -> int:
+def _item_actors(item: dict) -> list[str]:
+    """Extract actor identifiers (handles, emails, names) from a collector item."""
+    actors: list[str] = []
+    for key in ("author", "author_email", "user", "assignee"):
+        val = item.get(key)
+        if isinstance(val, str) and val:
+            actors.append(val)
+    for key in ("reviewers", "review_requests"):
+        vals = item.get(key)
+        if isinstance(vals, list):
+            for entry in vals:
+                if isinstance(entry, str) and entry:
+                    actors.append(entry)
+                elif isinstance(entry, dict):
+                    login = entry.get("login") or entry.get("name")
+                    if isinstance(login, str) and login:
+                        actors.append(login)
+    msgs = item.get("messages")
+    if isinstance(msgs, list):
+        for msg in msgs:
+            if isinstance(msg, dict):
+                user = msg.get("user")
+                if isinstance(user, str) and user:
+                    actors.append(user)
+    return actors
+
+
+def _compute_relevance(wu: dict, team_identities: set[str]) -> int:
     """Score a work unit by source diversity and signal strength."""
     score = 1
     n_sources = len(wu.get("sources", []))
@@ -241,11 +268,12 @@ def _compute_relevance(wu: dict, team_github_set: set[str]) -> int:
     if "slack" in wu.get("sources", []) or "calendar" in wu.get("sources", []):
         score += 2
     # team member involvement
-    for item in wu.get("items", []):
-        author = item.get("author", item.get("user", item.get("assignee", "")))
-        if isinstance(author, str) and author in team_github_set:
-            score += 1
-            break
+    team_lower = {t.lower() for t in team_identities if t}
+    if team_lower:
+        for item in wu.get("items", []):
+            if any(actor.lower() in team_lower for actor in _item_actors(item)):
+                score += 1
+                break
     if any(
         str(item.get("state") or "").lower() not in ("merged", "closed", "")
         for item in wu.get("items", [])
@@ -271,8 +299,8 @@ def _compute_staleness(wu: dict, ref_date: date) -> tuple[bool, int | None]:
 def _summarize_git(items: list[dict]) -> str:
     paths = set()
     for item in items:
-        fp = item.get("file_path", item.get("subject", ""))
-        if "/" in fp:
+        fp = item.get("file_path") or ""
+        if isinstance(fp, str) and "/" in fp:
             paths.add(fp.rsplit("/", 1)[0] + "/")
     prefix = ""
     if paths:
@@ -518,8 +546,6 @@ def _build_wu_output(wu: dict, conversation_cache: dict[str, dict]) -> dict:
             continue
         if source_label == "git":
             out[out_key] = summarizer(src_items)
-        elif source_label in ("pr", "jira"):
-            out[out_key] = summarizer(src_items[0])
         elif source_label == "slack":
             out[out_key] = [summarizer(i) for i in src_items]
         elif source_label == "conversations":
@@ -530,6 +556,27 @@ def _build_wu_output(wu: dict, conversation_cache: dict[str, dict]) -> dict:
                 for i in src_items
             ]
             out[out_key] = refs[0] if len(refs) == 1 else refs
+        elif source_label == "pr":
+            seen_prs: set[tuple[str, object]] = set()
+            deduped_prs: list[dict] = []
+            for item in src_items:
+                summary = summarizer(item)
+                pr_id = (str(summary.get("repo") or ""), summary.get("number"))
+                if pr_id not in seen_prs:
+                    seen_prs.add(pr_id)
+                    deduped_prs.append(summary)
+            out[out_key] = deduped_prs[0] if len(deduped_prs) == 1 else deduped_prs
+        elif source_label == "jira":
+            seen_keys: set[str] = set()
+            deduped_jira: list[dict] = []
+            for item in src_items:
+                summary = summarizer(item)
+                jkey = str(summary.get("key") or "")
+                if not jkey or jkey not in seen_keys:
+                    if jkey:
+                        seen_keys.add(jkey)
+                    deduped_jira.append(summary)
+            out[out_key] = deduped_jira[0] if len(deduped_jira) == 1 else deduped_jira
         elif source_label in ("calendar", "email", "drive", "memory_activity"):
             if len(src_items) == 1:
                 out[out_key] = summarizer(src_items[0])
@@ -560,12 +607,17 @@ def build_digest(
 
     Returns a dict matching the digest output schema.
     """
-    team_github = {m.get("github", "") for m in team if m.get("github")}
+    team_identities = {
+        str(m.get(field))
+        for m in team
+        for field in ("github", "name", "jira_email", "email", "slack_id", "slack_username")
+        if m.get(field)
+    }
 
     work_units, uncorrelated = group_into_work_units(parsed_json, self_dm=self_dm)
 
     for wu in work_units:
-        wu["relevance_score"] = _compute_relevance(wu, team_github)
+        wu["relevance_score"] = _compute_relevance(wu, team_identities)
         stale, days = _compute_staleness(wu, until_date)
         wu["stale"] = stale
         wu["days_since_last_activity"] = days

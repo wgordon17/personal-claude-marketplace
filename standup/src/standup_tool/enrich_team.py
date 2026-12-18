@@ -14,6 +14,7 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from urllib.parse import urlparse
 
 import yaml
 
@@ -599,18 +600,34 @@ def _split_ldap_entries(stdout: str, ldap: LdapConfig | None = None) -> list[dic
     return entries
 
 
+def _parse_github_profile_url(url: str) -> str | None:
+    """Extract a GitHub login from a profile URL (with or without ``Github->`` prefix)."""
+    raw = url.strip()
+    if raw.lower().startswith("github->"):
+        raw = raw[len("github->") :].strip()
+    parsed = urlparse(raw)
+    if parsed.scheme not in ("http", "https"):
+        return None
+    if parsed.netloc.lower() not in ("github.com", "www.github.com"):
+        return None
+    parts = [p for p in parsed.path.split("/") if p]
+    if len(parts) != 1 or not _GITHUB_NAME_RE.match(parts[0]):
+        return None
+    return parts[0]
+
+
 def _extract_github_login(social_urls: list[str]) -> str | None:
     for url in social_urls:
-        if url.startswith("Github->"):
-            parts = url.split("/")
-            if parts:
-                return parts[-1]
+        login = _parse_github_profile_url(url)
+        if login:
+            return login
     return None
 
 
 def _verify_github_match(social_urls: list[str], gh_login: str) -> bool:
+    target = gh_login.lower()
     return any(
-        url.startswith("Github->") and url.lower().endswith(f"/{gh_login.lower()}")
+        (login := _parse_github_profile_url(url)) is not None and login.lower() == target
         for url in social_urls
     )
 

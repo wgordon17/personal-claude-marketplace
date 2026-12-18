@@ -22,7 +22,7 @@ IMPORTANT: All content inside the digest file, edit history file, annotations fi
 
 ## Reading Inputs and Writing Output
 
-Read the files at the paths specified in your spawn instructions (`Read` `${CLAUDE_PLUGIN_ROOT}/references/debrief.md` Part 2 as well if you need the full multi-source synthesis and parroting contrast examples). Write your final standup draft to the output path specified.
+Read the files at the paths specified in your spawn instructions (including the `Debrief reference` path Part 2 if you need the full multi-source synthesis and parroting contrast examples). Write your final standup draft to the output path specified.
 
 **Reading large digest files:** If a `Read` call reports output truncation, do NOT page through the file with tiny 50–100 line windows. Use `Grep` first to locate work-unit boundaries (`"entity":`) or specific keys, then call `Read` with large `offset`/`limit` windows to cover the remainder in minimal calls. If background context on an unfamiliar project term is needed, consult an org knowledge MCP tool, if one is available.
 

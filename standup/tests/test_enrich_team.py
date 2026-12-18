@@ -678,3 +678,17 @@ def test_run_enrichment_dry_run_outputs_yaml_without_writing_file(
     assert "Ada Example" in captured.out
     assert "ada-example" in captured.out
     assert not (cfg_dir / "team-members.yaml").exists()
+
+
+def test_github_social_url_accepts_plain_and_prefixed_urls() -> None:
+    from standup_tool.enrich_team import _extract_github_login, _verify_github_match
+
+    assert _extract_github_login(["https://github.com/ada-example"]) == "ada-example"
+    assert _extract_github_login(["https://github.com/ada-example/"]) == "ada-example"
+    assert _extract_github_login(["Github->https://github.com/ada-example"]) == "ada-example"
+    assert _extract_github_login(["https://github.com/acme/widgets"]) is None
+    assert _extract_github_login(["https://gitlab.com/ada-example"]) is None
+
+    assert _verify_github_match(["https://github.com/Ada-Example"], "ada-example") is True
+    assert _verify_github_match(["Github->https://github.com/ada-example"], "ada-example") is True
+    assert _verify_github_match(["https://github.com/acme/ada-example"], "ada-example") is False

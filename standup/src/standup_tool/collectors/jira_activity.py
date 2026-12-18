@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import logging
 import re
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 
 from standup_tool.config import ConfigError
+
+log = logging.getLogger(__name__)
+_SPRINT_QUERIES = frozenset({"in_sprint_raw", "unassigned_pool"})
+_FATAL_JQL_SIGNALS = ("401", "403", "unauthorized", "forbidden", "timed out", "connection")
 
 _COLUMNS = ["KEY", "SUMMARY", "STATUS", "TYPE"]
 _KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]*-[0-9]+$")
@@ -106,7 +111,20 @@ def collect(since_date: date | None = None, project: str = "") -> dict:
 
     with ThreadPoolExecutor(max_workers=5) as executor:
         futures = {name: executor.submit(_run_jql, jql) for name, jql in queries.items()}
-        results = {name: fut.result() for name, fut in futures.items()}
+        results: dict[str, list[dict]] = {}
+        # Await core queries first so auth/CLI/timeout failures propagate immediately.
+        for name in ("assigned", "recently_updated", "created_by_me"):
+            results[name] = futures[name].result()
+        for name in _SPRINT_QUERIES:
+            try:
+                results[name] = futures[name].result()
+            # tolerant: non-Scrum/Kanban projects may reject openSprints() JQL
+            except RuntimeError as exc:
+                msg = str(exc).lower()
+                if any(sig in msg for sig in _FATAL_JQL_SIGNALS):
+                    raise
+                log.warning("Jira sprint query %s failed (skipping): %s", name, exc)
+                results[name] = []
 
     assigned = results["assigned"]
     in_sprint_raw = results["in_sprint_raw"]

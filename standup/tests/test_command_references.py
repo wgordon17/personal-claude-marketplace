@@ -169,7 +169,7 @@ def test_commands_scope_bash_instead_of_allowing_it_unrestricted(cmd_name: str) 
     tools = parse_allowed_tools(parse_frontmatter(cmd_path.read_text(encoding="utf-8")))
     assert "Bash" not in tools
     scoped = [t for t in tools if t.startswith("Bash(")]
-    assert "Bash(uv run --directory:*)" in scoped
+    assert "Bash(uv run --frozen --directory:*)" in scoped
     assert all(t.endswith(":*)") for t in scoped)
 
 
