@@ -299,6 +299,13 @@ src/models.py:15: unused import 'typing.Optional' (90% confidence)
 #### jscpd — Cross-Language Duplication
 - See JavaScript/TypeScript section. jscpd works on any language.
 
+#### ripwire — Structural Map, Quality Panel & Task Orientation (Optional)
+- **Provides:** Repo-wide structural/quality hotspots (`--quality-panel`) and task-focused orientation (`--for`). See `[{skill_dir}/../../references/ripwire-cli.md](../../../references/ripwire-cli.md)`.
+- **Detection:** `command -v ripwire >/dev/null 2>&1` then `ripwire --version 2>/dev/null` (exit-code check only)
+- **Run (Phase 0 panel, once):** `ripwire '<target_dir>' --quality-panel --ignore-tests --limit=15 --legend=dict` (saved via native `Write` to `{run_dir}/discovery/ripwire-panel.txt`; `--ignore-tests` avoids pytest `naming-wordy` noise at the cost of `tested_scope=0`)
+- **Run (Phase 3 cold orientation):** `ripwire '<target_dir>' --for='<normalized-task>' --token-budget=4000 --legend=dict`
+- **Fallback:** Native `LSP`, `Grep`, `Glob`, and `Read` (silent fallback when absent or no signal)
+
 ---
 
 ## Phase 0 Detection Strategy
@@ -322,6 +329,7 @@ npx knip --version 2>/dev/null; npx jscpd --version 2>/dev/null
 
 # Language-agnostic tools (unset proxy vars to avoid semgrep crash)
 unset HTTPS_PROXY HTTP_PROXY https_proxy http_proxy ALL_PROXY all_proxy; uvx semgrep --version 2>/dev/null
+if command -v ripwire >/dev/null 2>&1; then ripwire --version 2>/dev/null; fi
 ```
 
 Parse stdout for version strings. If a command exits non-zero or produces no output, mark the tool as unavailable in `{run_dir}/available-tools.json`.
@@ -350,7 +358,8 @@ Write `{run_dir}/available-tools.json` using the Write tool:
   "tools": {
     "vulture": {"available": true, "version": "2.14"},
     "semgrep": {"available": false, "fallback": "agent-analysis"},
-    "ruff": {"available": true, "version": "0.15.1"}
+    "ruff": {"available": true, "version": "0.15.1"},
+    "ripwire": {"available": true, "version": "0.7.0"}
   },
   "test_runner": "make test",
   "formatter": "make format"
@@ -371,6 +380,7 @@ Write `{run_dir}/available-tools.json` using the Write tool:
 | Bandit | Manual security pattern review |
 | ruff | Agent import analysis |
 | ESLint | Agent code quality analysis |
+| ripwire | LSP, Grep, Glob, and Read |
 
 **Key principle:** External tools are accelerators, not requirements. Every analysis can be
 performed by the agent alone — tools just make it faster and more reliable.

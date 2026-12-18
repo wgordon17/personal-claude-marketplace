@@ -116,6 +116,7 @@ Total raw: {total_raw} | Verified: 0 | False positives removed: {false_positive_
 | Verification JSON parse fails | All findings get `unverified` verdict, treated as `needs_context` in output |
 | Zero `needs-input` findings | Skip Phase 3.5, proceed directly to Phase 4 |
 | AskUserQuestion unavailable | Treat all `needs-input` findings as `needs_context` in Phase 4 output (surface them, don't hide them) |
+| `ripwire` absent / non-signal exit / `.ripwire_*` / symlinks | If `ripwire` is absent, times out, returns empty stdout, or exits outside per-verb signal codes (`0/2/6` delta, `0/4/6` test-gate including `unused=N`, `0/1/2` scan), treat as no signal and fall back silently to native review. Flag any changed `.ripwire_*` ledger/config file as a security lead regardless of `ripwire` availability; reject symlinked `--scan-skill`/`--scan-skills` targets (fail closed) and flag unexpected symlinks as security findings instead of scanning; verify `SCOPE-CREEP:bash-not-allowed` (`sev="warn"`, exit `1`) against space-delimited `allowed-tools:` via `Read` before reporting |
 
 ---
 

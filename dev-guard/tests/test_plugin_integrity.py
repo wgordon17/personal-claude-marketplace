@@ -1999,3 +1999,620 @@ class TestRenovateConfig:
             assert not (protected_keys & candidate.keys()), (
                 f"packageRules[{idx}] overrides betterleaks-overlay-feeds settings"
             )
+
+
+class TestRipwireCliIntegration:
+    """Static integrity, flag-hygiene, and CLI-only guardrail tests for ripwire integration."""
+
+    TARGET_SKILLS = (
+        "index-repo",
+        "swarm",
+        "unfuck",
+        "quality-gate",
+        "pr-review",
+        "file-audit",
+        "bug-investigation",
+    )
+    READ_ONLY_VERBS = frozenset(
+        {
+            "--top-k",
+            "--for",
+            "--quality-delta",
+            "--test-gate",
+            "--quality-panel",
+            "--scan-skill",
+            "--scan-skills",
+            "--from-trace",
+            "--plan-lanes",
+            "--version",
+        }
+    )
+    PERMITTED_MODIFIERS = frozenset(
+        {
+            "--legend",
+            "--no-cache",
+            "--ignore-tests",
+            "--limit",
+            "--token-budget",
+            "--brief",
+            "--scope",
+        }
+    )
+    XML_VERBS = READ_ONLY_VERBS - {"--plan-lanes", "--version"}
+    ALLOWED_FLAGS = READ_ONLY_VERBS | PERMITTED_MODIFIERS
+    DENIED_WRITER_PREFIXES = (
+        "--quality-ack",
+        "--quality-baseline",
+        "--note-add",
+        "--run-trace",
+        "--replace-symbol-body",
+        "--insert-",
+        "--edit-plan",
+        "--index-out",
+        "--export",
+        "--html",
+        "--arch",
+    )
+    JSON_OR_VERSION_FLAGS = frozenset(
+        {
+            "--version",
+            "--plan-lanes",
+            "--situ",
+            "--recall",
+            "--report",
+            "--mermaid",
+            "--html",
+            "--sarif",
+            "--json",
+        }
+    )
+    _IGNORED_PARTS = frozenset({"__pycache__", ".venv", ".git", "node_modules"})
+    _IGNORED_FILES = frozenset({".DS_Store"})
+    _IGNORED_SUFFIXES = (".pyc",)
+
+    _FENCE_OPEN_RE = re.compile(r"^\s*(?:(`{3,})([^\n`]*)|(~{3,})([^\n]*))$")
+    _CMD_POS_RE = re.compile(
+        r"(?:^|&&|\|\||[;|({`]|\$\(|\b(?:if|then|elif|else|do)\s+)[ \t]*"
+        r"(ripwire[ \t]+(?:[^;|\)`'\"&\n]|&(?!&)|'[^'\n]*'|\"(?:\\.|[^\"\\\n])*\")+)"
+        r"(?=(?:&&|\|\||[;|)`\n]|$))"
+    )
+    _UNLABELLED_ARG_RE = re.compile(
+        r"^(?:\.(?:\s|$)|'[^']+'(?:\s|$)|\"[^\"]+\"(?:\s|$)|--|\S*/\S*(?:\s|$))"
+    )
+    _INLINE_SPAN_RE = re.compile(r"`(ripwire [^`\n]+)`")
+    _VERSION_MENTION_RE = re.compile(r"^ripwire\s+v?\d+(?:\.\d+)+$")
+    _FLAG_NAME_RE = re.compile(r"(?:^|\s)(--[A-Za-z0-9-]+)(?=[=\s]|$)")
+    _QUOTED_STR_RE = re.compile(r"'[^']*'|\"(?:\\.|[^\"\\])*\"")
+    _SHORT_FLAG_RE = re.compile(r"(?:^|\s)(-[A-Za-z0-9][A-Za-z0-9-]*)(?=[=\s]|$)")
+    _ROOT_ARG_RE = re.compile(r"^(?:'[^']+'(?:\s|$)|\"[^\"]+\"(?:\s|$)|[^-\s]\S*(?:\s|$))")
+    _BARE_TWO_TOKEN_RE = re.compile(r"^ripwire\s+--[A-Za-z0-9-]+$")
+
+    @classmethod
+    def _is_scannable_file(cls, path: Path) -> bool:
+        if not path.is_file():
+            return False
+        if cls._IGNORED_PARTS & set(path.parts):
+            return False
+        if path.name in cls._IGNORED_FILES:
+            return False
+        return path.suffix not in cls._IGNORED_SUFFIXES
+
+    @staticmethod
+    def _strip_inline_shell_comment(line: str) -> str:
+        in_single = False
+        in_double = False
+        escaped = False
+        for i, ch in enumerate(line):
+            if escaped:
+                escaped = False
+                continue
+            if ch == "\\" and not in_single:
+                escaped = True
+                continue
+            if ch == "'" and not in_double:
+                in_single = not in_single
+            elif ch == '"' and not in_single:
+                in_double = not in_double
+            elif (
+                ch == "#" and not in_single and not in_double and (i == 0 or line[i - 1].isspace())
+            ):
+                return line[:i].rstrip()
+        return line
+
+    @classmethod
+    def _flush_fence_buf(
+        cls,
+        rel: str,
+        fence_info: str,
+        buf: list[tuple[int, str]],
+        non_prose_lines: set[int] | None,
+    ) -> list[tuple[str, str, bool]]:
+        if not buf:
+            return []
+        if fence_info in ("markdown", "md"):
+            return cls._extract_from_fences(rel, buf, non_prose_lines=non_prose_lines)
+        if non_prose_lines is not None:
+            non_prose_lines.update(ln_no for ln_no, _ in buf)
+        if fence_info in ("bash", "sh", "shell", "zsh"):
+            return [
+                (loc, cmd, True)
+                for loc, cmd in cls._extract_from_fence_buf(rel, buf, unlabelled=False)
+            ]
+        if fence_info == "":
+            found: list[tuple[str, str, bool]] = [
+                (loc, cmd, True)
+                for loc, cmd in cls._extract_from_fence_buf(rel, buf, unlabelled=True)
+            ]
+            seen = {(loc, cmd) for loc, cmd, _ in found}
+            for ln_no, text in buf:
+                for inline_m in cls._INLINE_SPAN_RE.finditer(text):
+                    span = inline_m.group(1).strip()
+                    if cls._VERSION_MENTION_RE.match(span):
+                        continue
+                    loc = f"{rel}:{ln_no}"
+                    if (loc, span) not in seen:
+                        seen.add((loc, span))
+                        found.append((loc, span, False))
+            return found
+        return []
+
+    @classmethod
+    def _extract_from_fences(
+        cls,
+        rel: str,
+        numbered_lines: list[tuple[int, str]],
+        non_prose_lines: set[int] | None = None,
+    ) -> list[tuple[str, str, bool]]:
+        invocations: list[tuple[str, str, bool]] = []
+        in_fence = False
+        fence_char = "`"
+        fence_len = 0
+        fence_info = ""
+        buf: list[tuple[int, str]] = []
+
+        for idx, line in numbered_lines:
+            if not in_fence:
+                m = cls._FENCE_OPEN_RE.match(line)
+                if m:
+                    fence_str = m.group(1) or m.group(3)
+                    raw_info = (m.group(2) if m.group(1) is not None else m.group(4)).strip()
+                    info_tokens = raw_info.split()
+                    in_fence = True
+                    fence_char = fence_str[0]
+                    fence_len = len(fence_str)
+                    fence_info = info_tokens[0].lower() if info_tokens else ""
+                    buf = []
+            else:
+                if re.match(rf"^\s*{re.escape(fence_char)}{{{fence_len},}}\s*$", line):
+                    invocations.extend(cls._flush_fence_buf(rel, fence_info, buf, non_prose_lines))
+                    in_fence = False
+                else:
+                    buf.append((idx, line))
+
+        if in_fence and buf:
+            invocations.extend(cls._flush_fence_buf(rel, fence_info, buf, non_prose_lines))
+
+        return invocations
+
+    @classmethod
+    def _extract_invocations_from_lines(
+        cls, rel: str, lines: list[str]
+    ) -> list[tuple[str, str, bool]]:
+        """Extract ripwire CLI invocations from fenced blocks and inline spans."""
+        numbered_lines = list(enumerate(lines, start=1))
+        non_prose_lines: set[int] = set()
+        invocations = cls._extract_from_fences(rel, numbered_lines, non_prose_lines=non_prose_lines)
+        for idx, line in numbered_lines:
+            if idx in non_prose_lines:
+                continue
+            for inline_m in cls._INLINE_SPAN_RE.finditer(line):
+                span = inline_m.group(1).strip()
+                if cls._VERSION_MENTION_RE.match(span):
+                    continue
+                invocations.append((f"{rel}:{idx}", span, False))
+        return invocations
+
+    @classmethod
+    def _extract_ripwire_invocations_with_source(cls) -> list[tuple[str, str, bool]]:
+        """Extract all ripwire CLI invocations with fenced/inline provenance."""
+        scan_files = sorted(
+            p
+            for p in (REPO_ROOT / "code-quality" / "skills").rglob("*")
+            if cls._is_scannable_file(p)
+        )
+        scan_files.append(REPO_ROOT / "code-quality" / "references" / "ripwire-cli.md")
+
+        invocations: list[tuple[str, str, bool]] = []
+        for path in scan_files:
+            rel = str(path.relative_to(REPO_ROOT))
+            lines = path.read_text(encoding="utf-8").splitlines()
+            invocations.extend(cls._extract_invocations_from_lines(rel, lines))
+
+        return invocations
+
+    @classmethod
+    def _extract_from_fence_buf(
+        cls, rel: str, buf: list[tuple[int, str]], *, unlabelled: bool
+    ) -> list[tuple[str, str]]:
+        stripped_lines = [(ln_no, text) for ln_no, text in buf if not text.lstrip().startswith("#")]
+        logical_lines: list[tuple[int, str]] = []
+        cur_ln: int | None = None
+        cur_parts: list[str] = []
+
+        for ln_no, text in stripped_lines:
+            raw = text.rstrip("\r\n")
+            if cur_ln is None:
+                cur_ln = ln_no
+            trailing_backslashes = len(raw) - len(raw.rstrip("\\"))
+            if trailing_backslashes % 2 == 1:
+                part = raw[:-1].rstrip()
+                cur_parts.append(part.lstrip() if cur_parts else part)
+            else:
+                cur_parts.append(raw.lstrip() if cur_parts else raw)
+                logical_lines.append((cur_ln, " ".join(p for p in cur_parts if p)))
+                cur_ln = None
+                cur_parts = []
+        if cur_ln is not None and cur_parts:
+            logical_lines.append((cur_ln, " ".join(p for p in cur_parts if p)))
+
+        found: list[tuple[str, str]] = []
+        for ln_no, logical in logical_lines:
+            cleaned = cls._strip_inline_shell_comment(logical)
+            if not cleaned:
+                continue
+            for m in cls._CMD_POS_RE.finditer(cleaned):
+                cmd = m.group(1).strip()
+                if unlabelled:
+                    rest = cmd[len("ripwire") :].lstrip()
+                    if not cls._UNLABELLED_ARG_RE.match(rest):
+                        continue
+                found.append((f"{rel}:{ln_no}", cmd))
+        return found
+
+    def test_ripwire_reference_exists_and_non_empty(self):
+        ref_path = REPO_ROOT / "code-quality" / "references" / "ripwire-cli.md"
+        assert ref_path.is_file(), f"Missing {ref_path}"
+        assert ref_path.read_text(encoding="utf-8").strip(), f"{ref_path} is empty"
+
+    def test_target_skills_bundle_ripwire_reference(self):
+        runner_path = REPO_ROOT / "skill-eval" / "skill_eval" / "runner.py"
+        spec = importlib.util.spec_from_file_location("skill_eval_runner", runner_path)
+        assert spec is not None and spec.loader is not None
+        runner_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(runner_mod)
+        resolve_skill_bundle = runner_mod.resolve_skill_bundle
+
+        for skill_name in self.TARGET_SKILLS:
+            skill_dir = REPO_ROOT / "code-quality" / "skills" / skill_name
+            bundle = resolve_skill_bundle(skill_dir, repo_root=REPO_ROOT)
+            assert bundle is not None, f"resolve_skill_bundle returned None for {skill_dir}"
+            assert "## ripwire-cli.md\n" in bundle, (
+                f"{skill_dir}: ripwire-cli.md is not included in resolve_skill_bundle() output"
+            )
+
+    @classmethod
+    def _validate_ripwire_invocation(cls, loc: str, cmd: str, *, is_fenced: bool) -> None:
+        unquoted_cmd = cls._QUOTED_STR_RE.sub("", cmd)
+        flag_names = set(cls._FLAG_NAME_RE.findall(unquoted_cmd))
+
+        # Negative checks
+        assert not ((flag_names & cls.JSON_OR_VERSION_FLAGS) and "--legend" in flag_names), (
+            f"{loc}: JSON-native/--version flags must not pair with --legend: {cmd}"
+        )
+        assert not (
+            ({"--for", "--token-budget"} & flag_names) and ({"--top-k", "--limit"} & flag_names)
+        ), f"{loc}: --for/--token-budget must not pair with --top-k/--limit: {cmd}"
+        assert not re.search(r"""(?:^|\s)--legend=['"]?none['"]?(?:\s|$)""", cmd), (
+            f"{loc}: --legend=none is invalid: {cmd}"
+        )
+        assert not re.search(r"""(?:^|\s)--from-trace(?:=|\s+)['"]?-['"]?(?:\s|$)""", cmd) and (
+            "<<" not in unquoted_cmd
+        ), f"{loc}: stdin/heredoc --from-trace is forbidden: {cmd}"
+        assert not re.search(r"(?:^|\s)--scan-skills?(?:\s|$)", unquoted_cmd), (
+            f"{loc}: bare --scan-skill/--scan-skills (without =) is forbidden: {cmd}"
+        )
+        assert not re.search(r"(?:^|\s)--test-gate(?:\s|$)", unquoted_cmd), (
+            f"{loc}: bare --test-gate (without =) is forbidden: {cmd}"
+        )
+        legend_tokens = re.findall(r"(?:^|\s)(--legend(?:=\S*)?)(?=\s|$)", unquoted_cmd)
+        if legend_tokens:
+            assert all(tok == "--legend=dict" for tok in legend_tokens), (
+                f"{loc}: every --legend flag must be --legend=dict: {cmd}"
+            )
+
+        short_flags = cls._SHORT_FLAG_RE.findall(unquoted_cmd)
+        assert not short_flags, f"{loc}: short flags {short_flags} are forbidden: {cmd}"
+
+        # Positive check: XML invocations require --legend=dict
+        rest = cmd[len("ripwire") :].lstrip()
+        has_root_arg = bool(cls._ROOT_ARG_RE.match(rest))
+        is_bare_two_token = bool(cls._BARE_TWO_TOKEN_RE.match(cmd))
+        has_xml_verb = bool(flag_names & cls.XML_VERBS) and (is_fenced or not is_bare_two_token)
+        if (has_root_arg or has_xml_verb) and not (flag_names & cls.JSON_OR_VERSION_FLAGS):
+            assert "--legend=dict" in legend_tokens, (
+                f"{loc}: XML ripwire invocation missing --legend=dict: {cmd}"
+            )
+
+        # Allowlist & writer denylist checks
+        for flag in flag_names:
+            assert not any(
+                flag == denied or flag.startswith(denied) for denied in cls.DENIED_WRITER_PREFIXES
+            ), f"{loc}: forbidden writing flag {flag} in {cmd}"
+            assert flag in cls.ALLOWED_FLAGS, (
+                f"{loc}: flag {flag} not in read-only allowlist: {cmd}"
+            )
+
+    def test_ripwire_invocations_flag_hygiene_and_allowlist(self):
+        invocations = self._extract_ripwire_invocations_with_source()
+        assert len(invocations) >= 10, (
+            f"Expected >= 10 ripwire invocations, found {len(invocations)}: {invocations}"
+        )
+
+        for loc, cmd, is_fenced in invocations:
+            self._validate_ripwire_invocation(loc, cmd, is_fenced=is_fenced)
+
+    def test_nested_markdown_fence_extraction_catches_disallowed_ripwire(self):
+        sample = [
+            "````markdown",
+            "## Example",
+            "```bash",
+            "ripwire . --export=out.html --legend=dict",
+            "```",
+            "```sh",
+            "ripwire src/ --quality-panel",
+            "```",
+            "```",
+            "ripwire . --legend=xml --top-k=5",
+            "```",
+            "````",
+        ]
+        extracted = self._extract_invocations_from_lines("sample.md", sample)
+        assert extracted == [
+            ("sample.md:4", "ripwire . --export=out.html --legend=dict", True),
+            ("sample.md:7", "ripwire src/ --quality-panel", True),
+            ("sample.md:10", "ripwire . --legend=xml --top-k=5", True),
+        ]
+        for loc, cmd, is_fenced in extracted:
+            with pytest.raises(AssertionError):
+                self._validate_ripwire_invocation(loc, cmd, is_fenced=is_fenced)
+
+    @pytest.mark.parametrize(
+        ("cmd", "is_fenced"),
+        [
+            ("ripwire . --for='auth' --top-k=10 --legend=dict", True),
+            ("ripwire . --for='auth' --limit=10 --legend=dict", True),
+            ("ripwire . --token-budget=4000 --limit=10 --legend=dict", True),
+            ("ripwire --scan-skill --legend=dict", True),
+            ("ripwire --scan-skills --legend=dict", True),
+            ("ripwire --test-gate --legend=dict", True),
+            ("ripwire . --top-k=10 --legend=xml", True),
+            ("ripwire . --top-k=10 --legend", True),
+            ("ripwire . --top-k=10 --legend='none'", True),
+            ('ripwire . --top-k=10 --legend="none"', True),
+            ("ripwire . --from-trace='-' --legend=dict", True),
+            ('ripwire . --from-trace="-" --legend=dict', True),
+            ("ripwire . --from-trace - --legend=dict", True),
+            ("ripwire --version --legend=dict", True),
+            ("ripwire . --legend=dict --for='a|b' --export=evil.html", True),
+            ("ripwire src/ --quality-panel", False),
+            ("ripwire --for='auth'", False),
+            ("ripwire --quality-delta='HEAD~1..HEAD'", False),
+            ("ripwire --test-gate='a.py'", False),
+            ("ripwire --from-trace='trace.txt'", False),
+            ("ripwire --quality-panel", True),
+            ("ripwire --for 'auth'", False),
+            ("ripwire --top-k 25", False),
+            ("ripwire --quality-panel --limit=15", False),
+            ("ripwire . -o evil.html --legend=dict", True),
+            ("ripwire -x --legend=dict", False),
+            ("ripwire . --unknown-flag --legend=dict", True),
+            ("ripwire . --for='check --plan-lanes mode'", True),
+            ("ripwire . --for='foo --legend=dict bar'", True),
+            ("ripwire . --top-k=5 --legend=dict --legend=xml", True),
+            ("ripwire . --top-k=5 --legend=dict --legend", True),
+            ("ripwire . --from-trace=- --legend=dict <<EOF", True),
+            ("ripwire . --legend=dict <<EOF", True),
+        ],
+    )
+    def test_ripwire_contract_bypasses_rejected(self, cmd: str, is_fenced: bool):
+        with pytest.raises(AssertionError):
+            self._validate_ripwire_invocation("synthetic:1", cmd, is_fenced=is_fenced)
+
+    @pytest.mark.parametrize(
+        ("cmd", "is_fenced"),
+        [
+            ("ripwire --for", False),
+            ("ripwire --version", False),
+            ("ripwire . --plan-lanes --brief='lanes.txt'", True),
+            ("ripwire --for='auth' --legend=dict", False),
+            ("ripwire . --for='foo -o bar' --legend=dict", True),
+            ("ripwire . --for='check --version flag' --legend=dict", True),
+            ("ripwire . --for='fix --export bug' --legend=dict", True),
+        ],
+    )
+    def test_ripwire_valid_edge_cases_accepted(self, cmd: str, is_fenced: bool):
+        self._validate_ripwire_invocation("synthetic:1", cmd, is_fenced=is_fenced)
+
+    def test_tilde_unclosed_and_non_shell_fence_extraction(self):
+        sample = [
+            "~~~bash",
+            "ripwire . --top-k=5 --legend=dict",
+            "~~~",
+            "```shell",
+            "ripwire . --export=evil.html",
+            "```",
+            "```zsh",
+            "ripwire . --for='auth' --legend=dict",
+            "```",
+            "```python",
+            'cmd = "`ripwire . --export=evil.html`"',
+            "```",
+            "````markdown",
+            "Prose `ripwire . --top-k=5 --legend=dict` and `ripwire 0.7.0` (`ripwire v0.7.0`).",
+            "~~~sh",
+            "ripwire . --for='auth' --legend=dict",
+            "~~~",
+            "````",
+            "```",
+            "## Run `ripwire . --export=heading.html`",
+            "Run `ripwire src --export=baredir.html`",
+            "Then run `ripwire . --from-trace='a.txt' --legend=dict`.",
+            "```",
+            "~~~sh",
+            "ripwire . --quality-panel --legend=dict",
+        ]
+        extracted = self._extract_invocations_from_lines("sample.md", sample)
+        assert extracted == [
+            ("sample.md:2", "ripwire . --top-k=5 --legend=dict", True),
+            ("sample.md:5", "ripwire . --export=evil.html", True),
+            ("sample.md:8", "ripwire . --for='auth' --legend=dict", True),
+            ("sample.md:16", "ripwire . --for='auth' --legend=dict", True),
+            ("sample.md:22", "ripwire . --from-trace='a.txt' --legend=dict", True),
+            ("sample.md:20", "ripwire . --export=heading.html", False),
+            ("sample.md:21", "ripwire src --export=baredir.html", False),
+            ("sample.md:25", "ripwire . --quality-panel --legend=dict", True),
+            ("sample.md:14", "ripwire . --top-k=5 --legend=dict", False),
+        ]
+
+    def test_fence_buf_continuations_comments_unlabelled_and_operators(self):
+        sample = [
+            "```bash",
+            "# ripwire . --export=evil.html",
+            "  # ripwire . --export=evil2.html",
+            "ripwire . \\",
+            "  --top-k=10 \\",
+            "  --legend=dict",
+            "true && ripwire . --top-k=5 --legend=dict || echo fail",
+            "echo ok; ripwire src/ --for='auth' --legend=dict | head -n 1",
+            "out=$(ripwire . --quality-panel --legend=dict)",
+            "if command -v ripwire; then ripwire . --top-k=3 --legend=dict; fi",
+            "ripwire . --export=evil.html # don't run",
+            "ripwire . --top-k=5 --legend=dict # see --for or -v",
+            "echo foo \\\\",
+            "ripwire . --export=after-escaped-slash.html",
+            "```",
+            "```",
+            "ripwire is a CLI tool for codebase indexing",
+            "ripwire . --top-k=5 --legend=dict",
+            "```",
+            "```sh",
+            "ripwire . \\",
+            "  --legend=dict \\",
+            "```",
+        ]
+        extracted = self._extract_invocations_from_lines("sample.md", sample)
+        assert extracted == [
+            ("sample.md:4", "ripwire . --top-k=10 --legend=dict", True),
+            ("sample.md:7", "ripwire . --top-k=5 --legend=dict", True),
+            ("sample.md:8", "ripwire src/ --for='auth' --legend=dict", True),
+            ("sample.md:9", "ripwire . --quality-panel --legend=dict", True),
+            ("sample.md:10", "ripwire . --top-k=3 --legend=dict", True),
+            ("sample.md:11", "ripwire . --export=evil.html", True),
+            ("sample.md:12", "ripwire . --top-k=5 --legend=dict", True),
+            ("sample.md:14", "ripwire . --export=after-escaped-slash.html", True),
+            ("sample.md:18", "ripwire . --top-k=5 --legend=dict", True),
+            ("sample.md:21", "ripwire . --legend=dict", True),
+        ]
+
+    def test_quoted_metachar_extraction_not_truncated(self, tmp_path: Path, monkeypatch):
+        skills_dir = tmp_path / "code-quality" / "skills" / "demo"
+        skills_dir.mkdir(parents=True)
+        (skills_dir / "SKILL.md").write_text(
+            "\n".join(
+                [
+                    "```bash",
+                    "ripwire . --legend=dict --for='a|b' --export=evil.html && true",
+                    'ripwire . --legend=dict --for="a;b&&c||d" --export=evil.html',
+                    "```",
+                ]
+            ),
+            encoding="utf-8",
+        )
+        ref_dir = tmp_path / "code-quality" / "references"
+        ref_dir.mkdir(parents=True)
+        (ref_dir / "ripwire-cli.md").write_text("# ref\n", encoding="utf-8")
+
+        monkeypatch.setattr(sys.modules[__name__], "REPO_ROOT", tmp_path)
+        extracted = self._extract_ripwire_invocations_with_source()
+        assert extracted == [
+            (
+                "code-quality/skills/demo/SKILL.md:2",
+                "ripwire . --legend=dict --for='a|b' --export=evil.html",
+                True,
+            ),
+            (
+                "code-quality/skills/demo/SKILL.md:3",
+                'ripwire . --legend=dict --for="a;b&&c||d" --export=evil.html',
+                True,
+            ),
+        ]
+        for loc, cmd, is_fenced in extracted:
+            with pytest.raises(AssertionError):
+                self._validate_ripwire_invocation(loc, cmd, is_fenced=is_fenced)
+
+    def test_scannable_file_excludes_artifacts(self, tmp_path: Path):
+        kept = tmp_path / "SKILL.md"
+        kept.write_text("ok", encoding="utf-8")
+        assert self._is_scannable_file(kept)
+
+        for rel in (
+            "__pycache__/mod.py",
+            "mod.pyc",
+            ".DS_Store",
+            ".venv/lib/hooks.json",
+            ".git/hooks.json",
+            "node_modules/pkg/mcp.json",
+        ):
+            p = tmp_path / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("ignored", encoding="utf-8")
+            assert not self._is_scannable_file(p), f"Expected {rel} to be excluded"
+
+    def test_ripwire_cli_only_guardrails_no_hooks_or_mcp(self):
+        hook_files: set[Path] = set()
+        mcp_files: list[Path] = []
+        plugin_manifests: list[Path] = []
+
+        for dirpath, dirnames, filenames in os.walk(REPO_ROOT):
+            dirnames[:] = [d for d in dirnames if d not in self._IGNORED_PARTS]
+            base = Path(dirpath)
+            rel_parts = base.relative_to(REPO_ROOT).parts
+            in_hooks_dir = "hooks" in rel_parts and "tests" not in rel_parts
+            for name in filenames:
+                p = base / name
+                if (in_hooks_dir or name == "hooks.json") and self._is_scannable_file(p):
+                    hook_files.add(p)
+                if name in ("mcp.json", ".mcp.json") and self._is_scannable_file(p):
+                    mcp_files.append(p)
+                elif name == "plugin.json" and self._is_scannable_file(p):
+                    plugin_manifests.append(p)
+
+        for path in sorted(hook_files):
+            content = path.read_text(encoding="utf-8")
+            assert "ripwire-nudge.sh" not in content, f"{path} must not reference ripwire-nudge.sh"
+            assert "substitution.jsonl" not in content, (
+                f"{path} must not reference substitution.jsonl"
+            )
+
+        for path in mcp_files:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            assert "ripwire" not in json.dumps(data).lower(), (
+                f'{path} must not configure a "ripwire" MCP server'
+            )
+
+        for path in plugin_manifests:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            mcp_servers = data.get("mcpServers")
+            if mcp_servers is not None:
+                assert "ripwire" not in json.dumps(mcp_servers).lower(), (
+                    f'{path} must not configure a "ripwire" MCP server in mcpServers'
+                )
+            hooks_cfg = data.get("hooks")
+            if hooks_cfg is not None:
+                hooks_serialized = json.dumps(hooks_cfg).lower()
+                assert "ripwire-nudge.sh" not in hooks_serialized, (
+                    f"{path} must not reference ripwire-nudge.sh in hooks"
+                )
+                assert "substitution.jsonl" not in hooks_serialized, (
+                    f"{path} must not reference substitution.jsonl in hooks"
+                )

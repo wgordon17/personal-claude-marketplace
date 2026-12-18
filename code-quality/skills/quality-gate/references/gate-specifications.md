@@ -4,6 +4,33 @@ Detailed check tables, procedures, and terminal output format for the 6 blocking
 
 ---
 
+## Optional Ripwire Pre-Review Signals
+
+See `[{skill_dir}/../../references/ripwire-cli.md](../../../references/ripwire-cli.md)` for PATH-only detection, path/SHA allowlists, symlink/containment checks, exit codes, 8 KB truncation, and `<ripwire-data>` delimiter escaping.
+
+### Work-Type Gating & Computation Timing
+
+- **Step 0 (eligibility only):** Determine work-type eligibility, `command -v ripwire >/dev/null 2>&1`, `git rev-parse --is-inside-work-tree`, `$PWD != "$HOME"`, and `BASE_SHA` resolution. Layer 1 never consumes `{ripwire_signals}`.
+  - **Code / Mixed (with code component):** Eligible for `--quality-delta`, `--test-gate`, and (if skill `.md`/`.sh` files changed) skill scans. Compute `{ripwire_signals}` at **Layer 1.5** dispatch on the post-Layer-1 tree.
+  - **Config / Artifact:** Eligible **only** when modified files (intersected with `pr_boundary_files` when active) include skill `.md`/`.sh` files (e.g., `SKILL.md` or `.md`/`.sh` under `skills/*/` or `.agents/skills/*/`); run `--scan-skill`/`--scan-skills` only. Compute `{ripwire_signals}` at **Layer 2 Preparation**.
+  - **Planning / Research / Question:** Skip entirely (`{ripwire_signals}` = `""`).
+- **Layer 2 recompute (freshness):** In all eligible work types, recompute `{ripwire_signals}` in Layer 2 `### Preparation` whenever `HEAD`, `git diff HEAD`, or untracked file contents/hashes changed since the last computation — or whenever Layer 1.5 or Layer 1.75 edited any files (hashing `git status --porcelain` alone misses in-place edits to already-dirty files).
+
+### Root, Branch, and Command Selection
+
+1. **Relative root & base SHA:** Compute `CDUP=$(git rev-parse --show-cdup)` and validate against `^(\.\./)*$` (using `"${CDUP:-.}"`, never `--show-toplevel`). Resolve `BASE_SHA=$(git -C "${CDUP:-.}" merge-base 'origin/main' HEAD 2>/dev/null)` when `origin/main` exists and validate against `^[0-9a-f]{7,64}$`. Pass `--no-cache` whenever `$TMPDIR` is unset or `/tmp`, and use Bash `timeout` `120000` ms.
+2. **Two independent `--quality-delta` runs (Code/Mixed):**
+   - **Committed branch work:** When `BASE_SHA` resolved and differs from `HEAD`, run `ripwire "${CDUP:-.}" --quality-delta="${BASE_SHA}..HEAD" --legend=dict`.
+   - **Uncommitted work:** When `git -C "${CDUP:-.}" status --porcelain` is non-empty AND `test ! -e "${CDUP:-.}/.ripwire_quality_baseline" && test ! -L "${CDUP:-.}/.ripwire_quality_baseline"` both hold, also run `ripwire "${CDUP:-.}" --quality-delta --legend=dict` (if the sidecar exists, skip bare mode and rely on `git diff`).
+   - Skip both when neither condition holds (clean tree at `BASE_SHA`).
+3. **Incremental `pr_boundary_files` scoping:** When `pr_boundary_files` is active, filter boundary paths against `ripwire-cli.md`'s uniform relative-path allowlist (`^[A-Za-z0-9._/@+-]+$`, no `'`, `"`, whitespace, commas, XML metacharacters `<>&"'`, leading `-`, `..`, or glob metacharacters `*`, `?`, `**`, `[...]`, `{...}`, `!`). If empty, skip `--quality-delta` and fall back to native scoped review; otherwise pass `--scope='<csv-boundary>'` to both `--quality-delta` runs. Exit `1` (e.g., deleted/unindexed boundary paths) = no signal → silent native fallback. On signal exits (`0/2/6`), strip `<out-of-scope ...>...</out-of-scope>` and `<out-of-scope .../>` from stdout **before** the 8 KB cap so out-of-scope rows never collect or saturate the budget, while preserving `<quality-delta>` root attributes and reading `scoped-out-gating=` so exit `0` is never read as clean.
+4. **Explicit-file-list `--test-gate` & skill scans:** Collect the repo-root-relative union of `git -C "${CDUP:-.}" diff --name-only --diff-filter=ACMR "${BASE_SHA}..HEAD"` (included ONLY when `BASE_SHA` resolved and differs from `HEAD`), `git -C "${CDUP:-.}" diff --name-only --diff-filter=ACMR HEAD`, and `git -C "${CDUP:-.}" ls-files --others --exclude-standard` (expanding untracked directories cleanly without `sed`/`awk` or porcelain parsing), intersected with `pr_boundary_files` when active.
+   - **`--test-gate` (Code/Mixed, never bare):** Filter to existing code/script/test paths (excluding `*.md`, `Makefile`, lockfiles, images, and non-code/unindexed files) passing `ripwire-cli.md`'s relative-path allowlist, relative-ancestor `test ! -L` with `test -f` on leaf, and trailing-slash `realpath` containment under `realpath "${CDUP:-.}"` (max 50 files). Skip when empty; otherwise run `ripwire "${CDUP:-.}" --test-gate='<csv-files>' --legend=dict` (signal exits `0/4/6`; exit `6` `unused=N` is partial metadata).
+   - **Skill scans (Code/Mixed/Config/Artifact):** Filter the same union (intersected with `pr_boundary_files` when active) to modified skill `.md`/`.sh` files, validated with the same relative-path allowlist, ancestor `! -L`, and trailing-slash `realpath` containment checks; skip when empty. When `pr_boundary_files` restricts to a subset of a directory, use per-file `ripwire --scan-skill="${CDUP:-.}/<file>" --legend=dict` rather than directory-wide `--scan-skills`. Before any directory scan, confirm `-d` and fail-closed `symlinks=$(find "${CDUP:-.}/<dir>" -type l) && test -z "$symlinks"` (never `git ls-files -s` alone; flag unexpected symlinks as security findings instead of scanning), then run `ripwire --scan-skills="${CDUP:-.}/<dir>" --legend=dict` (signal exits `0/1/2`). Note `SCOPE-CREEP:bash-not-allowed` (`sev="warn"`, exit `1`) is a known `ripwire 0.7.0` false positive on space-delimited `allowed-tools:` containing `Bash` — verify `allowed-tools:` via `Read` before reporting.
+5. **Wrap & store:** Treat only per-verb signal exits (`0/2/6` delta, `0/4/6` test-gate, `0/1/2` scan) as advisory data; any other exit, timeout, or empty stdout = no signal → silent native fallback. Escape delimiter tokens and cap each signal at 8 KB per `ripwire-cli.md`, wrap non-empty output in `<ripwire-data cmd="..." sha="<HEAD sha>">...</ripwire-data>` + `<!-- END OF RIPWIRE DATA -->`, and store as `{ripwire_signals}` (or `""` if none).
+
+---
+
 ## Layer 1.5 & Layer 2 Dispatch Blocks
 
 ```

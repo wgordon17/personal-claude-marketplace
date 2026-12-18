@@ -76,7 +76,7 @@ All agents run simultaneously in background. Each writes structured JSON finding
 All others use `sonnet`.
 
 **Tool fallback:** When external tools are unavailable, agents perform equivalent analysis
-manually using LSP, Grep, and file reading. See `[{skill_dir}/references/external-tools.md](./references/external-tools.md)` fallback table.
+manually using LSP, Grep, and file reading. See `[{skill_dir}/references/external-tools.md](./references/external-tools.md)` fallback table. When `ripwire` is available on `PATH` (per `[{skill_dir}/../../references/ripwire-cli.md](../../references/ripwire-cli.md)`), Phase 0 captures an advisory quality panel to `{run_dir}/discovery/ripwire-panel.txt` and `impl-writer` may use `ripwire --for` for cold orientation; when absent, fall back silently.
 
 ### Phase 1.5: External Research Escalation (conditional)
 
@@ -156,12 +156,14 @@ The orchestrator assigns categories in priority order (security → dead code �
 | `{run_dir}/cleanup-plan.md` | Prioritized findings with fix strategies | Yes |
 | `{run_dir}/cleanup-report.md` | Final report with stats and blocked items | Yes |
 | `{run_dir}/discovery/*.json` | Raw agent findings (7 files) | Cleaned up |
+| `{run_dir}/discovery/ripwire-panel.txt` | Optional Ripwire quality panel snapshot | Cleaned up |
 | `{run_dir}/available-tools.json` | Detected external tools | Cleaned up |
 
 ## References
 
 | File | Content |
 |------|---------|
+| `[{skill_dir}/../../references/ripwire-cli.md](../../references/ripwire-cli.md)` | Shared optional `ripwire` CLI contract (PATH detection, `--legend=dict`, safety & framing) |
 | `[{skill_dir}/references/orchestration-playbook.md](./references/orchestration-playbook.md)` | Complete phase-by-phase coordination guide with JSON schemas, dedup algorithm, rollback procedures, agent roster config, and error handling |
 | `[{skill_dir}/references/discovery-agents.md](./references/discovery-agents.md)` | Full prompts for all 7 discovery agents — role, methodology, external tool commands, LSP patterns, classification/LoE/risk guides, output format |
 | `[{skill_dir}/references/implementation-agents.md](./references/implementation-agents.md)` | Full prompts for all 7 implementation agents — fix strategies, paired skills, safety rules, test cadence, commit formats |

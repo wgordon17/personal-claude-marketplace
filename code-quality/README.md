@@ -88,6 +88,7 @@ UV_PROJECT_ENVIRONMENT="${REVIEW_RULES_VENV:-$HOME/.cache/review-rules/venv}" \
 - **Sequential-Thinking MCP** — Optional. Used in `/incremental-planning` and `/roadmap` for scope boundary reasoning.
 - **claude-mem MCP** — Optional. Searches past work and decisions in `/incremental-planning` Phase 1 and `/deep-research` Bridged mode.
 - **Serena reflection tools** — Optional. Enables `/reflect` skill's metacognitive checkpoints (`think_about_task_adherence`, etc.). Enable via `included_optional_tools` in `~/.serena/serena_config.yml`.
+- **`ripwire` CLI** — Optional (CLI-only, `PATH`-detected, no MCP server or hooks). Accelerates `/index-repo`, `/swarm`, `/unfuck`, `/quality-gate`, `/pr-review`, `/file-audit`, and `/bug-investigation` with clean fallback when absent. It must resolve via `command -v ripwire` in a **non-interactive** shell, as Claude Code's Bash tool uses one; otherwise it is silently skipped. `mise use -g github:redhat-et/ripwire` installs it, but mise shims and `mise activate` hooks may not be visible to Claude Code's Bash tool because shell profiles can strip the shims directory and activate hooks run only at an interactive prompt. Place the installed binary (or a link to it) in a directory already on the non-interactive `PATH`, such as `~/.local/bin`, and verify with `command -v ripwire` from Claude Code itself.
 
 ## Installation
 

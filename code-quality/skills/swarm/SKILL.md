@@ -118,7 +118,7 @@ Spawn `code-quality:architect` (opus) to classify the task using the Cynefin fra
 After receiving `architect-plan.json`, the Lead MUST follow `[{skill_dir}/references/orchestration-playbook.md](./references/orchestration-playbook.md)` (Phase 2):
 1. Present any `questions` and high-impact `risks` via `AskUserQuestion`
 2. Verify all requested scope is covered and validate warm-bundle fields (`[{skill_dir}/references/warm-bundle-handoff.md](./references/warm-bundle-handoff.md)`)
-3. Use `cynefin_domain` to inform Phase 2.5 skip decisions and pipeline mode
+3. Use `cynefin_domain` to inform Phase 2.5 skip decisions and pipeline mode; at Step 2.3 fan-out, Lead may run optional `--plan-lanes` (`[{skill_dir}/../../references/ripwire-cli.md](../../references/ripwire-cli.md)`, caution-only, never re-partitions groups)
 4. Escalate unconfirmed third-party library/API choices to `/deep-research` (External mode via `Skill`)
 
 Keep the Architect active through Phase 3 for clarifications.
@@ -139,7 +139,7 @@ Spawn **Reduction Analyst** (`general-purpose`, opus, read-only) to check for re
 
 ### Phase 3: Pipelined Implementation
 
-Create a 60s `CronCreate` watchdog, then spawn Implementer (sonnet), Reviewer (opus), Test-Writer (sonnet), and Test-Runner (haiku). Route components through `Implementer → Reviewer → Test-Writer → Test-Runner` via typed JSON messages and `ContextAcknowledgment` (`[{skill_dir}/references/communication-schema.md](./references/communication-schema.md)`). Route Reviewer rejections (max 3 iterations) and Test-Runner failures (max 2 cycles) back to Implementer. Tear down the watchdog (`CronDelete`) when Phase 3 ends or aborts. See `[{skill_dir}/references/pipeline-model.md](./references/pipeline-model.md)` and `[{skill_dir}/references/orchestration-playbook.md](./references/orchestration-playbook.md)` (Phase 3) for parallelism, backpressure, and Parallel Mini-Pipelines (`components.count > 3` and `independent_groups.count > 1`).
+Create a 60s `CronCreate` watchdog, then spawn Implementer (sonnet), Reviewer (opus), Test-Writer (sonnet), and Test-Runner (haiku). Route components through `Implementer → Reviewer → Test-Writer → Test-Runner` via typed JSON messages and `ContextAcknowledgment` (`[{skill_dir}/references/communication-schema.md](./references/communication-schema.md)`). Route Reviewer rejections (max 3 iterations) and Test-Runner failures (max 2 cycles) back to Implementer. Tear down the watchdog (`CronDelete`) when Phase 3 ends or aborts. See `[{skill_dir}/references/pipeline-model.md](./references/pipeline-model.md)` and `[{skill_dir}/references/orchestration-playbook.md](./references/orchestration-playbook.md)` (Phase 3) for parallelism, backpressure, and Parallel Mini-Pipelines (`components.count > 3` and `independent_groups.count > 1`). Cold Implementers may use optional `ripwire --for` orientation when warm-bundle `change_sites` are absent.
 
 **PR boundary handling (incremental only):** See `[{skill_dir}/references/incremental-workflow.md](./references/incremental-workflow.md)` for the 9-step boundary stop procedure (scoped Phase 4/4.5 reviews, scoped Phase 5 Fixer, Verifier baseline check, Boundary Updater `checkpoint.json` + plan `**PRs:**` / `**Branch:**` updates, draft PR creation, issue comment, and shutdown).
 - **PR framing rules:** Never number PRs ("Part 1 of 3"), reference other PRs in the series, or describe a PR as part of a larger whole. Each PR must stand on its own.
