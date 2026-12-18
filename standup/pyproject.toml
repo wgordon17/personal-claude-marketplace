@@ -1,0 +1,42 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "standup-tool"
+version = "0.1.0"
+requires-python = ">=3.13"
+dependencies = [
+    "anthropic[vertex]",
+    "google-api-python-client",
+    "google-auth-httplib2",
+    "google-auth-oauthlib",
+    "pyyaml",
+    "requests",
+]
+
+[project.scripts]
+standup-tool = "standup_tool.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/standup_tool"]
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "pytest-cov",
+    "ruff",
+    "pyright>=1.1.408",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.pyright]
+include = ["src", "tests"]
+pythonVersion = "3.13"
+typeCheckingMode = "standard"
+
+[tool.ruff]
+extend = "../pyproject.toml"
+extend-exclude = []

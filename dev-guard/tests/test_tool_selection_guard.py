@@ -3687,7 +3687,7 @@ class TestURLGuardAuditLog:
         """
         # Verify _redact_secrets handles dict values correctly (the exact logic in _log_event)
         detail_with_secret = {
-            "url": "token=ghp_abc123def456ghi",
+            "url": "token=ghp_aaaaaaaaaaaaaaaa",
             "count": 42,
             "safe": "no secrets here",
         }
@@ -3695,7 +3695,7 @@ class TestURLGuardAuditLog:
             k: (_mod._redact_secrets(v) if isinstance(v, str) else v)
             for k, v in detail_with_secret.items()
         }
-        assert "ghp_abc123def456ghi" not in redacted["url"]
+        assert "ghp_aaaaaaaaaaaaaaaa" not in redacted["url"]
         assert "[REDACTED]" in redacted["url"]
         assert redacted["count"] == 42
         assert redacted["safe"] == "no secrets here"
