@@ -1,0 +1,16 @@
+[
+  {
+    "channel": "C01REHEARSAL",
+    "ts": "1796828507.000100",
+    "thread_ts": "1796828507.000100",
+    "from_operator": false,
+    "text": "REHEARSAL_SLACK_TEXT_REVIEWER_A"
+  },
+  {
+    "channel": "C01REHEARSAL",
+    "ts": "1796828507.000200",
+    "thread_ts": "1796828507.000100",
+    "from_operator": true,
+    "text": "REHEARSAL_SLACK_TEXT_OPERATOR"
+  }
+]

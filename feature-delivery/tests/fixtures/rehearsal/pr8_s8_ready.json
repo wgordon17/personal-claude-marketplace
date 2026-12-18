@@ -1,0 +1,39 @@
+{
+  "data": {
+    "repository": {
+      "pullRequest": {
+        "number": 8,
+        "state": "OPEN",
+        "isDraft": false,
+        "headRefOid": "8888888888888888888888888888888888888888",
+        "mergedAt": null,
+        "closedAt": null,
+        "author": {"login": "operator", "__typename": "User"},
+        "commits": {
+          "nodes": [
+            {
+              "commit": {
+                "statusCheckRollup": {
+                  "contexts": {
+                    "nodes": [
+                      {
+                        "__typename": "CheckRun",
+                        "name": "ci/test",
+                        "status": "COMPLETED",
+                        "conclusion": "SUCCESS",
+                        "startedAt": "2026-12-01T17:00:00Z"
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          ]
+        },
+        "reviews": {"nodes": []},
+        "comments": {"nodes": []},
+        "reviewThreads": {"nodes": []}
+      }
+    }
+  }
+}

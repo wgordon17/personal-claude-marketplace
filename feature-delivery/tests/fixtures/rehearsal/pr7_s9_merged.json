@@ -1,0 +1,65 @@
+{
+  "data": {
+    "repository": {
+      "pullRequest": {
+        "number": 7,
+        "state": "MERGED",
+        "isDraft": false,
+        "headRefOid": "2222222222222222222222222222222222222222",
+        "mergedAt": "2026-12-01T19:00:00Z",
+        "closedAt": "2026-12-01T19:00:00Z",
+        "author": {"login": "operator", "__typename": "User"},
+        "commits": {
+          "nodes": [
+            {
+              "commit": {
+                "statusCheckRollup": {
+                  "contexts": {
+                    "nodes": [
+                      {
+                        "__typename": "CheckRun",
+                        "name": "ci/test",
+                        "status": "COMPLETED",
+                        "conclusion": "SUCCESS",
+                        "startedAt": "2026-12-01T16:00:00Z"
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          ]
+        },
+        "reviews": {
+          "nodes": [
+            {
+              "databaseId": 1003,
+              "state": "APPROVED",
+              "submittedAt": "2026-12-01T16:05:00Z",
+              "author": {"login": "review-bot[bot]", "__typename": "Bot"},
+              "commit": {"oid": "2222222222222222222222222222222222222222"},
+              "bodyText": "Approved"
+            }
+          ]
+        },
+        "comments": {
+          "nodes": [
+            {
+              "databaseId": 3001,
+              "createdAt": "2026-12-01T13:10:00Z",
+              "author": {"login": "reviewer-a", "__typename": "User"},
+              "bodyText": "REHEARSAL_COMMENT_BODY_HUMAN_1"
+            },
+            {
+              "databaseId": 3002,
+              "createdAt": "2026-12-01T15:15:00Z",
+              "author": {"login": "operator", "__typename": "User"},
+              "bodyText": "REHEARSAL_COMMENT_BODY_OP_REPLY"
+            }
+          ]
+        },
+        "reviewThreads": {"nodes": []}
+      }
+    }
+  }
+}

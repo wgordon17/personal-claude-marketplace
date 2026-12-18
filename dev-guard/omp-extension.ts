@@ -112,7 +112,7 @@ function getFailPolicy(toolName: string): FailPolicy | undefined {
 // through to settings.json passthrough) — degraded convenience, not a
 // security hole, since it's the strictly narrower outcome vs. mis-approving
 // something. Re-verify against a live install before relying on these:
-//   playwright, plugin_jira_mcp-atlassian-prod, metadata-service
+//   playwright, plugin_jira_mcp-atlassian-prod, metadata-service, t3-code
 // ─────────────────────────────────────────────────────────────────────────
 const OMP_TO_CLAUDE_CODE_MCP_SERVER: Readonly<Record<string, string>> = {
 	github_mcp_github: "plugin_github-mcp_github",
@@ -125,6 +125,7 @@ const OMP_TO_CLAUDE_CODE_MCP_SERVER: Readonly<Record<string, string>> = {
 	playwright: "playwright",
 	jira_mcp_atlassian_prod: "plugin_jira_mcp-atlassian-prod",
 	metadata_service: "metadata-service",
+	t3_code: "t3-code",
 };
 
 const KNOWN_OMP_MCP_SERVER_PREFIXES = Object.keys(OMP_TO_CLAUDE_CODE_MCP_SERVER).sort(

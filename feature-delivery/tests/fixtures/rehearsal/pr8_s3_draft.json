@@ -1,0 +1,29 @@
+{
+  "data": {
+    "repository": {
+      "pullRequest": {
+        "number": 8,
+        "state": "OPEN",
+        "isDraft": true,
+        "headRefOid": "8888888888888888888888888888888888888888",
+        "mergedAt": null,
+        "closedAt": null,
+        "author": {"login": "operator", "__typename": "User"},
+        "commits": {
+          "nodes": [
+            {
+              "commit": {
+                "statusCheckRollup": {
+                  "contexts": {"nodes": []}
+                }
+              }
+            }
+          ]
+        },
+        "reviews": {"nodes": []},
+        "comments": {"nodes": []},
+        "reviewThreads": {"nodes": []}
+      }
+    }
+  }
+}

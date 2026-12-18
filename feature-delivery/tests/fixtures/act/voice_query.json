@@ -1,0 +1,38 @@
+{
+  "data": {
+    "viewer": {
+      "issueComments": {
+        "nodes": [
+          {
+            "bodyText": "> quoted text from another user that must be stripped\n\nI kept the parser strict and explicit so callers see malformed inputs right away.",
+            "repository": {
+              "isPrivate": false,
+              "nameWithOwner": "example-org/example-repo"
+            }
+          },
+          {
+            "bodyText": "This is from a private repository and must be skipped even though it is long enough.",
+            "repository": {
+              "isPrivate": true,
+              "nameWithOwner": "example-org/private-repo"
+            }
+          },
+          {
+            "bodyText": "Too short.",
+            "repository": {
+              "isPrivate": false,
+              "nameWithOwner": "example-org/example-repo"
+            }
+          },
+          {
+            "bodyText": "Do not leak 10.1.2.3 in voice samples even when the repository is public.",
+            "repository": {
+              "isPrivate": false,
+              "nameWithOwner": "example-org/example-repo"
+            }
+          }
+        ]
+      }
+    }
+  }
+}
