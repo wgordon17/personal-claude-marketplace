@@ -115,7 +115,7 @@ def main() -> int:
         fd = os.open(probe_lock, os.O_CREAT | os.O_RDWR, 0o600)
         try:
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
                 fcntl.flock(fd, fcntl.LOCK_UN)
                 entry["lock_free"] = True
             except BlockingIOError:

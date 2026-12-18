@@ -528,28 +528,34 @@ def test_cli_render_html_coalescing_and_metadata(
     assert tracker_path == feature_dir / "tracker.html"
     assert d1["bytes"] == tracker_path.stat().st_size
 
-    # Second call with no state change -> changed false, deferred false
+    # Second call with no state change -> changed false, deferred false, state.json untouched
+    state_path = feature_dir / "state.json"
+    state_before_noop = state_path.read_bytes()
     rc2, out2, _ = cli("render", "html")
     assert rc2 == 0
     d2 = json.loads(out2)
     assert d2["changed"] is False
     assert d2["deferred"] is False
+    assert state_path.read_bytes() == state_before_noop
 
-    # Advance clock by 2 minutes only (no state change) -> unchanged hash
+    # Advance clock by 2 minutes only (no state change) -> unchanged hash, state.json untouched
     monkeypatch.setenv("FEATCTL_NOW", "2026-12-01T12:02:00Z")
     rc_age, out_age, _ = cli("render", "html")
     assert rc_age == 0
     assert json.loads(out_age)["changed"] is False
+    assert state_path.read_bytes() == state_before_noop
 
-    # State change within 10 minutes -> deferred true, changed false, file untouched
+    # State change within 10 minutes -> deferred true, changed false, file and state.json untouched
     before_bytes = tracker_path.read_bytes()
     cli("epic", "add", "DEMO-2", "--title", "New Epic")
+    state_before_deferred = state_path.read_bytes()
     rc3, out3, _ = cli("render", "html")
     assert rc3 == 0
     d3 = json.loads(out3)
     assert d3["changed"] is False
     assert d3["deferred"] is True
     assert tracker_path.read_bytes() == before_bytes
+    assert state_path.read_bytes() == state_before_deferred
 
     # After 10 minutes -> changed true, new content on disk
     monkeypatch.setenv("FEATCTL_NOW", "2026-12-01T12:11:00Z")
@@ -559,6 +565,64 @@ def test_cli_render_html_coalescing_and_metadata(
     assert d4["changed"] is True
     assert d4["deferred"] is False
     assert "New Epic" in tracker_path.read_text(encoding="utf-8")
+
+    # Missing tracker.html with unchanged hash -> recreates file without mutating state.json
+    state_before_backfill = state_path.read_bytes()
+    tracker_path.unlink()
+    rc5, out5, _ = cli("render", "html")
+    assert rc5 == 0
+    d5 = json.loads(out5)
+    assert d5["changed"] is False
+    assert d5["deferred"] is False
+    assert tracker_path.exists()
+    assert state_path.read_bytes() == state_before_backfill
+
+    # Concurrent rev bump between read_validated() and mutate() triggers locked re-evaluation
+    from feature_delivery import store as fd_store
+
+    cli("epic", "add", "DEMO-3", "--title", "Concurrent Epic")
+    monkeypatch.setenv("FEATCTL_NOW", "2026-12-01T12:30:00Z")
+    orig_read_validated = fd_store.Store.read_validated
+    bumped = False
+
+    def _racy_read_validated(self: fd_store.Store) -> dict[str, Any]:
+        nonlocal bumped
+        snap = orig_read_validated(self)
+        if not bumped:
+            bumped = True
+            self.mutate(lambda s: model.add_epic(s, "DEMO-4", "Raced Epic"))
+        return snap
+
+    monkeypatch.setattr(fd_store.Store, "read_validated", _racy_read_validated)
+    rc6, out6, _ = cli("render", "html")
+    assert rc6 == 0
+    d6 = json.loads(out6)
+    assert d6["changed"] is True
+    assert "Raced Epic" in tracker_path.read_text(encoding="utf-8")
+
+    # Lost race: concurrent render already updated render_hash -> mutate_if does not bump rev
+    cli("epic", "add", "DEMO-5", "--title", "Lost Race Epic")
+    monkeypatch.setenv("FEATCTL_NOW", "2026-12-01T13:00:00Z")
+    lost_race_done = False
+    state_after_inner: list[bytes] = []
+
+    def _lost_race_read(self: fd_store.Store) -> dict[str, Any]:
+        nonlocal lost_race_done
+        snap = orig_read_validated(self)
+        if not lost_race_done:
+            lost_race_done = True
+            monkeypatch.setattr(fd_store.Store, "read_validated", orig_read_validated)
+            assert cli("render", "html")[0] == 0
+            state_after_inner.append(state_path.read_bytes())
+        return snap
+
+    monkeypatch.setattr(fd_store.Store, "read_validated", _lost_race_read)
+    rc7, out7, _ = cli("render", "html")
+    assert rc7 == 0
+    d7 = json.loads(out7)
+    assert d7["changed"] is False
+    assert d7["deferred"] is False
+    assert state_after_inner and state_path.read_bytes() == state_after_inner[0]
 
 
 def test_cli_render_slack_digest_and_needs(cli: Any, feature_dir: Path) -> None:

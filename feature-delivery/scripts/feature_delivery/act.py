@@ -7,7 +7,6 @@ import re
 import secrets
 import stat
 import subprocess
-import tempfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -46,18 +45,6 @@ class CheckFailed(Exception):
 
 class WriteFailed(Exception):
     pass
-
-
-def _parse_iso(ts: str) -> datetime | None:
-    if not ts:
-        return None
-    try:
-        dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=UTC)
-    return dt
 
 
 def _match_slack_dm(argv: list[str], profile: dict[str, Any] | None) -> bool:
@@ -237,29 +224,6 @@ def _read_outbox_text(feature_dir: Path, path: str | Path) -> tuple[Path, str]:
         raise CheckFailed(["outbox file is unreadable"]) from exc
 
 
-def _atomic_write_text(path: Path, content: str) -> None:
-    tmp_path: str | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=path.parent,
-            prefix=f"{path.name}.tmp.",
-            delete=False,
-        ) as fh:
-            tmp_path = fh.name
-            fh.write(content)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.chmod(tmp_path, 0o600)
-        os.replace(tmp_path, path)
-    except BaseException:
-        if tmp_path is not None:
-            with contextlib.suppress(OSError):
-                os.unlink(tmp_path)
-        raise
-
-
 def _own_pr(repo: str, number: int, profile: dict[str, Any]) -> dict[str, Any]:
     reasons: list[str] = []
     if not textsafe.is_valid_repo(repo) or repo not in (profile.get("repos") or {}):
@@ -320,7 +284,7 @@ def pr_comment(
         body = f"/test {suite}" if suite else "/test"
         _body_ok(body, profile)
         cursor_key = f"test:{repo}#{number}:{suite or 'all'}"
-        state = store_obj.read()
+        state = store_obj.read_validated()
         if head and (state.get("cursors") or {}).get(cursor_key) == head:
             print("already posted on this head")
             return 0
@@ -439,12 +403,9 @@ def pr_ready(
     number: int,
     dry_run: bool = False,
 ) -> int:
-    state = store_obj.read()
-    errs = model.validate(state)
-    if errs:
-        raise model.Invalid("\n".join(errs))
+    state = store_obj.read_validated()
 
-    story, _ = gates._find_story_and_pr(state, story_key, number)
+    story, _ = gates.find_story_and_pr(state, story_key, number)
     repo = str(story["repo"])
 
     _own_pr(repo, number, profile)
@@ -458,7 +419,7 @@ def pr_ready(
         )
         if failures:
             raise collect.ReadFailed("\n".join(failures))
-        state = store_obj.read()
+        state = store_obj.read_validated()
 
     reasons = gates.gate_ready(state, story_key, number)
     if reasons:
@@ -488,10 +449,7 @@ def jira_move(
     if access != "rw":
         raise CheckFailed([f"jira access is {access}; raise a need for the operator instead"])
 
-    state = store_obj.read()
-    errs = model.validate(state)
-    if errs:
-        raise model.Invalid("\n".join(errs))
+    state = store_obj.read_validated()
 
     feature_key = str((state.get("feature") or {}).get("key") or "")
     epic_keys = {str(e.get("key") or "") for e in state.get("epics", [])}
@@ -558,13 +516,10 @@ def slack_dm_needs(
     profile: dict[str, Any],
     dry_run: bool = False,
 ) -> int:
-    state = store_obj.read()
-    errs = model.validate(state)
-    if errs:
-        raise model.Invalid("\n".join(errs))
+    state = store_obj.read_validated()
 
     now_str = clock.now()
-    now_dt = _parse_iso(now_str)
+    now_dt = clock.parse_iso(now_str)
 
     def _select_due(s: dict[str, Any]) -> list[str]:
         age_min = int((s.get("settings") or {}).get("need_age_dm_minutes", 120))
@@ -574,7 +529,7 @@ def slack_dm_needs(
                 continue
             if need.get("dm_at") is not None:
                 continue
-            since_dt = _parse_iso(str(need.get("since") or ""))
+            since_dt = clock.parse_iso(str(need.get("since") or ""))
             if (
                 now_dt is not None
                 and since_dt is not None
@@ -619,7 +574,7 @@ def slack_dm_needs(
 
     outbox.mkdir(exist_ok=True)
     os.chmod(outbox, 0o700)
-    _atomic_write_text(out_path, rendered_text[0] + "\n")
+    store.atomic_write_text(out_path, rendered_text[0] + "\n")
     try:
         _run_write(argv, profile=profile)
     except BaseException:
@@ -658,10 +613,6 @@ def decide_add(
     if not dec_path.exists():
         raise model.Invalid("create decisions.md from the template first")
 
-    if story:
-        state = store_obj.read()
-        model._find_story(state, story)
-
     q_clean = (
         textsafe.clean(question, 1000).replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
     )
@@ -672,6 +623,9 @@ def decide_add(
     ts = clock.now()
 
     with store_obj.lock():
+        state = store_obj.read_validated()
+        if story:
+            model.find_story(state, story)
         _cleanup_stale_decision_temps(store_obj.feature_dir)
         content = dec_path.read_text(encoding="utf-8")
         max_num = 0
@@ -690,7 +644,7 @@ def decide_add(
             if (not content or content.endswith("\n\n"))
             else ("\n" if content.endswith("\n") else "\n\n")
         )
-        _atomic_write_text(dec_path, content + sep + entry)
+        store.atomic_write_text(dec_path, content + sep + entry)
 
     print(next_id)
     print(f"[orchestrator decision {next_id}; not the operator] {a_clean}")
@@ -698,6 +652,7 @@ def decide_add(
 
 
 def decide_list(store_obj: store.Store, pending: bool = False) -> int:
+    store_obj.read_validated()
     dec_path = store_obj.feature_dir / "decisions.md"
     if not dec_path.exists():
         raise model.Invalid("create decisions.md from the template first")
@@ -720,6 +675,7 @@ def decide_ack(store_obj: store.Store, ids: list[str]) -> int:
 
     utc_date = clock.now()[:10]
     with store_obj.lock():
+        store_obj.read_validated()
         _cleanup_stale_decision_temps(store_obj.feature_dir)
         content = dec_path.read_text(encoding="utf-8")
         new_content = content
@@ -731,7 +687,7 @@ def decide_ack(store_obj: store.Store, ids: list[str]) -> int:
             if not pat.search(new_content):
                 raise model.Invalid(f"decision {dec_id} is missing or already acknowledged")
             new_content = pat.sub(rf"\1[acknowledged {utc_date}]", new_content, count=1)
-        _atomic_write_text(dec_path, new_content)
+        store.atomic_write_text(dec_path, new_content)
     return 0
 
 
@@ -808,5 +764,5 @@ def voice_collect(
         f"{wrapped}\n"
     )
     home_dir.mkdir(parents=True, exist_ok=True)
-    _atomic_write_text(home_dir / "voice-samples.md", doc)
+    store.atomic_write_text(home_dir / "voice-samples.md", doc)
     return 0

@@ -620,7 +620,7 @@ def test_gate_ready_all_conditions(cli: Any, fake_tools: Any, tmp_path: Path) ->
     )
     assert cli("gate", "ready", "DEMO-12", "12")[0] == 0
 
-    # Breaking each DR-7 condition one at a time
+    # Breaking each gate-ready condition one at a time
     # 1. Not draft
     _collect_prs(
         cli, fake_tools, tmp_path, [("pr12_ready", 12, _pr_payload(12, is_draft=False, head=SHA_B))]

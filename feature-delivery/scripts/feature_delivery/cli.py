@@ -1,12 +1,10 @@
 from __future__ import annotations
 
 import argparse
-import contextlib
 import hashlib
 import json
 import os
 import sys
-import tempfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, NoReturn
@@ -120,32 +118,6 @@ def _parse_base(raw: str) -> dict[str, Any]:
             raise model.Invalid(f"invalid SHA in --base: {sha!r}")
         return {"kind": "story", "key": key, "at": sha}
     raise model.Invalid(f"malformed --base: {raw!r} (expected main or story:KEY@SHA)")
-
-
-def _parse_iso(ts: str) -> datetime | None:
-    if not ts:
-        return None
-    try:
-        dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=UTC)
-    return dt
-
-
-def _format_age(since: str) -> str:
-    start = _parse_iso(since)
-    end = _parse_iso(clock.now())
-    if start is None or end is None:
-        return "0m"
-    minutes = max(0, int((end - start).total_seconds() // 60))
-    if minutes < 60:
-        return f"{minutes}m"
-    hours = minutes // 60
-    if hours < 48:
-        return f"{hours}h"
-    return f"{hours // 24}d"
 
 
 def _parse_suite(raw: str) -> str:
@@ -481,7 +453,7 @@ def _cmd_home(args: argparse.Namespace) -> int:
         ptr = _pointer_path()
         ptr.parent.mkdir(parents=True, exist_ok=True)
         os.chmod(ptr.parent, 0o700)
-        _atomic_write_text(ptr, os.path.abspath(target) + "\n")
+        store.atomic_write_text(ptr, os.path.abspath(target) + "\n")
         return 0
     home = _read_home_pointer()
     print(str(home))
@@ -539,10 +511,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
 def _cmd_show(args: argparse.Namespace) -> int:
     fdir = _resolve_feature_dir(args)
     st = store.Store(fdir)
-    state = st.read()
-    errs = model.validate(state)
-    if errs:
-        raise model.Invalid("\n".join(errs))
+    state = st.read_validated()
 
     stories = state["stories"]
     if args.story:
@@ -576,7 +545,7 @@ def _cmd_show(args: argparse.Namespace) -> int:
             continue
         if args.story and need.get("story") != args.story:
             continue
-        age = _format_age(need.get("since", ""))
+        age = clock.format_age(need.get("since", ""))
         story_part = f" {need['story']}" if need.get("story") else ""
         link_kind = need.get("link", {}).get("kind", "")
         print(f"{need['id']} {age}{story_part} [{need['until']}] {need['ask']} ({link_kind})")
@@ -615,29 +584,6 @@ def _cmd_jira(args: argparse.Namespace) -> int:
     raise model.Invalid(f"unsupported jira command: {args.jira_cmd}")
 
 
-def _atomic_write_text(path: Path, content: str) -> None:
-    tmp_path: str | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=path.parent,
-            prefix=f"{path.name}.tmp.",
-            delete=False,
-        ) as fh:
-            tmp_path = fh.name
-            fh.write(content)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.chmod(tmp_path, 0o600)
-        os.replace(tmp_path, path)
-    except BaseException:
-        if tmp_path is not None:
-            with contextlib.suppress(OSError):
-                os.unlink(tmp_path)
-        raise
-
-
 def _update_render_meta(state: dict[str, Any], render_hash: str, now_str: str) -> None:
     state["meta"]["render_hash"] = render_hash
     state["meta"]["last_render_at"] = now_str
@@ -659,6 +605,354 @@ def _cmd_voice(args: argparse.Namespace) -> int:
         except (OSError, ValueError) as exc:
             raise model.Invalid(f"cannot load profile {prof_path}: {exc}") from exc
     return act.voice_collect(home_dir, prof_opt, limit=args.limit)
+
+
+def _cmd_story(args: argparse.Namespace, st: store.Store) -> int:
+    sc = args.story_cmd
+    if sc == "add":
+        base = _parse_base(args.base)
+        st.mutate(
+            lambda s: model.add_story(
+                s, args.story_key, args.epic, args.title, args.repo, args.dep, base
+            )
+        )
+        return 0
+    if sc == "cycle":
+        st.mutate(
+            lambda s: model.set_story_cycle(
+                s, args.story_key, args.kind, args.status, args.thread, args.no_pr
+            )
+        )
+        return 0
+    if sc == "plan":
+        st.mutate(lambda s: model.set_story_plan(s, args.story_key, args.file))
+        return 0
+    if sc == "note":
+        links = [_parse_link(raw) for raw in args.link]
+        st.mutate(lambda s: model.set_story_note(s, args.story_key, args.source, args.text, links))
+        return 0
+    if sc == "base":
+        base = _parse_base(args.base)
+        st.mutate(lambda s: model.set_story_base(s, args.story_key, base))
+        return 0
+    if sc == "deps":
+        st.mutate(lambda s: model.set_story_deps(s, args.story_key, args.dep))
+        return 0
+    if sc == "drop":
+        st.mutate(lambda s: model.drop_story(s, args.story_key))
+        return 0
+    if sc == "worktree":
+        st.mutate(lambda s: model.set_story_worktree(s, args.story_key, args.path))
+        return 0
+    raise model.Invalid(f"unsupported story command: {sc}")
+
+
+def _cmd_pr(args: argparse.Namespace, st: store.Store) -> int:
+    pc = args.pr_cmd
+    if pc == "add":
+        st.mutate(
+            lambda s: model.add_pr(s, args.story_key, args.number, args.branch, args.worktree)
+        )
+        return 0
+    if pc == "worktree":
+        st.mutate(lambda s: model.set_pr_worktree(s, args.story_key, args.number, args.path))
+        return 0
+    if pc == "cycle":
+        st.mutate(
+            lambda s: model.set_pr_cycle(
+                s, args.story_key, args.number, args.kind, args.status, args.thread
+            )
+        )
+        return 0
+    if pc == "handler":
+        st.mutate(lambda s: model.set_pr_handler(s, args.story_key, args.number, args.handler))
+        return 0
+    raise model.Invalid(f"unsupported pr command: {pc}")
+
+
+def _cmd_need(args: argparse.Namespace, st: store.Store) -> int:
+    nc = args.need_cmd
+    if nc == "add":
+        if len(args.link) != 1:
+            raise model.Invalid("need add requires exactly one --link")
+        link = _parse_link(args.link[0])
+        created: list[str] = []
+
+        def _add_need(s: dict[str, Any]) -> None:
+            created.append(model.add_need(s, args.ask, link, story=args.story, until=args.until))
+
+        st.mutate(_add_need)
+        print(created[0])
+        return 0
+    if nc == "resolve":
+        st.mutate(lambda s: model.resolve_need(s, args.need_id))
+        return 0
+    raise model.Invalid(f"unsupported need command: {nc}")
+
+
+def _cmd_watch(args: argparse.Namespace, st: store.Store) -> int:
+    wc = args.watch_cmd
+    if wc == "add":
+        st.mutate(lambda s: model.add_watch(s, args.repo, args.number, args.overlaps))
+        return 0
+    if wc == "remove":
+        st.mutate(lambda s: model.remove_watch(s, args.repo, args.number))
+        return 0
+    if wc == "note":
+        st.mutate(lambda s: model.set_watch_note(s, args.repo, args.number, args.text))
+        return 0
+    if wc == "thread":
+        st.mutate(lambda s: model.set_watch_thread(s, args.repo, args.number, args.thread))
+        return 0
+    raise model.Invalid(f"unsupported watch command: {wc}")
+
+
+def _cmd_events(args: argparse.Namespace, fdir: Path, st: store.Store) -> int:
+    ec = args.events_cmd
+    if ec == "list":
+        for ev in collect.events_list(st, unacked=args.unacked, handler=args.handler):
+            print(json.dumps(ev))
+        return 0
+    if ec == "show":
+        prof_opt: dict[str, Any] | None = None
+        prof_path = fdir.parent / "profile.json"
+        if prof_path.exists():
+            prof_opt = _load_profile(fdir)
+        print(collect.events_show(st, prof_opt, args.event_id))
+        return 0
+    if ec == "ack":
+        collect.events_ack(st, args.event_id)
+        return 0
+    raise model.Invalid(f"unsupported events command: {ec}")
+
+
+def _cmd_pulse(args: argparse.Namespace, st: store.Store) -> int:
+    pc = args.pulse_cmd
+    if pc == "begin":
+        tok_out: list[str] = []
+        st.mutate(lambda s: tok_out.append(gates.pulse_begin(s, clock.now(), os.getpid())))
+        print(json.dumps({"token": tok_out[0]}))
+        return 0
+    if pc == "end":
+        if args.ok:
+            st.mutate(lambda s: gates.pulse_end(s, clock.now(), error=None, token=args.token))
+            return 0
+        failures_out: list[int] = []
+
+        def _end_err(s: dict[str, Any]) -> None:
+            failures_out.append(gates.pulse_end(s, clock.now(), error=args.error, token=args.token))
+
+        st.mutate(_end_err)
+        print(json.dumps({"consecutive_failures": failures_out[0]}))
+        return 0
+    if pc == "doorbell":
+        bell_out: list[dict[str, str] | None] = []
+
+        def _bell(s: dict[str, Any]) -> None:
+            ev_map = collect.read_events_by_ids(st, set(s.get("unacked", [])))
+            bell_out.append(gates.doorbell(s, clock.now(), lookup=ev_map.get))
+
+        st.mutate(_bell)
+        if bell_out[0] is not None:
+            print(json.dumps(bell_out[0]))
+        return 0
+    raise model.Invalid(f"unsupported pulse command: {pc}")
+
+
+def _cmd_render(args: argparse.Namespace, fdir: Path, st: store.Store) -> int:
+    prof = _load_profile(fdir)
+    now_str = clock.now()
+    if args.render_cmd == "html":
+        if args.min_interval_minutes < 0:
+            raise model.Invalid("--min-interval-minutes must be non-negative")
+        tracker_path = fdir / "tracker.html"
+
+        def _evaluate(s: dict[str, Any]) -> tuple[str, bool, bool]:
+            hash_doc = render.html(s, prof, now_str, for_hash=True)
+            new_hash = hashlib.sha256(hash_doc.encode("utf-8")).hexdigest()
+            meta = s["meta"]
+            old_hash = meta.get("render_hash")
+            last_render_at = meta.get("last_render_at")
+            if new_hash == old_hash:
+                return new_hash, False, False
+            now_dt = clock.parse_iso(now_str)
+            last_dt = clock.parse_iso(str(last_render_at)) if last_render_at else None
+            interval_ok = (
+                last_dt is None
+                or now_dt is None
+                or (now_dt - last_dt) >= timedelta(minutes=args.min_interval_minutes)
+            )
+            return new_hash, interval_ok, not interval_ok
+
+        def _finalize(
+            s: dict[str, Any],
+            eff_change: bool,
+            eff_deferred: bool,
+            eff_hash: str,
+            *,
+            allow_write: bool = True,
+        ) -> dict[str, Any]:
+            written_bytes: int | None = None
+            if allow_write and eff_change:
+                doc = render.html(s, prof, now_str, for_hash=False)
+                store.atomic_write_text(tracker_path, doc)
+                _update_render_meta(s, eff_hash, now_str)
+                written_bytes = len(doc.encode("utf-8"))
+            elif allow_write and not eff_deferred and not tracker_path.exists():
+                doc = render.html(s, prof, now_str, for_hash=False)
+                store.atomic_write_text(tracker_path, doc)
+                written_bytes = len(doc.encode("utf-8"))
+            if written_bytes is not None:
+                byte_size = written_bytes
+            else:
+                try:
+                    byte_size = tracker_path.stat().st_size
+                except FileNotFoundError:
+                    byte_size = len(render.html(s, prof, now_str, for_hash=False).encode("utf-8"))
+            return {
+                "changed": eff_change,
+                "deferred": eff_deferred,
+                "hash": eff_hash,
+                "bytes": byte_size,
+                "height": render.estimate_height(s),
+                "path": str(tracker_path),
+                "tracker": str((s.get("threads") or {}).get("tracker") or ""),
+            }
+
+        state = st.read_validated()
+        snap_rev = state["rev"]
+        new_hash, should_change, deferred = _evaluate(state)
+        needs_backfill = not should_change and not deferred and not tracker_path.exists()
+
+        if should_change or needs_backfill:
+            out_info: dict[str, Any] = {}
+
+            def _apply_render(s: dict[str, Any]) -> bool:
+                if s["rev"] == snap_rev:
+                    eff_hash, eff_change, eff_deferred = new_hash, should_change, deferred
+                else:
+                    eff_hash, eff_change, eff_deferred = _evaluate(s)
+                out_info.update(_finalize(s, eff_change, eff_deferred, eff_hash, allow_write=True))
+                return eff_change
+
+            st.mutate_if(_apply_render)
+            print(json.dumps(out_info))
+            return 0
+
+        print(json.dumps(_finalize(state, False, deferred, new_hash, allow_write=False)))
+        return 0
+
+    if args.render_cmd == "slack":
+        state = st.read_validated()
+        text = render.slack(state, prof, args.kind, now_str)
+        if args.kind == "needs" and not text:
+            print(json.dumps({"path": None, "lines": 0}))
+            return 0
+        now_dt = clock.parse_iso(now_str) or datetime.now(UTC)
+        ts_slug = now_dt.astimezone(UTC).strftime("%Y%m%dT%H%M%SZ")
+        outbox = fdir / "outbox"
+        outbox.mkdir(exist_ok=True)
+        os.chmod(outbox, 0o700)
+        out_path = outbox / f"{args.kind}-{ts_slug}.txt"
+        store.atomic_write_text(out_path, text + "\n")
+        print(json.dumps({"path": str(out_path), "lines": len(text.splitlines())}))
+        return 0
+
+    raise model.Invalid(f"unsupported render command: {args.render_cmd}")
+
+
+def _cmd_act(args: argparse.Namespace, fdir: Path, st: store.Store) -> int:
+    prof = _load_profile(fdir)
+    ac = args.act_cmd
+    if ac == "pr-comment":
+        return act.pr_comment(
+            st,
+            prof,
+            args.repo,
+            args.number,
+            args.kind,
+            suite=args.suite,
+            reply_kind=args.reply_kind,
+            in_reply_to=args.in_reply_to,
+            body_file=args.body_file,
+            dry_run=args.dry_run,
+        )
+    if ac == "pr-ready":
+        return act.pr_ready(st, prof, args.story, args.number, dry_run=args.dry_run)
+    if ac == "jira-move":
+        return act.jira_move(st, prof, args.issue_key, args.to, dry_run=args.dry_run)
+    if ac == "slack-dm":
+        if args.needs:
+            return act.slack_dm_needs(st, prof, dry_run=args.dry_run)
+        return act.slack_dm(st, prof, args.dm_file, dry_run=args.dry_run)
+    raise model.Invalid(f"unsupported act command: {ac}")
+
+
+def _cmd_decide(args: argparse.Namespace, st: store.Store) -> int:
+    dc = args.decide_cmd
+    if dc == "add":
+        return act.decide_add(
+            st,
+            args.question_class,
+            args.question,
+            args.answer,
+            story=args.story,
+        )
+    if dc == "list":
+        return act.decide_list(st, pending=args.pending)
+    if dc == "ack":
+        return act.decide_ack(st, args.decision_ids)
+    raise model.Invalid(f"unsupported decide command: {dc}")
+
+
+def _cmd_collect(args: argparse.Namespace, fdir: Path, st: store.Store) -> int:
+    prof = _load_profile(fdir)
+    events, failures = collect.run(
+        st,
+        prof,
+        jira=args.jira,
+        slack=args.slack,
+        pr_filter=args.pr_filter,
+        dry_run=args.dry_run,
+    )
+    for ev in events:
+        print(json.dumps(ev))
+    for fail in failures:
+        print(textsafe.strip_tokens(fail), file=sys.stderr)
+    return 4 if failures else 0
+
+
+def _cmd_gate(args: argparse.Namespace, st: store.Store) -> int:
+    state = st.read_validated()
+    if args.gate_cmd == "ready":
+        reasons = gates.gate_ready(state, args.story_key, args.number)
+    else:
+        reasons = gates.gate_merge_recommend(state, args.story_key, args.number)
+    if reasons:
+        for reason in reasons:
+            print(reason)
+        return 2
+    print("ok")
+    return 0
+
+
+def _cmd_e2e(args: argparse.Namespace, st: store.Store) -> int:
+    if args.e2e_cmd != "record":
+        raise model.Invalid(f"unsupported e2e command: {args.e2e_cmd}")
+    heads: dict[str, str] = {}
+    for item in args.heads:
+        if "=" not in item:
+            raise model.Invalid(f"malformed --heads entry (expected REPO#N=SHA): {item!r}")
+        pr_key, sha = item.split("=", 1)
+        heads[pr_key] = sha
+    recorded_ids: list[str] = []
+
+    def _rec(s: dict[str, Any]) -> None:
+        recorded_ids.append(gates.record_manifest(s, heads, args.result, args.passed, args.total))
+
+    st.mutate(_rec)
+    print(recorded_ids[0])
+    return 0
 
 
 def _dispatch(args: argparse.Namespace) -> int:
@@ -685,103 +979,14 @@ def _dispatch(args: argparse.Namespace) -> int:
     if cmd == "epic" and args.epic_cmd == "add":
         st.mutate(lambda s: model.add_epic(s, args.epic_key, args.title))
         return 0
-
     if cmd == "story":
-        sc = args.story_cmd
-        if sc == "add":
-            base = _parse_base(args.base)
-            st.mutate(
-                lambda s: model.add_story(
-                    s, args.story_key, args.epic, args.title, args.repo, args.dep, base
-                )
-            )
-            return 0
-        if sc == "cycle":
-            st.mutate(
-                lambda s: model.set_story_cycle(
-                    s, args.story_key, args.kind, args.status, args.thread, args.no_pr
-                )
-            )
-            return 0
-        if sc == "plan":
-            st.mutate(lambda s: model.set_story_plan(s, args.story_key, args.file))
-            return 0
-        if sc == "note":
-            links = [_parse_link(raw) for raw in args.link]
-            st.mutate(
-                lambda s: model.set_story_note(s, args.story_key, args.source, args.text, links)
-            )
-            return 0
-        if sc == "base":
-            base = _parse_base(args.base)
-            st.mutate(lambda s: model.set_story_base(s, args.story_key, base))
-            return 0
-        if sc == "deps":
-            st.mutate(lambda s: model.set_story_deps(s, args.story_key, args.dep))
-            return 0
-        if sc == "drop":
-            st.mutate(lambda s: model.drop_story(s, args.story_key))
-            return 0
-        if sc == "worktree":
-            st.mutate(lambda s: model.set_story_worktree(s, args.story_key, args.path))
-            return 0
-
+        return _cmd_story(args, st)
     if cmd == "pr":
-        pc = args.pr_cmd
-        if pc == "add":
-            st.mutate(
-                lambda s: model.add_pr(s, args.story_key, args.number, args.branch, args.worktree)
-            )
-            return 0
-        if pc == "worktree":
-            st.mutate(lambda s: model.set_pr_worktree(s, args.story_key, args.number, args.path))
-            return 0
-        if pc == "cycle":
-            st.mutate(
-                lambda s: model.set_pr_cycle(
-                    s, args.story_key, args.number, args.kind, args.status, args.thread
-                )
-            )
-            return 0
-        if pc == "handler":
-            st.mutate(lambda s: model.set_pr_handler(s, args.story_key, args.number, args.handler))
-            return 0
-
+        return _cmd_pr(args, st)
     if cmd == "need":
-        nc = args.need_cmd
-        if nc == "add":
-            if len(args.link) != 1:
-                raise model.Invalid("need add requires exactly one --link")
-            link = _parse_link(args.link[0])
-            created: list[str] = []
-
-            def _add_need(s: dict[str, Any]) -> None:
-                created.append(
-                    model.add_need(s, args.ask, link, story=args.story, until=args.until)
-                )
-
-            st.mutate(_add_need)
-            print(created[0])
-            return 0
-        if nc == "resolve":
-            st.mutate(lambda s: model.resolve_need(s, args.need_id))
-            return 0
-
+        return _cmd_need(args, st)
     if cmd == "watch":
-        wc = args.watch_cmd
-        if wc == "add":
-            st.mutate(lambda s: model.add_watch(s, args.repo, args.number, args.overlaps))
-            return 0
-        if wc == "remove":
-            st.mutate(lambda s: model.remove_watch(s, args.repo, args.number))
-            return 0
-        if wc == "note":
-            st.mutate(lambda s: model.set_watch_note(s, args.repo, args.number, args.text))
-            return 0
-        if wc == "thread":
-            st.mutate(lambda s: model.set_watch_thread(s, args.repo, args.number, args.thread))
-            return 0
-
+        return _cmd_watch(args, st)
     if cmd == "thread":
         if args.thread_cmd == "set":
             st.mutate(lambda s: model.set_thread(s, args.role, args.thread_id))
@@ -789,227 +994,34 @@ def _dispatch(args: argparse.Namespace) -> int:
         if args.thread_cmd == "remove":
             st.mutate(lambda s: model.remove_thread(s, args.role, args.thread_id))
             return 0
-
     if cmd == "settings" and args.settings_cmd == "set":
         st.mutate(lambda s: model.set_setting(s, args.path, args.value))
         return 0
-
     if cmd == "collect":
-        prof = _load_profile(fdir)
-        events, failures = collect.run(
-            st,
-            prof,
-            jira=args.jira,
-            slack=args.slack,
-            pr_filter=args.pr_filter,
-            dry_run=args.dry_run,
-        )
-        for ev in events:
-            print(json.dumps(ev))
-        for fail in failures:
-            print(textsafe.strip_tokens(fail), file=sys.stderr)
-        return 4 if failures else 0
-
+        return _cmd_collect(args, fdir, st)
     if cmd == "threads" and args.threads_cmd == "observe":
         try:
             items = json.loads(args.obs_json)
         except json.JSONDecodeError as exc:
             raise model.Invalid(f"invalid --json: {exc}") from exc
-        events = collect.threads_observe(st, items)
-        for ev in events:
+        for ev in collect.threads_observe(st, items):
             print(json.dumps(ev))
         return 0
-
     if cmd == "events":
-        ec = args.events_cmd
-        if ec == "list":
-            for ev in collect.events_list(st, unacked=args.unacked, handler=args.handler):
-                print(json.dumps(ev))
-            return 0
-        if ec == "show":
-            prof_opt: dict[str, Any] | None = None
-            prof_path = fdir.parent / "profile.json"
-            if prof_path.exists():
-                prof_opt = _load_profile(fdir)
-            print(collect.events_show(st, prof_opt, args.event_id))
-            return 0
-        if ec == "ack":
-            collect.events_ack(st, args.event_id)
-            return 0
-
+        return _cmd_events(args, fdir, st)
     if cmd == "next":
-        state = st.read()
-        errs = model.validate(state)
-        if errs:
-            raise model.Invalid("\n".join(errs))
-        print(json.dumps(gates.next_cycles(state, clock.now())))
+        print(json.dumps(gates.next_cycles(st.read_validated(), clock.now())))
         return 0
-
     if cmd == "gate":
-        state = st.read()
-        errs = model.validate(state)
-        if errs:
-            raise model.Invalid("\n".join(errs))
-        if args.gate_cmd == "ready":
-            reasons = gates.gate_ready(state, args.story_key, args.number)
-        else:
-            reasons = gates.gate_merge_recommend(state, args.story_key, args.number)
-        if reasons:
-            for reason in reasons:
-                print(reason)
-            return 2
-        print("ok")
-        return 0
-
-    if cmd == "e2e" and args.e2e_cmd == "record":
-        heads: dict[str, str] = {}
-        for item in args.heads:
-            if "=" not in item:
-                raise model.Invalid(f"malformed --heads entry (expected REPO#N=SHA): {item!r}")
-            pr_key, sha = item.split("=", 1)
-            heads[pr_key] = sha
-        recorded_ids: list[str] = []
-
-        def _rec(s: dict[str, Any]) -> None:
-            recorded_ids.append(
-                gates.record_manifest(s, heads, args.result, args.passed, args.total)
-            )
-
-        st.mutate(_rec)
-        print(recorded_ids[0])
-        return 0
-
+        return _cmd_gate(args, st)
+    if cmd == "e2e":
+        return _cmd_e2e(args, st)
     if cmd == "pulse":
-        pc = args.pulse_cmd
-        if pc == "begin":
-            tok_out: list[str] = []
-            st.mutate(lambda s: tok_out.append(gates.pulse_begin(s, clock.now(), os.getpid())))
-            print(json.dumps({"token": tok_out[0]}))
-            return 0
-        if pc == "end":
-            if args.ok:
-                st.mutate(lambda s: gates.pulse_end(s, clock.now(), error=None, token=args.token))
-                return 0
-            failures_out: list[int] = []
-
-            def _end_err(s: dict[str, Any]) -> None:
-                failures_out.append(
-                    gates.pulse_end(s, clock.now(), error=args.error, token=args.token)
-                )
-
-            st.mutate(_end_err)
-            print(json.dumps({"consecutive_failures": failures_out[0]}))
-            return 0
-        if pc == "doorbell":
-            bell_out: list[dict[str, str] | None] = []
-
-            def _bell(s: dict[str, Any]) -> None:
-                ev_map = collect._read_events_by_ids(st, set(s.get("unacked", [])))
-                bell_out.append(gates.doorbell(s, clock.now(), lookup=ev_map.get))
-
-            st.mutate(_bell)
-            if bell_out[0] is not None:
-                print(json.dumps(bell_out[0]))
-            return 0
-
+        return _cmd_pulse(args, st)
     if cmd == "render":
-        prof = _load_profile(fdir)
-        now_str = clock.now()
-        if args.render_cmd == "html":
-            if args.min_interval_minutes < 0:
-                raise model.Invalid("--min-interval-minutes must be non-negative")
-            tracker_path = fdir / "tracker.html"
-            out_info: dict[str, Any] = {}
-
-            def _render_and_maybe_write(s: dict[str, Any]) -> None:
-                doc = render.html(s, prof, now_str, for_hash=False)
-                hash_doc = render.html(s, prof, now_str, for_hash=True)
-                new_hash = hashlib.sha256(hash_doc.encode("utf-8")).hexdigest()
-                meta = s["meta"]
-                old_hash = meta.get("render_hash")
-                last_render_at = meta.get("last_render_at")
-                changed = False
-                deferred = False
-                if new_hash != old_hash:
-                    now_dt = _parse_iso(now_str)
-                    last_dt = _parse_iso(str(last_render_at)) if last_render_at else None
-                    interval_ok = (
-                        last_dt is None
-                        or now_dt is None
-                        or (now_dt - last_dt) >= timedelta(minutes=args.min_interval_minutes)
-                    )
-                    if interval_ok:
-                        _atomic_write_text(tracker_path, doc)
-                        _update_render_meta(s, new_hash, now_str)
-                        changed = True
-                    else:
-                        deferred = True
-                elif not tracker_path.exists():
-                    _atomic_write_text(tracker_path, doc)
-                byte_size = (
-                    tracker_path.stat().st_size
-                    if tracker_path.exists()
-                    else len(doc.encode("utf-8"))
-                )
-                out_info.update(
-                    {
-                        "changed": changed,
-                        "deferred": deferred,
-                        "hash": new_hash,
-                        "bytes": byte_size,
-                        "height": render.estimate_height(s),
-                        "path": str(tracker_path),
-                        "tracker": str((s.get("threads") or {}).get("tracker") or ""),
-                    }
-                )
-
-            st.mutate(_render_and_maybe_write)
-            print(json.dumps(out_info))
-            return 0
-        if args.render_cmd == "slack":
-            state = st.read()
-            errs = model.validate(state)
-            if errs:
-                raise model.Invalid("\n".join(errs))
-            text = render.slack(state, prof, args.kind, now_str)
-            if args.kind == "needs" and not text:
-                print(json.dumps({"path": None, "lines": 0}))
-                return 0
-            now_dt = _parse_iso(now_str) or datetime.now(UTC)
-            ts_slug = now_dt.astimezone(UTC).strftime("%Y%m%dT%H%M%SZ")
-            outbox = fdir / "outbox"
-            outbox.mkdir(exist_ok=True)
-            os.chmod(outbox, 0o700)
-            out_path = outbox / f"{args.kind}-{ts_slug}.txt"
-            _atomic_write_text(out_path, text + "\n")
-            print(json.dumps({"path": str(out_path), "lines": len(text.splitlines())}))
-            return 0
-
+        return _cmd_render(args, fdir, st)
     if cmd == "act":
-        prof = _load_profile(fdir)
-        ac = args.act_cmd
-        if ac == "pr-comment":
-            return act.pr_comment(
-                st,
-                prof,
-                args.repo,
-                args.number,
-                args.kind,
-                suite=args.suite,
-                reply_kind=args.reply_kind,
-                in_reply_to=args.in_reply_to,
-                body_file=args.body_file,
-                dry_run=args.dry_run,
-            )
-        if ac == "pr-ready":
-            return act.pr_ready(st, prof, args.story, args.number, dry_run=args.dry_run)
-        if ac == "jira-move":
-            return act.jira_move(st, prof, args.issue_key, args.to, dry_run=args.dry_run)
-        if ac == "slack-dm":
-            if args.needs:
-                return act.slack_dm_needs(st, prof, dry_run=args.dry_run)
-            return act.slack_dm(st, prof, args.dm_file, dry_run=args.dry_run)
-
+        return _cmd_act(args, fdir, st)
     if cmd == "check-outbound":
         prof = _load_profile(fdir)
         findings = act.check_outbound(fdir, args.file, prof)
@@ -1018,21 +1030,8 @@ def _dispatch(args: argparse.Namespace) -> int:
                 print(item, file=sys.stderr)
             return 2
         return 0
-
     if cmd == "decide":
-        dc = args.decide_cmd
-        if dc == "add":
-            return act.decide_add(
-                st,
-                args.question_class,
-                args.question,
-                args.answer,
-                story=args.story,
-            )
-        if dc == "list":
-            return act.decide_list(st, pending=args.pending)
-        if dc == "ack":
-            return act.decide_ack(st, args.decision_ids)
+        return _cmd_decide(args, st)
 
     raise model.Invalid(f"unsupported command: {cmd}")
 

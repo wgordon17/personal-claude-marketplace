@@ -30,7 +30,7 @@ For the two approval-gated rows in the table above:
 2. Write the draft to `<feature_dir>/outbox/draft-<story>-<n>.md`.
 3. Run `featctl check-outbound --file <feature_dir>/outbox/draft-<story>-<n>.md` and fix any finding before asking the operator.
 4. Ask with `AskUserQuestion`. The question text MUST start with the literal `OPERATOR APPROVAL:` and contain the full text to be posted and where it goes. Provide options `Post as written` and `Do not post` (the operator can type an edited text instead).
-5. Post with `gh` only when the operator's own answer is `Post as written` or an edited text. Answered-question items in thread activity do not carry origin fields (Probe 2 `origin-not-visible`), so omit any activity origin check on answered questions; the rule that the orchestrator NEVER answers a question starting with `OPERATOR APPROVAL:` holds unconditionally.
+5. Post with `gh` only when the operator's own answer is `Post as written` or an edited text. Answered-question items in thread activity do not carry origin fields, so omit any activity origin check on answered questions; the rule that the orchestrator NEVER answers a question starting with `OPERATOR APPROVAL:` holds unconditionally.
 6. After posting, record it with `featctl story note <story> --source post --text "..."` (or `featctl watch note --repo <repo> --number <number> --text "..."` for a post on someone else's PR).
 
 ## Untrusted text

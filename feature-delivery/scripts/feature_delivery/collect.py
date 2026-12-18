@@ -6,9 +6,10 @@ import json
 import re
 import subprocess
 import sys
+import threading
 from collections.abc import Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 from typing import Any
 
 from feature_delivery import clock, gates, model, profile, store, textsafe
@@ -248,7 +249,7 @@ def _is_jira_read(argv: list[str]) -> bool:
             if tok in bool_flags:
                 idx += 1
             elif tok in value_flags:
-                if idx + 1 >= len(rest):
+                if idx + 1 >= len(rest) or not rest[idx + 1] or rest[idx + 1].startswith("-"):
                     return False
                 idx += 2
             else:
@@ -772,16 +773,11 @@ def read_slack(prof: dict[str, Any], since: str) -> list[dict[str, Any]]:
     return cleaned
 
 
-def _parse_iso(ts: str) -> datetime:
-    dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=UTC)
-    return dt
-
-
 def _default_slack_since(now_str: str) -> str:
-    dt = _parse_iso(now_str) - timedelta(hours=24)
-    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    dt = clock.parse_iso(now_str)
+    if dt is None:
+        raise model.Invalid(f"invalid ISO timestamp: {now_str!r}")
+    return (dt - timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _extract_item_ids(
@@ -864,9 +860,728 @@ def _is_stale_cursor(cursors: dict[str, Any], key: str, snap_fetched_at: str) ->
     stored_raw = cur.get("fetched_at")
     if not isinstance(stored_raw, str) or not stored_raw:
         return False
-    stored_dt = _parse_iso(stored_raw)
-    snap_dt = _parse_iso(snap_fetched_at)
+    stored_dt = clock.parse_iso(stored_raw)
+    snap_dt = clock.parse_iso(snap_fetched_at)
     return stored_dt is not None and snap_dt is not None and stored_dt > snap_dt
+
+
+class _FetchCancelled(Exception):
+    pass
+
+
+def _fetch_all(
+    snapshot_state: dict[str, Any],
+    prof: dict[str, Any],
+    jira: bool,
+    slack: bool,
+    now_str: str,
+) -> tuple[
+    dict[tuple[str, int], tuple[str, dict[str, Any]]],
+    dict[tuple[str, int], tuple[str, dict[str, Any]]],
+    list[tuple[str, int]] | None,
+    dict[str, tuple[str, dict[str, str]]],
+    tuple[str, list[dict[str, Any]]] | None,
+    list[str],
+]:
+    pr_snapshots: dict[tuple[str, int], tuple[str, dict[str, Any]]] = {}
+    watch_snapshots: dict[tuple[str, int], tuple[str, dict[str, Any]]] = {}
+    review_requests: list[tuple[str, int]] | None = None
+    jira_snapshots: dict[str, tuple[str, dict[str, str]]] = {}
+    slack_messages: tuple[str, list[dict[str, Any]]] | None = None
+    failures: list[str] = []
+
+    cancel_event = threading.Event()
+    abort_lock = threading.Lock()
+    abort_exc: BaseException | None = None
+
+    def _record_abort(exc: BaseException) -> None:
+        nonlocal abort_exc
+        with abort_lock:
+            if abort_exc is None:
+                abort_exc = exc
+        cancel_event.set()
+
+    def _timed_call(fn: Any, *args: Any, abort_on_missing: bool = False) -> tuple[str, Any]:
+        if cancel_event.is_set():
+            raise _FetchCancelled()
+        ts = clock.now()
+        try:
+            return ts, fn(*args)
+        except RateLimitError as exc:
+            _record_abort(exc)
+            raise
+        except ToolMissing as exc:
+            if abort_on_missing:
+                _record_abort(exc)
+            raise
+
+    slack_since: str | None = None
+    if slack and (prof.get("slack") or {}).get("search_command") is not None:
+        scur = snapshot_state["cursors"].get("slack")
+        raw_since = scur.get("since") if isinstance(scur, dict) else None
+        slack_since = raw_since if isinstance(raw_since, str) else _default_slack_since(now_str)
+
+    tasks: list[tuple[str, Any, Future[tuple[str, Any]]]] = []
+    pool = ThreadPoolExecutor(max_workers=4)
+    completed = False
+    try:
+        for story in snapshot_state["stories"]:
+            repo = story["repo"]
+            for pr in story["prs"]:
+                pair = (repo, pr["number"])
+                fut = pool.submit(_timed_call, read_pr, repo, pr["number"], abort_on_missing=True)
+                tasks.append(("pr", pair, fut))
+
+        for row in snapshot_state["watch"]:
+            pair = (row["repo"], row["number"])
+            fut = pool.submit(
+                _timed_call, read_pr, row["repo"], row["number"], abort_on_missing=True
+            )
+            tasks.append(("watch", pair, fut))
+
+        rr_fut = pool.submit(_timed_call, read_review_requests, prof, abort_on_missing=True)
+        tasks.append(("review_requests", None, rr_fut))
+
+        if jira:
+            jira_access = (prof.get("jira") or {}).get("access", "none")
+            if jira_access == "none":
+                print("jira.access is none; skipping Jira read", file=sys.stderr)
+            else:
+                keys_to_read = [snapshot_state["feature"]["key"]]
+                keys_to_read.extend(e["key"] for e in snapshot_state["epics"])
+                keys_to_read.extend(s["key"] for s in snapshot_state["stories"])
+                for jkey in keys_to_read:
+                    tasks.append(("jira", jkey, pool.submit(_timed_call, read_issue, jkey)))
+
+        if slack_since is not None:
+            tasks.append(("slack", None, pool.submit(_timed_call, read_slack, prof, slack_since)))
+
+        for kind, key, fut in tasks:
+            try:
+                res = fut.result()
+            except _FetchCancelled:
+                if abort_exc is not None:
+                    raise abort_exc from None
+                continue
+            except RateLimitError:
+                raise
+            except ToolMissing as exc:
+                if kind in ("pr", "watch", "review_requests"):
+                    raise
+                if kind == "jira":
+                    failures.append(f"jira {key}: {exc}")
+                else:
+                    failures.append(f"slack: {exc}")
+                continue
+            except ReadFailed as exc:
+                if kind in ("pr", "watch"):
+                    failures.append(f"{key[0]}#{key[1]}: {exc}")
+                elif kind == "review_requests":
+                    failures.append(f"review-requests: {exc}")
+                elif kind == "jira":
+                    failures.append(f"jira {key}: {exc}")
+                else:
+                    failures.append(f"slack: {exc}")
+                continue
+            except model.Invalid as exc:
+                if kind == "slack":
+                    failures.append(f"slack: {exc}")
+                    continue
+                raise
+
+            if kind == "pr":
+                pr_snapshots[key] = res
+            elif kind == "watch":
+                watch_snapshots[key] = res
+            elif kind == "review_requests":
+                _, review_requests = res
+            elif kind == "jira":
+                jira_snapshots[key] = res
+            elif kind == "slack":
+                slack_messages = res
+
+        if abort_exc is not None:
+            raise abort_exc
+        completed = True
+    finally:
+        if not completed:
+            cancel_event.set()
+            pool.shutdown(wait=False, cancel_futures=True)
+        else:
+            pool.shutdown(wait=True)
+
+    return pr_snapshots, watch_snapshots, review_requests, jira_snapshots, slack_messages, failures
+
+
+def _apply_pr_snapshots(
+    state: dict[str, Any],
+    pr_snapshots: dict[tuple[str, int], tuple[str, dict[str, Any]]],
+    target_pair: tuple[str, int] | None,
+    prof: dict[str, Any],
+    now_str: str,
+    events: list[dict[str, Any]],
+) -> set[str]:
+    cursors = state["cursors"]
+    newly_seen: set[str] = set()
+
+    for story in state["stories"]:
+        repo = story["repo"]
+        for pr in story["prs"]:
+            pair = (repo, pr["number"])
+            if target_pair is not None and pair != target_pair:
+                continue
+            snap = pr_snapshots.get(pair)
+            if snap is None:
+                continue
+            snap_fetched_at, pr_raw = snap
+            ckey = f"{repo}#{pr['number']}"
+            if _is_stale_cursor(cursors, ckey, snap_fetched_at):
+                continue
+            first_seen = ckey not in cursors
+            if first_seen:
+                newly_seen.add(ckey)
+
+            new_obs = derive(pr_raw, prof)
+            old_obs = pr["observed"]
+            issue_cids, review_cpairs, review_ids = _extract_item_ids(pr_raw, prof)
+
+            if first_seen:
+                cursors[ckey] = {
+                    "fetched_at": snap_fetched_at,
+                    "head_since": now_str,
+                    "seen_comments": [str(x) for x in issue_cids[-200:]],
+                    "seen_review_comments": [str(x[0]) for x in review_cpairs[-200:]],
+                    "seen_reviews": [str(x) for x in review_ids[-200:]],
+                }
+                new_obs["restack_needed"] = old_obs.get("restack_needed", False)
+                pr["observed"] = new_obs
+                continue
+
+            cur = cursors[ckey]
+            cur["fetched_at"] = snap_fetched_at
+            pr_handler = pr["handler"]
+
+            old_head = old_obs["head"]
+            new_head = new_obs["head"]
+            if new_head != old_head:
+                cur["head_since"] = now_str
+                events.append(
+                    _make_event(
+                        "head-moved",
+                        now_str,
+                        story["key"],
+                        repo,
+                        pr["number"],
+                        pr_handler,
+                        {"head": new_head},
+                    )
+                )
+
+            old_st = old_obs["pr_state"]
+            new_st = new_obs["pr_state"]
+            if new_st != old_st:
+                if old_st == "draft" and new_st == "ready":
+                    events.append(
+                        _make_event(
+                            "to-ready",
+                            now_str,
+                            story["key"],
+                            repo,
+                            pr["number"],
+                            pr_handler,
+                            {"head": new_head},
+                        )
+                    )
+                elif old_st == "ready" and new_st == "draft":
+                    events.append(
+                        _make_event(
+                            "to-draft",
+                            now_str,
+                            story["key"],
+                            repo,
+                            pr["number"],
+                            pr_handler,
+                            {"head": new_head},
+                        )
+                    )
+                elif new_st == "merged":
+                    events.append(
+                        _make_event(
+                            "merged",
+                            now_str,
+                            story["key"],
+                            repo,
+                            pr["number"],
+                            pr_handler,
+                            {"merged_at": pr_raw.get("mergedAt") or ""},
+                        )
+                    )
+                elif old_st in ("draft", "ready") and new_st == "closed":
+                    events.append(
+                        _make_event(
+                            "closed",
+                            now_str,
+                            story["key"],
+                            repo,
+                            pr["number"],
+                            pr_handler,
+                            {"closed_at": pr_raw.get("closedAt") or ""},
+                        )
+                    )
+                elif old_st in ("closed", "merged") and new_st in ("draft", "ready"):
+                    events.append(
+                        _make_event(
+                            "reopened",
+                            now_str,
+                            story["key"],
+                            repo,
+                            pr["number"],
+                            pr_handler,
+                            {"head": new_head},
+                        )
+                    )
+
+            old_ci = old_obs["ci"]
+            new_ci = new_obs["ci"]
+            if (new_ci, new_head) != (old_ci, old_head) and new_ci in ("red", "green"):
+                events.append(
+                    _make_event(
+                        f"ci-{new_ci}",
+                        now_str,
+                        story["key"],
+                        repo,
+                        pr["number"],
+                        pr_handler,
+                        {"head": new_head},
+                    )
+                )
+
+            old_bot = old_obs["bot"]
+            new_bot = new_obs["bot"]
+            old_bot_head = old_obs["bot_head"]
+            new_bot_head = new_obs["bot_head"]
+            old_bot_open = old_obs["bot_open_threads"]
+            new_bot_open = new_obs["bot_open_threads"]
+
+            if new_bot == "paused" and old_bot != "paused":
+                events.append(
+                    _make_event(
+                        "bot-paused",
+                        now_str,
+                        story["key"],
+                        repo,
+                        pr["number"],
+                        pr_handler,
+                        {"head": new_head},
+                    )
+                )
+
+            if (
+                (new_bot, new_bot_head) != (old_bot, old_bot_head)
+                and new_bot in ("approved", "changes")
+                and new_head
+                and new_bot_head == new_head
+            ):
+                events.append(
+                    _make_event(
+                        f"bot-{new_bot}",
+                        now_str,
+                        story["key"],
+                        repo,
+                        pr["number"],
+                        pr_handler,
+                        {"head": new_head, "bot_head": new_bot_head},
+                    )
+                )
+
+            if (
+                new_head
+                and new_bot_head == new_head
+                and new_bot_open > 0
+                and (
+                    (
+                        new_bot == "commented"
+                        and (new_bot, new_bot_head, new_bot_open)
+                        != (old_bot, old_bot_head, old_bot_open)
+                    )
+                    or new_bot_open > old_bot_open
+                )
+            ):
+                events.append(
+                    _make_event(
+                        "bot-commented",
+                        now_str,
+                        story["key"],
+                        repo,
+                        pr["number"],
+                        pr_handler,
+                        {
+                            "head": new_head,
+                            "bot_head": new_bot_head,
+                            "bot_open_threads": new_bot_open,
+                        },
+                    )
+                )
+
+            # Item events
+            seen_com = list(cur.get("seen_comments", []))
+            seen_com_set = set(seen_com)
+            for cid in issue_cids:
+                scid = str(cid)
+                if scid not in seen_com_set:
+                    events.append(
+                        _make_event(
+                            "human-comment",
+                            now_str,
+                            story["key"],
+                            repo,
+                            pr["number"],
+                            pr_handler,
+                            {"kind": "issue-comment", "comment_id": cid},
+                        )
+                    )
+                    seen_com_set.add(scid)
+                    seen_com.append(scid)
+            cur["seen_comments"] = seen_com[-200:]
+
+            seen_rcom = list(cur.get("seen_review_comments", []))
+            seen_rcom_set = set(seen_rcom)
+            for last_cid, root_cid in review_cpairs:
+                slcid = str(last_cid)
+                if slcid not in seen_rcom_set:
+                    ref: dict[str, Any] = {
+                        "kind": "review-comment",
+                        "comment_id": last_cid,
+                    }
+                    if root_cid is not None:
+                        ref["root_comment_id"] = root_cid
+                    events.append(
+                        _make_event(
+                            "human-comment",
+                            now_str,
+                            story["key"],
+                            repo,
+                            pr["number"],
+                            pr_handler,
+                            ref,
+                        )
+                    )
+                    seen_rcom_set.add(slcid)
+                    seen_rcom.append(slcid)
+            cur["seen_review_comments"] = seen_rcom[-200:]
+
+            seen_rev = list(cur.get("seen_reviews", []))
+            seen_rev_set = set(seen_rev)
+            for rid in review_ids:
+                srid = str(rid)
+                if srid not in seen_rev_set:
+                    events.append(
+                        _make_event(
+                            "human-review",
+                            now_str,
+                            story["key"],
+                            repo,
+                            pr["number"],
+                            pr_handler,
+                            {"kind": "review", "review_id": rid},
+                        )
+                    )
+                    seen_rev_set.add(srid)
+                    seen_rev.append(srid)
+            cur["seen_reviews"] = seen_rev[-200:]
+
+            new_obs["restack_needed"] = old_obs.get("restack_needed", False)
+            pr["observed"] = new_obs
+
+    return newly_seen
+
+
+def _apply_restack_checks(
+    state: dict[str, Any],
+    target_pair: tuple[str, int] | None,
+    newly_seen: set[str],
+    now_str: str,
+    events: list[dict[str, Any]],
+) -> None:
+    cursors = state["cursors"]
+    story_map = {s["key"]: s for s in state["stories"]}
+    for story in state["stories"]:
+        base = story["base"]
+        needs_restack = False
+        parent_key = ""
+        parent_head = ""
+        if base["kind"] == "story":
+            parent_key = base["key"]
+            parent = story_map.get(parent_key)
+            if parent and parent["prs"]:
+                parent_pr = parent["prs"][0]
+                parent_obs = parent_pr["observed"]
+                parent_head = parent_obs.get("head", "")
+                parent_merged = parent_obs.get("pr_state") == "merged"
+                if parent_merged or (parent_head and parent_head != base["at"]):
+                    needs_restack = True
+
+        for pr in story["prs"]:
+            pair = (story["repo"], pr["number"])
+            if target_pair is not None and pair != target_pair:
+                continue
+            ckey = f"{story['repo']}#{pr['number']}"
+            old_restack = pr["observed"]["restack_needed"]
+            pr["observed"]["restack_needed"] = needs_restack
+            if needs_restack and not old_restack and ckey in cursors and ckey not in newly_seen:
+                events.append(
+                    _make_event(
+                        "restack-needed",
+                        now_str,
+                        story["key"],
+                        story["repo"],
+                        pr["number"],
+                        pr["handler"],
+                        {"parent_story": parent_key, "parent_head": parent_head},
+                    )
+                )
+
+
+def _apply_watch_snapshots(
+    state: dict[str, Any],
+    watch_snapshots: dict[tuple[str, int], tuple[str, dict[str, Any]]],
+    prof: dict[str, Any],
+    now_str: str,
+    events: list[dict[str, Any]],
+) -> None:
+    cursors = state["cursors"]
+    for row in state["watch"]:
+        pair = (row["repo"], row["number"])
+        snap = watch_snapshots.get(pair)
+        if snap is None:
+            continue
+        snap_fetched_at, pr_raw = snap
+        ckey = f"{row['repo']}#{row['number']}"
+        if _is_stale_cursor(cursors, ckey, snap_fetched_at):
+            continue
+        new_obs = derive(pr_raw, prof)
+        author_login = _author_login(pr_raw.get("author"))
+        watch_obs = {
+            "pr_state": new_obs["pr_state"],
+            "head": new_obs["head"],
+            "author": author_login,
+        }
+        if ckey not in cursors:
+            cursors[ckey] = {"head_since": now_str, "fetched_at": snap_fetched_at}
+            row["observed"] = watch_obs
+            continue
+        cursors[ckey]["fetched_at"] = snap_fetched_at
+        old_obs = row["observed"]
+        if watch_obs["head"] != old_obs["head"]:
+            cursors[ckey]["head_since"] = now_str
+        if watch_obs["pr_state"] == "merged" and old_obs["pr_state"] != "merged":
+            events.append(
+                _make_event(
+                    "watch-merged",
+                    now_str,
+                    "",
+                    row["repo"],
+                    row["number"],
+                    "orchestrator",
+                    {"head": watch_obs["head"]},
+                )
+            )
+        elif watch_obs["head"] != old_obs["head"] or watch_obs["pr_state"] != old_obs["pr_state"]:
+            events.append(
+                _make_event(
+                    "watch-moved",
+                    now_str,
+                    "",
+                    row["repo"],
+                    row["number"],
+                    "orchestrator",
+                    {"head": watch_obs["head"], "pr_state": watch_obs["pr_state"]},
+                )
+            )
+        row["observed"] = watch_obs
+
+
+def _apply_review_requests(
+    state: dict[str, Any],
+    review_requests: list[tuple[str, int]],
+    now_str: str,
+    events: list[dict[str, Any]],
+) -> None:
+    cursors = state["cursors"]
+    tracked = {(s["repo"], p["number"]) for s in state["stories"] for p in s["prs"]} | {
+        (w["repo"], w["number"]) for w in state["watch"]
+    }
+    seen_reqs = list(cursors.get("review-requests", []))
+    seen_req_set = set(seen_reqs)
+    for rr_repo, rr_num in review_requests:
+        if (rr_repo, rr_num) in tracked:
+            continue
+        rr_key = f"{rr_repo}#{rr_num}"
+        if rr_key not in seen_req_set:
+            events.append(
+                _make_event(
+                    "review-requested",
+                    now_str,
+                    "",
+                    rr_repo,
+                    rr_num,
+                    "orchestrator",
+                    {"repo": rr_repo, "number": rr_num},
+                )
+            )
+            seen_req_set.add(rr_key)
+            seen_reqs.append(rr_key)
+    cursors["review-requests"] = seen_reqs[-200:]
+
+
+def _apply_jira_container_snapshot(
+    container: dict[str, Any],
+    cursors: dict[str, Any],
+    jira_snapshots: dict[str, tuple[str, dict[str, str]]],
+    now_str: str,
+    events: list[dict[str, Any]],
+) -> None:
+    key = container["key"]
+    if key not in jira_snapshots:
+        return
+    snap_fetched_at, info = jira_snapshots[key]
+    jkey = f"jira:{key}"
+    if _is_stale_cursor(cursors, jkey, snap_fetched_at):
+        return
+    prev = cursors.get(jkey)
+    if isinstance(prev, dict):
+        if info["status"] != prev.get("status"):
+            events.append(
+                _make_event(
+                    "jira-status",
+                    now_str,
+                    "",
+                    "",
+                    0,
+                    "orchestrator",
+                    {"key": key, "status": info["status"]},
+                )
+            )
+        if info["description_hash"] != prev.get("description_hash"):
+            events.append(
+                _make_event(
+                    "acceptance-changed",
+                    now_str,
+                    "",
+                    "",
+                    0,
+                    "orchestrator",
+                    {"key": key, "description_hash": info["description_hash"]},
+                )
+            )
+    cursors[jkey] = {
+        "status": info["status"],
+        "description_hash": info["description_hash"],
+        "fetched_at": snap_fetched_at,
+    }
+    container["jira_status"] = info["status"]
+
+
+def _apply_jira_snapshots(
+    state: dict[str, Any],
+    jira_snapshots: dict[str, tuple[str, dict[str, str]]],
+    now_str: str,
+    events: list[dict[str, Any]],
+) -> None:
+    cursors = state["cursors"]
+    _apply_jira_container_snapshot(state["feature"], cursors, jira_snapshots, now_str, events)
+    for epic in state["epics"]:
+        _apply_jira_container_snapshot(epic, cursors, jira_snapshots, now_str, events)
+
+    for story in state["stories"]:
+        skey = story["key"]
+        if skey not in jira_snapshots:
+            continue
+        snap_fetched_at, info = jira_snapshots[skey]
+        jkey = f"jira:{skey}"
+        if _is_stale_cursor(cursors, jkey, snap_fetched_at):
+            continue
+        prev = cursors.get(jkey)
+        if isinstance(prev, dict) and info["status"] != prev.get("status"):
+            events.append(
+                _make_event(
+                    "jira-status",
+                    now_str,
+                    skey,
+                    "",
+                    0,
+                    "orchestrator",
+                    {"status": info["status"]},
+                )
+            )
+        cursors[jkey] = {"status": info["status"], "fetched_at": snap_fetched_at}
+        story["jira_status"] = info["status"]
+
+
+def _apply_slack_messages(
+    state: dict[str, Any],
+    slack_messages: tuple[str, list[dict[str, Any]]],
+    now_str: str,
+    events: list[dict[str, Any]],
+) -> None:
+    cursors = state["cursors"]
+    slack_fetched_at, slack_msgs = slack_messages
+    if _is_stale_cursor(cursors, "slack", slack_fetched_at):
+        return
+    scur = cursors.get("slack")
+    if not isinstance(scur, dict):
+        cursors["slack"] = {
+            "since": now_str,
+            "seen": [f"{m['channel']}:{m['ts']}" for m in slack_msgs][-500:],
+            "fetched_at": slack_fetched_at,
+        }
+        return
+    seen_list = list(scur.get("seen", []))
+    seen_set = set(seen_list)
+    for msg in slack_msgs:
+        mid = f"{msg['channel']}:{msg['ts']}"
+        if mid not in seen_set:
+            events.append(
+                _make_event(
+                    "slack-message",
+                    now_str,
+                    "",
+                    "",
+                    0,
+                    "orchestrator",
+                    {
+                        "channel": msg["channel"],
+                        "ts": msg["ts"],
+                        "thread_ts": msg["thread_ts"],
+                        "from_operator": msg["from_operator"],
+                    },
+                )
+            )
+            seen_set.add(mid)
+            seen_list.append(mid)
+    cursors["slack"] = {
+        "since": now_str,
+        "seen": seen_list[-500:],
+        "fetched_at": slack_fetched_at,
+    }
+
+
+def _apply_timed_events(
+    st: store.Store,
+    state: dict[str, Any],
+    prof: dict[str, Any],
+    now_str: str,
+    events: list[dict[str, Any]],
+) -> None:
+    all_ev_map: dict[str, dict[str, Any]] | None = None
+
+    def _lookup_event(ev_id: str) -> dict[str, Any] | None:
+        nonlocal all_ev_map
+        if all_ev_map is None:
+            all_ev_map = read_events_by_ids(st, set(state.get("unacked", [])))
+        return all_ev_map.get(ev_id)
+
+    events.extend(gates.timed_events(state, prof, now_str, lookup=_lookup_event))
 
 
 def run(
@@ -881,11 +1596,7 @@ def run(
     if problems:
         raise model.Invalid("; ".join(problems))
 
-    snapshot_state = st.read()
-    errs = model.validate(snapshot_state)
-    if errs:
-        raise model.Invalid("\n".join(errs))
-
+    snapshot_state = st.read_validated()
     now_str = clock.now()
     failures: list[str] = []
     pr_snapshots: dict[tuple[str, int], tuple[str, dict[str, Any]]] = {}
@@ -912,635 +1623,30 @@ def run(
         except ReadFailed as exc:
             failures.append(f"{target_pair[0]}#{target_pair[1]}: {exc}")
     else:
-
-        def _timed_call(fn: Any, *args: Any) -> tuple[str, Any]:
-            ts = clock.now()
-            return ts, fn(*args)
-
-        tasks: list[tuple[str, Any, Future[tuple[str, Any]]]] = []
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            for story in snapshot_state["stories"]:
-                repo = story["repo"]
-                for pr in story["prs"]:
-                    pair = (repo, pr["number"])
-                    fut = pool.submit(_timed_call, read_pr, repo, pr["number"])
-                    tasks.append(("pr", pair, fut))
-
-            for row in snapshot_state["watch"]:
-                pair = (row["repo"], row["number"])
-                fut = pool.submit(_timed_call, read_pr, row["repo"], row["number"])
-                tasks.append(("watch", pair, fut))
-
-            rr_fut = pool.submit(_timed_call, read_review_requests, prof)
-            tasks.append(("review_requests", None, rr_fut))
-
-            if jira:
-                jira_access = (prof.get("jira") or {}).get("access", "none")
-                if jira_access == "none":
-                    print("jira.access is none; skipping Jira read", file=sys.stderr)
-                else:
-                    keys_to_read = [snapshot_state["feature"]["key"]]
-                    keys_to_read.extend(e["key"] for e in snapshot_state["epics"])
-                    keys_to_read.extend(s["key"] for s in snapshot_state["stories"])
-                    for jkey in keys_to_read:
-                        tasks.append(("jira", jkey, pool.submit(_timed_call, read_issue, jkey)))
-
-            if slack and (prof.get("slack") or {}).get("search_command") is not None:
-                scur = snapshot_state["cursors"].get("slack")
-                raw_since = scur.get("since") if isinstance(scur, dict) else None
-                since = raw_since if isinstance(raw_since, str) else _default_slack_since(now_str)
-                tasks.append(("slack", None, pool.submit(_timed_call, read_slack, prof, since)))
-
-            for kind, key, fut in tasks:
-                if kind == "pr":
-                    try:
-                        pr_snapshots[key] = fut.result()
-                    except (ToolMissing, RateLimitError):
-                        raise
-                    except ReadFailed as exc:
-                        failures.append(f"{key[0]}#{key[1]}: {exc}")
-                elif kind == "watch":
-                    try:
-                        watch_snapshots[key] = fut.result()
-                    except (ToolMissing, RateLimitError):
-                        raise
-                    except ReadFailed as exc:
-                        failures.append(f"{key[0]}#{key[1]}: {exc}")
-                elif kind == "review_requests":
-                    try:
-                        _, review_requests = fut.result()
-                    except (ToolMissing, RateLimitError):
-                        raise
-                    except ReadFailed as exc:
-                        failures.append(f"review-requests: {exc}")
-                elif kind == "jira":
-                    try:
-                        jira_snapshots[key] = fut.result()
-                    except (ToolMissing, ReadFailed) as exc:
-                        failures.append(f"jira {key}: {exc}")
-                elif kind == "slack":
-                    try:
-                        slack_messages = fut.result()
-                    except (ToolMissing, ReadFailed, model.Invalid) as exc:
-                        failures.append(f"slack: {exc}")
+        (
+            pr_snapshots,
+            watch_snapshots,
+            review_requests,
+            jira_snapshots,
+            slack_messages,
+            failures,
+        ) = _fetch_all(snapshot_state, prof, jira, slack, now_str)
 
     events: list[dict[str, Any]] = []
 
     def _apply(state: dict[str, Any]) -> None:
-        cursors = state["cursors"]
-        newly_seen: set[str] = set()
-
-        for story in state["stories"]:
-            repo = story["repo"]
-            for pr in story["prs"]:
-                pair = (repo, pr["number"])
-                if target_pair is not None and pair != target_pair:
-                    continue
-                snap = pr_snapshots.get(pair)
-                if snap is None:
-                    continue
-                snap_fetched_at, pr_raw = snap
-                ckey = f"{repo}#{pr['number']}"
-                if _is_stale_cursor(cursors, ckey, snap_fetched_at):
-                    continue
-                first_seen = ckey not in cursors
-                if first_seen:
-                    newly_seen.add(ckey)
-
-                new_obs = derive(pr_raw, prof)
-                old_obs = pr["observed"]
-                issue_cids, review_cpairs, review_ids = _extract_item_ids(pr_raw, prof)
-
-                if first_seen:
-                    cursors[ckey] = {
-                        "fetched_at": snap_fetched_at,
-                        "head_since": now_str,
-                        "seen_comments": [str(x) for x in issue_cids[-200:]],
-                        "seen_review_comments": [str(x[0]) for x in review_cpairs[-200:]],
-                        "seen_reviews": [str(x) for x in review_ids[-200:]],
-                    }
-                    new_obs["restack_needed"] = old_obs.get("restack_needed", False)
-                    pr["observed"] = new_obs
-                    continue
-
-                cur = cursors[ckey]
-                cur["fetched_at"] = snap_fetched_at
-                pr_handler = pr["handler"]
-
-                old_head = old_obs["head"]
-                new_head = new_obs["head"]
-                if new_head != old_head:
-                    cur["head_since"] = now_str
-                    events.append(
-                        _make_event(
-                            "head-moved",
-                            now_str,
-                            story["key"],
-                            repo,
-                            pr["number"],
-                            pr_handler,
-                            {"head": new_head},
-                        )
-                    )
-
-                old_st = old_obs["pr_state"]
-                new_st = new_obs["pr_state"]
-                if new_st != old_st:
-                    if old_st == "draft" and new_st == "ready":
-                        events.append(
-                            _make_event(
-                                "to-ready",
-                                now_str,
-                                story["key"],
-                                repo,
-                                pr["number"],
-                                pr_handler,
-                                {"head": new_head},
-                            )
-                        )
-                    elif old_st == "ready" and new_st == "draft":
-                        events.append(
-                            _make_event(
-                                "to-draft",
-                                now_str,
-                                story["key"],
-                                repo,
-                                pr["number"],
-                                pr_handler,
-                                {"head": new_head},
-                            )
-                        )
-                    elif new_st == "merged":
-                        events.append(
-                            _make_event(
-                                "merged",
-                                now_str,
-                                story["key"],
-                                repo,
-                                pr["number"],
-                                pr_handler,
-                                {"merged_at": pr_raw.get("mergedAt") or ""},
-                            )
-                        )
-                    elif old_st in ("draft", "ready") and new_st == "closed":
-                        events.append(
-                            _make_event(
-                                "closed",
-                                now_str,
-                                story["key"],
-                                repo,
-                                pr["number"],
-                                pr_handler,
-                                {"closed_at": pr_raw.get("closedAt") or ""},
-                            )
-                        )
-                    elif old_st in ("closed", "merged") and new_st in ("draft", "ready"):
-                        events.append(
-                            _make_event(
-                                "reopened",
-                                now_str,
-                                story["key"],
-                                repo,
-                                pr["number"],
-                                pr_handler,
-                                {"head": new_head},
-                            )
-                        )
-
-                old_ci = old_obs["ci"]
-                new_ci = new_obs["ci"]
-                if (new_ci, new_head) != (old_ci, old_head) and new_ci in ("red", "green"):
-                    events.append(
-                        _make_event(
-                            f"ci-{new_ci}",
-                            now_str,
-                            story["key"],
-                            repo,
-                            pr["number"],
-                            pr_handler,
-                            {"head": new_head},
-                        )
-                    )
-
-                old_bot = old_obs["bot"]
-                new_bot = new_obs["bot"]
-                old_bot_head = old_obs["bot_head"]
-                new_bot_head = new_obs["bot_head"]
-                old_bot_open = old_obs["bot_open_threads"]
-                new_bot_open = new_obs["bot_open_threads"]
-
-                if new_bot == "paused" and old_bot != "paused":
-                    events.append(
-                        _make_event(
-                            "bot-paused",
-                            now_str,
-                            story["key"],
-                            repo,
-                            pr["number"],
-                            pr_handler,
-                            {"head": new_head},
-                        )
-                    )
-
-                if (
-                    (new_bot, new_bot_head) != (old_bot, old_bot_head)
-                    and new_bot in ("approved", "changes")
-                    and new_head
-                    and new_bot_head == new_head
-                ):
-                    events.append(
-                        _make_event(
-                            f"bot-{new_bot}",
-                            now_str,
-                            story["key"],
-                            repo,
-                            pr["number"],
-                            pr_handler,
-                            {"head": new_head, "bot_head": new_bot_head},
-                        )
-                    )
-
-                if (
-                    new_head
-                    and new_bot_head == new_head
-                    and new_bot_open > 0
-                    and (
-                        (
-                            new_bot == "commented"
-                            and (new_bot, new_bot_head, new_bot_open)
-                            != (old_bot, old_bot_head, old_bot_open)
-                        )
-                        or new_bot_open > old_bot_open
-                    )
-                ):
-                    events.append(
-                        _make_event(
-                            "bot-commented",
-                            now_str,
-                            story["key"],
-                            repo,
-                            pr["number"],
-                            pr_handler,
-                            {
-                                "head": new_head,
-                                "bot_head": new_bot_head,
-                                "bot_open_threads": new_bot_open,
-                            },
-                        )
-                    )
-
-                # Item events
-                seen_com = list(cur.get("seen_comments", []))
-                seen_com_set = set(seen_com)
-                for cid in issue_cids:
-                    scid = str(cid)
-                    if scid not in seen_com_set:
-                        events.append(
-                            _make_event(
-                                "human-comment",
-                                now_str,
-                                story["key"],
-                                repo,
-                                pr["number"],
-                                pr_handler,
-                                {"kind": "issue-comment", "comment_id": cid},
-                            )
-                        )
-                        seen_com_set.add(scid)
-                        seen_com.append(scid)
-                cur["seen_comments"] = seen_com[-200:]
-
-                seen_rcom = list(cur.get("seen_review_comments", []))
-                seen_rcom_set = set(seen_rcom)
-                for last_cid, root_cid in review_cpairs:
-                    slcid = str(last_cid)
-                    if slcid not in seen_rcom_set:
-                        ref: dict[str, Any] = {
-                            "kind": "review-comment",
-                            "comment_id": last_cid,
-                        }
-                        if root_cid is not None:
-                            ref["root_comment_id"] = root_cid
-                        events.append(
-                            _make_event(
-                                "human-comment",
-                                now_str,
-                                story["key"],
-                                repo,
-                                pr["number"],
-                                pr_handler,
-                                ref,
-                            )
-                        )
-                        seen_rcom_set.add(slcid)
-                        seen_rcom.append(slcid)
-                cur["seen_review_comments"] = seen_rcom[-200:]
-
-                seen_rev = list(cur.get("seen_reviews", []))
-                seen_rev_set = set(seen_rev)
-                for rid in review_ids:
-                    srid = str(rid)
-                    if srid not in seen_rev_set:
-                        events.append(
-                            _make_event(
-                                "human-review",
-                                now_str,
-                                story["key"],
-                                repo,
-                                pr["number"],
-                                pr_handler,
-                                {"kind": "review", "review_id": rid},
-                            )
-                        )
-                        seen_rev_set.add(srid)
-                        seen_rev.append(srid)
-                cur["seen_reviews"] = seen_rev[-200:]
-
-                new_obs["restack_needed"] = old_obs.get("restack_needed", False)
-                pr["observed"] = new_obs
-
-        # Restack check after all PR observed states are updated
-        story_map = {s["key"]: s for s in state["stories"]}
-        for story in state["stories"]:
-            base = story["base"]
-            needs_restack = False
-            parent_key = ""
-            parent_head = ""
-            if base["kind"] == "story":
-                parent_key = base["key"]
-                parent = story_map.get(parent_key)
-                if parent and parent["prs"]:
-                    parent_pr = parent["prs"][0]
-                    parent_obs = parent_pr["observed"]
-                    parent_head = parent_obs.get("head", "")
-                    parent_merged = parent_obs.get("pr_state") == "merged"
-                    if parent_merged or (parent_head and parent_head != base["at"]):
-                        needs_restack = True
-
-            for pr in story["prs"]:
-                pair = (story["repo"], pr["number"])
-                if target_pair is not None and pair != target_pair:
-                    continue
-                ckey = f"{story['repo']}#{pr['number']}"
-                old_restack = pr["observed"]["restack_needed"]
-                pr["observed"]["restack_needed"] = needs_restack
-                if needs_restack and not old_restack and ckey in cursors and ckey not in newly_seen:
-                    events.append(
-                        _make_event(
-                            "restack-needed",
-                            now_str,
-                            story["key"],
-                            story["repo"],
-                            pr["number"],
-                            pr["handler"],
-                            {"parent_story": parent_key, "parent_head": parent_head},
-                        )
-                    )
+        newly_seen = _apply_pr_snapshots(state, pr_snapshots, target_pair, prof, now_str, events)
+        _apply_restack_checks(state, target_pair, newly_seen, now_str, events)
 
         if target_pair is None:
-            # Watch rows
-            for row in state["watch"]:
-                pair = (row["repo"], row["number"])
-                snap = watch_snapshots.get(pair)
-                if snap is None:
-                    continue
-                snap_fetched_at, pr_raw = snap
-                ckey = f"{row['repo']}#{row['number']}"
-                if _is_stale_cursor(cursors, ckey, snap_fetched_at):
-                    continue
-                new_obs = derive(pr_raw, prof)
-                author_login = _author_login(pr_raw.get("author"))
-                watch_obs = {
-                    "pr_state": new_obs["pr_state"],
-                    "head": new_obs["head"],
-                    "author": author_login,
-                }
-                if ckey not in cursors:
-                    cursors[ckey] = {"head_since": now_str, "fetched_at": snap_fetched_at}
-                    row["observed"] = watch_obs
-                    continue
-                cursors[ckey]["fetched_at"] = snap_fetched_at
-                old_obs = row["observed"]
-                if watch_obs["head"] != old_obs["head"]:
-                    cursors[ckey]["head_since"] = now_str
-                if watch_obs["pr_state"] == "merged" and old_obs["pr_state"] != "merged":
-                    events.append(
-                        _make_event(
-                            "watch-merged",
-                            now_str,
-                            "",
-                            row["repo"],
-                            row["number"],
-                            "orchestrator",
-                            {"head": watch_obs["head"]},
-                        )
-                    )
-                elif (
-                    watch_obs["head"] != old_obs["head"]
-                    or watch_obs["pr_state"] != old_obs["pr_state"]
-                ):
-                    events.append(
-                        _make_event(
-                            "watch-moved",
-                            now_str,
-                            "",
-                            row["repo"],
-                            row["number"],
-                            "orchestrator",
-                            {"head": watch_obs["head"], "pr_state": watch_obs["pr_state"]},
-                        )
-                    )
-                row["observed"] = watch_obs
-
-            # Review requests
+            _apply_watch_snapshots(state, watch_snapshots, prof, now_str, events)
             if review_requests is not None:
-                tracked = {(s["repo"], p["number"]) for s in state["stories"] for p in s["prs"]} | {
-                    (w["repo"], w["number"]) for w in state["watch"]
-                }
-                seen_reqs = list(cursors.get("review-requests", []))
-                seen_req_set = set(seen_reqs)
-                for rr_repo, rr_num in review_requests:
-                    if (rr_repo, rr_num) in tracked:
-                        continue
-                    rr_key = f"{rr_repo}#{rr_num}"
-                    if rr_key not in seen_req_set:
-                        events.append(
-                            _make_event(
-                                "review-requested",
-                                now_str,
-                                "",
-                                rr_repo,
-                                rr_num,
-                                "orchestrator",
-                                {"repo": rr_repo, "number": rr_num},
-                            )
-                        )
-                        seen_req_set.add(rr_key)
-                        seen_reqs.append(rr_key)
-                cursors["review-requests"] = seen_reqs[-200:]
-
-            # Jira
+                _apply_review_requests(state, review_requests, now_str, events)
             if jira_snapshots:
-                fkey = state["feature"]["key"]
-                if fkey in jira_snapshots:
-                    snap_fetched_at, info = jira_snapshots[fkey]
-                    jkey = f"jira:{fkey}"
-                    if not _is_stale_cursor(cursors, jkey, snap_fetched_at):
-                        prev = cursors.get(jkey)
-                        if isinstance(prev, dict):
-                            if info["status"] != prev.get("status"):
-                                events.append(
-                                    _make_event(
-                                        "jira-status",
-                                        now_str,
-                                        "",
-                                        "",
-                                        0,
-                                        "orchestrator",
-                                        {"key": fkey, "status": info["status"]},
-                                    )
-                                )
-                            if info["description_hash"] != prev.get("description_hash"):
-                                events.append(
-                                    _make_event(
-                                        "acceptance-changed",
-                                        now_str,
-                                        "",
-                                        "",
-                                        0,
-                                        "orchestrator",
-                                        {
-                                            "key": fkey,
-                                            "description_hash": info["description_hash"],
-                                        },
-                                    )
-                                )
-                        cursors[jkey] = {
-                            "status": info["status"],
-                            "description_hash": info["description_hash"],
-                            "fetched_at": snap_fetched_at,
-                        }
-                        state["feature"]["jira_status"] = info["status"]
-
-                for epic in state["epics"]:
-                    ekey = epic["key"]
-                    if ekey not in jira_snapshots:
-                        continue
-                    snap_fetched_at, info = jira_snapshots[ekey]
-                    jkey = f"jira:{ekey}"
-                    if _is_stale_cursor(cursors, jkey, snap_fetched_at):
-                        continue
-                    prev = cursors.get(jkey)
-                    if isinstance(prev, dict):
-                        if info["status"] != prev.get("status"):
-                            events.append(
-                                _make_event(
-                                    "jira-status",
-                                    now_str,
-                                    "",
-                                    "",
-                                    0,
-                                    "orchestrator",
-                                    {"key": ekey, "status": info["status"]},
-                                )
-                            )
-                        if info["description_hash"] != prev.get("description_hash"):
-                            events.append(
-                                _make_event(
-                                    "acceptance-changed",
-                                    now_str,
-                                    "",
-                                    "",
-                                    0,
-                                    "orchestrator",
-                                    {
-                                        "key": ekey,
-                                        "description_hash": info["description_hash"],
-                                    },
-                                )
-                            )
-                    cursors[jkey] = {
-                        "status": info["status"],
-                        "description_hash": info["description_hash"],
-                        "fetched_at": snap_fetched_at,
-                    }
-                    epic["jira_status"] = info["status"]
-
-                for story in state["stories"]:
-                    skey = story["key"]
-                    if skey not in jira_snapshots:
-                        continue
-                    snap_fetched_at, info = jira_snapshots[skey]
-                    jkey = f"jira:{skey}"
-                    if _is_stale_cursor(cursors, jkey, snap_fetched_at):
-                        continue
-                    prev = cursors.get(jkey)
-                    if isinstance(prev, dict) and info["status"] != prev.get("status"):
-                        events.append(
-                            _make_event(
-                                "jira-status",
-                                now_str,
-                                skey,
-                                "",
-                                0,
-                                "orchestrator",
-                                {"status": info["status"]},
-                            )
-                        )
-                    cursors[jkey] = {"status": info["status"], "fetched_at": snap_fetched_at}
-                    story["jira_status"] = info["status"]
-
-            # Slack
+                _apply_jira_snapshots(state, jira_snapshots, now_str, events)
             if slack_messages is not None:
-                slack_fetched_at, slack_msgs = slack_messages
-                if not _is_stale_cursor(cursors, "slack", slack_fetched_at):
-                    scur = cursors.get("slack")
-                    if not isinstance(scur, dict):
-                        cursors["slack"] = {
-                            "since": now_str,
-                            "seen": [f"{m['channel']}:{m['ts']}" for m in slack_msgs][-500:],
-                            "fetched_at": slack_fetched_at,
-                        }
-                    else:
-                        seen_list = list(scur.get("seen", []))
-                        seen_set = set(seen_list)
-                        for msg in slack_msgs:
-                            mid = f"{msg['channel']}:{msg['ts']}"
-                            if mid not in seen_set:
-                                events.append(
-                                    _make_event(
-                                        "slack-message",
-                                        now_str,
-                                        "",
-                                        "",
-                                        0,
-                                        "orchestrator",
-                                        {
-                                            "channel": msg["channel"],
-                                            "ts": msg["ts"],
-                                            "thread_ts": msg["thread_ts"],
-                                            "from_operator": msg["from_operator"],
-                                        },
-                                    )
-                                )
-                                seen_set.add(mid)
-                                seen_list.append(mid)
-                        cursors["slack"] = {
-                            "since": now_str,
-                            "seen": seen_list[-500:],
-                            "fetched_at": slack_fetched_at,
-                        }
-
-        if target_pair is None:
-            all_ev_map: dict[str, dict[str, Any]] | None = None
-
-            def _lookup_event(ev_id: str) -> dict[str, Any] | None:
-                nonlocal all_ev_map
-                if all_ev_map is None:
-                    all_ev_map = _read_events_by_ids(st, set(state.get("unacked", [])))
-                return all_ev_map.get(ev_id)
-
-            events.extend(gates.timed_events(state, prof, now_str, lookup=_lookup_event))
+                _apply_slack_messages(state, slack_messages, now_str, events)
+            _apply_timed_events(st, state, prof, now_str, events)
 
         if not dry_run and events:
             pre_ev_errors = model.validate(state)
@@ -1578,7 +1684,9 @@ def threads_observe(st: store.Store, items: list[dict[str, Any]]) -> list[dict[s
         validated[tid] = (status, pending)
 
     now_str = clock.now()
-    now_dt = _parse_iso(now_str)
+    now_dt = clock.parse_iso(now_str)
+    if now_dt is None:
+        raise model.Invalid(f"invalid ISO timestamp: {now_str!r}")
     events: list[dict[str, Any]] = []
 
     def _apply(state: dict[str, Any]) -> None:
@@ -1639,7 +1747,10 @@ def threads_observe(st: store.Store, items: list[dict[str, Any]]) -> list[dict[s
             since = obs.get("since", "")
             if not since:
                 continue
-            age_minutes = (now_dt - _parse_iso(since)).total_seconds() / 60.0
+            since_dt = clock.parse_iso(since)
+            if since_dt is None:
+                continue
+            age_minutes = (now_dt - since_dt).total_seconds() / 60.0
 
             cycle_running = cyc is not None and cyc.get("status") == "running"
             cycle_kind = cyc.get("kind", "") if cyc is not None else ""
@@ -1705,7 +1816,7 @@ def _iter_events(st: store.Store) -> Iterator[dict[str, Any]]:
                 yield obj
 
 
-def _read_events_by_ids(st: store.Store, wanted_ids: set[str]) -> dict[str, dict[str, Any]]:
+def read_events_by_ids(st: store.Store, wanted_ids: set[str]) -> dict[str, dict[str, Any]]:
     if not wanted_ids:
         return {}
     found: dict[str, dict[str, Any]] = {}
@@ -1723,7 +1834,7 @@ def _read_events_by_ids(st: store.Store, wanted_ids: set[str]) -> dict[str, dict
 def events_list(
     st: store.Store, unacked: bool = False, handler: str | None = None
 ) -> list[dict[str, Any]]:
-    state = st.read()
+    state = st.read_validated()
     unacked_set = set(state.get("unacked", []))
     if unacked and not unacked_set:
         return []

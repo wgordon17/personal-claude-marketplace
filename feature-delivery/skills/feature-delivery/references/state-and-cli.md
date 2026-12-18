@@ -75,8 +75,8 @@ The absolute path of `<memory_dir>/feature-delivery` is stored in `~/.config/fea
 | `featctl gate ready <K> <N>` | Check if a draft PR is ready (exit 0 or 2) |
 | `featctl gate merge-recommend <K> <N>` | Check if a ready PR is merge-ready (exit 0 or 2) |
 | `featctl e2e record --heads <REPO#N=SHA>... --result pass\|fail --passed <A> --total <B>` | Record an e2e manifest (prints `M-<n>`) |
-| `featctl pulse begin` | Acquire pulse lock (stale after 30 minutes) |
-| `featctl pulse end --ok\|--error <T>` | Release pulse lock and record outcome |
+| `featctl pulse begin` | Acquire pulse lock (stale after 30 minutes) and print `{"token": "..."}` |
+| `featctl pulse end --ok\|--error <T> [--token <TOK>]` | Release pulse lock (when token matches) and record outcome |
 | `featctl pulse doorbell` | Evaluate and print doorbell JSON if triggered |
 | `featctl render html [--min-interval-minutes <M>]` | Write `tracker.html` and print metadata JSON |
 | `featctl render slack --kind needs\|digest` | Write Slack text to `outbox/` and print path/lines JSON |
