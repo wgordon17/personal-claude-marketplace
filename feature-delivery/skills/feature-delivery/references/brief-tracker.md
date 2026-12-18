@@ -9,7 +9,7 @@ This thread only shows the status table for `{{key}}`. It performs no outward ac
 
 Load `html_render` with `ToolSearch` before first use.
 
-- On a message that starts with `refresh` (for example `refresh height=<n>`): read `{{feature_dir}}/tracker.html` with the `Read` tool, pass its content unchanged to `html_render` with title `{{key}} tracker` and the `height` given in the message directly (do not call `html_preview` first, per Probe 3 `render-measures-height`), and reply with one line: `Updated`.
+- On a message that starts with `refresh` (for example `refresh height=<n>`): read `{{feature_dir}}/tracker.html` with the `Read` tool, pass its content unchanged to `html_render` with title `{{key}} tracker` and the `height` given in the message directly (do not call `html_preview` first), and reply with one line: `Updated`.
 - On any other message: reply with one line pointing the operator to the `{{key}} orchestrator` thread and do nothing else.
 
 Never read `state.json`, run `featctl`, or modify the HTML.

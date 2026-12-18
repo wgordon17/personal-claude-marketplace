@@ -219,12 +219,25 @@ _PRIVATE_V6_NETS = (
     ipaddress.IPv6Network("::1/128"),
 )
 _IPV4_CAND_RE = re.compile(r"(?<![\d.])(\d{1,3}(?:\.\d{1,3}){3})(?![\d.])")
-_IPV6_CAND_RE = re.compile(r"[0-9a-fA-F:.]*:[0-9a-fA-F:.]*:[0-9a-fA-F:.]*")
+_IPV6_CAND_RE = re.compile(r"[0-9a-fA-F:.]+")
 _TS_NET_RE = re.compile(r"(?<![A-Za-z0-9-])[A-Za-z0-9.-]+\.ts\.net(?![A-Za-z0-9-])", re.IGNORECASE)
 
 
 def _is_private_v4(addr: ipaddress.IPv4Address) -> bool:
     return any(addr in net for net in _PRIVATE_V4_NETS)
+
+
+def _normalize_ipv6_candidate(raw: str) -> str:
+    cand = raw.strip(".")
+    if cand.startswith(":::"):
+        cand = "::" + cand.lstrip(":")
+    elif cand.startswith(":") and not cand.startswith("::"):
+        cand = cand[1:]
+    if cand.endswith(":::"):
+        cand = cand.rstrip(":") + "::"
+    elif cand.endswith(":") and not cand.endswith("::"):
+        cand = cand[:-1]
+    return cand.strip(".")
 
 
 def _is_private_v6(addr: ipaddress.IPv6Address) -> bool:
@@ -254,8 +267,8 @@ def outbound_check(text: str, profile: dict[str, Any] | None = None) -> list[str
 
     found_v6 = False
     for match in _IPV6_CAND_RE.finditer(text):
-        cand = match.group(0).strip(".")
-        if not cand:
+        cand = _normalize_ipv6_candidate(match.group(0))
+        if not cand or cand.count(":") < 2:
             continue
         try:
             addr = ipaddress.ip_address(cand)

@@ -161,7 +161,7 @@ def new_state(key: str, title: str, kind: str = "feature") -> dict[str, Any]:
     }
 
 
-def _find_story(state: dict[str, Any], key: str) -> dict[str, Any]:
+def find_story(state: dict[str, Any], key: str) -> dict[str, Any]:
     for story in state.get("stories", []):
         if story.get("key") == key:
             return story
@@ -741,7 +741,7 @@ def set_story_cycle(
         raise Invalid(f"invalid cycle status: {status!r}")
     if no_pr and not (kind == "build" and status == "done"):
         raise Invalid("--no-pr is only valid with --kind build --status done")
-    story = _find_story(state, key)
+    story = find_story(state, key)
     cycle = story["cycle"]
     changed = cycle["kind"] != kind or cycle["status"] != status
     cycle["kind"] = kind
@@ -757,7 +757,7 @@ def set_story_cycle(
 
 
 def set_story_plan(state: dict[str, Any], key: str, plan_file: str) -> None:
-    story = _find_story(state, key)
+    story = find_story(state, key)
     story["plan_file"] = plan_file
 
 
@@ -777,7 +777,7 @@ def set_story_note(
         err = validate_link(lk)
         if err:
             raise Invalid(err)
-    story = _find_story(state, key)
+    story = find_story(state, key)
     if text == "":
         story["notes"].pop(source, None)
         return
@@ -792,7 +792,7 @@ def set_story_note(
 
 
 def set_story_base(state: dict[str, Any], key: str, base: dict[str, Any]) -> None:
-    story = _find_story(state, key)
+    story = find_story(state, key)
     if base.get("kind") == "main":
         story["base"] = {"kind": "main"}
         return
@@ -811,7 +811,7 @@ def set_story_base(state: dict[str, Any], key: str, base: dict[str, Any]) -> Non
 
 
 def set_story_deps(state: dict[str, Any], key: str, deps: list[str]) -> None:
-    story = _find_story(state, key)
+    story = find_story(state, key)
     story_keys = {s["key"] for s in state["stories"]}
     for dep in deps:
         if dep == key:
@@ -826,7 +826,7 @@ def set_story_deps(state: dict[str, Any], key: str, deps: list[str]) -> None:
 
 
 def drop_story(state: dict[str, Any], key: str) -> None:
-    story = _find_story(state, key)
+    story = find_story(state, key)
     if story["prs"]:
         raise Invalid(f"cannot drop story {key}: has tracked PRs")
     for other in state["stories"]:
@@ -850,7 +850,7 @@ def drop_story(state: dict[str, Any], key: str) -> None:
 def set_story_worktree(state: dict[str, Any], key: str, path: str) -> None:
     if not os.path.isabs(path):
         raise Invalid(f"worktree must be an absolute path: {path!r}")
-    story = _find_story(state, key)
+    story = find_story(state, key)
     story["build_worktree"] = path
 
 
@@ -861,7 +861,7 @@ def add_pr(
     branch: str,
     worktree: str = "",
 ) -> None:
-    story = _find_story(state, story_key)
+    story = find_story(state, story_key)
     if not _is_int(number) or number <= 0:
         raise Invalid(f"PR number must be a positive integer: {number!r}")
     if not is_valid_branch(branch):
@@ -906,7 +906,7 @@ def add_pr(
 def set_pr_worktree(state: dict[str, Any], story_key: str, number: int, path: str) -> None:
     if not os.path.isabs(path):
         raise Invalid(f"worktree must be an absolute path: {path!r}")
-    story = _find_story(state, story_key)
+    story = find_story(state, story_key)
     pr = _find_pr(story, number)
     pr["worktree"] = path
 
@@ -923,7 +923,7 @@ def set_pr_cycle(
         raise Invalid(f"invalid PR cycle kind: {kind!r}")
     if status not in CYCLE_STATUSES:
         raise Invalid(f"invalid cycle status: {status!r}")
-    story = _find_story(state, key=story_key)
+    story = find_story(state, key=story_key)
     pr = _find_pr(story, number)
     cycle = pr["cycle"]
     changed = cycle["kind"] != kind or cycle["status"] != status
@@ -951,7 +951,7 @@ def set_pr_cycle(
 def set_pr_handler(state: dict[str, Any], story_key: str, number: int, handler: str) -> None:
     if handler not in HANDLERS:
         raise Invalid(f"invalid handler: {handler!r}")
-    story = _find_story(state, story_key)
+    story = find_story(state, story_key)
     pr = _find_pr(story, number)
     pr["handler"] = handler
 

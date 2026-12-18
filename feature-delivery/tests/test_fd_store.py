@@ -271,6 +271,52 @@ def test_store_append_events_sequential_ids(feature_dir: Path) -> None:
     assert [json.loads(line)["id"] for line in lines] == ["E-1", "E-2", "E-3"]
 
 
+def test_store_last_event_num_multichunk_and_corrupt_jsonl(feature_dir: Path) -> None:
+    st = store.Store(feature_dir)
+    ev_path = feature_dir / "events.jsonl"
+    # Case 1: trailing blank lines exceed the 4096-byte backward chunk size
+    ev_path.write_text(
+        json.dumps({"id": "E-12", "type": "head-moved"}) + "\n" + ("\n" * 4500),
+        encoding="utf-8",
+    )
+    assert ev_path.stat().st_size > 4096
+    ids_blank: list[str] = []
+    st.mutate(lambda _s: ids_blank.extend(st.append_events([{"type": "merged"}])))
+    assert ids_blank == ["E-13"]
+
+    # Case 2: final event line itself spans multiple 4096-byte chunks
+    ev_path.write_text(
+        json.dumps({"id": "E-43", "type": "head-moved"})
+        + "\n"
+        + json.dumps({"id": "E-44", "type": "head-moved", "pad": "x" * 5000})
+        + "\n",
+        encoding="utf-8",
+    )
+    assert ev_path.stat().st_size > 5000
+    next_ids: list[str] = []
+    st.mutate(lambda _s: next_ids.extend(st.append_events([{"type": "merged"}])))
+    assert next_ids == ["E-45"]
+
+    # Corrupt trailing JSON line raises store.Corrupt
+    ev_path.write_text('{"id": "E-1", "type": "head-moved"}\n{not valid json\n', encoding="utf-8")
+    with pytest.raises(store.Corrupt, match="invalid JSON line"):
+        st.append_events([{"type": "merged"}])
+
+    # Non-object trailing JSON line raises store.Corrupt (not AttributeError)
+    ev_path.write_text('{"id": "E-1", "type": "head-moved"}\n[]\n', encoding="utf-8")
+    with pytest.raises(store.Corrupt, match="must be a JSON object"):
+        st.append_events([{"type": "merged"}])
+
+
+def test_clock_format_age_explicit_none_and_naive_datetime() -> None:
+    from datetime import datetime
+
+    from feature_delivery import clock
+
+    assert clock.format_age("2020-01-01T00:00:00Z", None) == "0m"
+    assert clock.format_age("2026-12-01T10:00:00Z", datetime(2026, 12, 1, 12, 0, 0)) == "2h"
+
+
 def test_cycle_kind_and_thread_remove_validation(cli) -> None:
     _add_epic_and_story(cli, "DEMO-11")
     assert cli("pr", "add", "DEMO-11", "--number", "7", "--branch", "b")[0] == 0
@@ -921,18 +967,82 @@ def test_validate_rejects_malformed_shapes() -> None:
     )
 
 
-def test_newer_schema_version_exits_1_and_writes_nothing(cli, feature_dir: Path) -> None:
+def test_newer_schema_version_exits_1_and_writes_nothing(
+    cli, fake_tools, feature_dir: Path
+) -> None:
+    dec_path = feature_dir / "decisions.md"
+    dec_path.write_text(
+        "# Decisions\n\n### D-1 (2026-12-01T12:00:00Z) [pending-review]\n", encoding="utf-8"
+    )
+    dec_before = dec_path.read_bytes()
+
     state_path = feature_dir / "state.json"
     data = json.loads(state_path.read_text(encoding="utf-8"))
     data["schema_version"] = 2
     state_path.write_text(json.dumps(data), encoding="utf-8")
     before = state_path.read_bytes()
 
-    for args in (("show",), ("epic", "add", "DEMO-2", "--title", "E")):
+    fake_tools.set_routes(
+        [
+            {
+                "tool": "gh",
+                "match": ["repos/example-org/example-repo/pulls/7"],
+                "stdout": json.dumps(
+                    {
+                        "number": 7,
+                        "user": {"login": "operator"},
+                        "head": {"sha": "a" * 40},
+                    }
+                ),
+            }
+        ]
+    )
+
+    for args in (
+        ("show",),
+        ("epic", "add", "DEMO-2", "--title", "E"),
+        ("events", "list"),
+        (
+            "decide",
+            "add",
+            "--class",
+            "impl",
+            "--question",
+            "Q",
+            "--answer",
+            "A",
+            "--story",
+            "DEMO-11",
+        ),
+        (
+            "decide",
+            "add",
+            "--class",
+            "impl",
+            "--question",
+            "Q",
+            "--answer",
+            "A",
+        ),
+        ("decide", "list"),
+        ("decide", "ack", "D-1"),
+        (
+            "act",
+            "pr-comment",
+            "--repo",
+            "example-org/example-repo",
+            "--number",
+            "7",
+            "--kind",
+            "test",
+            "--dry-run",
+        ),
+    ):
         rc, _, err = cli(*args)
-        assert rc == 1
+        assert rc == 1, f"expected rc=1 for {args}, got {rc}: {err}"
         assert "newer featctl" in err
         assert state_path.read_bytes() == before
+        assert dec_path.read_bytes() == dec_before
 
 
 def test_cycle_since_and_cycles_done_idempotent(cli, monkeypatch: pytest.MonkeyPatch) -> None:

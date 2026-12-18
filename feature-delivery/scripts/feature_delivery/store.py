@@ -25,6 +25,29 @@ class Busy(Exception):
     pass
 
 
+def atomic_write_text(path: Path, content: str) -> None:
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f"{path.name}.tmp.",
+            delete=False,
+        ) as fh:
+            tmp_path = fh.name
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, path)
+    except BaseException:
+        if tmp_path is not None:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_path)
+        raise
+
+
 class Store:
     def __init__(self, feature_dir: str | Path) -> None:
         self.feature_dir = Path(os.path.abspath(os.fspath(feature_dir)))
@@ -44,6 +67,13 @@ class Store:
         if not isinstance(data, dict):
             raise Corrupt(f"{self.state_path}: state must be a JSON object")
         return data
+
+    def read_validated(self) -> dict[str, Any]:
+        state = self.read()
+        errors = model.validate(state)
+        if errors:
+            raise model.Invalid("\n".join(errors))
+        return state
 
     @contextmanager
     def lock(self) -> Iterator[None]:
@@ -79,27 +109,7 @@ class Store:
                 entry.unlink()
 
     def _atomic_write_state(self, state: dict[str, Any]) -> None:
-        payload = json.dumps(state, indent=2) + "\n"
-        tmp_path: str | None = None
-        try:
-            with tempfile.NamedTemporaryFile(
-                mode="w",
-                encoding="utf-8",
-                dir=self.feature_dir,
-                prefix="state.json.tmp.",
-                delete=False,
-            ) as fh:
-                tmp_path = fh.name
-                fh.write(payload)
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.chmod(tmp_path, 0o600)
-            os.replace(tmp_path, self.state_path)
-        except BaseException:
-            if tmp_path is not None:
-                with contextlib.suppress(OSError):
-                    os.unlink(tmp_path)
-            raise
+        atomic_write_text(self.state_path, json.dumps(state, indent=2) + "\n")
 
     def create(self, state: dict[str, Any]) -> None:
         with self.lock():
@@ -111,13 +121,19 @@ class Store:
             self._atomic_write_state(state)
 
     def mutate(self, fn: Callable[[dict[str, Any]], Any]) -> dict[str, Any]:
+        def _always_commit(state: dict[str, Any]) -> bool:
+            fn(state)
+            return True
+
+        return self.mutate_if(_always_commit)
+
+    def mutate_if(self, fn: Callable[[dict[str, Any]], bool]) -> dict[str, Any]:
         with self.lock():
             self._cleanup_stale_temps()
-            state = self.read()
-            pre_errors = model.validate(state)
-            if pre_errors:
-                raise model.Invalid("\n".join(pre_errors))
-            fn(state)
+            state = self.read_validated()
+            should_commit = fn(state)
+            if not should_commit:
+                return state
             post_errors = model.validate(state)
             if post_errors:
                 raise model.Invalid("\n".join(post_errors))
@@ -152,6 +168,8 @@ class Store:
                         obj = json.loads(stripped.decode("utf-8"))
                     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
                         raise Corrupt(f"{self.events_path}: invalid JSON line: {exc}") from exc
+                    if not isinstance(obj, dict):
+                        raise Corrupt(f"{self.events_path}: event line must be a JSON object")
                     m = _EVENT_ID_RE.fullmatch(str(obj.get("id", "")))
                     return int(m.group(1)) if m else 0
                 buf = lines[0] if pos > 0 and lines else b""

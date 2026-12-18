@@ -6,7 +6,7 @@ import json
 import re
 import secrets
 from collections.abc import Callable
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from typing import Any
 
 from feature_delivery import clock, model, textsafe
@@ -17,18 +17,6 @@ _POS_INT_RE = re.compile(r"^[1-9][0-9]*$")
 
 class PulseBusy(Exception):
     pass
-
-
-def _parse_iso(ts: str) -> datetime | None:
-    if not ts:
-        return None
-    try:
-        dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=UTC)
-    return dt
 
 
 def _parse_pr_key(key: str) -> tuple[str, int]:
@@ -165,14 +153,14 @@ def _stories_in_dep_order(stories: list[dict[str, Any]]) -> list[dict[str, Any]]
 def _is_settled(head_since: Any, now_dt: datetime | None, settle_hours: int) -> bool:
     if not isinstance(head_since, str) or not head_since or now_dt is None:
         return False
-    since_dt = _parse_iso(head_since)
+    since_dt = clock.parse_iso(head_since)
     if since_dt is None:
         return False
     return (now_dt - since_dt) >= timedelta(hours=settle_hours)
 
 
 def next_cycles(state: dict[str, Any], now: str) -> dict[str, Any]:
-    now_dt = _parse_iso(now)
+    now_dt = clock.parse_iso(now)
     stories = state.get("stories", [])
     story_map = {s["key"]: s for s in stories}
     cursors = state.get("cursors", {})
@@ -297,7 +285,7 @@ def next_cycles(state: dict[str, Any], now: str) -> dict[str, Any]:
     return {"dispatch": dispatch, "waiting": waiting}
 
 
-def _find_story_and_pr(
+def find_story_and_pr(
     state: dict[str, Any], key: str, number: int
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     for story in state.get("stories", []):
@@ -310,7 +298,7 @@ def _find_story_and_pr(
 
 
 def gate_ready(state: dict[str, Any], key: str, number: int) -> list[str]:
-    story, pr = _find_story_and_pr(state, key, number)
+    story, pr = find_story_and_pr(state, key, number)
     obs = pr["observed"]
     reasons: list[str] = []
 
@@ -394,7 +382,7 @@ def merge_recommend_reasons_for_obs(obs: dict[str, Any], light: str) -> list[str
 
 
 def gate_merge_recommend(state: dict[str, Any], key: str, number: int) -> list[str]:
-    story, pr = _find_story_and_pr(state, key, number)
+    story, pr = find_story_and_pr(state, key, number)
     obs = pr["observed"]
     light = e2e_light(state, story["repo"], number)
     return merge_recommend_reasons_for_obs(obs, light)
@@ -406,7 +394,7 @@ def timed_events(
     now: str,
     lookup: Callable[[str], dict[str, Any] | None] | None = None,
 ) -> list[dict[str, Any]]:
-    now_dt = _parse_iso(now)
+    now_dt = clock.parse_iso(now)
     if now_dt is None:
         return []
 
@@ -478,7 +466,7 @@ def timed_events(
         nid = need.get("id", "")
         if not nid or nid in seen_needs_set:
             continue
-        since_dt = _parse_iso(need.get("since", ""))
+        since_dt = clock.parse_iso(need.get("since", ""))
         if since_dt is not None and (now_dt - since_dt) >= timedelta(minutes=need_age_mins):
             seen_needs_set.add(nid)
             seen_needs.append(nid)
@@ -506,7 +494,7 @@ def timed_events(
             orig = lookup(ev_id)
             if not orig or orig.get("handler") != "watch":
                 continue
-            orig_dt = _parse_iso(str(orig.get("at", "")))
+            orig_dt = clock.parse_iso(str(orig.get("at", "")))
             if orig_dt is not None and (now_dt - orig_dt) >= timedelta(minutes=watch_timeout_mins):
                 seen_unhandled_set.add(ev_id)
                 seen_unhandled.append(ev_id)
@@ -531,8 +519,8 @@ def pulse_begin(state: dict[str, Any], now: str, pid: int, token: str | None = N
     meta = state["meta"]
     lock = meta.get("pulse_lock")
     if isinstance(lock, dict) and lock.get("at"):
-        now_dt = _parse_iso(now)
-        lock_dt = _parse_iso(str(lock["at"]))
+        now_dt = clock.parse_iso(now)
+        lock_dt = clock.parse_iso(str(lock["at"]))
         if (
             now_dt is not None
             and lock_dt is not None
@@ -574,7 +562,7 @@ def doorbell(
     if not orch_thread:
         raise model.Invalid("no orchestrator thread recorded")
 
-    now_dt = _parse_iso(now)
+    now_dt = clock.parse_iso(now)
     unacked = list(state.get("unacked", []))
     unacked_set = set(unacked)
 
@@ -597,7 +585,7 @@ def doorbell(
         if ev_id not in rung:
             event_ring = True
             break
-        rung_dt = _parse_iso(str(rung[ev_id]))
+        rung_dt = clock.parse_iso(str(rung[ev_id]))
         if (
             now_dt is not None
             and rung_dt is not None
@@ -609,7 +597,7 @@ def doorbell(
     last_ring_at = meta.get("last_ring_at")
     last_ring_aged = True
     if last_ring_at and now_dt is not None:
-        last_dt = _parse_iso(str(last_ring_at))
+        last_dt = clock.parse_iso(str(last_ring_at))
         if last_dt is not None:
             last_ring_aged = (now_dt - last_dt) >= timedelta(minutes=60)
 

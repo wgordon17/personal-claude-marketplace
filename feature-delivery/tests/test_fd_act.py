@@ -452,6 +452,25 @@ def test_outbound_check_direct(tmp_path: Path) -> None:
     prof["private_denylist_path"] = str(tmp_path / "missing-denylist.txt")
     assert textsafe.outbound_check("clean text", prof) == ["private denylist unreadable"]
 
+    # Non-backtracking IPv6 scan on long hex/dot runs with 0 or 1 colon,
+    # and colon-adjacent prose/log/scp forms
+    long_run = "a" * 6000 + ":" + "b" * 6000
+    assert textsafe.outbound_check(long_run, None) == []
+    assert textsafe.outbound_check(long_run + " [::1]", None) == ["private IPv6 address"]
+    for colon_sample in (
+        "On fe80::1: connection refused",
+        "scp root@fd00::1:/etc/hosts",
+        "host:fe80::1",
+        "host:fd00::1",
+        "addr:::1",
+        "host:::ffff:a00:1",
+        "fe80::.",
+        "::1:",
+    ):
+        assert textsafe.outbound_check(colon_sample, None) == ["private IPv6 address"], (
+            f"expected private IPv6 refusal for {colon_sample!r}"
+        )
+
 
 def test_check_outbound_cli_and_outbox_containment(
     cli: Any, feature_dir: Path, tmp_path: Path

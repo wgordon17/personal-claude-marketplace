@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from feature_delivery import gates, textsafe
+from feature_delivery import clock, gates, textsafe
 
 
 @dataclass(frozen=True)
@@ -200,31 +200,6 @@ _CI_LABELS: dict[str, str] = {
 _NOTE_ORDER = ("status", "gate", "e2e", "nudge", "post")
 
 
-def _parse_iso(ts: str) -> datetime | None:
-    if not ts:
-        return None
-    try:
-        dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=UTC)
-    return dt
-
-
-def _format_age(since: str, now_dt: datetime | None) -> str:
-    start = _parse_iso(since)
-    if start is None or now_dt is None:
-        return "0m"
-    minutes = max(0, int((now_dt - start).total_seconds() // 60))
-    if minutes < 60:
-        return f"{minutes}m"
-    hours = minutes // 60
-    if hours < 48:
-        return f"{hours}h"
-    return f"{hours // 24}d"
-
-
 def _pill(label: str, key: str | None = None) -> str:
     cls = _PILL_CLASSES.get(key if key is not None else label, _NEUTRAL_PILL_CLASS)
     return f'<span class="pill {cls}">{textsafe.esc(label)}</span>'
@@ -265,7 +240,7 @@ def _open_needs_sorted(state: dict[str, Any]) -> list[dict[str, Any]]:
     epoch_max = datetime.max.replace(tzinfo=UTC)
     return sorted(
         open_needs,
-        key=lambda n: (_parse_iso(str(n.get("since", ""))) or epoch_max, str(n.get("id", ""))),
+        key=lambda n: (clock.parse_iso(str(n.get("since", ""))) or epoch_max, str(n.get("id", ""))),
     )
 
 
@@ -279,7 +254,7 @@ def _pulse_banner_lines(
         lines.append(f"Pulse failed: {textsafe.esc(str(err))}")
     ok_at = meta.get("last_pulse_ok_at")
     if ok_at and now_dt is not None:
-        ok_dt = _parse_iso(str(ok_at))
+        ok_dt = clock.parse_iso(str(ok_at))
         every = int((profile.get("pulse") or {}).get("every_minutes", 20))
         if ok_dt is not None and (now_dt - ok_dt) > timedelta(minutes=2 * every):
             lines.append(f"Pulse stale since {textsafe.esc(str(ok_at))}")
@@ -317,7 +292,7 @@ def _render_cycle_html(
         kind_html = _render_ref({"kind": "thread", "id": tid}, profile, allowed_repos, label=kind)
     else:
         kind_html = textsafe.esc(kind)
-    age_part = "" if for_hash else f" ({_format_age(str(cycle.get('since', '')), now_dt)})"
+    age_part = "" if for_hash else f" ({clock.format_age(str(cycle.get('since', '')), now_dt)})"
     parts = [f"{kind_html} {textsafe.esc(status)}{age_part}"]
     if tid and int((thread_obs.get(tid) or {}).get("pending", 0)) > 0:
         parts.append(_pill("question waiting"))
@@ -827,7 +802,9 @@ def _build_html_doc(
         need_items: list[str] = []
         for need in open_needs:
             nid = textsafe.esc(str(need.get("id", "")))
-            age_part = "" if for_hash else f" ({_format_age(str(need.get('since', '')), now_dt)})"
+            age_part = (
+                "" if for_hash else f" ({clock.format_age(str(need.get('since', '')), now_dt)})"
+            )
             story_key = str(need.get("story") or "")
             story_part = f" [{textsafe.esc(story_key)}]" if story_key else ""
             ask_html = textsafe.esc(str(need.get("ask", "")))
@@ -858,7 +835,7 @@ def html(
     now: str,
     for_hash: bool = False,
 ) -> str:
-    now_dt = _parse_iso(now)
+    now_dt = clock.parse_iso(now)
     doc = _build_html_doc(state, profile, now, now_dt, for_hash, collapse=False)
     if len(doc.encode("utf-8")) > _SIZE_BUDGET_BYTES:
         doc = _build_html_doc(state, profile, now, now_dt, for_hash, collapse=True)
@@ -877,7 +854,7 @@ def estimate_height(state: dict[str, Any]) -> int:
 
 
 def slack(state: dict[str, Any], profile: dict[str, Any], kind: str, now: str) -> str:
-    now_dt = _parse_iso(now)
+    now_dt = clock.parse_iso(now)
     fkey = textsafe.slack_text(str((state.get("feature") or {}).get("key", "")))
     watch_repos = {str(r["repo"]) for r in (state.get("watch") or []) if r.get("repo")}
     open_needs = _open_needs_sorted(state)
@@ -902,7 +879,7 @@ def slack(state: dict[str, Any], profile: dict[str, Any], kind: str, now: str) -
             else:
                 link_part = textsafe.slack_text(_ref_label(link))
             ask_part = textsafe.slack_text(str(need.get("ask", "")))
-            age = _format_age(str(need.get("since", "")), now_dt)
+            age = clock.format_age(str(need.get("since", "")), now_dt)
             lines.append(f"{nid} {link_part} {ask_part} ({age})")
         if tracker_url is not None:
             lines.append(textsafe.slack_link(tracker_url, "Tracker"))
@@ -913,7 +890,7 @@ def slack(state: dict[str, Any], profile: dict[str, Any], kind: str, now: str) -
         if not open_needs:
             lines.append("Nothing needs you.")
         else:
-            oldest_age = _format_age(str(open_needs[0].get("since", "")), now_dt)
+            oldest_age = clock.format_age(str(open_needs[0].get("since", "")), now_dt)
             lines.append(f"{len(open_needs)} waiting on you, oldest {oldest_age}")
 
         merged = 0
@@ -937,7 +914,7 @@ def slack(state: dict[str, Any], profile: dict[str, Any], kind: str, now: str) -
             lines.append("Pulse has not run yet")
         else:
             ok_at = str(meta["last_pulse_ok_at"])
-            ok_dt = _parse_iso(ok_at)
+            ok_dt = clock.parse_iso(ok_at)
             every = int((profile.get("pulse") or {}).get("every_minutes", 20))
             if (
                 ok_dt is not None
@@ -946,7 +923,7 @@ def slack(state: dict[str, Any], profile: dict[str, Any], kind: str, now: str) -
             ):
                 lines.append(f"Pulse stale since {textsafe.slack_text(ok_at)}")
             else:
-                lines.append(f"Pulse OK {_format_age(ok_at, now_dt)} ago")
+                lines.append(f"Pulse OK {clock.format_age(ok_at, now_dt)} ago")
 
         if tracker_url is not None:
             lines.append(textsafe.slack_link(tracker_url, "Tracker"))
