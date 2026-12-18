@@ -2,7 +2,7 @@
 useDefault = true
 
 [allowlist]
-paths = ['''(^|/)\.venv/''', '''(^|/)\.cache/''']
+paths = ['''(^|/)\.venv/''', '''(^|/)\.cache/''', '''(^|/)skill-eval/fixtures/''']
 
 [[rules]]
 id = "slack-session-cookie-or-token"
