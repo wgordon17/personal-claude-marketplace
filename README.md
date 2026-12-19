@@ -1,6 +1,6 @@
 # Personal Claude Marketplace
 
-Personal Claude Code and Agent Plugins v1 marketplace with 14 plugins: LSP servers, code quality agents and orchestration skills, development policy guards, git tools, GitHub MCP integration, Jira issue tracking, draw.io diagramming, Fetchaller web fetching, Red Hat Chai Bot integration, and daily standup digests.
+Personal Claude Code and Agent Plugins v1 marketplace with 15 plugins: LSP servers, code quality agents and orchestration skills, development policy guards, git tools, GitHub MCP integration, Jira issue tracking, draw.io diagramming, Fetchaller web fetching, Red Hat Chai Bot integration, daily standup digests, and a scheduled personal tech radar.
 
 ## Dual-Harness Support (Claude Code + OMP + Agent Plugins v1)
 
@@ -15,7 +15,7 @@ github-mcp, and chai-bot cover their own single-hook bridges directly in their o
 
 New plugins that ship hooks are not required to ship an omp bridge; the four bridges above are maintained as-is.
 
-All 14 plugins also ship dual manifests: Claude Code manifests in `<plugin>/.claude-plugin/plugin.json` (plus `.claude-plugin/marketplace.json`) and [Agent Plugins v1](https://agent-plugins.org) manifests in `<plugin>/plugin.json` (plus `<plugin>/mcp.json` and `.agents/plugins/marketplace.json`).
+All 15 plugins also ship dual manifests: Claude Code manifests in `<plugin>/.claude-plugin/plugin.json` (plus `.claude-plugin/marketplace.json`) and [Agent Plugins v1](https://agent-plugins.org) manifests in `<plugin>/plugin.json` (plus `<plugin>/mcp.json` and `.agents/plugins/marketplace.json`).
 
 ## Plugins
 
@@ -139,6 +139,14 @@ Uses Atlassian Rovo MCP for all Jira operations. Defaults to OSAC scope (project
 |--------|-------------|------------|------|
 | standup | Daily standup digest from git, PRs, Jira, Slack, Google Workspace, and project memory, with config-driven collectors and a Slack-ready draft | 2 commands, 1 skill, 4 agents | [README](standup/README.md) |
 
+### Tech Radar
+
+| Plugin | Description | Components | Docs |
+|--------|-------------|------------|------|
+| tech-radar | Scheduled personal tech radar: new features you could use, compromises, lifecycle risks, superior replacements and relevant new tools across your machine, projects and AI harness | 1 skill, 6 reference files, PEP 723 CLI + hourly LaunchAgent | [README](tech-radar/README.md) |
+
+**Skill:** `/tech-radar:radar` — Scheduled daily/weekly/monthly radar runs, first-time bootstrap interview, and out-of-band notification-confirmed decision/feedback staging.
+
 ### Development Guard
 
 | Plugin | Description | Components | Docs |
@@ -172,6 +180,7 @@ claude plugin install drawio@personal-claude-marketplace
 claude plugin install fetchaller-mcp@personal-claude-marketplace
 claude plugin install chai-bot@personal-claude-marketplace
 claude plugin install standup@personal-claude-marketplace
+claude plugin install tech-radar@personal-claude-marketplace
 
 # Install LSP plugins (pick what you need)
 claude plugin install pyright-uvx@personal-claude-marketplace
@@ -185,7 +194,13 @@ claude plugin install rust-analyzer-rustup@personal-claude-marketplace
 
 ### For All Non-LSP Plugins
 
-- **uv**: `brew install uv` or `pip install uv` — Required by dev-guard and chai-bot (all hooks use `uv run`), code-quality (test-runner, uv-python), git-tools (hook installation), fetchaller-mcp (`uvx --from git+`), and standup (`standup-tool` CLI via `uv run`)
+- **uv**: `brew install uv` or `pip install uv` — Required by dev-guard and chai-bot (all hooks use `uv run`), code-quality (test-runner, uv-python), git-tools (hook installation), fetchaller-mcp (`uvx --from git+`), standup (`standup-tool` CLI via `uv run`), and tech-radar (`uv run --script --locked --isolated`)
+
+### For Tech Radar
+
+- **gh CLI**: `brew install gh` and `gh auth login` — Required for read-only GitHub API queries (`procs.gh`).
+- **Chrome for Testing**: Set `BROWSER_EXECUTABLE_PATH` in `~/.claude/settings.json`'s `env` block to a dedicated Chrome for Testing binary (`doctor` refuses `/Applications/Google Chrome.app`).
+- **Xcode Command Line Tools**: Required for `/usr/bin/python3 -I -c` in the hourly LaunchAgent verifier. See [tech-radar/README.md](tech-radar/README.md) for the full bootstrap sequence.
 
 ### For GitHub MCP
 
@@ -273,8 +288,9 @@ Plugins in this marketplace have external tool requirements and optional MCP ser
 
 | Tool | Required By | Purpose |
 |------|------------|---------|
-| [`uv`](https://docs.astral.sh/uv/) | **All Python/MCP plugins** | dev-guard and chai-bot hooks (`uv run`), code-quality (`test-runner`, `uv-python`), git-tools (hook installation), fetchaller-mcp (`uvx --from git+`), standup (`standup-tool` CLI via `uv run`) |
+| [`uv`](https://docs.astral.sh/uv/) | **All Python/MCP plugins** | dev-guard and chai-bot hooks (`uv run`), code-quality (`test-runner`, `uv-python`), git-tools (hook installation), fetchaller-mcp (`uvx --from git+`), standup (`standup-tool` CLI via `uv run`), tech-radar (`uv run --script --locked --isolated`) |
 | [`uv`](https://docs.astral.sh/uv/) | pyright-uvx | Runs Pyright via `uvx` |
+| [`gh`](https://cli.github.com/) | tech-radar | Read-only GitHub REST/GraphQL queries (`procs.gh`) for releases, advisories, repo metadata, and discovery |
 | [`git-branchless`](https://github.com/arxanas/git-branchless) | git-tools | `/git-history` skill, `/git-tools:review-commits` command |
 | [`betterleaks`](https://github.com/betterleaks/betterleaks) | git-tools | Global `prepare-commit-msg` secret scanner hook and rule-overlay compiler |
 | [`pre-commit`](https://pre-commit.com/) | git-tools | Defense-in-depth git hook scripts |
@@ -329,6 +345,7 @@ Rows = plugins, columns = dependencies. **HARD** = breaks without it. **soft** =
 | **fetchaller-mcp** | -- | -- | -- | -- | -- | HARD | -- | -- | -- |
 | **chai-bot** | -- | -- | -- | -- | -- | HARD | -- | -- | -- |
 | **standup** | -- | -- | -- | -- | -- | HARD | -- | -- | soft |
+| **tech-radar** | -- | -- | -- | -- | -- | HARD | -- | -- | -- |
 | **LSP plugins** | -- | -- | -- | -- | -- | HARD* | -- | -- | -- |
 
 *pyright-uvx requires uv/uvx; other LSP plugins require npm/npx, Go, or Rust toolchains.

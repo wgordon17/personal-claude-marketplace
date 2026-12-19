@@ -96,6 +96,9 @@
         "Averyy/fetchaller-mcp",
         "wafer-py"
       ],
+      "matchFileNames": [
+        "fetchaller-mcp/**"
+      ],
       "groupName": "fetchaller-mcp",
       "automerge": false,
       "schedule": [
@@ -136,7 +139,8 @@
         "drawio/**",
         "fetchaller-mcp/**",
         "chai-bot/**",
-        "standup/**"
+        "standup/**",
+        "tech-radar/**"
       ],
       "matchDatasources": [
         "pypi"
@@ -165,7 +169,8 @@
         "drawio/**",
         "fetchaller-mcp/**",
         "chai-bot/**",
-        "standup/**"
+        "standup/**",
+        "tech-radar/**"
       ],
       "matchDatasources": [
         "!pypi"
@@ -180,6 +185,24 @@
           ".claude-plugin/marketplace.json",
           "*/mcp.json",
           "dev-guard/hooks/hooks.json"
+        ],
+        "executionMode": "update"
+      }
+    },
+    {
+      "description": "Refresh PEP 723 script lockfiles when tech-radar script dependencies are updated",
+      "matchManagers": [
+        "pep723"
+      ],
+      "matchFileNames": [
+        "tech-radar/skills/radar/scripts/*.py"
+      ],
+      "postUpgradeTasks": {
+        "commands": [
+          "khepri-verify-pypi-source '{{{packageName}}}' '{{{newVersion}}}'",
+          "uv run --no-project python -I -c \"import datetime, pathlib, re, sys; p = pathlib.Path(sys.argv[1]); now = datetime.datetime.now(datetime.UTC).strftime('%Y-%m-%dT%H:%M:%SZ'); not pathlib.Path('.khepri-supply-chain-blocked').exists() and p.write_text(re.sub(r'(exclude-newer\\s*=\\s*\\x22)[^\\x22]+(\\x22)', r'\\g<1>' + now + r'\\2', p.read_text(encoding='utf-8'), count=1), encoding='utf-8')\" '{{{packageFile}}}'",
+          "uv lock --script '{{{packageFile}}}'",
+          "uv run --no-project python -I .github/scripts/skillsaw_custom_rules.py --fix"
         ],
         "executionMode": "update"
       }
