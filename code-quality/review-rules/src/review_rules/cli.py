@@ -14,7 +14,7 @@ import time
 import uuid
 from pathlib import Path
 
-from review_rules import record, select
+from review_rules import lifecycle, record, select
 from review_rules.db import SCHEMA_VERSION, connect
 from review_rules.paths import (
     CONFIG_DEFAULTS,
@@ -453,6 +453,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     select.register_subparsers(subparsers)
     record.register_subparsers(subparsers)
+    lifecycle.register_subparsers(subparsers)
     return parser
 
 
