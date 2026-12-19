@@ -18,6 +18,10 @@ from review_rules.cli import main
 from review_rules.paths import StoreInsecure, ensure_store_dir, get_scratch_root
 from review_rules.record import (
     MAX_GH_FETCH_BYTES,
+    MAX_PAYLOAD_BYTES,
+    RecordInputError,
+    _select_pr_from_list,
+    _upsert_merge_check,
     compute_finding_key,
     fetch_file_at_ref,
     finalize_run,
@@ -807,6 +811,29 @@ def test_record_rejects_bad_paths_symlinks_oversize_and_errors(
     assert res_stdin == {"findings": [], "invalid_citations": 0}
 
 
+def test_record_findings_rejects_over_max_payload_bytes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _set_env(monkeypatch, tmp_path)
+    repo_dir = tmp_path / "repo"
+    sha = _init_git_repo(repo_dir, files={"a.py": "x = 1\n"})
+    _insert_run(run_id="run-cap", repo_path=repo_dir, head_sha=sha)
+
+    oversized = b"[" + (b" " * MAX_PAYLOAD_BYTES) + b"]"
+    assert len(oversized) > MAX_PAYLOAD_BYTES
+
+    with pytest.raises(RecordInputError, match="max size"):
+        record_findings(
+            run_id="run-cap",
+            findings_file="-",
+            stdin_stream=io.BytesIO(oversized),
+        )
+
+    oversized_file = tmp_path / "oversized.json"
+    oversized_file.write_bytes(oversized)
+    assert main(["record", "--run-id", "run-cap", "--findings-file", str(oversized_file)]) == 2
+
+
 def test_record_run_safe_git_strips_env_and_passes_hardening_flags(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -1085,6 +1112,128 @@ def test_outcome_dp_carry_over_detection_and_validation(
     assert main(["outcome", "--outcomes-file", str(bad_src)]) == 2
 
 
+def test_outcome_replay_dismissed_does_not_extend_or_recreate_suppression(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _set_env(monkeypatch, tmp_path)
+    repo_dir = tmp_path / "repo"
+    sha = _init_git_repo(repo_dir, files={"a.py": "x = 1\n"})
+    _insert_run(
+        run_id="r-replay",
+        repo="owner/repo",
+        repo_path=repo_dir,
+        head_sha=sha,
+        loaded=[("r-style", "code-quality")],
+    )
+    finding_payload = [
+        {
+            "reviewer": "Code Quality",
+            "category": "style",
+            "rule": "r-style",
+            "path": "a.py",
+            "line": 1,
+            "anchor": None,
+            "description": "style item",
+            "verdict": "verified",
+            "classification": "needs-input",
+        }
+    ]
+    rec = record_findings(
+        run_id="r-replay", findings_file=_write_json(tmp_path / "f.json", finding_payload)
+    )
+    fk = rec["findings"][0]["finding_key"]
+
+    t1 = datetime(2026, 12, 1, 10, 0, 0, tzinfo=UTC)
+    dismiss_item = {
+        "finding_key": fk,
+        "kind": "dismissed",
+        "strength": "strong",
+        "source": "user-answer",
+        "ref": "Defer",
+        "run_id": "r-replay",
+    }
+    res1 = record_outcomes([dismiss_item], now_fn=lambda: t1)
+    assert res1["recorded"] == 1
+
+    conn = db.connect()
+    try:
+        sup_row = conn.execute(
+            "SELECT expires_at FROM suppressions WHERE finding_key = ?", (fk,)
+        ).fetchone()
+        assert sup_row is not None
+        orig_expires = sup_row["expires_at"]
+    finally:
+        conn.close()
+
+    # Replaying the same dismissed outcome while suppression exists does NOT extend expires_at
+    t2 = t1 + timedelta(days=10)
+    res_replay_active = record_outcomes([dismiss_item], now_fn=lambda: t2)
+    assert res_replay_active["recorded"] == 0
+    conn = db.connect()
+    try:
+        sup_row2 = conn.execute(
+            "SELECT expires_at FROM suppressions WHERE finding_key = ?", (fk,)
+        ).fetchone()
+        assert sup_row2 is not None and sup_row2["expires_at"] == orig_expires
+    finally:
+        conn.close()
+
+    # Subsequent strong accepted deletes the suppression
+    t3 = t1 + timedelta(days=11)
+    res_accept = record_outcomes(
+        [
+            {
+                "finding_key": fk,
+                "kind": "accepted",
+                "strength": "strong",
+                "source": "user-answer",
+                "ref": "Fix now",
+                "run_id": "r-replay",
+            }
+        ],
+        now_fn=lambda: t3,
+    )
+    assert res_accept["recorded"] == 1
+
+    # Replaying the earlier strong dismissed outcome does NOT recreate suppression
+    t4 = t1 + timedelta(days=12)
+    res_replay_after = record_outcomes([dismiss_item], now_fn=lambda: t4)
+    assert res_replay_after["recorded"] == 0
+    assert res_replay_after["outcomes"][0]["inserted"] is False
+    conn = db.connect()
+    try:
+        assert (
+            conn.execute("SELECT 1 FROM suppressions WHERE finding_key = ?", (fk,)).fetchone()
+            is None
+        )
+    finally:
+        conn.close()
+    rec_check = record_findings(
+        run_id="r-replay",
+        findings_file=_write_json(tmp_path / "f2.json", finding_payload),
+        now_fn=lambda: t4,
+    )
+    assert rec_check["findings"][0]["suppressed"] is False
+
+
+def test_outcome_cli_rejects_outcomes_file_with_single_item_flags(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _set_env(monkeypatch, tmp_path)
+    out_file = _write_json(tmp_path / "outcomes.json", [])
+
+    for extra_args in (
+        ["--carried-over"],
+        ["--run-id", "r-1"],
+        ["--repo", "owner/repo"],
+        ["--branch", "feat/x"],
+        ["--dp", "a.py,1,Security,pr-review"],
+    ):
+        rc = main(["outcome", "--outcomes-file", str(out_file), *extra_args])
+        assert rc == 2
+        assert "Cannot combine --outcomes-file" in capsys.readouterr().err
+
+
 # ── Step 4: reconcile ─────────────────────────────────────────────────────────
 
 
@@ -1269,6 +1418,96 @@ def test_reconcile_anchor_diff_and_edge_cases(
     assert main(["reconcile", "--run-id", "missing-run"]) == 2
 
 
+def test_reconcile_includes_finding_dismissed_then_accepted(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _set_env(monkeypatch, tmp_path)
+    repo_dir = tmp_path / "repo"
+    sha1 = _init_git_repo(repo_dir, files={"fix.py": "bad_call()\nok_call()\n"})
+    _insert_run(
+        run_id="run-r1",
+        repo="owner/repo",
+        repo_path=repo_dir,
+        pr=15,
+        branch="feat/reaccept",
+        head_sha=sha1,
+        started_at="2026-12-10T10:00:00Z",
+    )
+    rec = record_findings(
+        run_id="run-r1",
+        findings_file=_write_json(
+            tmp_path / "f1.json",
+            [
+                {
+                    "reviewer": "Correctness",
+                    "category": "correctness",
+                    "rule": "none",
+                    "path": "fix.py",
+                    "line": 1,
+                    "anchor": None,
+                    "description": "bad call",
+                    "verdict": "verified",
+                    "classification": "needs-fix",
+                }
+            ],
+        ),
+    )
+    fk = rec["findings"][0]["finding_key"]
+
+    t1 = datetime(2026, 12, 10, 10, 5, 0, tzinfo=UTC)
+    t2 = datetime(2026, 12, 10, 10, 10, 0, tzinfo=UTC)
+    record_outcomes(
+        [
+            {
+                "finding_key": fk,
+                "kind": "dismissed",
+                "strength": "strong",
+                "source": "user-answer",
+                "ref": "Defer",
+                "run_id": "run-r1",
+            }
+        ],
+        now_fn=lambda: t1,
+    )
+    record_outcomes(
+        [
+            {
+                "finding_key": fk,
+                "kind": "accepted",
+                "strength": "strong",
+                "source": "user-answer",
+                "ref": "Fix now",
+                "run_id": "run-r1",
+            }
+        ],
+        now_fn=lambda: t2,
+    )
+
+    sha2 = _commit_files(repo_dir, {"fix.py": "ok_call()\n"}, message="fix it")
+    _insert_run(
+        run_id="run-r2",
+        repo="owner/repo",
+        repo_path=repo_dir,
+        pr=15,
+        branch="feat/reaccept",
+        head_sha=sha2,
+        started_at="2026-12-10T11:00:00Z",
+    )
+    res = reconcile_run(run_id="run-r2")
+    assert res["reconciled"] == 1
+    conn = db.connect()
+    try:
+        row = conn.execute(
+            "SELECT kind, strength, ref FROM outcomes "
+            "WHERE finding_key = ? AND source = 'anchor-diff'",
+            (fk,),
+        ).fetchone()
+        assert row is not None
+        assert dict(row) == {"kind": "fixed", "strength": "weak", "ref": sha2}
+    finally:
+        conn.close()
+
+
 # ── Step 5: fetch_file_at_ref & merge-check ───────────────────────────────────
 
 
@@ -1368,6 +1607,14 @@ def test_fetch_file_at_ref_validation_headers_and_caps(
         f"dd if=/dev/zero bs=65536 count={over_blocks} 2>/dev/null | tr '\\0' 'x'",
     )
     assert fetch_file_at_ref("owner/repo", "huge.py", sha) == ("error", None)
+
+    # Timeout terminates subprocess and returns ("error", None)
+    _install_gh_shim(
+        monkeypatch,
+        tmp_path,
+        "sleep 5\n",
+    )
+    assert fetch_file_at_ref("owner/repo", "slow.py", sha, timeout=0.1) == ("error", None)
 
 
 def test_merge_check_upgrades_errors_branches_pr_matching_and_pagination(
@@ -1901,6 +2148,456 @@ esac
     assert res2["merged"] == 10
 
 
+def test_merge_check_50_open_runs_do_not_starve_newer_merged_run(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _set_env(monkeypatch, tmp_path)
+    repo_dir = tmp_path / "repo"
+    sha = _init_git_repo(
+        repo_dir,
+        files={
+            **{f"open_{i:02d}.py": f"open_{i}()\n" for i in range(50)},
+            "newer.py": "old_bug()\n",
+        },
+    )
+    mc = "4" * 40
+
+    # 50 older open runs (pr=500) + 1 newer merged run (pr=501)
+    for i in range(50):
+        rid = f"run-open-{i:02d}"
+        _insert_run(
+            run_id=rid,
+            repo="owner/repo",
+            repo_path=repo_dir,
+            pr=500,
+            branch="feat/open",
+            head_sha=sha,
+            started_at=f"2026-12-01T00:{i:02d}:00Z",
+        )
+        rec = record_findings(
+            run_id=rid,
+            findings_file=_write_json(
+                tmp_path / f"fo_{i}.json",
+                [
+                    {
+                        "reviewer": "Correctness",
+                        "category": "correctness",
+                        "rule": "none",
+                        "path": f"open_{i:02d}.py",
+                        "line": 1,
+                        "anchor": None,
+                        "description": f"open {i}",
+                        "verdict": "verified",
+                        "classification": "needs-fix",
+                    }
+                ],
+            ),
+        )
+        record_outcomes(
+            [
+                {
+                    "finding_key": rec["findings"][0]["finding_key"],
+                    "kind": "accepted",
+                    "strength": "weak",
+                    "source": "fix",
+                    "ref": f"working-tree@{sha}",
+                    "run_id": rid,
+                }
+            ]
+        )
+
+    _insert_run(
+        run_id="run-newer-merged",
+        repo="owner/repo",
+        repo_path=repo_dir,
+        pr=501,
+        branch="feat/merged",
+        head_sha=sha,
+        started_at="2026-12-02T00:00:00Z",
+    )
+    rec_new = record_findings(
+        run_id="run-newer-merged",
+        findings_file=_write_json(
+            tmp_path / "f_new.json",
+            [
+                {
+                    "reviewer": "Correctness",
+                    "category": "correctness",
+                    "rule": "none",
+                    "path": "newer.py",
+                    "line": 1,
+                    "anchor": None,
+                    "description": "newer bug",
+                    "verdict": "verified",
+                    "classification": "needs-fix",
+                }
+            ],
+        ),
+    )
+    record_outcomes(
+        [
+            {
+                "finding_key": rec_new["findings"][0]["finding_key"],
+                "kind": "accepted",
+                "strength": "weak",
+                "source": "fix",
+                "ref": f"working-tree@{sha}",
+                "run_id": "run-newer-merged",
+            }
+        ]
+    )
+
+    _install_gh_shim(
+        monkeypatch,
+        tmp_path,
+        f"""
+case "$1" in
+  pr)
+    if [ "$2" = "view" ]; then
+      if [ "$3" = "500" ]; then
+        printf '{{"state":"OPEN","mergedAt":null,"mergeCommit":null}}\\n'
+      elif [ "$3" = "501" ]; then
+        printf '{{"state":"MERGED","mergedAt":"2026-12-03T00:00:00Z",'
+        printf '"mergeCommit":{{"oid":"{mc}"}}}}\\n'
+      fi
+    fi
+    ;;
+  api)
+    printf 'HTTP/2.0 200 OK\\r\\nContent-Type: text/plain\\r\\n\\r\\nclean()\\n'
+    ;;
+esac
+""",
+    )
+
+    t1 = datetime(2026, 12, 4, 10, 0, 0, tzinfo=UTC)
+    res1 = merge_check(now_fn=lambda: t1)
+    assert res1["runs_checked"] == 50
+    assert res1["open"] == 50
+    assert res1["merged"] == 0
+
+    t2 = datetime(2026, 12, 4, 10, 5, 0, tzinfo=UTC)
+    res2 = merge_check(now_fn=lambda: t2)
+    assert res2["runs_checked"] == 50
+    assert res2["merged"] == 1
+    assert res2["upgraded"] == 1
+
+    conn = db.connect()
+    try:
+        mc_row = conn.execute(
+            "SELECT state FROM merge_checks WHERE run_id = 'run-newer-merged'"
+        ).fetchone()
+        assert mc_row is not None and mc_row["state"] == "merged"
+    finally:
+        conn.close()
+
+
+def test_merge_check_reuses_persisted_pr_and_handles_edge_states(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _set_env(monkeypatch, tmp_path)
+    repo_dir = tmp_path / "repo"
+    sha = _init_git_repo(
+        repo_dir,
+        files={
+            "null_pr.py": "null_bug()\n",
+            "closed_pr.py": "closed_bug()\n",
+            "old_merge.py": "old_merge_bug()\n",
+            "bad_pr.py": "bad_pr_bug()\n",
+            "repo_a.py": "a_bug()\n",
+            "repo_b.py": "b_bug()\n",
+        },
+    )
+    mc = "5" * 40
+
+    def _add_run_with_fix(
+        rid: str,
+        *,
+        repo: str = "owner/repo",
+        pr: int | None,
+        branch: str | None,
+        rel_path: str,
+        started_at: str = "2026-12-10T10:00:00Z",
+    ) -> str:
+        _insert_run(
+            run_id=rid,
+            repo=repo,
+            repo_path=repo_dir,
+            pr=pr,
+            branch=branch,
+            head_sha=sha,
+            started_at=started_at,
+        )
+        rec = record_findings(
+            run_id=rid,
+            findings_file=_write_json(
+                tmp_path / f"{rid}.json",
+                [
+                    {
+                        "reviewer": "Correctness",
+                        "category": "correctness",
+                        "rule": "none",
+                        "path": rel_path,
+                        "line": 1,
+                        "anchor": None,
+                        "description": f"bug in {rel_path}",
+                        "verdict": "verified",
+                        "classification": "needs-fix",
+                    }
+                ],
+            ),
+        )
+        fk = rec["findings"][0]["finding_key"]
+        record_outcomes(
+            [
+                {
+                    "finding_key": fk,
+                    "kind": "accepted",
+                    "strength": "weak",
+                    "source": "fix",
+                    "ref": f"working-tree@{sha}",
+                    "run_id": rid,
+                }
+            ]
+        )
+        return fk
+
+    # 1. runs.pr IS NULL -> resolves PR 777 on poll 1, reuses merge_checks.pr on poll 2
+    _add_run_with_fix("run-null-pr", pr=None, branch="feat/reuse", rel_path="null_pr.py")
+    # 2. CLOSED PR -> terminal closed
+    _add_run_with_fix("run-closed", pr=778, branch="feat/closed", rel_path="closed_pr.py")
+    # 3. mergedAt <= started_at -> terminal unresolvable
+    _add_run_with_fix(
+        "run-old-merge",
+        pr=779,
+        branch="feat/old-merge",
+        rel_path="old_merge.py",
+        started_at="2026-12-10T10:00:00Z",
+    )
+    # 4. runs.pr <= 0 -> marks unresolvable instead of AssertionError
+    _add_run_with_fix("run-pr-zero", pr=0, branch="feat/pr-zero", rel_path="bad_pr.py")
+    # 5. Another repo for repo= filtering
+    _add_run_with_fix(
+        "run-other-repo",
+        repo="owner/other",
+        pr=880,
+        branch="feat/other",
+        rel_path="repo_b.py",
+    )
+
+    state_flag = tmp_path / "pr777_merged"
+    log_file = _install_gh_shim(
+        monkeypatch,
+        tmp_path,
+        f"""
+case "$1" in
+  repo)
+    printf 'main\\n'
+    ;;
+  pr)
+    if [ "$2" = "list" ]; then
+      printf '[{{"number":777,"state":"OPEN","createdAt":"2026-12-09T00:00:00Z"}}]\\n'
+    elif [ "$2" = "view" ]; then
+      case "$3" in
+        777)
+          if [ -f "{state_flag}" ]; then
+            printf '{{"state":"MERGED","mergedAt":"2026-12-11T00:00:00Z",'
+            printf '"mergeCommit":{{"oid":"{mc}"}}}}\\n'
+          else
+            printf '{{"state":"OPEN","mergedAt":null,"mergeCommit":null}}\\n'
+          fi
+          ;;
+        778)
+          printf '{{"state":"CLOSED","mergedAt":null,"mergeCommit":null}}\\n'
+          ;;
+        779)
+          printf '{{"state":"MERGED","mergedAt":"2026-12-10T10:00:00Z",'
+          printf '"mergeCommit":{{"oid":"{mc}"}}}}\\n'
+          ;;
+        880)
+          printf '{{"state":"OPEN","mergedAt":null,"mergeCommit":null}}\\n'
+          ;;
+      esac
+    fi
+    ;;
+  api)
+    printf 'HTTP/2.0 200 OK\\r\\nContent-Type: text/plain\\r\\n\\r\\nclean()\\n'
+    ;;
+esac
+""",
+    )
+
+    res1 = merge_check(repo="owner/repo")
+    assert res1["runs_checked"] == 4
+    assert res1["open"] == 1
+    assert res1["closed"] == 1
+    assert res1["unresolvable"] == 2  # run-old-merge + run-pr-zero
+
+    calls_after_1 = log_file.read_text(encoding="utf-8").splitlines()
+    assert any(c.startswith("repo view ") for c in calls_after_1)
+    assert any(c.startswith("pr list ") for c in calls_after_1)
+
+    # Mark PR 777 merged and run 2nd merge_check; must NOT re-call repo view or pr list
+    state_flag.write_text("1", encoding="utf-8")
+    res2 = merge_check(repo="owner/repo")
+    assert res2["runs_checked"] == 1  # only run-null-pr (closed & unresolvable are terminal)
+    assert res2["merged"] == 1
+    assert res2["upgraded"] == 1
+
+    all_calls = log_file.read_text(encoding="utf-8").splitlines()
+    calls_poll_2 = all_calls[len(calls_after_1) :]
+    assert not any(c.startswith("repo view ") for c in calls_poll_2)
+    assert not any(c.startswith("pr list ") for c in calls_poll_2)
+    assert [c for c in calls_poll_2 if c.startswith("pr view 777 ")]
+
+    conn = db.connect()
+    try:
+        mc_rows = {
+            r["run_id"]: dict(r) for r in conn.execute("SELECT run_id, pr, state FROM merge_checks")
+        }
+        assert mc_rows["run-null-pr"] == {"run_id": "run-null-pr", "pr": 777, "state": "merged"}
+        assert mc_rows["run-closed"]["state"] == "closed"
+        assert mc_rows["run-old-merge"]["state"] == "unresolvable"
+        assert mc_rows["run-pr-zero"]["state"] == "unresolvable"
+        assert "run-other-repo" not in mc_rows
+
+        # STRUCT-001: _upsert_merge_check never overwrites terminal state back to 'open'
+        for rid, term_state in (
+            ("run-null-pr", "merged"),
+            ("run-closed", "closed"),
+            ("run-pr-zero", "unresolvable"),
+        ):
+            with db.transaction(conn):
+                changed = _upsert_merge_check(
+                    conn,
+                    run_id=rid,
+                    pr=999,
+                    state="open",
+                    attempts=0,
+                    checked_at="2026-12-18T12:00:00Z",
+                )
+            assert changed is False
+            row = conn.execute("SELECT state FROM merge_checks WHERE run_id = ?", (rid,)).fetchone()
+            assert row is not None and row["state"] == term_state
+    finally:
+        conn.close()
+
+    # Invalid --repo CLI argument -> exit 2
+    assert main(["merge-check", "--repo", "../invalid"]) == 2
+
+
+def test_select_pr_from_list_earliest_merged_and_closed_fallback() -> None:
+    started = datetime(2026, 12, 10, 10, 0, 0, tzinfo=UTC)
+    prs_merged = [
+        {"number": 10, "state": "MERGED", "mergedAt": "2026-12-09T00:00:00Z"},
+        {"number": 12, "state": "MERGED", "mergedAt": "2026-12-12T00:00:00Z"},
+        {"number": 11, "state": "MERGED", "mergedAt": "2026-12-11T00:00:00Z"},
+        {"number": 13, "state": "CLOSED", "closedAt": "2026-12-11T00:00:00Z"},
+    ]
+    assert _select_pr_from_list(prs_merged, started) == (11, "MERGED")
+
+    prs_closed_only = [
+        {"number": 20, "state": "CLOSED", "closedAt": "2026-12-10T10:00:00Z"},
+        {"number": 21, "state": "CLOSED", "closedAt": "2026-12-10T11:00:00Z"},
+    ]
+    assert _select_pr_from_list(prs_closed_only, started) == (21, "CLOSED")
+
+
+def test_merge_check_fix_run_id_resolves_originating_review_finding(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _set_env(monkeypatch, tmp_path)
+    repo_dir = tmp_path / "repo"
+    sha = _init_git_repo(repo_dir, files={"buggy.py": "unsafe_call()\n"})
+    mc = "6" * 40
+
+    # Originating review run has the finding row
+    _insert_run(
+        run_id="pr-review-1",
+        skill="pr-review",
+        repo="owner/repo",
+        repo_path=repo_dir,
+        pr=300,
+        branch="feat/fix-link",
+        head_sha=sha,
+        started_at="2026-12-10T10:00:00Z",
+    )
+    rec = record_findings(
+        run_id="pr-review-1",
+        findings_file=_write_json(
+            tmp_path / "rev.json",
+            [
+                {
+                    "reviewer": "Correctness",
+                    "category": "correctness",
+                    "rule": "none",
+                    "path": "buggy.py",
+                    "line": 1,
+                    "anchor": None,
+                    "description": "unsafe call",
+                    "verdict": "verified",
+                    "classification": "needs-fix",
+                }
+            ],
+        ),
+    )
+    fk = rec["findings"][0]["finding_key"]
+
+    # Subsequent fix run has NO findings rows of its own
+    _insert_run(
+        run_id="fix-1",
+        skill="fix",
+        repo="owner/repo",
+        repo_path=repo_dir,
+        pr=None,
+        branch="feat/fix-link",
+        head_sha=sha,
+        started_at="2026-12-10T10:30:00Z",
+    )
+    record_outcomes(
+        [
+            {
+                "finding_key": fk,
+                "kind": "accepted",
+                "strength": "weak",
+                "source": "fix",
+                "ref": f"working-tree@{sha}",
+                "run_id": "fix-1",
+            }
+        ]
+    )
+
+    _install_gh_shim(
+        monkeypatch,
+        tmp_path,
+        f"""
+case "$1" in
+  pr)
+    printf '{{"state":"MERGED","mergedAt":"2026-12-11T00:00:00Z",'
+    printf '"mergeCommit":{{"oid":"{mc}"}}}}\\n'
+    ;;
+  api)
+    printf 'HTTP/2.0 200 OK\\r\\nContent-Type: text/plain\\r\\n\\r\\nsafe_call()\\n'
+    ;;
+esac
+""",
+    )
+    res = merge_check()
+    assert res["merged"] == 1
+    assert res["upgraded"] == 1
+
+    conn = db.connect()
+    try:
+        out_row = conn.execute(
+            "SELECT kind, strength, run_id FROM outcomes "
+            "WHERE finding_key = ? AND source = 'merge'",
+            (fk,),
+        ).fetchone()
+        assert out_row is not None
+        assert dict(out_row) == {"kind": "accepted", "strength": "strong", "run_id": "pr-review-1"}
+    finally:
+        conn.close()
+
+
 # ── Step 6: finalize & stats ──────────────────────────────────────────────────
 
 
@@ -1936,6 +2633,14 @@ def test_finalize_scratch_cleanup_idempotency_and_symlink_refusal(
     with pytest.raises(StoreInsecure):
         finalize_run(run_id="run-sym")
     assert (victim / "important.txt").exists()
+
+    # Concurrently removed scratch_dir succeeds idempotently (does NOT raise StoreInsecure)
+    gone_scratch = scratch_root / "gone-scratch"
+    gone_scratch.mkdir(mode=0o700)
+    _insert_run(run_id="run-gone", scratch_dir=gone_scratch)
+    gone_scratch.rmdir()
+    res_gone = finalize_run(run_id="run-gone")
+    assert res_gone["status"] == "finalized"
 
 
 def test_stats_warnings_and_graceful_degradation(

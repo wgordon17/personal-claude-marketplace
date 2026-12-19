@@ -322,7 +322,7 @@ def transaction(conn: sqlite3.Connection) -> Iterator[None]:
     conn.execute("BEGIN IMMEDIATE")
     try:
         yield
-    except Exception:
+    except BaseException:
         if conn.in_transaction:
             conn.execute("ROLLBACK")
         raise

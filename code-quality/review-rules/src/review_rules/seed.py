@@ -494,10 +494,13 @@ def commit_seeds(
             raise
         except (OSError, ValueError, UnicodeDecodeError) as exc:
             raise SeedError(f"Cannot read --message-file {message_file}: {exc}") from exc
-        red_msg = redact_event(message_body)
-        if red_msg.action != "keep" or red_msg.text != message_body:
-            raise SeedError("Redaction triggered on --message-file body")
-        _check_no_local_paths(message_body, "message_file")
+        if not message_body.strip():
+            message_body = None
+        else:
+            red_msg = redact_event(message_body)
+            if red_msg.action != "keep" or red_msg.text != message_body:
+                raise SeedError("Redaction triggered on --message-file body")
+            _check_no_local_paths(message_body, "message_file")
 
     changes: dict[str, dict[str, Any]] = {}
     seen_ids: set[str] = set()

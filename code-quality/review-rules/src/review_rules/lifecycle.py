@@ -14,7 +14,7 @@ import stat
 import subprocess
 import sys
 import unicodedata
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import date, timedelta
 from pathlib import Path
@@ -69,8 +69,7 @@ _RULE_RELPATH_RE = re.compile(r"^rules/(r-[a-z0-9]+(?:-[a-z0-9]+)*)\.yaml$")
 _EXCERPT_TOKEN_RE = re.compile(r"\[\s*/?\s*EXCERPT[\s_-]*DATA\s*\]", re.IGNORECASE)
 _MANUAL_COMMIT_RE = re.compile(r"^rules:\s*(?:activate|edit|reject|retire)\b")
 _AUTO_COMMIT_RE = re.compile(r"^rules:\s*auto-activate\s+(r-[a-z0-9]+(?:-[a-z0-9]+)*)\b")
-_BROAD_EXACT_GLOBS: frozenset[str] = frozenset({"*", "*.*", "**", "**/*", "**/*.*"})
-_BROAD_EXT_GLOB_RE = re.compile(r"^\*\*/\*\.[^/]+$")
+_WILDCARD_CHARS: frozenset[str] = frozenset("*?[")
 _WS_RE = re.compile(r"\s+")
 
 _COUNTABLE_CHAT_KINDS: frozenset[str] = frozenset(
@@ -276,10 +275,11 @@ def _restore_snapshots(
     tmp_dir = resolved_repo / ".git"
     for target, prior_bytes in snapshots.items():
         if prior_bytes is None:
-            with contextlib.suppress(FileNotFoundError):
+            with contextlib.suppress(OSError):
                 os.unlink(target)
         else:
-            write_atomic_nofollow(target, prior_bytes, tmp_dir=tmp_dir, mode=0o644, fsync=True)
+            with contextlib.suppress(OSError):
+                write_atomic_nofollow(target, prior_bytes, tmp_dir=tmp_dir, mode=0o644, fsync=True)
     if rel_paths:
         with contextlib.suppress(OSError, subprocess.TimeoutExpired, UnicodeDecodeError):
             rules.run_git(resolved_repo, ["reset", "-q", "--", *rel_paths], timeout=10.0)
@@ -362,6 +362,8 @@ def commit_rule_changes(
     lock_timeout: float = 30.0,
     refuse_existing: bool = False,
     dry_run: bool = False,
+    _lock_held: bool = False,
+    _pre_write_check: Callable[[Path], None] | None = None,
 ) -> CommitResult:
     """Validate, redact, atomically write, commit, and push rule changes to origin main."""
     if not changes:
@@ -402,9 +404,12 @@ def commit_rule_changes(
             message=message.strip(),
         )
 
-    ensure_store_dir()
-    try:
+    if _lock_held:
+        lock_ctx: contextlib.AbstractContextManager[None] = contextlib.nullcontext()
+    else:
+        ensure_store_dir()
         lock_ctx = rules.acquire_rules_repo_lock(timeout=lock_timeout)
+    try:
         with lock_ctx:
             resolved_repo = _verify_repo_structure(
                 repo_path, rel_paths, require_clean=True, check_schema=False
@@ -415,6 +420,8 @@ def commit_rule_changes(
             resolved_repo = _verify_repo_structure(
                 repo_path, rel_paths, require_clean=False, check_schema=True
             )
+            if _pre_write_check is not None:
+                _pre_write_check(resolved_repo)
 
             serialized, full_commit_msg = _validate_and_prepare_changes(
                 resolved_repo,
@@ -438,6 +445,9 @@ def commit_rule_changes(
                     snapshots[target] = None
                 except (OSError, ValueError, StoreInsecure) as exc:
                     raise LifecycleError(f"Cannot snapshot {rel_path}: {exc}") from exc
+
+            pre_head_proc = rules.run_git(resolved_repo, ["rev-parse", "HEAD"], timeout=10.0)
+            pre_head = pre_head_proc.stdout.strip() if pre_head_proc.returncode == 0 else None
 
             tmp_dir = resolved_repo / ".git"
             try:
@@ -472,9 +482,19 @@ def commit_rule_changes(
                         or f"exit {commit_proc.returncode}"
                     )
                     raise LifecycleError(f"git commit failed: {detail}")
-            except Exception as exc:
-                _restore_snapshots(resolved_repo, snapshots, rel_paths)
+            except BaseException as exc:
+                head_moved = False
+                with contextlib.suppress(OSError, subprocess.TimeoutExpired, UnicodeDecodeError):
+                    cur_head_proc = rules.run_git(
+                        resolved_repo, ["rev-parse", "HEAD"], timeout=10.0
+                    )
+                    if cur_head_proc.returncode == 0:
+                        head_moved = cur_head_proc.stdout.strip() != pre_head
+                if not head_moved:
+                    _restore_snapshots(resolved_repo, snapshots, rel_paths)
                 if isinstance(exc, LifecycleError):
+                    raise
+                if not isinstance(exc, Exception):
                     raise
                 raise LifecycleError(
                     f"Failed while writing/committing rule changes: {exc}"
@@ -537,10 +557,12 @@ def _resolve_existing_rule_path(repo_path: Path, rule_id: str) -> tuple[Path, st
     return target, rel_path
 
 
-def _read_and_validate_worktree_rule(
-    repo_path: Path, rule_id: str
+def _read_and_validate_rule_file(
+    target: Path,
+    *,
+    rel_path: str,
+    rule_id: str,
 ) -> tuple[str, dict[str, Any], str]:
-    target, rel_path = _resolve_existing_rule_path(repo_path, rule_id)
     try:
         raw = read_regular_nofollow(target, max_bytes=rules.MAX_RULE_BYTES, require_private=False)
     except FileNotFoundError as exc:
@@ -560,24 +582,36 @@ def _read_and_validate_worktree_rule(
     return rel_path, data, sha256
 
 
-def _maybe_pull_for_read(repo_path: Path, *, fetch: bool) -> Path:
+def _read_and_validate_worktree_rule(
+    repo_path: Path, rule_id: str
+) -> tuple[str, dict[str, Any], str]:
+    target, rel_path = _resolve_existing_rule_path(repo_path, rule_id)
+    return _read_and_validate_rule_file(target, rel_path=rel_path, rule_id=rule_id)
+
+
+def _maybe_pull_for_read_unlocked(repo_path: Path, *, fetch: bool) -> Path:
     if not fetch or os.environ.get("REVIEW_RULES_NO_FETCH") == "1":
         return _verify_repo_structure(repo_path, [], require_clean=False, check_schema=True)
+    resolved_repo = _verify_repo_structure(repo_path, [], require_clean=True, check_schema=False)
+    _pull_rebase_origin_main(resolved_repo)
+    return _verify_repo_structure(resolved_repo, [], require_clean=False, check_schema=True)
+
+
+@contextlib.contextmanager
+def _locked_read_repo(repo_path: Path, *, fetch: bool) -> Iterator[Path]:
     ensure_store_dir()
     try:
         with rules.acquire_rules_repo_lock(timeout=30.0):
-            resolved_repo = _verify_repo_structure(
-                repo_path, [], require_clean=True, check_schema=False
-            )
-            _pull_rebase_origin_main(resolved_repo)
-            return _verify_repo_structure(resolved_repo, [], require_clean=False, check_schema=True)
+            yield _maybe_pull_for_read_unlocked(repo_path, fetch=fetch)
     except TimeoutError as exc:
         raise LifecycleError(str(exc)) from exc
 
 
 def _iter_worktree_rules(resolved_repo: Path) -> list[tuple[str, dict[str, Any], str]]:
-    rules_dir = resolved_repo / "rules"
-    _lstat_non_symlink_dir(rules_dir, "rules directory")
+    verified_repo = _verify_repo_structure(
+        resolved_repo, [], require_clean=False, check_schema=True
+    )
+    rules_dir = verified_repo / "rules"
     out: list[tuple[str, dict[str, Any], str]] = []
     with os.scandir(rules_dir) as it:
         entries = sorted(it, key=lambda e: e.name)
@@ -592,7 +626,13 @@ def _iter_worktree_rules(resolved_repo: Path) -> list[tuple[str, dict[str, Any],
         stem = name[:-5]
         if not _RULE_ID_RE.fullmatch(stem):
             continue
-        rel_path, data, sha256 = _read_and_validate_worktree_rule(resolved_repo, stem)
+        target = Path(entry.path)
+        resolved_target = target.resolve()
+        if resolved_target.parent != rules_dir or resolved_target != rules_dir / name:
+            raise LifecycleError(f"Path escapes rules directory: rules/{name}")
+        rel_path, data, sha256 = _read_and_validate_rule_file(
+            target, rel_path=f"rules/{name}", rule_id=stem
+        )
         out.append((rel_path, data, sha256))
     return out
 
@@ -634,53 +674,57 @@ def show_rule(
     """Return a rule's fields and current on-disk sha256."""
     _validate_rule_id(rule_id)
     target_repo = Path(repo_path) if repo_path is not None else get_repo_path()
-    resolved_repo = _maybe_pull_for_read(target_repo, fetch=fetch)
-    _rel_path, data, sha256 = _read_and_validate_worktree_rule(resolved_repo, rule_id)
-    return {**data, "sha256": sha256}
+    with _locked_read_repo(target_repo, fetch=fetch) as resolved_repo:
+        _rel_path, data, sha256 = _read_and_validate_worktree_rule(resolved_repo, rule_id)
+        return {**data, "sha256": sha256}
 
 
-def get_recent_auto(*, repo_path: Path | None = None) -> list[dict[str, Any]]:
+def get_recent_auto(
+    *,
+    repo_path: Path | None = None,
+    fetch: bool = True,
+) -> list[dict[str, Any]]:
     """List active rules auto-activated since the last manual lifecycle commit."""
     target_repo = Path(repo_path) if repo_path is not None else get_repo_path()
-    resolved_repo = _verify_repo_structure(target_repo, [], require_clean=False, check_schema=True)
-    try:
-        log_proc = rules.run_git(resolved_repo, ["log", "--format=%s"], timeout=10.0)
-    except (OSError, subprocess.TimeoutExpired, UnicodeDecodeError) as exc:
-        raise LifecycleError(f"git log failed: {exc}") from exc
-    if log_proc.returncode != 0:
-        raise LifecycleError(f"git log failed: {log_proc.stderr.strip() or 'git error'}")
-
-    auto_ids: list[str] = []
-    seen_ids: set[str] = set()
-    for line in log_proc.stdout.splitlines():
-        subj = line.strip()
-        if _MANUAL_COMMIT_RE.match(subj):
-            break
-        m = _AUTO_COMMIT_RE.match(subj)
-        if m is not None:
-            rid = m.group(1)
-            if rid not in seen_ids:
-                seen_ids.add(rid)
-                auto_ids.append(rid)
-
-    items: list[dict[str, Any]] = []
-    for rid in auto_ids:
+    with _locked_read_repo(target_repo, fetch=fetch) as resolved_repo:
         try:
-            _rel, data, sha256 = _read_and_validate_worktree_rule(resolved_repo, rid)
-        except LifecycleError:
-            continue
-        if data.get("status") != "active":
-            continue
-        items.append(
-            {
-                "id": data["id"],
-                "sha256": sha256,
-                "statement": data["statement"],
-                "scope": data["scope"],
-                "approved": data.get("approved"),
-            }
-        )
-    return items
+            log_proc = rules.run_git(resolved_repo, ["log", "--format=%s"], timeout=10.0)
+        except (OSError, subprocess.TimeoutExpired, UnicodeDecodeError) as exc:
+            raise LifecycleError(f"git log failed: {exc}") from exc
+        if log_proc.returncode != 0:
+            raise LifecycleError(f"git log failed: {log_proc.stderr.strip() or 'git error'}")
+
+        auto_ids: list[str] = []
+        seen_ids: set[str] = set()
+        for line in log_proc.stdout.splitlines():
+            subj = line.strip()
+            if _MANUAL_COMMIT_RE.match(subj):
+                break
+            m = _AUTO_COMMIT_RE.match(subj)
+            if m is not None:
+                rid = m.group(1)
+                if rid not in seen_ids:
+                    seen_ids.add(rid)
+                    auto_ids.append(rid)
+
+        items: list[dict[str, Any]] = []
+        for rid in auto_ids:
+            try:
+                _rel, data, sha256 = _read_and_validate_worktree_rule(resolved_repo, rid)
+            except LifecycleError:
+                continue
+            if data.get("status") != "active":
+                continue
+            items.append(
+                {
+                    "id": data["id"],
+                    "sha256": sha256,
+                    "statement": data["statement"],
+                    "scope": data["scope"],
+                    "approved": data.get("approved"),
+                }
+            )
+        return items
 
 
 def get_candidates(
@@ -690,8 +734,8 @@ def get_candidates(
 ) -> list[dict[str, Any]]:
     """Return candidate rules enriched with DB event counts and sanitized excerpts."""
     target_repo = Path(repo_path) if repo_path is not None else get_repo_path()
-    resolved_repo = _maybe_pull_for_read(target_repo, fetch=fetch)
-    entries = _iter_worktree_rules(resolved_repo)
+    with _locked_read_repo(target_repo, fetch=fetch) as resolved_repo:
+        entries = _iter_worktree_rules(resolved_repo)
     candidates = [
         (data, sha256) for _rel, data, sha256 in entries if data.get("status") == "candidate"
     ]
@@ -839,6 +883,35 @@ def _append_rationale_note(existing: str, prefix: str, reason: str) -> str:
     return note
 
 
+_ZERO_COUNTERS: dict[str, int] = {
+    "loaded": 0,
+    "fired": 0,
+    "verified": 0,
+    "false_positive": 0,
+    "accepted": 0,
+    "dismissed": 0,
+}
+
+
+def _load_counters_by_id(conn: sqlite3.Connection) -> dict[str, dict[str, int]]:
+    out: dict[str, dict[str, int]] = {}
+    for row in conn.execute(
+        """
+        SELECT rule_id, loaded, fired, verified, false_positive, accepted, dismissed
+        FROM rule_counters
+        """
+    ):
+        out[str(row["rule_id"])] = {
+            "loaded": int(row["loaded"]),
+            "fired": int(row["fired"]),
+            "verified": int(row["verified"]),
+            "false_positive": int(row["false_positive"]),
+            "accepted": int(row["accepted"]),
+            "dismissed": int(row["dismissed"]),
+        }
+    return out
+
+
 def approve_rule(
     rule_id: str,
     *,
@@ -850,29 +923,36 @@ def approve_rule(
     """Approve a candidate rule (candidate -> active) and commit/push."""
     _validate_rule_id(rule_id)
     target_repo = Path(repo_path) if repo_path is not None else get_repo_path()
-    rel_path, data, sha256 = _read_and_validate_worktree_rule(target_repo, rule_id)
-    if sha256 != expect_sha256:
-        raise LifecycleError("rule changed since you reviewed it")
-    if data.get("status") != "candidate":
-        raise LifecycleError(
-            f"approve requires status 'candidate' (rule {rule_id} is {data.get('status')!r})"
-        )
+    ensure_store_dir()
+    try:
+        with rules.acquire_rules_repo_lock(timeout=30.0):
+            rel_path, data, sha256 = _read_and_validate_worktree_rule(target_repo, rule_id)
+            if sha256 != expect_sha256:
+                raise LifecycleError("rule changed since you reviewed it")
+            if data.get("status") != "candidate":
+                status_val = data.get("status")
+                raise LifecycleError(
+                    f"approve requires status 'candidate' (rule {rule_id} is {status_val!r})"
+                )
 
-    edits = _read_edits_file(edits_file) if edits_file is not None else {}
-    updated = _apply_edits(data, edits)
-    today = today_fn() if today_fn is not None else date.today()
-    today_iso = today.isoformat()
-    updated["status"] = "active"
-    updated["trial"] = True
-    updated["approved"] = {"by": "owner", "at": today_iso}
-    updated["review_by"] = (today + timedelta(days=_TRIAL_DAYS)).isoformat()
+            edits = _read_edits_file(edits_file) if edits_file is not None else {}
+            updated = _apply_edits(data, edits)
+            today = today_fn() if today_fn is not None else date.today()
+            today_iso = today.isoformat()
+            updated["status"] = "active"
+            updated["trial"] = True
+            updated["approved"] = {"by": "owner", "at": today_iso}
+            updated["review_by"] = (today + timedelta(days=_TRIAL_DAYS)).isoformat()
 
-    return commit_rule_changes(
-        target_repo,
-        {rel_path: updated},
-        f"rules: activate {rule_id}",
-        expected_sha256={rel_path: expect_sha256},
-    )
+            return commit_rule_changes(
+                target_repo,
+                {rel_path: updated},
+                f"rules: activate {rule_id}",
+                expected_sha256={rel_path: expect_sha256},
+                _lock_held=True,
+            )
+    except TimeoutError as exc:
+        raise LifecycleError(str(exc)) from exc
 
 
 def edit_rule(
@@ -886,33 +966,40 @@ def edit_rule(
     """Edit an active rule (or refresh review_by with {}) and promote approved.by to owner."""
     _validate_rule_id(rule_id)
     target_repo = Path(repo_path) if repo_path is not None else get_repo_path()
-    rel_path, data, sha256 = _read_and_validate_worktree_rule(target_repo, rule_id)
-    if sha256 != expect_sha256:
-        raise LifecycleError("rule changed since you reviewed it")
-    if data.get("status") != "active":
-        raise LifecycleError(
-            f"edit requires status 'active' (rule {rule_id} is {data.get('status')!r})"
-        )
+    ensure_store_dir()
+    try:
+        with rules.acquire_rules_repo_lock(timeout=30.0):
+            rel_path, data, sha256 = _read_and_validate_worktree_rule(target_repo, rule_id)
+            if sha256 != expect_sha256:
+                raise LifecycleError("rule changed since you reviewed it")
+            if data.get("status") != "active":
+                raise LifecycleError(
+                    f"edit requires status 'active' (rule {rule_id} is {data.get('status')!r})"
+                )
 
-    edits = _read_edits_file(edits_file)
-    updated = _apply_edits(data, edits)
-    today = today_fn() if today_fn is not None else date.today()
-    today_iso = today.isoformat()
-    existing_approved = updated.get("approved")
-    existing_at = (
-        existing_approved.get("at")
-        if isinstance(existing_approved, dict) and isinstance(existing_approved.get("at"), str)
-        else None
-    )
-    updated["approved"] = {"by": "owner", "at": existing_at or today_iso}
-    updated["review_by"] = (today + timedelta(days=_TRIAL_DAYS)).isoformat()
+            edits = _read_edits_file(edits_file)
+            updated = _apply_edits(data, edits)
+            today = today_fn() if today_fn is not None else date.today()
+            today_iso = today.isoformat()
+            existing_approved = updated.get("approved")
+            existing_at = (
+                existing_approved.get("at")
+                if isinstance(existing_approved, dict)
+                and isinstance(existing_approved.get("at"), str)
+                else None
+            )
+            updated["approved"] = {"by": "owner", "at": existing_at or today_iso}
+            updated["review_by"] = (today + timedelta(days=_TRIAL_DAYS)).isoformat()
 
-    return commit_rule_changes(
-        target_repo,
-        {rel_path: updated},
-        f"rules: edit {rule_id}",
-        expected_sha256={rel_path: expect_sha256},
-    )
+            return commit_rule_changes(
+                target_repo,
+                {rel_path: updated},
+                f"rules: edit {rule_id}",
+                expected_sha256={rel_path: expect_sha256},
+                _lock_held=True,
+            )
+    except TimeoutError as exc:
+        raise LifecycleError(str(exc)) from exc
 
 
 def reject_rule(
@@ -927,25 +1014,31 @@ def reject_rule(
     _validate_rule_id(rule_id)
     reason_text = _read_reason(reason=reason, reason_file=reason_file)
     target_repo = Path(repo_path) if repo_path is not None else get_repo_path()
-    rel_path, data, sha256 = _read_and_validate_worktree_rule(target_repo, rule_id)
-    if sha256 != expect_sha256:
-        raise LifecycleError("rule changed since you reviewed it")
-    if data.get("status") != "candidate":
-        raise LifecycleError(
-            f"reject requires status 'candidate' (rule {rule_id} is {data.get('status')!r})"
-        )
+    ensure_store_dir()
+    try:
+        with rules.acquire_rules_repo_lock(timeout=30.0):
+            rel_path, data, sha256 = _read_and_validate_worktree_rule(target_repo, rule_id)
+            if sha256 != expect_sha256:
+                raise LifecycleError("rule changed since you reviewed it")
+            if data.get("status") != "candidate":
+                raise LifecycleError(
+                    f"reject requires status 'candidate' (rule {rule_id} is {data.get('status')!r})"
+                )
 
-    updated = copy.deepcopy(data)
-    updated["status"] = "retired"
-    updated["rationale"] = _append_rationale_note(
-        str(updated.get("rationale", "")), "Rejected", reason_text
-    )
-    return commit_rule_changes(
-        target_repo,
-        {rel_path: updated},
-        f"rules: reject {rule_id}",
-        expected_sha256={rel_path: expect_sha256},
-    )
+            updated = copy.deepcopy(data)
+            updated["status"] = "retired"
+            updated["rationale"] = _append_rationale_note(
+                str(updated.get("rationale", "")), "Rejected", reason_text
+            )
+            return commit_rule_changes(
+                target_repo,
+                {rel_path: updated},
+                f"rules: reject {rule_id}",
+                expected_sha256={rel_path: expect_sha256},
+                _lock_held=True,
+            )
+    except TimeoutError as exc:
+        raise LifecycleError(str(exc)) from exc
 
 
 def retire_rule(
@@ -960,28 +1053,36 @@ def retire_rule(
     _validate_rule_id(rule_id)
     reason_text = _read_reason(reason=reason, reason_file=reason_file)
     target_repo = Path(repo_path) if repo_path is not None else get_repo_path()
-    read_repo = (
-        _maybe_pull_for_read(target_repo, fetch=True) if expect_sha256 is None else target_repo
-    )
-    rel_path, data, sha256 = _read_and_validate_worktree_rule(read_repo, rule_id)
-    if expect_sha256 is not None and sha256 != expect_sha256:
-        raise LifecycleError("rule changed since you reviewed it")
-    if data.get("status") != "active":
-        raise LifecycleError(
-            f"retire requires status 'active' (rule {rule_id} is {data.get('status')!r})"
-        )
+    ensure_store_dir()
+    try:
+        with rules.acquire_rules_repo_lock(timeout=30.0):
+            read_repo = (
+                _maybe_pull_for_read_unlocked(target_repo, fetch=True)
+                if expect_sha256 is None
+                else target_repo
+            )
+            rel_path, data, sha256 = _read_and_validate_worktree_rule(read_repo, rule_id)
+            if expect_sha256 is not None and sha256 != expect_sha256:
+                raise LifecycleError("rule changed since you reviewed it")
+            if data.get("status") != "active":
+                raise LifecycleError(
+                    f"retire requires status 'active' (rule {rule_id} is {data.get('status')!r})"
+                )
 
-    updated = copy.deepcopy(data)
-    updated["status"] = "retired"
-    updated["rationale"] = _append_rationale_note(
-        str(updated.get("rationale", "")), "Retired", reason_text
-    )
-    return commit_rule_changes(
-        read_repo,
-        {rel_path: updated},
-        f"rules: retire {rule_id}",
-        expected_sha256={rel_path: expect_sha256 or sha256},
-    )
+            updated = copy.deepcopy(data)
+            updated["status"] = "retired"
+            updated["rationale"] = _append_rationale_note(
+                str(updated.get("rationale", "")), "Retired", reason_text
+            )
+            return commit_rule_changes(
+                read_repo,
+                {rel_path: updated},
+                f"rules: retire {rule_id}",
+                expected_sha256={rel_path: expect_sha256 or sha256},
+                _lock_held=True,
+            )
+    except TimeoutError as exc:
+        raise LifecycleError(str(exc)) from exc
 
 
 def graduate_rules(
@@ -991,121 +1092,153 @@ def graduate_rules(
 ) -> dict[str, Any]:
     """Graduate active trial rules with >=1 strong accepted outcome to trial=False."""
     target_repo = Path(repo_path) if repo_path is not None else get_repo_path()
-    resolved_repo = _maybe_pull_for_read(target_repo, fetch=True)
-    entries = _iter_worktree_rules(resolved_repo)
-
-    conn = db.connect()
+    ensure_store_dir()
     try:
-        changes: dict[str, dict[str, Any]] = {}
-        expected_sha256: dict[str, str] = {}
-        graduated_ids: list[str] = []
-        for rel_path, data, sha256 in entries:
-            if data.get("status") != "active" or data.get("trial") is not True:
-                continue
-            rid = str(data["id"])
-            counters = db.counters(conn, rid)
-            if int(counters["accepted"]) >= 1:
-                updated = copy.deepcopy(data)
-                updated["trial"] = False
-                changes[rel_path] = updated
-                expected_sha256[rel_path] = sha256
-                graduated_ids.append(rid)
-    finally:
-        conn.close()
+        with rules.acquire_rules_repo_lock(timeout=30.0):
+            resolved_repo = _maybe_pull_for_read_unlocked(target_repo, fetch=True)
+            entries = _iter_worktree_rules(resolved_repo)
 
-    if not graduated_ids:
-        return {"graduated": [], "dry_run": dry_run, "committed": False, "pushed": False}
-    if dry_run:
-        return {"graduated": graduated_ids, "dry_run": True, "committed": False, "pushed": False}
+            conn = db.connect()
+            try:
+                counters_by_id = _load_counters_by_id(conn)
+            finally:
+                conn.close()
 
-    res = commit_rule_changes(
-        resolved_repo,
-        changes,
-        f"rules: graduate ({len(graduated_ids)})",
-        expected_sha256=expected_sha256,
-    )
-    return {
-        "graduated": graduated_ids,
-        "dry_run": False,
-        "committed": res.committed,
-        "pushed": res.pushed,
-    }
+            changes: dict[str, dict[str, Any]] = {}
+            expected_sha256: dict[str, str] = {}
+            graduated_ids: list[str] = []
+            for rel_path, data, sha256 in entries:
+                if data.get("status") != "active" or data.get("trial") is not True:
+                    continue
+                rid = str(data["id"])
+                counters = counters_by_id.get(rid, _ZERO_COUNTERS)
+                if counters["accepted"] >= 1:
+                    updated = copy.deepcopy(data)
+                    updated["trial"] = False
+                    changes[rel_path] = updated
+                    expected_sha256[rel_path] = sha256
+                    graduated_ids.append(rid)
+
+            if not graduated_ids:
+                return {"graduated": [], "dry_run": dry_run, "committed": False, "pushed": False}
+            if dry_run:
+                return {
+                    "graduated": graduated_ids,
+                    "dry_run": True,
+                    "committed": False,
+                    "pushed": False,
+                }
+
+            res = commit_rule_changes(
+                resolved_repo,
+                changes,
+                f"rules: graduate ({len(graduated_ids)})",
+                expected_sha256=expected_sha256,
+                _lock_held=True,
+            )
+            return {
+                "graduated": graduated_ids,
+                "dry_run": False,
+                "committed": res.committed,
+                "pushed": res.pushed,
+            }
+    except TimeoutError as exc:
+        raise LifecycleError(str(exc)) from exc
 
 
 def get_suggestions(
     *,
     repo_path: Path | None = None,
+    fetch: bool = True,
     today_fn: Callable[[], date] | None = None,
 ) -> list[dict[str, Any]]:
     """Suggest active rules for retirement or periodic review based on local DB counters."""
     target_repo = Path(repo_path) if repo_path is not None else get_repo_path()
-    resolved_repo = _verify_repo_structure(target_repo, [], require_clean=False, check_schema=True)
-    entries = _iter_worktree_rules(resolved_repo)
+    with _locked_read_repo(target_repo, fetch=fetch) as resolved_repo:
+        entries = _iter_worktree_rules(resolved_repo)
     today = today_fn() if today_fn is not None else date.today()
 
     conn = db.connect()
     try:
-        suggestions: list[dict[str, Any]] = []
-        for _rel_path, data, sha256 in entries:
-            if data.get("status") != "active":
-                continue
-            rid = str(data["id"])
-            c = db.counters(conn, rid)
-            reasons: list[str] = []
-
-            dismissed = int(c["dismissed"])
-            accepted = int(c["accepted"])
-            verified = int(c["verified"])
-            fp = int(c["false_positive"])
-            loaded = int(c["loaded"])
-            fired = int(c["fired"])
-
-            if dismissed >= 3 and accepted == 0:
-                reasons.append(f"dismissed {dismissed} times with 0 acceptances")
-
-            adjudicated = verified + fp
-            if adjudicated >= 5 and (fp / adjudicated) >= 0.5:
-                pct = round((100 * fp) / adjudicated)
-                reasons.append(f"false-positive rate {pct}% ({fp}/{adjudicated} adjudicated)")
-
-            if loaded >= 10 and fired == 0:
-                reasons.append(f"loaded {loaded} times and never fired")
-
-            review_by_raw = data.get("review_by")
-            if isinstance(review_by_raw, str):
-                try:
-                    if date.fromisoformat(review_by_raw) <= today:
-                        reasons.append(f"periodic review due ({review_by_raw})")
-                except ValueError:
-                    pass
-
-            if reasons:
-                suggestions.append(
-                    {
-                        "id": rid,
-                        "sha256": sha256,
-                        "statement": data["statement"],
-                        "review_by": data.get("review_by"),
-                        "reason": "; ".join(reasons),
-                        "reasons": reasons,
-                        "loaded": loaded,
-                        "fired": fired,
-                        "verified": verified,
-                        "false_positive": fp,
-                        "accepted": accepted,
-                        "dismissed": dismissed,
-                    }
-                )
-        return suggestions
+        counters_by_id = _load_counters_by_id(conn)
     finally:
         conn.close()
 
+    suggestions: list[dict[str, Any]] = []
+    for _rel_path, data, sha256 in entries:
+        if data.get("status") != "active":
+            continue
+        rid = str(data["id"])
+        c = counters_by_id.get(rid, _ZERO_COUNTERS)
+        reasons: list[str] = []
+
+        dismissed = c["dismissed"]
+        accepted = c["accepted"]
+        verified = c["verified"]
+        fp = c["false_positive"]
+        loaded = c["loaded"]
+        fired = c["fired"]
+
+        if dismissed >= 3 and accepted == 0:
+            reasons.append(f"dismissed {dismissed} times with 0 acceptances")
+
+        adjudicated = verified + fp
+        if adjudicated >= 5 and (fp / adjudicated) >= 0.5:
+            pct = round((100 * fp) / adjudicated)
+            reasons.append(f"false-positive rate {pct}% ({fp}/{adjudicated} adjudicated)")
+
+        if loaded >= 10 and fired == 0:
+            reasons.append(f"loaded {loaded} times and never fired")
+
+        review_by_raw = data.get("review_by")
+        if isinstance(review_by_raw, str):
+            try:
+                if date.fromisoformat(review_by_raw) <= today:
+                    reasons.append(f"periodic review due ({review_by_raw})")
+            except ValueError:
+                pass
+
+        if reasons:
+            suggestions.append(
+                {
+                    "id": rid,
+                    "sha256": sha256,
+                    "statement": data["statement"],
+                    "review_by": data.get("review_by"),
+                    "reason": "; ".join(reasons),
+                    "reasons": reasons,
+                    "loaded": loaded,
+                    "fired": fired,
+                    "verified": verified,
+                    "false_positive": fp,
+                    "accepted": accepted,
+                    "dismissed": dismissed,
+                }
+            )
+    return suggestions
+
 
 def _is_broad_glob(glob: str) -> bool:
-    g = glob.strip()
+    g = re.sub(r"/+", "/", glob.strip())
     while g.startswith("./"):
         g = g[2:]
-    return g in _BROAD_EXACT_GLOBS or _BROAD_EXT_GLOB_RE.fullmatch(g) is not None
+    g = g.strip("/")
+    if not g:
+        return True
+    segments: list[str] = []
+    for seg in g.split("/"):
+        if not seg or seg == ".":
+            continue
+        if seg == "**" and segments and segments[-1] == "**":
+            continue
+        segments.append(seg)
+    if not segments:
+        return True
+    dir_segments, final = segments[:-1], segments[-1]
+    if not all(any(ch in _WILDCARD_CHARS for ch in seg) for seg in dir_segments):
+        return False
+    final_wildcard_only = all(ch in "*?[]" for ch in final)
+    return final_wildcard_only or final[0] in _WILDCARD_CHARS
 
 
 def _event_work_unit(row: MappingLike) -> str | None:
@@ -1233,12 +1366,20 @@ def evaluate_auto_activate_candidate(
     return True, None
 
 
+class _DuplicateStatementSkip(Exception):
+    """Internal control-flow signal when post-pull active_statements collides."""
+
+
 def _fetch_evidence_rows(conn: sqlite3.Connection, event_ids: Sequence[str]) -> list[sqlite3.Row]:
     deduped = list(dict.fromkeys(event_ids))
-    rows: list[sqlite3.Row] = []
-    for eid in deduped:
-        row = conn.execute(
-            """
+    if not deduped:
+        return []
+    by_id: dict[str, sqlite3.Row] = {}
+    for start in range(0, len(deduped), 500):
+        chunk = deduped[start : start + 500]
+        placeholders = ",".join("?" for _ in chunk)
+        rows = conn.execute(
+            f"""
             SELECT
                 e.event_id,
                 e.session_id,
@@ -1258,13 +1399,13 @@ def _fetch_evidence_rows(conn: sqlite3.Connection, event_ids: Sequence[str]) -> 
                     LIMIT 1
                 ) AS label
             FROM events e
-            WHERE e.event_id = ?
+            WHERE e.event_id IN ({placeholders})
             """,
-            (eid,),
-        ).fetchone()
-        if row is not None:
-            rows.append(row)
-    return rows
+            tuple(chunk),
+        ).fetchall()
+        for row in rows:
+            by_id[str(row["event_id"])] = row
+    return [by_id[eid] for eid in deduped if eid in by_id]
 
 
 def auto_activate_rules(
@@ -1284,20 +1425,6 @@ def auto_activate_rules(
         }
 
     target_repo = Path(repo_path) if repo_path is not None else get_repo_path()
-    resolved_repo = _maybe_pull_for_read(target_repo, fetch=True)
-    entries = _iter_worktree_rules(resolved_repo)
-
-    active_statements: set[str] = {
-        rules.normalize_text(str(data["statement"]))
-        for _rel, data, _sha in entries
-        if data.get("status") == "active"
-    }
-    candidates = [
-        (rel_path, data, sha256)
-        for rel_path, data, sha256 in entries
-        if data.get("status") == "candidate"
-    ]
-
     today = today_fn() if today_fn is not None else date.today()
     today_iso = today.isoformat()
     review_by_iso = (today + timedelta(days=_TRIAL_DAYS)).isoformat()
@@ -1306,44 +1433,81 @@ def auto_activate_rules(
     skipped: list[tuple[str, str]] = []
     any_pushed = False
 
-    conn = db.connect()
+    ensure_store_dir()
     try:
-        for rel_path, data, sha256 in candidates:
-            rid = str(data["id"])
-            ev_ids = [
-                ev["event_id"]
-                for ev in data.get("evidence", [])
-                if isinstance(ev, dict) and isinstance(ev.get("event_id"), str)
+        with rules.acquire_rules_repo_lock(timeout=30.0):
+            resolved_repo = _maybe_pull_for_read_unlocked(target_repo, fetch=True)
+            entries = _iter_worktree_rules(resolved_repo)
+
+            active_statements: set[str] = {
+                rules.normalize_text(str(data["statement"]))
+                for _rel, data, _sha in entries
+                if data.get("status") == "active"
+            }
+            candidates = [
+                (rel_path, data, sha256)
+                for rel_path, data, sha256 in entries
+                if data.get("status") == "candidate"
             ]
-            ev_rows = _fetch_evidence_rows(conn, ev_ids)
-            ok, reason = evaluate_auto_activate_candidate(data, ev_rows, active_statements)
-            if not ok:
-                skipped.append((rid, reason or "threshold not met"))
-                continue
 
-            norm_stmt = rules.normalize_text(str(data["statement"]))
-            if dry_run:
-                active_statements.add(norm_stmt)
-                activated.append(rid)
-                continue
+            conn = db.connect()
+            try:
+                for rel_path, data, sha256 in candidates:
+                    rid = str(data["id"])
+                    ev_ids = [
+                        ev["event_id"]
+                        for ev in data.get("evidence", [])
+                        if isinstance(ev, dict) and isinstance(ev.get("event_id"), str)
+                    ]
+                    ev_rows = _fetch_evidence_rows(conn, ev_ids)
+                    ok, reason = evaluate_auto_activate_candidate(data, ev_rows, active_statements)
+                    if not ok:
+                        skipped.append((rid, reason or "threshold not met"))
+                        continue
 
-            updated = copy.deepcopy(data)
-            updated["status"] = "active"
-            updated["trial"] = True
-            updated["approved"] = {"by": "auto-activate", "at": today_iso}
-            updated["review_by"] = review_by_iso
+                    norm_stmt = rules.normalize_text(str(data["statement"]))
+                    if dry_run:
+                        active_statements.add(norm_stmt)
+                        activated.append(rid)
+                        continue
 
-            res = commit_rule_changes(
-                resolved_repo,
-                {rel_path: updated},
-                f"rules: auto-activate {rid}",
-                expected_sha256={rel_path: sha256},
-            )
-            any_pushed = res.pushed
-            active_statements.add(norm_stmt)
-            activated.append(rid)
-    finally:
-        conn.close()
+                    updated = copy.deepcopy(data)
+                    updated["status"] = "active"
+                    updated["trial"] = True
+                    updated["approved"] = {"by": "auto-activate", "at": today_iso}
+                    updated["review_by"] = review_by_iso
+
+                    def _check_post_pull_duplicates(repo_root: Path, stmt: str = norm_stmt) -> None:
+                        latest_entries = _iter_worktree_rules(repo_root)
+                        latest_active = {
+                            rules.normalize_text(str(d["statement"]))
+                            for _p, d, _s in latest_entries
+                            if d.get("status") == "active"
+                        }
+                        active_statements.update(latest_active)
+                        if stmt in latest_active:
+                            raise _DuplicateStatementSkip
+
+                    try:
+                        res = commit_rule_changes(
+                            resolved_repo,
+                            {rel_path: updated},
+                            f"rules: auto-activate {rid}",
+                            expected_sha256={rel_path: sha256},
+                            _lock_held=True,
+                            _pre_write_check=_check_post_pull_duplicates,
+                        )
+                    except _DuplicateStatementSkip:
+                        skipped.append((rid, "duplicate active statement"))
+                        continue
+
+                    any_pushed = res.pushed
+                    active_statements.add(norm_stmt)
+                    activated.append(rid)
+            finally:
+                conn.close()
+    except TimeoutError as exc:
+        raise LifecycleError(str(exc)) from exc
 
     return {
         "disabled": False,
@@ -1363,7 +1527,6 @@ def _handle_write_cli(fn: Callable[[], CommitResult]) -> int:
         return 1
     except LifecycleError as exc:
         print(f"error: {exc}", file=sys.stderr)
-        print("pushed: no")
         return 1
     print("pushed: yes")
     return 0
@@ -1390,7 +1553,7 @@ def _cmd_show(args: argparse.Namespace) -> int:
 
 def _cmd_recent_auto(args: argparse.Namespace) -> int:
     try:
-        items = get_recent_auto()
+        items = get_recent_auto(fetch=not bool(args.no_fetch))
     except LifecycleError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
@@ -1480,7 +1643,6 @@ def _cmd_graduate(args: argparse.Namespace) -> int:
         return 1
     except LifecycleError as exc:
         print(f"error: {exc}", file=sys.stderr)
-        print("pushed: no")
         return 1
     graduated = res["graduated"]
     if not graduated:
@@ -1497,7 +1659,7 @@ def _cmd_graduate(args: argparse.Namespace) -> int:
 
 def _cmd_suggestions(args: argparse.Namespace) -> int:
     try:
-        items = get_suggestions()
+        items = get_suggestions(fetch=not bool(args.no_fetch))
     except LifecycleError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
@@ -1549,7 +1711,6 @@ def _cmd_auto_activate(args: argparse.Namespace) -> int:
         return 1
     except LifecycleError as exc:
         print(f"error: {exc}", file=sys.stderr)
-        print("pushed: no")
         return 1
 
     if res["disabled"]:
@@ -1561,9 +1722,9 @@ def _cmd_auto_activate(args: argparse.Namespace) -> int:
     for rid in res["activated"]:
         prefix = "would activate" if args.dry_run else "activated"
         print(f"{prefix}: {rid}")
+    print(f"activated {len(res['activated'])}, skipped {len(res['skipped'])}")
     if res["activated"] and not args.dry_run:
         print("pushed: yes" if res["pushed"] else "pushed: no")
-    print(f"activated {len(res['activated'])}, skipped {len(res['skipped'])}")
     return 0
 
 
@@ -1581,6 +1742,7 @@ def register_subparsers(subparsers: argparse._SubParsersAction[argparse.Argument
         "recent-auto",
         help="List active rules auto-activated since the last manual lifecycle commit.",
     )
+    ra_p.add_argument("--no-fetch", action="store_true", help="Skip git pull --rebase origin main.")
     ra_p.add_argument("--json", action="store_true", help="Output JSON.")
     ra_p.set_defaults(func=_cmd_recent_auto)
 
@@ -1628,6 +1790,9 @@ def register_subparsers(subparsers: argparse._SubParsersAction[argparse.Argument
     grad_p.set_defaults(func=_cmd_graduate)
 
     sug_p = subparsers.add_parser("suggestions", help="Show retirement/review suggestions.")
+    sug_p.add_argument(
+        "--no-fetch", action="store_true", help="Skip git pull --rebase origin main."
+    )
     sug_p.add_argument("--json", action="store_true", help="Output JSON.")
     sug_p.set_defaults(func=_cmd_suggestions)
 

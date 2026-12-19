@@ -41,6 +41,7 @@ from review_rules.rules import (
 )
 from review_rules.select import (
     LANGUAGE_EXTENSIONS,
+    MAX_FILES_BYTES,
     file_language,
     normalize_changed_files,
     parse_remote_url,
@@ -660,6 +661,64 @@ class TestCapAndRank:
         finally:
             conn.close()
 
+    def test_verifier_capped_at_2n_across_three_reviewers(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        _set_env(monkeypatch, tmp_path)
+        files_list = tmp_path / "files.txt"
+        files_list.write_text("src/a.py\n", encoding="utf-8")
+
+        # 12 unique rules per reviewer across 3 reviewers = 36 unique rules > 30 (2 * cap).
+        rules_list: list[Rule] = []
+        for prefix, schema_rev in (
+            ("sec", "security"),
+            ("cor", "correctness"),
+            ("prf", "performance"),
+        ):
+            for i in range(12):
+                rules_list.append(
+                    _make_rule(
+                        f"r-{prefix}-{i:02d}",
+                        category=schema_rev,
+                        reviewers=(schema_rev,),
+                    )
+                )
+
+        def _loader(*, fetch: bool = True) -> LoadResult:
+            _ = fetch
+            return LoadResult(
+                sha="d" * 40,
+                fetched=False,
+                fetch_error=None,
+                active=tuple(rules_list),
+                candidates=(),
+                retired=(),
+                rejected=(),
+            )
+
+        res = select_rules(
+            skill="pr-review",
+            files_from=files_list,
+            reviewers=["Security", "Correctness", "Performance"],
+            repo="org/app",
+            repo_path=tmp_path,
+            rules_loader=_loader,
+        )
+        assert res["status"] == "ok"
+        for name in ("Security", "Correctness", "Performance"):
+            assert len(res["per_reviewer"][name]["rule_ids"]) == 12
+        assert len(res["verifier"]["rule_ids"]) == 30
+
+        conn = db.connect()
+        try:
+            ver_count = conn.execute(
+                "SELECT COUNT(*) FROM loaded WHERE run_id = ? AND reviewer = 'verifier'",
+                (res["run_id"],),
+            ).fetchone()[0]
+            assert ver_count == 30
+        finally:
+            conn.close()
+
 
 class TestRender:
     def test_render_distinct_closings_and_tilde_and_control_stripping(self) -> None:
@@ -727,6 +786,15 @@ class TestDegradeAndPersistence:
         assert parse_remote_url("https://token@github.com/owner/repo") == "owner/repo"
         assert parse_remote_url("/local/path") is None
         assert parse_remote_url("https://[broken/owner/repo") is None
+
+    def test_resolve_repo_local_upstream_falls_back_to_origin(self, tmp_path: Path) -> None:
+        r_fallback = tmp_path / "local-upstream-fallback"
+        _init_git_checkout(
+            r_fallback,
+            remote_origin="git@github.com:org/real-repo.git",
+            remote_upstream=str(tmp_path / "local-upstream.git"),
+        )
+        assert resolve_repo(r_fallback) == "org/real-repo"
 
     def test_missing_repo_degrades_exit_0_with_run_row(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
@@ -1031,6 +1099,51 @@ class TestDegradeAndPersistence:
             assert {r["reviewer"] for r in loaded} == {"*", "verifier"}
         finally:
             conn.close()
+
+    def test_files_from_exceeding_max_files_bytes_degrades_unavailable(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        _set_env(monkeypatch, tmp_path)
+
+        def _loader(*, fetch: bool = True) -> LoadResult:
+            _ = fetch
+            return LoadResult(
+                sha="1" * 40,
+                fetched=False,
+                fetch_error=None,
+                active=(_make_rule("r-sec", reviewers=("security",)),),
+                candidates=(),
+                retired=(),
+                rejected=(),
+            )
+
+        oversized_bytes = b"a" * (MAX_FILES_BYTES + 1)
+        res_stdin = select_rules(
+            skill="pr-review",
+            files_from="-",
+            reviewers=["Security"],
+            repo="org/app",
+            repo_path=tmp_path,
+            rules_loader=_loader,
+            stdin_stream=io.BytesIO(oversized_bytes),
+        )
+        assert res_stdin["status"] == "unavailable"
+        assert res_stdin["run_id"] is not None
+        assert res_stdin["banner"].startswith("rules: unavailable (")
+
+        oversized_file = tmp_path / "oversized_files.txt"
+        oversized_file.write_bytes(oversized_bytes)
+        res_file = select_rules(
+            skill="pr-review",
+            files_from=oversized_file,
+            reviewers=["Security"],
+            repo="org/app",
+            repo_path=tmp_path,
+            rules_loader=_loader,
+        )
+        assert res_file["status"] == "unavailable"
+        assert res_file["run_id"] is not None
+        assert res_file["banner"].startswith("rules: unavailable (")
 
     def test_cli_subprocess_select_no_fetch_json(
         self, tmp_path: Path, rules_repo: RulesRepo

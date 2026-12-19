@@ -43,7 +43,7 @@ Extract from `$ARGUMENTS`:
 1. Verify `gh` CLI is available: `gh --version`. If not found, stop with:
    "gh CLI not found. Install it from https://cli.github.com and authenticate with `gh auth login`."
 
-2. Parse and validate the PR URL: extract `{url_owner}/{url_repo}` (`^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$`, no `.`/`..` segments) and `{number}` (`^[0-9]+$`). Store `{repo} = {url_owner}/{url_repo}`.
+2. Validate the entire `<PR-URL>` against `^https://github\.com/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/pull/[0-9]+/?$`, rejecting `.` or `..` segments in `{url_owner}` or `{url_repo}`. Extract `{repo} = {url_owner}/{url_repo}` and `{number}` (`^[0-9]+$`).
 
 3. Verify the CWD repo matches the PR repo:
    ```
@@ -54,8 +54,10 @@ Extract from `$ARGUMENTS`:
 
 ### Fetch PR Metadata
 
+Invoke `gh` with only the validated `{number}` and `{repo}` (never interpolate raw `<PR-URL>` into Bash):
+
 ```
-gh pr view <PR-URL> --json headRefName,baseRefName,number,title,additions,deletions,changedFiles,files,body,state,isDraft
+gh pr view {number} -R {repo} --json headRefName,baseRefName,number,title,additions,deletions,changedFiles,files,body,state,isDraft
 ```
 
 Store: head branch, base branch, PR number, title, body, additions, deletions, changed file count,
@@ -290,7 +292,7 @@ The verifier assigns each finding to one of the 7 categories defined in `reviewe
 
 ### Record Findings
 
-Skip when `{run_id}` is null (runs even on the "Verification failed — all unverified" path). Following `[{skill_dir}/../../references/review-rules-integration.md](../../references/review-rules-integration.md)`, build the JSON array (`{reviewer, category, rule, path, line, anchor: null, description, verdict, classification}`; `location` split on last `:`, range `a-b` uses `a`), `Write` to `<scratch>/findings.txt`, run `RR_CLI record --run-id {run_id} --findings-file <scratch>/findings.txt`, and attach each returned `finding_key`.
+Skip when `{run_id}` is null (runs even on the "Verification failed — all unverified" path). Following `[{skill_dir}/../../references/review-rules-integration.md](../../references/review-rules-integration.md)`, build the JSON array (`{reviewer, category, rule, path, line, anchor: null, description, verdict, classification}`; `location` split on last `:`, range `a-b` uses `a`), normalize `path` per the reference (convert `\` to `/`, strip `./` and trailing `/`, relativize `{review_root}/`, map out-of-repo plan paths to `plan/<basename>`, map empty/leading-`-`/`..` paths to `"unknown"`), `Write` to `<scratch>/findings.txt`, run `RR_CLI record --run-id {run_id} --findings-file <scratch>/findings.txt`, and attach each returned `finding_key`.
 
 ### Filter
 

@@ -340,15 +340,15 @@ class TestPinnedLoading:
                 push=(idx == 4),
             )
 
-        orig_run = subprocess.run
+        orig_popen = subprocess.Popen
         git_cmds: list[list[str]] = []
 
-        def _spy_run(cmd: list[str], *args: Any, **kwargs: Any) -> Any:
+        def _spy_popen(cmd: list[str], *args: Any, **kwargs: Any) -> Any:
             if isinstance(cmd, list) and cmd and cmd[0] == "git":
                 git_cmds.append(cmd)
-            return orig_run(cmd, *args, **kwargs)
+            return orig_popen(cmd, *args, **kwargs)
 
-        monkeypatch.setattr(subprocess, "run", _spy_run)
+        monkeypatch.setattr(subprocess, "Popen", _spy_popen)
         res = load_rules(rules_repo.path, fetch=False)
         assert len(res.active) == 5
         cat_file_calls = [c for c in git_cmds if "cat-file" in c and "--batch" in c]

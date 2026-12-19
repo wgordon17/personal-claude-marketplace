@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -133,6 +134,7 @@ def normalize_finding_path(raw_path: Any) -> str:
     s = raw_path.strip(" ").replace("\\", "/")
     while s.startswith("./"):
         s = s[2:]
+    s = s.rstrip("/")
     try:
         return validate_repo_relpath(s, reject_dot_git=True)
     except ValueError as exc:
@@ -400,56 +402,62 @@ def fetch_file_at_ref(
     env["GH_PROMPT_DISABLED"] = "1"
 
     try:
-        proc = subprocess.Popen(
+        with subprocess.Popen(
             cmd,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             bufsize=0,
             env=env,
-        )
+        ) as proc:
+            assert proc.stdout is not None
+            deadline = time.monotonic() + timeout
+            chunks: list[bytes] = []
+            total = 0
+            failed = False
+            completed_read = False
+            sel = selectors.DefaultSelector()
+            try:
+                sel.register(proc.stdout, selectors.EVENT_READ)
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        failed = True
+                        break
+                    events = sel.select(timeout=remaining)
+                    if not events:
+                        failed = True
+                        break
+                    chunk = proc.stdout.read(65_536)
+                    if not chunk:
+                        completed_read = True
+                        break
+                    total += len(chunk)
+                    if total > MAX_GH_FETCH_BYTES:
+                        failed = True
+                        break
+                    chunks.append(chunk)
+            except OSError:
+                failed = True
+            finally:
+                sel.close()
+                if failed or not completed_read:
+                    with contextlib.suppress(OSError):
+                        proc.kill()
+                    with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                        proc.wait(timeout=5)
+                else:
+                    rem = max(0.1, deadline - time.monotonic())
+                    try:
+                        proc.wait(timeout=rem)
+                    except subprocess.TimeoutExpired:
+                        with contextlib.suppress(OSError):
+                            proc.kill()
+                        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                            proc.wait(timeout=5)
+                        failed = True
+            returncode = proc.returncode
     except OSError:
         return "error", None
-
-    assert proc.stdout is not None
-    deadline = time.monotonic() + timeout
-    chunks: list[bytes] = []
-    total = 0
-    failed = False
-    sel = selectors.DefaultSelector()
-    try:
-        sel.register(proc.stdout, selectors.EVENT_READ)
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                failed = True
-                break
-            events = sel.select(timeout=remaining)
-            if not events:
-                failed = True
-                break
-            chunk = proc.stdout.read(65_536)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > MAX_GH_FETCH_BYTES:
-                failed = True
-                break
-            chunks.append(chunk)
-    except OSError:
-        failed = True
-    finally:
-        sel.close()
-        if failed:
-            proc.kill()
-            proc.wait(timeout=5)
-        else:
-            rem = max(0.1, deadline - time.monotonic())
-            try:
-                proc.wait(timeout=rem)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=5)
-                failed = True
 
     if failed:
         return "error", None
@@ -461,7 +469,7 @@ def fetch_file_at_ref(
     if status == 404:
         return "not_found", None
     if status == 200:
-        if proc.returncode != 0:
+        if returncode != 0:
             return "error", None
         ctype = headers.get("content-type", "").lower()
         if ctype.startswith("application/json"):
@@ -754,8 +762,16 @@ def record_findings(
                 }
             )
 
-        if db_rows:
-            with db.transaction(conn):
+        with db.transaction(conn):
+            live_run = conn.execute(
+                "SELECT status FROM runs WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+            if live_run is None:
+                raise RecordInputError(f"Unknown run_id: {run_id}")
+            if live_run["status"] == "finalized":
+                raise RecordInputError(f"Cannot record findings into finalized run: {run_id}")
+            if db_rows:
                 conn.executemany(
                     """
                     INSERT INTO findings (
@@ -869,11 +885,48 @@ def _find_validated_memory_dir(root: Path) -> Path | None:
     return None
 
 
+def _load_dp_earliest_index(checkout_dir: Path) -> dict[str, datetime]:
+    """Load main worktree's review-decisions.json as fingerprint -> earliest decided_at UTC."""
+    try:
+        main_root = _find_main_worktree_safe(checkout_dir)
+        mem_dir = _find_validated_memory_dir(main_root)
+        if mem_dir is None:
+            return {}
+        dec_path = mem_dir / "review-decisions.json"
+        data = read_json_nofollow(dec_path, max_bytes=MAX_FILE_READ_BYTES, require_private=False)
+    except (OSError, ValueError, StoreInsecure, json.JSONDecodeError, UnicodeDecodeError):
+        return {}
+
+    if not isinstance(data, dict):
+        return {}
+    decisions = data.get("decisions")
+    if not isinstance(decisions, list):
+        return {}
+
+    index: dict[str, datetime] = {}
+    for entry in decisions:
+        if not isinstance(entry, dict):
+            continue
+        fp = entry.get("fingerprint")
+        decided_at = entry.get("decided_at")
+        if not isinstance(fp, str) or not fp or not isinstance(decided_at, str) or not decided_at:
+            continue
+        try:
+            dt = _parse_iso_dt(decided_at)
+        except ValueError:
+            continue
+        prev = index.get(fp)
+        if prev is None or dt < prev:
+            index[fp] = dt
+    return index
+
+
 def _is_dp_carried_over(
     *,
     dp: str,
     checkout_dir: Path,
     run_started_at: str | None,
+    dp_index: dict[str, datetime] | None = None,
 ) -> bool:
     """Best-effort check against main worktree's review-decisions.json."""
     if not run_started_at:
@@ -891,32 +944,12 @@ def _is_dp_carried_over(
 
     try:
         started_dt = _parse_iso_dt(run_started_at)
-        main_root = _find_main_worktree_safe(checkout_dir)
-        mem_dir = _find_validated_memory_dir(main_root)
-        if mem_dir is None:
-            return False
-        dec_path = mem_dir / "review-decisions.json"
-        data = read_json_nofollow(dec_path, max_bytes=MAX_FILE_READ_BYTES, require_private=False)
-    except (OSError, ValueError, StoreInsecure, json.JSONDecodeError, UnicodeDecodeError):
+    except ValueError:
         return False
 
-    if not isinstance(data, dict):
-        return False
-    decisions = data.get("decisions")
-    if not isinstance(decisions, list):
-        return False
-    for entry in decisions:
-        if not isinstance(entry, dict) or entry.get("fingerprint") != fp:
-            continue
-        decided_at = entry.get("decided_at")
-        if not isinstance(decided_at, str) or not decided_at:
-            continue
-        try:
-            if _parse_iso_dt(decided_at) < started_dt:
-                return True
-        except ValueError:
-            continue
-    return False
+    index = dp_index if dp_index is not None else _load_dp_earliest_index(checkout_dir)
+    earliest = index.get(fp)
+    return earliest is not None and earliest < started_dt
 
 
 def _detect_current_branch(repo_path: Path) -> str | None:
@@ -1017,16 +1050,63 @@ def record_outcomes(
 
         run_cache: dict[str, sqlite3.Row] = {}
         checkout_cache: dict[Path, tuple[str | None, str | None]] = {}
+        dp_index_cache: dict[Path, dict[str, datetime]] = {}
         resolved_items: list[dict[str, Any]] = []
+
+        all_fks = list(dict.fromkeys(item["finding_key"] for item in validated))
+        existing_fks: set[str] = set()
+        for start in range(0, len(all_fks), 500):
+            chunk = all_fks[start : start + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            for row in conn.execute(
+                f"SELECT DISTINCT finding_key FROM findings WHERE finding_key IN ({placeholders})",
+                tuple(chunk),
+            ):
+                existing_fks.add(str(row["finding_key"]))
 
         for item in validated:
             fk = item["finding_key"]
-            exists_row = conn.execute(
-                "SELECT 1 FROM findings WHERE finding_key = ? LIMIT 1",
-                (fk,),
-            ).fetchone()
-            if exists_row is None:
+            if fk not in existing_fks:
                 raise RecordInputError(f"Unknown finding_key: {fk}")
+
+        needed_started_fks = list(
+            dict.fromkeys(
+                item["finding_key"]
+                for item in validated
+                if item["run_id"] is None
+                and item["strength"] == "strong"
+                and item["source"] != "fix"
+                and not item["carried_over"]
+                and item["dp"]
+            )
+        )
+        latest_started_cache: dict[str, str] = {}
+        for start in range(0, len(needed_started_fks), 500):
+            chunk = needed_started_fks[start : start + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            for row in conn.execute(
+                f"""
+                SELECT finding_key, started_at
+                FROM (
+                    SELECT
+                        f.finding_key,
+                        r.started_at,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY f.finding_key
+                            ORDER BY r.started_at DESC, r.rowid DESC
+                        ) AS rn
+                    FROM findings f
+                    JOIN runs r ON r.run_id = f.run_id
+                    WHERE f.finding_key IN ({placeholders})
+                )
+                WHERE rn = 1
+                """,
+                tuple(chunk),
+            ):
+                latest_started_cache[str(row["finding_key"])] = str(row["started_at"])
+
+        for item in validated:
+            fk = item["finding_key"]
 
             run_id = item["run_id"]
             run_row: sqlite3.Row | None = None
@@ -1077,12 +1157,17 @@ def record_outcomes(
                 started_at = (
                     str(run_row["started_at"])
                     if run_row is not None
-                    else _latest_finding_run_started_at(conn, fk)
+                    else latest_started_cache.get(fk)
                 )
+                if checkout_dir not in dp_index_cache:
+                    dp_index_cache[checkout_dir] = (
+                        _load_dp_earliest_index(checkout_dir) if checkout_dir.is_dir() else {}
+                    )
                 if _is_dp_carried_over(
                     dp=item["dp"],
                     checkout_dir=checkout_dir,
                     run_started_at=started_at,
+                    dp_index=dp_index_cache[checkout_dir],
                 ):
                     eff_strength = "weak"
 
@@ -1122,7 +1207,7 @@ def record_outcomes(
                         ),
                     )
                     inserted = cur.rowcount > 0
-                    if entry["strength"] == "strong":
+                    if inserted and entry["strength"] == "strong":
                         if entry["kind"] == "dismissed":
                             reason = f"dismissed ({entry['source']}: {entry['ref'][:120]})"
                             conn.execute(
@@ -1155,21 +1240,6 @@ def record_outcomes(
         return {"recorded": sum(1 for r in out_results if r["inserted"]), "outcomes": out_results}
     finally:
         conn.close()
-
-
-def _latest_finding_run_started_at(conn: sqlite3.Connection, finding_key: str) -> str | None:
-    row = conn.execute(
-        """
-        SELECT r.started_at
-        FROM findings f
-        JOIN runs r ON r.run_id = f.run_id
-        WHERE f.finding_key = ?
-        ORDER BY r.started_at DESC, r.rowid DESC
-        LIMIT 1
-        """,
-        (finding_key,),
-    ).fetchone()
-    return str(row["started_at"]) if row is not None else None
 
 
 def reconcile_run(
@@ -1232,12 +1302,18 @@ def reconcile_run(
               AND f.anchor IS NOT NULL
               AND f.path IS NOT NULL
               AND (f.verdict IS NULL OR f.verdict != 'false_positive')
-              AND NOT EXISTS (
-                  SELECT 1 FROM outcomes o
-                  WHERE o.finding_key = f.finding_key
-                    AND o.strength = 'strong'
-                    AND o.kind = 'dismissed'
-              )
+              AND COALESCE(
+                  (
+                      SELECT o.kind
+                      FROM outcomes o
+                      WHERE o.finding_key = f.finding_key
+                        AND o.strength = 'strong'
+                        AND o.kind IN ('accepted', 'dismissed')
+                      ORDER BY o.ts DESC, o.rowid DESC
+                      LIMIT 1
+                  ),
+                  ''
+              ) != 'dismissed'
               AND NOT EXISTS (
                   SELECT 1 FROM findings cur
                   WHERE cur.run_id = ? AND cur.finding_key = f.finding_key
@@ -1408,6 +1484,9 @@ def _select_pr_from_list(
     return None
 
 
+_TERMINAL_MERGE_STATES: frozenset[str] = frozenset({"merged", "closed", "unresolvable"})
+
+
 def _upsert_merge_check(
     conn: sqlite3.Connection,
     *,
@@ -1416,8 +1495,8 @@ def _upsert_merge_check(
     state: str,
     attempts: int,
     checked_at: str,
-) -> None:
-    conn.execute(
+) -> bool:
+    cur = conn.execute(
         """
         INSERT INTO merge_checks (run_id, pr, state, attempts, checked_at)
         VALUES (?, ?, ?, ?, ?)
@@ -1426,9 +1505,323 @@ def _upsert_merge_check(
             state = excluded.state,
             attempts = excluded.attempts,
             checked_at = excluded.checked_at
+        WHERE merge_checks.state = 'open'
         """,
         (run_id, pr, state, attempts, checked_at),
     )
+    return cur.rowcount > 0
+
+
+def _mark_unresolvable(
+    conn: sqlite3.Connection,
+    *,
+    run_id: str,
+    pr: int | None,
+    attempts: int,
+    checked_at: str,
+    counts: dict[str, int],
+) -> None:
+    with db.transaction(conn):
+        live = conn.execute(
+            "SELECT state, attempts FROM merge_checks WHERE run_id = ?",
+            (run_id,),
+        ).fetchone()
+        if live is not None and live["state"] in _TERMINAL_MERGE_STATES:
+            return
+        cur_attempts = int(live["attempts"]) if live is not None else attempts
+        updated = _upsert_merge_check(
+            conn,
+            run_id=run_id,
+            pr=pr,
+            state="unresolvable",
+            attempts=cur_attempts,
+            checked_at=checked_at,
+        )
+    if updated:
+        counts["unresolvable"] += 1
+
+
+def _record_merge_error(
+    conn: sqlite3.Connection,
+    *,
+    run_id: str,
+    pr: int | None,
+    checked_at: str,
+    counts: dict[str, int],
+    in_transaction: bool = False,
+) -> None:
+    def _apply() -> str | None:
+        live = conn.execute(
+            "SELECT state, attempts FROM merge_checks WHERE run_id = ?",
+            (run_id,),
+        ).fetchone()
+        if live is not None and live["state"] in _TERMINAL_MERGE_STATES:
+            return None
+        current_attempts = int(live["attempts"]) if live is not None else 0
+        next_attempts = current_attempts + 1
+        next_state = "unresolvable" if next_attempts >= MERGE_CHECK_MAX_ATTEMPTS else "open"
+        updated = _upsert_merge_check(
+            conn,
+            run_id=run_id,
+            pr=pr,
+            state=next_state,
+            attempts=next_attempts,
+            checked_at=checked_at,
+        )
+        return next_state if updated else None
+
+    if in_transaction:
+        next_state = _apply()
+    else:
+        with db.transaction(conn):
+            next_state = _apply()
+    if next_state is not None:
+        counts["errors"] += 1
+        counts[next_state] += 1
+
+
+def _resolve_run_pr(
+    conn: sqlite3.Connection,
+    *,
+    run_id: str,
+    valid_repo: str,
+    branch: str | None,
+    prev_attempts: int,
+    started_at_dt: datetime,
+    now: datetime,
+    now_iso: str,
+    default_branch_cache: dict[str, str | None],
+    counts: dict[str, int],
+) -> tuple[int | None, bool]:
+    if branch is None or branch == "":
+        _mark_unresolvable(
+            conn,
+            run_id=run_id,
+            pr=None,
+            attempts=prev_attempts,
+            checked_at=now_iso,
+            counts=counts,
+        )
+        return None, True
+
+    try:
+        valid_branch = validate_branch(branch)
+    except RecordInputError:
+        _mark_unresolvable(
+            conn,
+            run_id=run_id,
+            pr=None,
+            attempts=prev_attempts,
+            checked_at=now_iso,
+            counts=counts,
+        )
+        return None, True
+
+    repo_key = valid_repo.lower()
+    if repo_key not in default_branch_cache:
+        default_branch_cache[repo_key] = _lookup_default_branch(valid_repo)
+    default_branch = default_branch_cache[repo_key]
+    if default_branch is None:
+        _record_merge_error(
+            conn,
+            run_id=run_id,
+            pr=None,
+            checked_at=now_iso,
+            counts=counts,
+        )
+        return None, True
+
+    if valid_branch == default_branch:
+        _mark_unresolvable(
+            conn,
+            run_id=run_id,
+            pr=None,
+            attempts=prev_attempts,
+            checked_at=now_iso,
+            counts=counts,
+        )
+        return None, True
+
+    try:
+        list_proc = _run_gh_command(
+            [
+                "pr",
+                "list",
+                f"-R={valid_repo}",
+                f"--head={valid_branch}",
+                "--author=@me",
+                "--state=all",
+                "--json",
+                "number,state,mergedAt,closedAt,createdAt",
+            ]
+        )
+        if list_proc.returncode != 0:
+            raise RuntimeError("gh pr list failed")
+        pr_list = json.loads(list_proc.stdout)
+        if not isinstance(pr_list, list):
+            raise ValueError("gh pr list output not a list")
+    except (
+        OSError,
+        subprocess.TimeoutExpired,
+        RuntimeError,
+        ValueError,
+        json.JSONDecodeError,
+    ):
+        _record_merge_error(
+            conn,
+            run_id=run_id,
+            pr=None,
+            checked_at=now_iso,
+            counts=counts,
+        )
+        return None, True
+
+    selected = _select_pr_from_list(pr_list, started_at_dt)
+    if selected is None:
+        age = now - started_at_dt
+        if age <= timedelta(days=MERGE_CHECK_PR_WAIT_DAYS):
+            with db.transaction(conn):
+                live = conn.execute(
+                    "SELECT state, attempts FROM merge_checks WHERE run_id = ?",
+                    (run_id,),
+                ).fetchone()
+                if live is None or live["state"] == "open":
+                    cur_attempts = int(live["attempts"]) if live is not None else prev_attempts
+                    if _upsert_merge_check(
+                        conn,
+                        run_id=run_id,
+                        pr=None,
+                        state="open",
+                        attempts=cur_attempts,
+                        checked_at=now_iso,
+                    ):
+                        counts["open"] += 1
+        else:
+            _mark_unresolvable(
+                conn,
+                run_id=run_id,
+                pr=None,
+                attempts=prev_attempts,
+                checked_at=now_iso,
+                counts=counts,
+            )
+        return None, True
+
+    return selected[0], False
+
+
+def _process_merged_pr(
+    conn: sqlite3.Connection,
+    *,
+    run_id: str,
+    pr_num: int,
+    valid_repo: str,
+    branch: str | None,
+    prev_attempts: int,
+    started_at_dt: datetime,
+    pr_info: dict[str, Any],
+    findings_list: list[tuple[str, str, str]],
+    file_fetch_cache: dict[tuple[str, str, str], tuple[str, str | None]],
+    now_iso: str,
+    counts: dict[str, int],
+) -> None:
+    merged_at_raw = pr_info.get("mergedAt")
+    try:
+        if not isinstance(merged_at_raw, str) or not merged_at_raw:
+            raise ValueError("missing mergedAt")
+        merged_at_dt = _parse_iso_dt(merged_at_raw)
+    except ValueError:
+        _record_merge_error(
+            conn,
+            run_id=run_id,
+            pr=pr_num,
+            checked_at=now_iso,
+            counts=counts,
+        )
+        return
+
+    if merged_at_dt <= started_at_dt:
+        _mark_unresolvable(
+            conn,
+            run_id=run_id,
+            pr=pr_num,
+            attempts=prev_attempts,
+            checked_at=now_iso,
+            counts=counts,
+        )
+        return
+
+    raw_mc = pr_info.get("mergeCommit")
+    merge_commit = raw_mc.get("oid") if isinstance(raw_mc, dict) else raw_mc
+    if not isinstance(merge_commit, str) or not _HEX40_LOWER_RE.fullmatch(merge_commit):
+        _record_merge_error(
+            conn,
+            run_id=run_id,
+            pr=pr_num,
+            checked_at=now_iso,
+            counts=counts,
+        )
+        return
+
+    had_error = False
+    to_upgrade: list[str] = []
+    for fk, rel_path, stored_anchor in findings_list:
+        cache_key = (valid_repo.lower(), merge_commit, rel_path)
+        if cache_key not in file_fetch_cache:
+            try:
+                file_fetch_cache[cache_key] = fetch_file_at_ref(valid_repo, rel_path, merge_commit)
+            except ValueError:
+                file_fetch_cache[cache_key] = ("error", None)
+
+        fetch_status, body_text = file_fetch_cache[cache_key]
+        if fetch_status == "error":
+            had_error = True
+        elif fetch_status == "not_found" or (
+            fetch_status == "ok"
+            and body_text is not None
+            and not _anchor_in_file(stored_anchor, body_text)
+        ):
+            to_upgrade.append(fk)
+
+    with db.transaction(conn):
+        for fk in to_upgrade:
+            cur = conn.execute(
+                """
+                INSERT OR IGNORE INTO outcomes (
+                    finding_key, kind, strength, source, ref, run_id, repo, branch, ts
+                ) VALUES (?, 'accepted', 'strong', 'merge', ?, ?, ?, ?, ?)
+                """,
+                (fk, merge_commit, run_id, valid_repo, branch, now_iso),
+            )
+            if cur.rowcount > 0:
+                counts["upgraded"] += cur.rowcount
+                conn.execute("DELETE FROM suppressions WHERE finding_key = ?", (fk,))
+
+        if had_error:
+            _record_merge_error(
+                conn,
+                run_id=run_id,
+                pr=pr_num,
+                checked_at=now_iso,
+                counts=counts,
+                in_transaction=True,
+            )
+        else:
+            live = conn.execute(
+                "SELECT state, attempts FROM merge_checks WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+            if live is None or live["state"] == "open":
+                cur_attempts = int(live["attempts"]) if live is not None else prev_attempts
+                if _upsert_merge_check(
+                    conn,
+                    run_id=run_id,
+                    pr=pr_num,
+                    state="merged",
+                    attempts=cur_attempts,
+                    checked_at=now_iso,
+                ):
+                    counts["merged"] += 1
 
 
 def merge_check(
@@ -1464,61 +1857,91 @@ def merge_check(
             """
         ).fetchall()
 
-        terminal_states = {"merged", "closed", "unresolvable"}
+        all_fks = list(dict.fromkeys(str(r["finding_key"]) for r in raw_outcomes))
+        all_out_run_ids = list(
+            dict.fromkeys(str(r["run_id"]) for r in raw_outcomes if r["run_id"] is not None)
+        )
+
+        runs_by_id: dict[str, sqlite3.Row] = {}
+        for start in range(0, len(all_out_run_ids), 500):
+            chunk = all_out_run_ids[start : start + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            for r in conn.execute(
+                f"""
+                SELECT r.run_id, r.repo, COALESCE(r.pr, mc.pr) AS pr, r.branch, r.started_at,
+                       mc.state AS mc_state, mc.attempts AS mc_attempts,
+                       mc.checked_at AS mc_checked_at
+                FROM runs r
+                LEFT JOIN merge_checks mc ON mc.run_id = r.run_id
+                WHERE r.run_id IN ({placeholders})
+                """,
+                tuple(chunk),
+            ):
+                runs_by_id[str(r["run_id"])] = r
+
+        findings_by_run_fk: dict[tuple[str, str], sqlite3.Row] = {}
+        latest_by_fk_repo_branch: dict[tuple[str, str, str], sqlite3.Row] = {}
+        for start in range(0, len(all_fks), 500):
+            chunk = all_fks[start : start + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            for r in conn.execute(
+                f"""
+                SELECT r.run_id, r.repo, COALESCE(r.pr, mc.pr) AS pr, r.branch, r.started_at,
+                       mc.state AS mc_state, mc.attempts AS mc_attempts,
+                       mc.checked_at AS mc_checked_at,
+                       f.finding_key AS finding_key,
+                       f.path AS path, f.anchor AS anchor, f.anchor_verified AS anchor_verified
+                FROM findings f
+                JOIN runs r ON r.run_id = f.run_id
+                LEFT JOIN merge_checks mc ON mc.run_id = r.run_id
+                WHERE f.finding_key IN ({placeholders})
+                ORDER BY r.started_at DESC, r.rowid DESC
+                """,
+                tuple(chunk),
+            ):
+                r_id = str(r["run_id"])
+                r_fk = str(r["finding_key"])
+                findings_by_run_fk[(r_id, r_fk)] = r
+                if r["repo"] is not None and r["branch"] is not None and r["branch"] != "":
+                    rb_key = (r_fk, str(r["repo"]).lower(), str(r["branch"]))
+                    if rb_key not in latest_by_fk_repo_branch:
+                        latest_by_fk_repo_branch[rb_key] = r
+
         run_info: dict[str, sqlite3.Row] = {}
         run_findings: dict[str, list[tuple[str, str, str]]] = {}
         seen_run_fk: set[tuple[str, str]] = set()
 
         for row in raw_outcomes:
             fk = str(row["finding_key"])
-            out_run_id = row["run_id"]
+            out_run_id = str(row["run_id"]) if row["run_id"] is not None else None
             out_repo = str(row["repo"]) if row["repo"] is not None else None
             out_branch = str(row["branch"]) if row["branch"] is not None else None
 
-            attributed_run: sqlite3.Row | None = None
-            finding_row: sqlite3.Row | None = None
+            attributed_run: sqlite3.Row | None = (
+                runs_by_id.get(out_run_id) if out_run_id is not None else None
+            )
+            finding_row: sqlite3.Row | None = (
+                findings_by_run_fk.get((out_run_id, fk))
+                if attributed_run is not None and out_run_id is not None
+                else None
+            )
 
-            if out_run_id is not None:
-                attributed_run = conn.execute(
-                    """
-                    SELECT r.run_id, r.repo, r.pr, r.branch, r.started_at,
-                           mc.state AS mc_state, mc.attempts AS mc_attempts
-                    FROM runs r
-                    LEFT JOIN merge_checks mc ON mc.run_id = r.run_id
-                    WHERE r.run_id = ?
-                    """,
-                    (str(out_run_id),),
-                ).fetchone()
-                if attributed_run is not None:
-                    finding_row = conn.execute(
-                        """
-                        SELECT path, anchor, anchor_verified
-                        FROM findings
-                        WHERE run_id = ? AND finding_key = ?
-                        """,
-                        (str(attributed_run["run_id"]), fk),
-                    ).fetchone()
-            elif out_repo is not None and out_branch is not None and out_branch != "":
-                matched = conn.execute(
-                    """
-                    SELECT r.run_id, r.repo, r.pr, r.branch, r.started_at,
-                           mc.state AS mc_state, mc.attempts AS mc_attempts,
-                           f.path AS path, f.anchor AS anchor, f.anchor_verified AS anchor_verified
-                    FROM findings f
-                    JOIN runs r ON r.run_id = f.run_id
-                    LEFT JOIN merge_checks mc ON mc.run_id = r.run_id
-                    WHERE f.finding_key = ?
-                      AND r.repo IS NOT NULL
-                      AND LOWER(r.repo) = LOWER(?)
-                      AND r.branch = ?
-                    ORDER BY r.started_at DESC, r.rowid DESC
-                    LIMIT 1
-                    """,
-                    (fk, out_repo, out_branch),
-                ).fetchone()
-                if matched is not None:
-                    attributed_run = matched
-                    finding_row = matched
+            if finding_row is None:
+                fb_repo = out_repo or (
+                    str(attributed_run["repo"])
+                    if attributed_run is not None and attributed_run["repo"] is not None
+                    else None
+                )
+                fb_branch = out_branch or (
+                    str(attributed_run["branch"])
+                    if attributed_run is not None and attributed_run["branch"] is not None
+                    else None
+                )
+                if fb_repo is not None and fb_branch is not None and fb_branch != "":
+                    matched = latest_by_fk_repo_branch.get((fk, fb_repo.lower(), fb_branch))
+                    if matched is not None:
+                        attributed_run = matched
+                        finding_row = matched
 
             if attributed_run is None or finding_row is None:
                 continue
@@ -1528,7 +1951,7 @@ def merge_check(
                 continue
 
             mc_state = attributed_run["mc_state"]
-            if mc_state in terminal_states:
+            if mc_state in _TERMINAL_MERGE_STATES:
                 continue
 
             run_repo = str(attributed_run["repo"]) if attributed_run["repo"] is not None else None
@@ -1547,7 +1970,11 @@ def merge_check(
 
         ordered_run_ids = sorted(
             run_info.keys(),
-            key=lambda rid: (str(run_info[rid]["started_at"]), rid),
+            key=lambda rid: (
+                str(run_info[rid]["mc_checked_at"] or ""),
+                str(run_info[rid]["started_at"]),
+                rid,
+            ),
         )[:MAX_MERGE_CHECK_RUNS]
 
         default_branch_cache: dict[str, str | None] = {}
@@ -1576,175 +2003,67 @@ def merge_check(
             try:
                 started_at_dt = _parse_iso_dt(started_at_str)
             except ValueError:
-                with db.transaction(conn):
-                    _upsert_merge_check(
-                        conn,
-                        run_id=rid,
-                        pr=pr_num,
-                        state="unresolvable",
-                        attempts=prev_attempts,
-                        checked_at=now_iso,
-                    )
-                counts["unresolvable"] += 1
+                _mark_unresolvable(
+                    conn,
+                    run_id=rid,
+                    pr=pr_num,
+                    attempts=prev_attempts,
+                    checked_at=now_iso,
+                    counts=counts,
+                )
                 continue
 
             if raw_repo is None:
-                with db.transaction(conn):
-                    _upsert_merge_check(
-                        conn,
-                        run_id=rid,
-                        pr=pr_num,
-                        state="unresolvable",
-                        attempts=prev_attempts,
-                        checked_at=now_iso,
-                    )
-                counts["unresolvable"] += 1
+                _mark_unresolvable(
+                    conn,
+                    run_id=rid,
+                    pr=pr_num,
+                    attempts=prev_attempts,
+                    checked_at=now_iso,
+                    counts=counts,
+                )
                 continue
 
             try:
                 valid_repo = validate_repo(raw_repo)
             except ValueError:
-                with db.transaction(conn):
-                    _upsert_merge_check(
-                        conn,
-                        run_id=rid,
-                        pr=pr_num,
-                        state="unresolvable",
-                        attempts=prev_attempts,
-                        checked_at=now_iso,
-                    )
-                counts["unresolvable"] += 1
-                continue
-
-            if pr_num is None and (branch is None or branch == ""):
-                with db.transaction(conn):
-                    _upsert_merge_check(
-                        conn,
-                        run_id=rid,
-                        pr=None,
-                        state="unresolvable",
-                        attempts=prev_attempts,
-                        checked_at=now_iso,
-                    )
-                counts["unresolvable"] += 1
+                _mark_unresolvable(
+                    conn,
+                    run_id=rid,
+                    pr=pr_num,
+                    attempts=prev_attempts,
+                    checked_at=now_iso,
+                    counts=counts,
+                )
                 continue
 
             if pr_num is None:
-                assert branch is not None
-                try:
-                    valid_branch = validate_branch(branch)
-                except RecordInputError:
-                    with db.transaction(conn):
-                        _upsert_merge_check(
-                            conn,
-                            run_id=rid,
-                            pr=None,
-                            state="unresolvable",
-                            attempts=prev_attempts,
-                            checked_at=now_iso,
-                        )
-                    counts["unresolvable"] += 1
+                pr_num, handled = _resolve_run_pr(
+                    conn,
+                    run_id=rid,
+                    valid_repo=valid_repo,
+                    branch=branch,
+                    prev_attempts=prev_attempts,
+                    started_at_dt=started_at_dt,
+                    now=now,
+                    now_iso=now_iso,
+                    default_branch_cache=default_branch_cache,
+                    counts=counts,
+                )
+                if handled:
                     continue
 
-                repo_key = valid_repo.lower()
-                if repo_key not in default_branch_cache:
-                    default_branch_cache[repo_key] = _lookup_default_branch(valid_repo)
-                default_branch = default_branch_cache[repo_key]
-                if default_branch is None:
-                    new_attempts = prev_attempts + 1
-                    new_state = (
-                        "unresolvable" if new_attempts >= MERGE_CHECK_MAX_ATTEMPTS else "open"
-                    )
-                    with db.transaction(conn):
-                        _upsert_merge_check(
-                            conn,
-                            run_id=rid,
-                            pr=None,
-                            state=new_state,
-                            attempts=new_attempts,
-                            checked_at=now_iso,
-                        )
-                    counts["errors"] += 1
-                    counts[new_state] += 1
-                    continue
+            if pr_num is None or pr_num <= 0:
+                _mark_unresolvable(
+                    conn,
+                    run_id=rid,
+                    pr=pr_num,
+                    attempts=prev_attempts,
+                    checked_at=now_iso,
+                    counts=counts,
+                )
+                continue
 
-                if valid_branch == default_branch:
-                    with db.transaction(conn):
-                        _upsert_merge_check(
-                            conn,
-                            run_id=rid,
-                            pr=None,
-                            state="unresolvable",
-                            attempts=prev_attempts,
-                            checked_at=now_iso,
-                        )
-                    counts["unresolvable"] += 1
-                    continue
-
-                try:
-                    list_proc = _run_gh_command(
-                        [
-                            "pr",
-                            "list",
-                            f"-R={valid_repo}",
-                            f"--head={valid_branch}",
-                            "--author=@me",
-                            "--state=all",
-                            "--json",
-                            "number,state,mergedAt,closedAt,createdAt",
-                        ]
-                    )
-                    if list_proc.returncode != 0:
-                        raise RuntimeError("gh pr list failed")
-                    pr_list = json.loads(list_proc.stdout)
-                    if not isinstance(pr_list, list):
-                        raise ValueError("gh pr list output not a list")
-                except (
-                    OSError,
-                    subprocess.TimeoutExpired,
-                    RuntimeError,
-                    ValueError,
-                    json.JSONDecodeError,
-                ):
-                    new_attempts = prev_attempts + 1
-                    new_state = (
-                        "unresolvable" if new_attempts >= MERGE_CHECK_MAX_ATTEMPTS else "open"
-                    )
-                    with db.transaction(conn):
-                        _upsert_merge_check(
-                            conn,
-                            run_id=rid,
-                            pr=None,
-                            state=new_state,
-                            attempts=new_attempts,
-                            checked_at=now_iso,
-                        )
-                    counts["errors"] += 1
-                    counts[new_state] += 1
-                    continue
-
-                selected = _select_pr_from_list(pr_list, started_at_dt)
-                if selected is None:
-                    age = now - started_at_dt
-                    new_state = (
-                        "open"
-                        if age <= timedelta(days=MERGE_CHECK_PR_WAIT_DAYS)
-                        else "unresolvable"
-                    )
-                    with db.transaction(conn):
-                        _upsert_merge_check(
-                            conn,
-                            run_id=rid,
-                            pr=None,
-                            state=new_state,
-                            attempts=prev_attempts,
-                            checked_at=now_iso,
-                        )
-                    counts[new_state] += 1
-                    continue
-                pr_num = selected[0]
-
-            assert pr_num is not None and pr_num > 0
             view_key = (valid_repo.lower(), pr_num)
             if view_key not in pr_view_cache:
                 try:
@@ -1770,176 +2089,76 @@ def merge_check(
 
             pr_info = pr_view_cache[view_key]
             if pr_info is None:
-                new_attempts = prev_attempts + 1
-                new_state = "unresolvable" if new_attempts >= MERGE_CHECK_MAX_ATTEMPTS else "open"
-                with db.transaction(conn):
-                    _upsert_merge_check(
-                        conn,
-                        run_id=rid,
-                        pr=pr_num,
-                        state=new_state,
-                        attempts=new_attempts,
-                        checked_at=now_iso,
-                    )
-                counts["errors"] += 1
-                counts[new_state] += 1
+                _record_merge_error(
+                    conn,
+                    run_id=rid,
+                    pr=pr_num,
+                    checked_at=now_iso,
+                    counts=counts,
+                )
                 continue
 
             pr_state = pr_info.get("state")
             if pr_state == "OPEN":
                 with db.transaction(conn):
-                    _upsert_merge_check(
+                    live = conn.execute(
+                        "SELECT state FROM merge_checks WHERE run_id = ?",
+                        (rid,),
+                    ).fetchone()
+                    if (live is None or live["state"] == "open") and _upsert_merge_check(
                         conn,
                         run_id=rid,
                         pr=pr_num,
                         state="open",
                         attempts=0,
                         checked_at=now_iso,
-                    )
-                counts["open"] += 1
+                    ):
+                        counts["open"] += 1
                 continue
 
             if pr_state == "CLOSED":
                 with db.transaction(conn):
-                    _upsert_merge_check(
-                        conn,
-                        run_id=rid,
-                        pr=pr_num,
-                        state="closed",
-                        attempts=prev_attempts,
-                        checked_at=now_iso,
-                    )
-                counts["closed"] += 1
+                    live = conn.execute(
+                        "SELECT state, attempts FROM merge_checks WHERE run_id = ?",
+                        (rid,),
+                    ).fetchone()
+                    if live is None or live["state"] == "open":
+                        cur_attempts = int(live["attempts"]) if live is not None else prev_attempts
+                        if _upsert_merge_check(
+                            conn,
+                            run_id=rid,
+                            pr=pr_num,
+                            state="closed",
+                            attempts=cur_attempts,
+                            checked_at=now_iso,
+                        ):
+                            counts["closed"] += 1
                 continue
 
             if pr_state != "MERGED":
-                new_attempts = prev_attempts + 1
-                new_state = "unresolvable" if new_attempts >= MERGE_CHECK_MAX_ATTEMPTS else "open"
-                with db.transaction(conn):
-                    _upsert_merge_check(
-                        conn,
-                        run_id=rid,
-                        pr=pr_num,
-                        state=new_state,
-                        attempts=new_attempts,
-                        checked_at=now_iso,
-                    )
-                counts["errors"] += 1
-                counts[new_state] += 1
+                _record_merge_error(
+                    conn,
+                    run_id=rid,
+                    pr=pr_num,
+                    checked_at=now_iso,
+                    counts=counts,
+                )
                 continue
 
-            merged_at_raw = pr_info.get("mergedAt")
-            try:
-                if not isinstance(merged_at_raw, str) or not merged_at_raw:
-                    raise ValueError("missing mergedAt")
-                merged_at_dt = _parse_iso_dt(merged_at_raw)
-            except ValueError:
-                new_attempts = prev_attempts + 1
-                new_state = "unresolvable" if new_attempts >= MERGE_CHECK_MAX_ATTEMPTS else "open"
-                with db.transaction(conn):
-                    _upsert_merge_check(
-                        conn,
-                        run_id=rid,
-                        pr=pr_num,
-                        state=new_state,
-                        attempts=new_attempts,
-                        checked_at=now_iso,
-                    )
-                counts["errors"] += 1
-                counts[new_state] += 1
-                continue
-
-            if merged_at_dt <= started_at_dt:
-                with db.transaction(conn):
-                    _upsert_merge_check(
-                        conn,
-                        run_id=rid,
-                        pr=pr_num,
-                        state="unresolvable",
-                        attempts=prev_attempts,
-                        checked_at=now_iso,
-                    )
-                counts["unresolvable"] += 1
-                continue
-
-            raw_mc = pr_info.get("mergeCommit")
-            merge_commit = raw_mc.get("oid") if isinstance(raw_mc, dict) else raw_mc
-            if not isinstance(merge_commit, str) or not _HEX40_LOWER_RE.fullmatch(merge_commit):
-                new_attempts = prev_attempts + 1
-                new_state = "unresolvable" if new_attempts >= MERGE_CHECK_MAX_ATTEMPTS else "open"
-                with db.transaction(conn):
-                    _upsert_merge_check(
-                        conn,
-                        run_id=rid,
-                        pr=pr_num,
-                        state=new_state,
-                        attempts=new_attempts,
-                        checked_at=now_iso,
-                    )
-                counts["errors"] += 1
-                counts[new_state] += 1
-                continue
-
-            had_error = False
-            to_upgrade: list[str] = []
-            for fk, rel_path, stored_anchor in run_findings[rid]:
-                cache_key = (valid_repo.lower(), merge_commit, rel_path)
-                if cache_key not in file_fetch_cache:
-                    try:
-                        file_fetch_cache[cache_key] = fetch_file_at_ref(
-                            valid_repo, rel_path, merge_commit
-                        )
-                    except ValueError:
-                        file_fetch_cache[cache_key] = ("error", None)
-
-                fetch_status, body_text = file_fetch_cache[cache_key]
-                if fetch_status == "error":
-                    had_error = True
-                elif fetch_status == "not_found" or (
-                    fetch_status == "ok"
-                    and body_text is not None
-                    and not _anchor_in_file(stored_anchor, body_text)
-                ):
-                    to_upgrade.append(fk)
-
-            with db.transaction(conn):
-                for fk in to_upgrade:
-                    cur = conn.execute(
-                        """
-                        INSERT OR IGNORE INTO outcomes (
-                            finding_key, kind, strength, source, ref, run_id, repo, branch, ts
-                        ) VALUES (?, 'accepted', 'strong', 'merge', ?, ?, ?, ?, ?)
-                        """,
-                        (fk, merge_commit, rid, valid_repo, branch, now_iso),
-                    )
-                    counts["upgraded"] += cur.rowcount
-                    conn.execute("DELETE FROM suppressions WHERE finding_key = ?", (fk,))
-
-                if had_error:
-                    new_attempts = prev_attempts + 1
-                    new_state = (
-                        "unresolvable" if new_attempts >= MERGE_CHECK_MAX_ATTEMPTS else "open"
-                    )
-                    _upsert_merge_check(
-                        conn,
-                        run_id=rid,
-                        pr=pr_num,
-                        state=new_state,
-                        attempts=new_attempts,
-                        checked_at=now_iso,
-                    )
-                    counts["errors"] += 1
-                    counts[new_state] += 1
-                else:
-                    _upsert_merge_check(
-                        conn,
-                        run_id=rid,
-                        pr=pr_num,
-                        state="merged",
-                        attempts=prev_attempts,
-                        checked_at=now_iso,
-                    )
-                    counts["merged"] += 1
+            _process_merged_pr(
+                conn,
+                run_id=rid,
+                pr_num=pr_num,
+                valid_repo=valid_repo,
+                branch=branch,
+                prev_attempts=prev_attempts,
+                started_at_dt=started_at_dt,
+                pr_info=pr_info,
+                findings_list=run_findings[rid],
+                file_fetch_cache=file_fetch_cache,
+                now_iso=now_iso,
+                counts=counts,
+            )
 
         return counts
     finally:
@@ -1955,36 +2174,49 @@ def finalize_run(
     now_iso = _format_iso_utc(_now_utc(now_fn))
     conn = db.connect()
     try:
-        row = conn.execute(
-            "SELECT run_id, status, finalized_at, scratch_dir FROM runs WHERE run_id = ?",
-            (run_id,),
-        ).fetchone()
-        if row is None:
-            raise RecordInputError(f"Unknown run_id: {run_id}")
+        with db.transaction(conn):
+            row = conn.execute(
+                "SELECT run_id, status, finalized_at, scratch_dir FROM runs WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+            if row is None:
+                raise RecordInputError(f"Unknown run_id: {run_id}")
 
-        if row["status"] != "finalized":
-            with db.transaction(conn):
-                conn.execute(
-                    "UPDATE runs SET status = 'finalized', finalized_at = ? WHERE run_id = ?",
+            scratch_raw = row["scratch_dir"]
+            if row["status"] != "finalized":
+                cur = conn.execute(
+                    """
+                    UPDATE runs
+                    SET status = 'finalized', finalized_at = ?
+                    WHERE run_id = ? AND status != 'finalized'
+                    """,
                     (now_iso, run_id),
                 )
-            finalized_at = now_iso
-        else:
-            finalized_at = str(row["finalized_at"] or now_iso)
+                if cur.rowcount > 0:
+                    finalized_at = now_iso
+                else:
+                    refetched = conn.execute(
+                        "SELECT finalized_at FROM runs WHERE run_id = ?",
+                        (run_id,),
+                    ).fetchone()
+                    finalized_at = (
+                        str(refetched["finalized_at"] or now_iso)
+                        if refetched is not None
+                        else now_iso
+                    )
+            else:
+                finalized_at = str(row["finalized_at"] or now_iso)
 
-        scratch_raw = row["scratch_dir"]
         if scratch_raw is not None:
             verify_private_path(get_store_dir(), is_dir=True)
             verify_private_path(get_scratch_root(), is_dir=True)
             try:
-                os.lstat(str(scratch_raw))
+                verified_scratch = verify_scratch_dir(str(scratch_raw))
             except FileNotFoundError:
                 pass
+            except ValueError as exc:
+                raise StoreInsecure(f"Refusing unsafe scratch_dir cleanup: {exc}") from exc
             else:
-                try:
-                    verified_scratch = verify_scratch_dir(str(scratch_raw))
-                except ValueError as exc:
-                    raise StoreInsecure(f"Refusing unsafe scratch_dir cleanup: {exc}") from exc
                 shutil.rmtree(verified_scratch, ignore_errors=True)
 
         return {"run_id": run_id, "status": "finalized", "finalized_at": finalized_at}
@@ -2175,9 +2407,19 @@ def _cmd_outcome(args: argparse.Namespace) -> int:
         args.source,
         args.ref,
     )
+    extra_single_flags = (
+        args.run_id,
+        args.repo,
+        args.branch,
+        args.dp,
+    )
     try:
         if args.outcomes_file is not None:
-            if any(v is not None for v in single_flags):
+            if (
+                any(v is not None for v in single_flags)
+                or any(v is not None for v in extra_single_flags)
+                or args.carried_over
+            ):
                 raise RecordInputError(
                     "Cannot combine --outcomes-file with single-item outcome flags"
                 )

@@ -178,7 +178,7 @@ def write_atomic_nofollow(
         os.close(fd)
         closed = True
         os.replace(tmp_path, dest)
-    except Exception:
+    except BaseException:
         if not closed:
             with contextlib.suppress(OSError):
                 os.close(fd)
@@ -204,8 +204,8 @@ def verify_scratch_dir(scratch_dir: str | Path) -> Path:
     abs_path = Path(os.path.abspath(raw_trimmed))
     try:
         st = os.lstat(abs_path)
-    except FileNotFoundError as exc:
-        raise ValueError(f"Scratch directory does not exist: {scratch_dir}") from exc
+    except FileNotFoundError:
+        raise
     except OSError as exc:
         raise ValueError(f"Cannot inspect scratch directory {scratch_dir}: {exc}") from exc
 

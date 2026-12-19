@@ -103,7 +103,11 @@ JSON array written before filtering so false positives are recorded too:
 - `reviewer`: native reviewer name (`Security`, `QA`, `Performance`, `Code Quality`, `Correctness`, `Plan Adherence`, etc.).
 - `category`: verifier-assigned category (or reviewer domain when verification failed).
 - `rule`: rule ID cited by the verifier/reviewer, or `"none"`.
-- `path` and `line`: split `location` `file:line` on the last `:`; set `line` to `null` when absent or non-integer; for a line range `a-b`, use integer `a`.
+- `path` and `line`: split `location` `file:line` on the last `:`; set `line` to `null` when absent or non-integer; for a line range `a-b`, use integer `a`. Normalize `path` to a repo-relative POSIX path before writing `findings.txt`:
+  - Convert `\` to `/`, strip leading `./` and trailing `/`.
+  - If `path` starts with `{review_root}/`, strip that prefix to make it repo-relative.
+  - If `path` is an out-of-repo absolute path (such as `{plan_file_path}` cited by Plan Adherence), map it to `plan/<basename>` (safe relative identifier without leading `/` or `..`).
+  - If `path` is empty, starts with `-`, or contains `..` segments, map it to `"unknown"` rather than aborting the batch.
 - `anchor`: leave `null` for code reviews (`record` reads and redacts `{head_sha}:<path>` internally via `run_safe_git` without shell-quoting `<path>`).
 - `verdict`: one of `verified`, `false_positive`, `needs_context`, `unverified`.
 - `classification`: `needs-fix`, `needs-input`, or `user-deferred`.

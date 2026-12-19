@@ -188,7 +188,9 @@ def resolve_repo(repo_path: Path | str) -> str | None:
         if proc.returncode == 0:
             raw_url = proc.stdout.strip()
             if raw_url:
-                return parse_remote_url(raw_url)
+                parsed = parse_remote_url(raw_url)
+                if parsed is not None:
+                    return parsed
     return None
 
 
@@ -594,18 +596,7 @@ def _rank_render_and_record(
     changed_langs = {lang for f in changed_files if (lang := file_language(f)) is not None}
     repo_lower = repo.lower()
 
-    counters_cache: dict[str, dict[str, Any]] = {}
     matched_count_cache: dict[str, int] = {}
-
-    def _sort_key(rule: Rule) -> tuple[bool, float, int, str]:
-        c = counters_cache.get(rule.id)
-        if c is None:
-            c = db.counters(conn, rule.id)
-            counters_cache[rule.id] = c
-        fired = int(c["fired"])
-        accepted = int(c["accepted"])
-        rate = (accepted / fired) if fired >= 3 else 0.5
-        return (rule.trial, -rate, matched_count_cache[rule.id], rule.id)
 
     # Pre-filter active rules by skill, repo, languages, and globs (shared across reviewers)
     base_matching: list[Rule] = []
@@ -623,6 +614,39 @@ def _rank_render_and_record(
             continue
         matched_count_cache[rule.id] = m_count
         base_matching.append(rule)
+
+    counters_cache: dict[str, dict[str, int]] = {}
+    if base_matching:
+        for row in conn.execute(
+            """
+            SELECT rule_id, loaded, fired, verified, false_positive, accepted, dismissed
+            FROM rule_counters
+            """
+        ):
+            counters_cache[str(row["rule_id"])] = {
+                "loaded": int(row["loaded"]),
+                "fired": int(row["fired"]),
+                "verified": int(row["verified"]),
+                "false_positive": int(row["false_positive"]),
+                "accepted": int(row["accepted"]),
+                "dismissed": int(row["dismissed"]),
+            }
+
+    zero_counters: dict[str, int] = {
+        "loaded": 0,
+        "fired": 0,
+        "verified": 0,
+        "false_positive": 0,
+        "accepted": 0,
+        "dismissed": 0,
+    }
+
+    def _sort_key(rule: Rule) -> tuple[bool, float, int, str]:
+        c = counters_cache.get(rule.id, zero_counters)
+        fired = c["fired"]
+        accepted = c["accepted"]
+        rate = (accepted / fired) if fired >= 3 else 0.5
+        return (rule.trial, -rate, matched_count_cache[rule.id], rule.id)
 
     per_reviewer_out: dict[str, dict[str, Any]] = {}
     truncated_out: dict[str, list[str]] = {}

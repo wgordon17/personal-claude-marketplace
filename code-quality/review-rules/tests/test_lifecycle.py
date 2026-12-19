@@ -20,6 +20,7 @@ from review_rules.cli import main
 from review_rules.lifecycle import (
     LifecycleError,
     PushFailedError,
+    _is_broad_glob,
     commit_rule_changes,
     evaluate_auto_activate_candidate,
     sanitize_excerpt,
@@ -1547,6 +1548,7 @@ class TestAutoActivateGate:
         real_out = capsys.readouterr().out
         assert "pushed: yes" in real_out
         assert "activated 2, skipped 10" in real_out
+        assert real_out.index("activated 2, skipped 10") < real_out.index("pushed: yes")
 
         for activated_id in ("r-pass-omp", "r-pass-dup-1"):
             d = yaml.safe_load((rules_repo.path / "rules" / f"{activated_id}.yaml").read_text())
@@ -1581,11 +1583,38 @@ class TestAutoActivateGate:
             }
             for i in range(1, 4)
         ]
-        for broad_glob in ("*", "*.*", "**", "**/*", "**/*.*", "**/*.py", "./**/*.ts"):
+        for broad_glob in (
+            "*",
+            "*.*",
+            "**",
+            "**/*",
+            "**/*.*",
+            "**/*.py",
+            "./**/*.ts",
+            "**/**",
+            "**/**/*.py",
+            "**//*.py",
+            "*/**",
+            "**/",
+            "**/?*.py",
+            "**/*[a-z]*.py",
+        ):
+            assert _is_broad_glob(broad_glob) is True, f"Expected broad glob {broad_glob!r}"
             rule = _make_rule_dict("r-broad", repos=["*"], globs=[broad_glob])
             ok, reason = evaluate_auto_activate_candidate(rule, base_rows, set())
             assert not ok, f"Expected broad glob {broad_glob!r} to be blocked"
             assert reason is not None and "broad scope" in reason
+
+        for narrow_glob in (
+            "src/**/*.py",
+            "**/tests/**/*.py",
+            "**/Dockerfile*",
+            "**/Makefile",
+        ):
+            assert _is_broad_glob(narrow_glob) is False, f"Expected narrow glob {narrow_glob!r}"
+            rule = _make_rule_dict("r-narrow-glob", repos=["*"], globs=[narrow_glob])
+            ok_narrow, _ = evaluate_auto_activate_candidate(rule, base_rows, set())
+            assert ok_narrow, f"Expected glob {narrow_glob!r} to be permitted with repos=['*']"
 
         # Narrow repo allows **/*.py
         ok_narrow_repo, _ = evaluate_auto_activate_candidate(
@@ -1685,3 +1714,186 @@ class TestAutoActivateGate:
                 "rules: should fail post-pull schema check",
             )
         assert not (rules_repo.path / "rules" / "r-after-drift.yaml").exists()
+
+    def test_recent_auto_and_suggestions_pull_by_default_and_respect_no_fetch(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        rules_repo: RulesRepo,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        _set_env(monkeypatch, tmp_path, rules_repo)
+
+        peer = tmp_path / "peer-read-pull"
+        subprocess.run(
+            ["git", "clone", str(rules_repo.origin), str(peer)], check=True, capture_output=True
+        )
+        subprocess.run(
+            ["git", "-C", str(peer), "config", "user.name", "Peer"], check=True, capture_output=True
+        )
+        subprocess.run(
+            ["git", "-C", str(peer), "config", "user.email", "peer@example.com"],
+            check=True,
+            capture_output=True,
+        )
+
+        # Peer pushes an auto-activated rule (also overdue for review) not yet in local clone
+        overdue_day = (date.today() - timedelta(days=2)).isoformat()
+        remote_auto = _make_rule_dict(
+            "r-remote-auto-overdue",
+            status="active",
+            approved={"by": "auto-activate", "at": "2026-12-01"},
+            review_by=overdue_day,
+        )
+        (peer / "rules" / "r-remote-auto-overdue.yaml").write_text(
+            _dump_yaml(remote_auto), encoding="utf-8"
+        )
+        subprocess.run(["git", "-C", str(peer), "add", "."], check=True, capture_output=True)
+        subprocess.run(
+            ["git", "-C", str(peer), "commit", "-m", "rules: auto-activate r-remote-auto-overdue"],
+            check=True,
+            capture_output=True,
+        )
+        subprocess.run(
+            ["git", "-C", str(peer), "push", "origin", "main"], check=True, capture_output=True
+        )
+        assert not (rules_repo.path / "rules" / "r-remote-auto-overdue.yaml").exists()
+        head_before = rules_repo.head_sha()
+        capsys.readouterr()
+
+        # --no-fetch does not pull origin/main
+        assert main(["recent-auto", "--no-fetch", "--json"]) == 0
+        assert json.loads(capsys.readouterr().out) == []
+        assert main(["suggestions", "--no-fetch", "--json"]) == 0
+        assert json.loads(capsys.readouterr().out) == []
+        assert rules_repo.head_sha() == head_before
+
+        # Default (without --no-fetch) pulls origin/main on recent-auto
+        assert main(["recent-auto", "--json"]) == 0
+        ra = json.loads(capsys.readouterr().out)
+        assert [item["id"] for item in ra] == ["r-remote-auto-overdue"]
+        assert rules_repo.head_sha() == rules_repo.origin_sha()
+
+        # Push another overdue rule from peer and verify suggestions pulls origin/main by default
+        remote_overdue2 = _make_rule_dict(
+            "r-remote-overdue-two",
+            status="active",
+            review_by=overdue_day,
+        )
+        (peer / "rules" / "r-remote-overdue-two.yaml").write_text(
+            _dump_yaml(remote_overdue2), encoding="utf-8"
+        )
+        subprocess.run(["git", "-C", str(peer), "add", "."], check=True, capture_output=True)
+        subprocess.run(
+            ["git", "-C", str(peer), "commit", "-m", "rules: activate r-remote-overdue-two"],
+            check=True,
+            capture_output=True,
+        )
+        subprocess.run(
+            ["git", "-C", str(peer), "push", "origin", "main"], check=True, capture_output=True
+        )
+        capsys.readouterr()
+
+        assert main(["suggestions", "--no-fetch", "--json"]) == 0
+        sugs_no_fetch = json.loads(capsys.readouterr().out)
+        assert [s["id"] for s in sugs_no_fetch] == ["r-remote-auto-overdue"]
+
+        assert main(["suggestions", "--json"]) == 0
+        sugs_pulled = json.loads(capsys.readouterr().out)
+        assert {s["id"] for s in sugs_pulled} == {
+            "r-remote-auto-overdue",
+            "r-remote-overdue-two",
+        }
+
+    def test_pre_commit_lifecycle_errors_omit_pushed_no_and_auto_activate_push_fail_order(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        rules_repo: RulesRepo,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        _set_env(monkeypatch, tmp_path, rules_repo, auto_activate=True)
+        cand = _make_rule_dict("r-precommit-err", status="candidate")
+        rules_repo.commit_file("rules/r-precommit-err.yaml", _dump_yaml(cand))
+        act = _make_rule_dict("r-active-err", status="active")
+        rules_repo.commit_file("rules/r-active-err.yaml", _dump_yaml(act))
+        empty_edits = tmp_path / "empty_edits.json"
+        empty_edits.write_text("{}", encoding="utf-8")
+        capsys.readouterr()
+
+        # Pre-commit validation / state refusals (LifecycleError) must NOT print 'pushed: no'
+        for argv in (
+            ["approve", "r-precommit-err", "--expect-sha256", "0" * 64],
+            [
+                "edit",
+                "r-precommit-err",
+                "--expect-sha256",
+                "0" * 64,
+                "--edits-file",
+                str(empty_edits),
+            ],
+            ["reject", "r-precommit-err", "--expect-sha256", "0" * 64, "--reason", "nope"],
+            ["retire", "r-active-err", "--expect-sha256", "0" * 64, "--reason", "nope"],
+        ):
+            assert main(argv) == 1
+            captured = capsys.readouterr()
+            assert "pushed: no" not in captured.out
+            assert "error:" in captured.err
+
+        # Dirty worktree triggers pre-commit LifecycleError on graduate & auto-activate
+        dirty_file = rules_repo.path / "rules" / "dirty.txt"
+        dirty_file.write_text("dirty", encoding="utf-8")
+        try:
+            assert main(["graduate"]) == 1
+            cap_grad = capsys.readouterr()
+            assert "pushed: no" not in cap_grad.out
+            assert "error:" in cap_grad.err
+
+            assert main(["auto-activate"]) == 1
+            cap_aa = capsys.readouterr()
+            assert "pushed: no" not in cap_aa.out
+            assert "error:" in cap_aa.err
+        finally:
+            dirty_file.unlink()
+
+        # When auto-activate commits but push fails, PushFailedError prints pushed: no and exits 1
+        conn = db.connect()
+        try:
+            for i in range(1, 4):
+                _insert_event(
+                    conn,
+                    event_id=f"ev-f00000000000000{i}",
+                    session_id=f"s-aa-{i}",
+                    ts=f"2026-12-0{i}T10:00:00Z",
+                    pr_url=f"https://github.com/osac-project/demo/pull/{90 + i}",
+                    branch=f"b-aa-{i}",
+                    label="correction",
+                )
+        finally:
+            conn.close()
+        aa_cand = _make_rule_dict(
+            "r-aa-push-fail",
+            status="candidate",
+            statement="Always validate return codes in CLI commands",
+            evidence=[
+                {
+                    "event_id": f"ev-f00000000000000{i}",
+                    "kind": "user-correction",
+                    "strength": "strong",
+                    "author_class": "owner",
+                }
+                for i in range(1, 4)
+            ],
+        )
+        rules_repo.commit_file("rules/r-aa-push-fail.yaml", _dump_yaml(aa_cand))
+        pre_recv = rules_repo.origin / "hooks" / "pre-receive"
+        pre_recv.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        os.chmod(pre_recv, 0o755)
+        capsys.readouterr()
+        try:
+            assert main(["auto-activate"]) == 1
+            cap_push_fail = capsys.readouterr()
+            assert "pushed: no" in cap_push_fail.out
+            assert "error:" in cap_push_fail.err
+        finally:
+            pre_recv.unlink()

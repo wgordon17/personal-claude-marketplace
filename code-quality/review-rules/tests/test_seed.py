@@ -177,6 +177,39 @@ class TestSeedList:
         assert expected_rel in human_out
         assert "TOTAL (1 files): found=10 parsed=6 malformed=3 dropped_by_redaction=1" in human_out
 
+    def test_fenced_code_blocks_ignored_and_inline_backticks_do_not_open_fence(self) -> None:
+        text = "\n".join(
+            [
+                "# Lessons",
+                "",
+                "```markdown",
+                "- [Testing] Bullet inside backtick fence must be ignored",
+                "```",
+                "",
+                "~~~yaml",
+                "- [Security] Bullet inside tilde fence must be ignored",
+                "~~~",
+                "",
+                "````text",
+                "```",
+                "- [Architecture] Bullet inside 4-backtick fence after 3-backtick line ignored",
+                "````",
+                "",
+                "```inline``` example on one line",
+                "- [Testing] Real bullet after inline backticks must be parsed",
+            ]
+        )
+        summary, entries = seed.parse_lessons_text(text, "org/repo/LESSONS.md")
+        assert summary == {
+            "found": 1,
+            "parsed": 1,
+            "malformed": 0,
+            "dropped_by_redaction": 0,
+        }
+        assert len(entries) == 1
+        assert entries[0]["category"] == "Testing"
+        assert entries[0]["text"] == "Real bullet after inline backticks must be parsed"
+
 
 class TestSeedManual:
     def test_manual_with_text_override_absent_file(
@@ -513,6 +546,38 @@ class TestSeedCommit:
         assert not lock_called
         assert rules_repo.head_sha() == head_before
         assert not (rules_repo.path / "rules" / "r-seed-test-rule.yaml").exists()
+
+    def test_whitespace_only_message_file_succeeds_cleanly(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        rules_repo: RulesRepo,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        _set_env(monkeypatch, tmp_path, rules_repo.path)
+        seeds_file = tmp_path / "seeds.json"
+        seeds_file.write_text(json.dumps([_make_seed_rule()]), encoding="utf-8")
+        msg_file = tmp_path / "blank_msg.txt"
+        msg_file.write_text("\n  \n", encoding="utf-8")
+
+        rc = main(
+            [
+                "seed",
+                "commit",
+                "--from-file",
+                str(seeds_file),
+                "--message-file",
+                str(msg_file),
+            ]
+        )
+        assert rc == 0
+        out = capsys.readouterr().out
+        assert "pushed: yes" in out
+        assert (rules_repo.path / "rules" / "r-seed-test-rule.yaml").is_file()
+        commit_body = rules_repo.git("log", "-1", "--format=%B").stdout.strip()
+        assert commit_body == (
+            "rules: seed candidates from LESSONS.md\n\nEvidence: seed-0123456789abcdef"
+        )
 
 
 @pytest.mark.skipif(

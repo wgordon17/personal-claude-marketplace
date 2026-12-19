@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import re
+import signal
 import stat
 import subprocess
 import time
@@ -336,15 +337,26 @@ def run_git_bytes(
     for cfg in extra_config:
         cmd.extend(["-c", cfg])
     cmd.extend(["-C", str(resolved_repo), *args])
-    return subprocess.run(
+    with subprocess.Popen(
         cmd,
-        input=input_bytes,
-        capture_output=True,
-        text=False,
-        timeout=timeout,
-        check=False,
+        stdin=subprocess.PIPE if input_bytes is not None else subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
         env=env,
-    )
+    ) as proc:
+        try:
+            stdout, stderr = proc.communicate(input=input_bytes, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            with contextlib.suppress(ProcessLookupError, OSError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                if pipe is not None:
+                    with contextlib.suppress(OSError):
+                        pipe.close()
+            proc.wait()
+            raise
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
 
 
 def run_git(
