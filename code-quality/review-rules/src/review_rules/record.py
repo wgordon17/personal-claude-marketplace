@@ -16,7 +16,7 @@ import subprocess
 import sys
 import time
 import urllib.parse
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -161,12 +161,14 @@ def run_safe_git(
     args: Sequence[str],
     *,
     timeout: float = 10.0,
+    env_overrides: Mapping[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run git safely with fsmonitor/ext/external-diff/pager disabled and GIT_* env stripped."""
     return run_git(
         Path(repo_path),
         args,
         timeout=timeout,
+        env_overrides=env_overrides,
         ceiling=False,
         extra_config=("diff.external=", "core.pager=cat"),
     )
@@ -204,6 +206,7 @@ def _inspect_committed_files(
                 repo_path,
                 ["ls-tree", "-l", "-z", head_sha, "--", *chunk],
                 timeout=10.0,
+                env_overrides={"GIT_LITERAL_PATHSPECS": "1"},
             )
         except (OSError, subprocess.TimeoutExpired, UnicodeDecodeError):
             for rel_path in chunk:
@@ -216,6 +219,7 @@ def _inspect_committed_files(
             continue
 
         entries_by_path: dict[str, tuple[str, str, str, str] | None] = {}
+        ancestor_dirs: set[str] = set()
         for entry in ls_proc.stdout.split("\0"):
             if not entry:
                 continue
@@ -227,10 +231,17 @@ def _inspect_committed_files(
                 entries_by_path[entry_path] = None
             else:
                 entries_by_path[entry_path] = (parts[0], parts[1], parts[2], parts[3])
+            slash = entry_path.find("/")
+            while slash != -1:
+                ancestor_dirs.add(entry_path[:slash])
+                slash = entry_path.find("/", slash + 1)
 
         for rel_path in chunk:
             if rel_path not in entries_by_path:
-                results[rel_path] = ("missing", None)
+                if rel_path in ancestor_dirs:
+                    results[rel_path] = ("unavailable", None)
+                else:
+                    results[rel_path] = ("missing", None)
                 continue
             parsed = entries_by_path[rel_path]
             if parsed is None:
@@ -279,8 +290,8 @@ def _inspect_committed_files(
                 break
             header = raw[pos:nl_idx].decode("utf-8", errors="replace")
             pos = nl_idx + 1
-            if header.endswith(" missing"):
-                oid_results[expected_oid] = ("missing", None)
+            if header == f"{expected_oid} missing":
+                oid_results[expected_oid] = ("unavailable", None)
                 continue
             hdr_parts = header.split()
             if len(hdr_parts) != 3 or hdr_parts[0] != expected_oid or hdr_parts[1] != "blob":

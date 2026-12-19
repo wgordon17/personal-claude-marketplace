@@ -2898,9 +2898,15 @@ def test_reconcile_batches_committed_file_inspection(
     orig_run_safe_git = record_mod.run_safe_git
     orig_run_git_bytes = record_mod.run_git_bytes
 
-    def _spy_safe_git(rp: Path | str, args: Sequence[str], *, timeout: float = 10.0) -> Any:
+    def _spy_safe_git(
+        rp: Path | str,
+        args: Sequence[str],
+        *,
+        timeout: float = 10.0,
+        env_overrides: Any = None,
+    ) -> Any:
         ls_calls.append(list(args))
-        return orig_run_safe_git(rp, args, timeout=timeout)
+        return orig_run_safe_git(rp, args, timeout=timeout, env_overrides=env_overrides)
 
     def _spy_git_bytes(rp: Path | os.PathLike[str], args: Sequence[str], **kwargs: Any) -> Any:
         batch_calls.append(list(args))
@@ -2993,15 +2999,27 @@ def test_reconcile_git_failure_and_truncation_never_false_reconcile(
     orig_safe_git = record_mod.run_safe_git
     orig_git_bytes = record_mod.run_git_bytes
 
-    def _ls_nonzero(rp: Path | str, args: Sequence[str], *, timeout: float = 10.0) -> Any:
+    def _ls_nonzero(
+        rp: Path | str,
+        args: Sequence[str],
+        *,
+        timeout: float = 10.0,
+        env_overrides: Any = None,
+    ) -> Any:
         if args and args[0] == "ls-tree":
             return subprocess.CompletedProcess(list(args), 128, "", "fatal: boom")
-        return orig_safe_git(rp, args, timeout=timeout)
+        return orig_safe_git(rp, args, timeout=timeout, env_overrides=env_overrides)
 
-    def _ls_timeout(rp: Path | str, args: Sequence[str], *, timeout: float = 10.0) -> Any:
+    def _ls_timeout(
+        rp: Path | str,
+        args: Sequence[str],
+        *,
+        timeout: float = 10.0,
+        env_overrides: Any = None,
+    ) -> Any:
         if args and args[0] == "ls-tree":
             raise subprocess.TimeoutExpired(list(args), timeout)
-        return orig_safe_git(rp, args, timeout=timeout)
+        return orig_safe_git(rp, args, timeout=timeout, env_overrides=env_overrides)
 
     for fake_ls in (_ls_nonzero, _ls_timeout):
         monkeypatch.setattr(record_mod, "run_safe_git", fake_ls)
@@ -3010,6 +3028,13 @@ def test_reconcile_git_failure_and_truncation_never_false_reconcile(
 
     # Now let ls-tree succeed (finds a.py as blob, b.py missing) and fail cat-file --batch;
     # b.py is legitimately missing from ls-tree, while a.py must be 'unavailable' (not reconciled)
+    a_oid = subprocess.run(
+        ["git", "-C", str(repo_dir), "rev-parse", f"{sha2}:a.py"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
     def _batch_nonzero(rp: Path | os.PathLike[str], args: Sequence[str], **kwargs: Any) -> Any:
         return subprocess.CompletedProcess(list(args), 1, b"", b"fatal: cat-file error")
 
@@ -3019,7 +3044,10 @@ def test_reconcile_git_failure_and_truncation_never_false_reconcile(
     def _batch_truncated(rp: Path | os.PathLike[str], args: Sequence[str], **kwargs: Any) -> Any:
         return subprocess.CompletedProcess(list(args), 0, b"deadbeef blob 9999\nshort", b"")
 
-    for fake_batch in (_batch_nonzero, _batch_timeout, _batch_truncated):
+    def _batch_oid_missing(rp: Path | os.PathLike[str], args: Sequence[str], **kwargs: Any) -> Any:
+        return subprocess.CompletedProcess(list(args), 0, f"{a_oid} missing\n".encode("ascii"), b"")
+
+    for fake_batch in (_batch_nonzero, _batch_timeout, _batch_truncated, _batch_oid_missing):
         monkeypatch.setattr(record_mod, "run_git_bytes", fake_batch)
         res = record_mod._inspect_committed_files(repo_dir, sha2, ["a.py", "b.py"])
         assert res["a.py"] == ("unavailable", None)
@@ -3031,3 +3059,31 @@ def test_reconcile_git_failure_and_truncation_never_false_reconcile(
         assert conn.execute("SELECT COUNT(*) FROM outcomes").fetchone()[0] == 0
     finally:
         conn.close()
+
+
+def test_inspect_committed_files_literal_pathspec_and_directory_with_child(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _set_env(monkeypatch, tmp_path)
+    repo_dir = tmp_path / "repo"
+    sha = _init_git_repo(
+        repo_dir,
+        files={
+            "pkg/mod.py": "x = 1\n",
+            "README.md": "# hi\n",
+        },
+    )
+    from review_rules import record as record_mod
+
+    # Pathspec magic ':(glob)*.md' must not poison sibling 'README.md', and
+    # directory 'pkg' batched alongside child 'pkg/mod.py' must be 'unavailable', not 'missing'
+    res = record_mod._inspect_committed_files(
+        repo_dir,
+        sha,
+        [":(glob)*.md", ":(top)README.md", "README.md", "pkg", "pkg/mod.py"],
+    )
+    assert res[":(glob)*.md"] == ("missing", None)
+    assert res[":(top)README.md"] == ("missing", None)
+    assert res["README.md"] == ("ok", "# hi\n")
+    assert res["pkg"] == ("unavailable", None)
+    assert res["pkg/mod.py"] == ("ok", "x = 1\n")
