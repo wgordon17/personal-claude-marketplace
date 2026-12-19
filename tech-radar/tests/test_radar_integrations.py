@@ -43,10 +43,7 @@ def _isolate_guard_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
 def build_radar_agent_payloads(home: str = "/Users/example-user") -> list[tuple[str, str, dict]]:
     """Return `(label, tool_name, tool_input)` for every tool call the radar agent makes."""
-    radar_cmd = (
-        f"/opt/homebrew/bin/uv run --script --locked --isolated "
-        f"{home}/.local/share/tech-radar/app/radar.py"
-    )
+    radar_cmd = f"uv run --script --locked --isolated {home}/.local/share/tech-radar/app/radar.py"
     run_root = f"{home}/.local/share/tech-radar-run"
     sync_dir = f"{home}/SynologyDrive/ActiveProjects/personal/tech-radar-data"
     run_id = "20261029T070000Z-daily"
@@ -313,8 +310,14 @@ def build_radar_agent_payloads(home: str = "/Users/example-user") -> list[tuple[
     return payloads
 
 
+def _parse_semver(version: str) -> tuple[int, int, int]:
+    parts = version.split(".")
+    assert len(parts) == 3 and all(p.isdigit() for p in parts), f"Invalid semver: {version!r}"
+    return (int(parts[0]), int(parts[1]), int(parts[2]))
+
+
 def test_session_start_contains_step_3b_and_manifests_synced() -> None:
-    """Verify Step 3b is positioned between Step 3 and Step 4 and code-quality is 3.32.0."""
+    """Verify Step 3b is positioned between Step 3 and Step 4 and code-quality is >= 3.34.0."""
     text = SESSION_START_MD.read_text(encoding="utf-8")
 
     existing_idx = text.index("## Existing Project Flow")
@@ -330,7 +333,9 @@ def test_session_start_contains_step_3b_and_manifests_synced() -> None:
     assert "### Step 5:" not in existing_section
 
     step3b_body = existing_section[step3b_idx:step4_idx]
-    assert "~/.local/share/tech-radar/project-alerts.json" in step3b_body
+    assert "project-alerts/" in step3b_body
+    assert "sha256" in step3b_body.lower()
+    assert "xdg_data_home" in step3b_body.lower()
     assert "git remote get-url origin" in step3b_body
     assert "git@host:o/r" in step3b_body
     assert "ssh://git@host/o/r" in step3b_body
@@ -347,9 +352,8 @@ def test_session_start_contains_step_3b_and_manifests_synced() -> None:
     marketplace = json.loads(MARKETPLACE_MANIFEST.read_text(encoding="utf-8"))
     cq_market = next(p for p in marketplace["plugins"] if p["name"] == "code-quality")
 
-    assert cq_claude["version"] == "3.32.0"
-    assert cq_root["version"] == "3.32.0"
-    assert cq_market["version"] == "3.32.0"
+    assert cq_claude["version"] == cq_root["version"] == cq_market["version"]
+    assert _parse_semver(cq_claude["version"]) >= (3, 34, 0)
     assert cq_claude["description"] == cq_root["description"] == cq_market["description"]
 
 
@@ -388,8 +392,8 @@ def test_devguard_manifests_synced() -> None:
     marketplace = json.loads(MARKETPLACE_MANIFEST.read_text(encoding="utf-8"))
     dg_market = next(p for p in marketplace["plugins"] if p["name"] == "dev-guard")
 
-    assert dg_claude["version"] in ("1.71.1", "1.72.0")
     assert dg_claude["version"] == dg_root["version"] == dg_market["version"]
+    assert _parse_semver(dg_claude["version"]) >= (1, 74, 1)
     assert dg_claude["description"] == dg_root["description"] == dg_market["description"]
     assert len(build_radar_agent_payloads()) == 38
 
@@ -420,7 +424,8 @@ def print_dry_run_report() -> None:
             "GUARD_DB_PATH": str(Path(tmp_dir) / "guard.db"),
             "DEV_GUARD_CONFIG": str(Path(tmp_dir) / "nonexistent.json"),
         }
-        print(f"- repo_guard: `{repo_script}` (v1.71.1)")
+        dg_ver = json.loads(DEV_GUARD_CLAUDE_MANIFEST.read_text(encoding="utf-8"))["version"]
+        print(f"- repo_guard: `{repo_script}` (v{dg_ver})")
         print(f"- cached_guard: `{cached_script}` (v{dg_record['version']})")
         for label, tool_name, tool_input in build_radar_agent_payloads():
             payload = json.dumps({"tool_name": tool_name, "tool_input": tool_input})

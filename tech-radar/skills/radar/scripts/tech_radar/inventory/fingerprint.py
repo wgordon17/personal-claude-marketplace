@@ -1,4 +1,4 @@
-"""Usage fingerprinting: CLI subcommands/flags (A12), Python AST, JS/TS, config keys, and intent."""
+"""Usage fingerprinting: CLI subcommands/flags, Python AST, JS/TS, config keys, and intent."""
 
 from __future__ import annotations
 
@@ -135,7 +135,7 @@ def extract_cli_tokens_from_argv(
     *,
     emit_cmd: bool = True,
 ) -> list[FingerprintRecord]:
-    """Extract cmd, subcommand, and flag tokens (never flag values) from an argv sequence (A12)."""
+    """Extract cmd, subcommand, and flag tokens (never flag values) from an argv sequence."""
     tokens = _strip_leading_wrappers([str(x) for x in argv if str(x).strip()])
     if not tokens:
         return []
@@ -184,7 +184,7 @@ def extract_cli_fingerprints(
     *,
     emit_cmd: bool = True,
 ) -> list[FingerprintRecord]:
-    """Extract CLI cmd, subcommand, and flag tokens from non-history script/recipe text (A12)."""
+    """Extract CLI cmd, subcommand, and flag tokens from non-history script/recipe text."""
     out: list[FingerprintRecord] = []
     for raw_line in script_text.splitlines():
         line = raw_line.strip()

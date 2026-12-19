@@ -59,7 +59,7 @@ PLUGIN_DIRECTORY_URLS: tuple[str, ...] = (
 
 
 def is_pricing_text(text: str) -> bool:
-    """Return True if text matches Spec 07 §5 subscription/pricing keywords."""
+    """Return True if text matches subscription/pricing keywords."""
     return bool(PRICING_KEYWORDS_RE.search(text))
 
 
@@ -266,7 +266,7 @@ def _run_harness_changelogs(spec: SourceSpec, ctx: Ctx) -> list[RawSignal]:
     errors: list[str] = []
 
     repos = list(spec.params.get("repos") or HARNESS_GH_REPOS)
-    # Include watchlist repos that look like AI harnesses (Spec 12 A22)
+    # Include watchlist repos that look like AI harnesses
     wl_rows = ctx.db.execute(
         "SELECT DISTINCT e.repo FROM entities e JOIN usages u ON u.entity_id = e.entity_id "
         "WHERE u.context = 'interest:watchlist' AND e.visibility = 'public' AND e.repo IS NOT NULL"
@@ -565,12 +565,12 @@ def _parse_ai_vendor_feed(data: bytes, meta: FetchMeta, *, source_id: str) -> li
 
 
 def parse_openai_news(data: bytes, meta: FetchMeta) -> list[RawSignal]:
-    """Parse `https://openai.com/news/rss.xml` into pricing or horizon `RawSignal`s (A15)."""
+    """Parse `https://openai.com/news/rss.xml` into pricing or horizon `RawSignal`s."""
     return _parse_ai_vendor_feed(data, meta, source_id="openai_news")
 
 
 def parse_google_ai_blog(data: bytes, meta: FetchMeta) -> list[RawSignal]:
-    """Parse `https://blog.google/technology/ai/rss/` into pricing or horizon `RawSignal`s (A15)."""
+    """Parse `https://blog.google/technology/ai/rss/` into pricing or horizon `RawSignal`s."""
     return _parse_ai_vendor_feed(data, meta, source_id="google_ai_blog")
 
 

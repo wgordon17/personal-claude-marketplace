@@ -8,7 +8,7 @@ allowed-tools: Bash(*radar.py *), Read, Write, WebSearch, WebFetch, ToolSearch, 
 
 The personal tech radar inventories your local machine, repositories, and AI harness, polls security, lifecycle, release, registry, and community sources, and produces an actionable, evidence-backed digest with out-of-band confirmation for all state changes.
 
-**CLI invocation (`$R`):** Before running any radar command, read `~/.local/share/tech-radar-run/RADAR_CMD` and use its single line VERBATIM as `$R` (for example, `/opt/homebrew/bin/uv run --script --locked --isolated /Users/example-user/.local/share/tech-radar/app/radar.py`). If `~/.local/share/tech-radar-run/RADAR_CMD` does not exist, the user has not initialized the radar: tell them to run `uv run --script --locked --isolated <skill_dir>/scripts/radar.py bootstrap init --channel cli` in their terminal, then stop.
+**CLI invocation (`$R`):** Before running any radar command, read `~/.local/share/tech-radar-run/RADAR_CMD` and use its single line VERBATIM as `$R` (for example, `uv run --script --locked --isolated /Users/example-user/.local/share/tech-radar/app/radar.py`). If `~/.local/share/tech-radar-run/RADAR_CMD` does not exist, the user has not initialized the radar: tell them to run `uv run --script --locked --isolated <skill_dir>/scripts/radar.py bootstrap init --channel cli` in their terminal, then stop.
 
 ## Mode Router
 

@@ -1,4 +1,4 @@
-"""Run token/turn usage extraction from Claude transcripts and CLI recorder (Spec 05 §7)."""
+"""Run token/turn usage extraction from Claude transcripts and CLI recorder."""
 
 from __future__ import annotations
 

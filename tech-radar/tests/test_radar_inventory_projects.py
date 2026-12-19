@@ -193,3 +193,29 @@ def test_dataless_file_is_skipped_and_counted_in_counts_json(
         if str(u[0]).startswith("oci:")
     ]
     assert not oci_usages
+
+
+def test_refresh_manifests_skips_reading_unchanged_files(
+    fixture_home: Path,
+    replay_http: Callable[..., http.ReplayHttp],
+    replay_gh: Callable[..., procs.ReplayProcs],
+    replay_procs: Callable[..., procs.ReplayProcs],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ctx = _make_ctx(replay_http, replay_gh, replay_procs)
+    inventory.collect(ctx)
+
+    # First refresh_manifests populates any extra source_file hashes
+    inventory.projects.refresh_manifests(ctx)
+
+    read_calls: list[Path] = []
+    orig_read_bytes = Path.read_bytes
+
+    def _spy_read_bytes(self: Path) -> bytes:
+        read_calls.append(self)
+        return orig_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", _spy_read_bytes)
+    refreshed = inventory.projects.refresh_manifests(ctx)
+    assert refreshed == []
+    assert read_calls == []

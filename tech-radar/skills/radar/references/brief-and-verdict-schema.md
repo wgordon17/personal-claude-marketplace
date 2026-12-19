@@ -40,7 +40,7 @@ Contains `{run_id, mode, generated_at, sections: {name: {file, count}}, suppress
 }
 ```
 
-### `context.json` (Spec 05 §4, Spec 12 A7)
+### `context.json`
 ```json
 {
   "profile": {
@@ -142,7 +142,7 @@ Valid `shortlist.json` example (validated by `brief.validate_shortlist`):
 }
 ```
 
-## 3. Verdict Contract (`runs/<run_id>/verdicts.json` — Spec 05 §5, Spec 12 A6, A9, A25)
+## 3. Verdict Contract (`runs/<run_id>/verdicts.json`)
 
 Field rules enforced by `$R verdict apply --run <run_id>`:
 - `ref`: must match `^R-\d{4,}$` or `^S-\d+$` and exist in the database candidate/signal set for this run.
@@ -151,10 +151,10 @@ Field rules enforced by `$R verdict apply --run <run_id>`:
 - `quadrant`: `"languages-libraries" | "cli-dev-tools" | "ai-agents-harness" | "skills-mcp-plugins" | "platforms-services" | "techniques" | null`.
 - `fit`: number `0..100`; `quality_adj`: number `-15..15`; `confidence`: `"high" | "medium" | "low"`.
 - `why`: `1..400` chars; `superiority`: `<=400` chars or `null`; `benefit`: `<=200` chars or `null`; `adoption_snippet`: `<=600` chars or `null`; `effort`: `"S" | "M" | "L" | null`.
-- **Structural relevance (Spec 12 A6):**
+- **Structural relevance:**
   - When `section == "contenders"` and `action == "surface"`, `replaces` (an active non-`interest:` `entity_id`) and non-empty `superiority` are REQUIRED (missing either returns exit code `2`).
   - When `section` is `"horizon"` or `"technique"` and `action == "surface"`, `relevant_to` must be a non-empty list of valid targets (`entity_id`, project alias such as `private-project-1` or `example-org/public-app`, or `taste:<section>:<entry>`).
-- `technique_slug`: optional `^[a-z0-9-]{3,60}$` on `S-` refs in `technique` or `horizon` (Spec 12 A9).
+- `technique_slug`: optional `^[a-z0-9-]{3,60}$` on `S-` refs in `technique` or `horizon`.
 - `citations`: non-empty list of specific `https://` URLs (root `/` or single-segment non-repo URLs are rejected).
 - `llm_fields`: required object with keys `cloud_code_upload`, `arbitrary_shell`, `broad_credentials`, `telemetry_no_optout`, each set to `"no" | "yes" | "unknown"`.
 
@@ -194,7 +194,7 @@ Complete valid `verdicts.json` example (passes `verdict.validate`):
 }
 ```
 
-## 4. Bootstrap Answers Schema (`runs/bootstrap/answers.json` — Spec 08)
+## 4. Bootstrap Answers Schema (`runs/bootstrap/answers.json`)
 
 Complete valid `answers.json` example (passes `bootstrap.validate_answers`; never include `private_scopes`):
 ```json

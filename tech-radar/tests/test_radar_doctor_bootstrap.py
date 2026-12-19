@@ -333,7 +333,7 @@ def test_bootstrap_init_apply_private_scopes_and_lockdown(
     radar_cmd_lines = (run_root / "RADAR_CMD").read_text(encoding="utf-8").splitlines()
     assert len(radar_cmd_lines) == 1
     radar_cmd_val = radar_cmd_lines[0]
-    assert radar_cmd_val.startswith("/")
+    assert radar_cmd_val.startswith("uv run --script --locked --isolated ")
     assert "--isolated" in radar_cmd_val
     assert f"{os.path.abspath(state_dir)}/app/radar.py" in radar_cmd_val
 

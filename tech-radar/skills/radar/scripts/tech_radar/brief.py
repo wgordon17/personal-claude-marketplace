@@ -1,7 +1,8 @@
-"""Brief generation, context.json, shortlist validation, and enrich verification (Spec 05 §4)."""
+"""Brief generation, context.json, shortlist validation, and enrich verification."""
 
 from __future__ import annotations
 
+import functools
 import json
 import re
 from collections.abc import Mapping, Sequence
@@ -45,7 +46,7 @@ _REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
 
 def validate_shortlist(obj: Any) -> list[dict[str, Any]]:
-    """Validate `shortlist.json` per Spec 05 §4 and Spec 11 §10.
+    """Validate `shortlist.json` schema and field constraints.
 
     Returns a list of field error dicts (empty when valid).
     """
@@ -106,9 +107,72 @@ def validate_shortlist(obj: Any) -> list[dict[str, Any]]:
     return errs
 
 
+class _CompiledPrivMap(dict[str, str]):
+    """dict subclass carrying a lazily compiled single-pass scrub regex."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._compiled: tuple[re.Pattern[str] | None, dict[str, str]] | None = None
+
+    def __setitem__(self, key: str, value: str) -> None:
+        self._compiled = None
+        super().__setitem__(key, value)
+
+    def setdefault(self, key: str, default: str = "") -> str:
+        if key not in self:
+            self._compiled = None
+        return super().setdefault(key, default)
+
+    def update(self, *args: Any, **kwargs: Any) -> None:
+        self._compiled = None
+        super().update(*args, **kwargs)
+
+    def __delitem__(self, key: str) -> None:
+        self._compiled = None
+        super().__delitem__(key)
+
+    def pop(self, key: str, *args: Any) -> str:
+        self._compiled = None
+        return super().pop(key, *args)
+
+    def popitem(self) -> tuple[str, str]:
+        self._compiled = None
+        return super().popitem()
+
+    def clear(self) -> None:
+        self._compiled = None
+        super().clear()
+
+
+@functools.lru_cache(maxsize=32)
+def _compile_priv_scrubber(
+    items_tuple: tuple[tuple[str, str], ...],
+) -> tuple[re.Pattern[str] | None, dict[str, str]]:
+    lookup: dict[str, str] = {}
+    parts: list[str] = []
+    for needle, replacement in sorted(items_tuple, key=lambda kv: len(kv[0]), reverse=True):
+        if len(needle) < 3:
+            continue
+        low = needle.lower()
+        if low in lookup:
+            continue
+        lookup[low] = replacement
+        if "/" in needle or ":" in needle:
+            parts.append(re.escape(needle))
+        else:
+            parts.append(
+                r"(?<![A-Za-z0-9_/@:-])(?<![A-Za-z0-9_]\.)"
+                + re.escape(needle)
+                + r"(?![A-Za-z0-9_/@:-])(?!\.[A-Za-z0-9_])(?!\"\s*:)"
+            )
+    if not parts:
+        return None, {}
+    return re.compile("(?:" + "|".join(parts) + ")", flags=re.IGNORECASE), lookup
+
+
 def _private_scrub_map(ctx: Ctx) -> dict[str, str]:
-    """Build a mapping `{private_token_lower: replacement_alias}` for Spec 12 A8 scrubbing."""
-    mapping: dict[str, str] = {}
+    """Build a mapping `{private_token_lower: replacement_alias}` for private scrubbing."""
+    mapping = _CompiledPrivMap()
     scopes = profile.load_private_scopes(ctx.db)
 
     proj_rows = ctx.db.execute(
@@ -163,24 +227,15 @@ def scrub_private_text(text: str, priv_map: Mapping[str, str]) -> str:
     out = redact.scrub(text)
     if not priv_map:
         return out
-    out_low = out.lower()
-    for needle in sorted(priv_map.keys(), key=len, reverse=True):
-        if len(needle) < 3:
-            continue
-        if needle.lower() not in out_low:
-            continue
-        replacement = priv_map[needle]
-        if "/" in needle or ":" in needle:
-            pattern = re.escape(needle)
-        else:
-            pattern = (
-                r"(?<![A-Za-z0-9_/@:-])(?<![A-Za-z0-9_]\.)"
-                + re.escape(needle)
-                + r"(?![A-Za-z0-9_/@:-])(?!\.[A-Za-z0-9_])(?!\"\s*:)"
-            )
-        out = re.sub(pattern, replacement, out, flags=re.IGNORECASE)
-        out_low = out.lower()
-    return out
+    if isinstance(priv_map, _CompiledPrivMap):
+        if priv_map._compiled is None:
+            priv_map._compiled = _compile_priv_scrubber(tuple(priv_map.items()))
+        pattern, lookup = priv_map._compiled
+    else:
+        pattern, lookup = _compile_priv_scrubber(tuple(sorted(priv_map.items())))
+    if pattern is None:
+        return out
+    return pattern.sub(lambda m: lookup[m.group(0).lower()], out)
 
 
 def _is_priv_str(
@@ -352,7 +407,7 @@ def build_context_json(
     ctx: Ctx,
     priv_map: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Build `brief/context.json` per Spec 05 §4 and Spec 12 A7/A8."""
+    """Build `brief/context.json` with privacy scrubbing applied."""
     ctx.reload_profile()
     active_priv_map = priv_map if priv_map is not None else _private_scrub_map(ctx)
     scopes = ctx.profile.private_scopes
@@ -479,7 +534,7 @@ def build_context_json(
             except json.JSONDecodeError:
                 pass
 
-    # Top 10 token-heavy tools (Spec 12 A13)
+    # Top 10 token-heavy tools
     tok_rows = ctx.db.execute(
         "SELECT entity_id, MAX(value) AS val FROM metrics "
         "WHERE entity_id LIKE 'harness:tool/%' AND metric IN ('tokens', 'tokens_90d') "
@@ -517,7 +572,7 @@ def build_context_json(
 
 
 def _select_rotation_items(ctx: Ctx, limit: int = 4) -> list[dict[str, Any]]:
-    """Select the 4 in-use public items with oldest `last_deep_inspect_at` (Spec 05 §7 MEM-11)."""
+    """Select the 4 in-use public items with oldest `last_deep_inspect_at` (MEM-11)."""
     rows = ctx.db.execute(
         "SELECT i.*, e.kind, e.name, e.repo, e.visibility "
         "FROM items i JOIN entities e ON e.entity_id = i.entity_id "
@@ -531,7 +586,7 @@ def _select_rotation_items(ctx: Ctx, limit: int = 4) -> list[dict[str, Any]]:
 
 
 def _select_stale_items(ctx: Ctx) -> list[dict[str, Any]]:
-    """Select items in assess/trial/watch with no ring change > 60 days (Spec 12 A11)."""
+    """Select items in assess/trial/watch with no ring change > 60 days."""
     cutoff_60 = (ctx.now - timedelta(days=60)).astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     rows = ctx.db.execute(
         "SELECT i.*, e.kind, e.name, e.repo, e.visibility, "
@@ -549,7 +604,7 @@ def _select_stale_items(ctx: Ctx) -> list[dict[str, Any]]:
 
 
 def generate(ctx: Ctx, run_id: str) -> dict[str, Any]:
-    """Generate all brief files under `{run_root}/runs/{run_id}/brief/` (Spec 05 §4, A7, A8)."""
+    """Generate all brief files under `{run_root}/runs/{run_id}/brief/`."""
     run_row = ctx.db.execute(
         "SELECT mode FROM runs WHERE run_id = ?",
         (run_id,),
@@ -825,8 +880,33 @@ def generate(ctx: Ctx, run_id: str) -> dict[str, Any]:
         "pricing": "pricing",
         "inventory_change": "inventory_changes",
     }
+    lookback_days = 90 if mode == "monthly" else 30
+    lookback_iso = (
+        (ctx.now - timedelta(days=lookback_days)).astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    )
     all_sigs = ctx.db.execute(
-        "SELECT * FROM signals WHERE withdrawn = 0 ORDER BY signal_id ASC"
+        "SELECT * FROM signals "
+        "WHERE withdrawn = 0 "
+        "AND type IN ("
+        "'compromise', 'kev', 'lifecycle', 'feature', "
+        "'pricing', 'inventory_change', 'technique', 'horizon'"
+        ") "
+        "AND ("
+        "type != 'kev' "
+        "OR entity_id IS NOT NULL "
+        "OR EXISTS ("
+        "SELECT 1 FROM alerts a WHERE a.signal_id = signals.signal_id AND a.state = 'open'"
+        ")"
+        ") "
+        "AND ("
+        "fetched_at >= ? "
+        "OR last_surfaced_at IS NULL "
+        "OR EXISTS ("
+        "SELECT 1 FROM alerts a WHERE a.signal_id = signals.signal_id AND a.state = 'open'"
+        ")"
+        ") "
+        "ORDER BY signal_id ASC",
+        (lookback_iso,),
     ).fetchall()
     for sr in all_sigs:
         st = str(sr["type"])
@@ -887,13 +967,13 @@ def generate(ctx: Ctx, run_id: str) -> dict[str, Any]:
             "section": "decisions_due",
         }
 
-    # 5. Monthly stale.jsonl (Spec 12 A11)
+    # 5. Monthly stale.jsonl
     stale_items: list[dict[str, Any]] = []
     if mode == "monthly":
         for st_row in _select_stale_items(ctx):
             stale_items.append(_item_row_to_brief_obj(st_row, section="horizon"))
 
-    # Persist valid brief refs in radar.db so `verdict apply` reads from DB (Spec 12 A25)
+    # Persist valid brief refs in radar.db so `verdict apply` reads from DB
     db.kv_set(
         ctx.db,
         f"brief_refs:{run_id}",
@@ -1029,7 +1109,7 @@ def _verify_primary_existence(
     ecosystem: str,
     repo: str | None,
 ) -> tuple[bool, str | None, str | None, dict[str, Any]]:
-    """Verify GATE-09 existence and `private == false` BEFORE any sub-endpoint or metric call (A5).
+    """Verify GATE-09 existence and `private == false` BEFORE any sub-endpoint or metric call.
 
     Returns `(ok, rejected_reason, resolved_repo, initial_meta)`.
     """
@@ -1109,7 +1189,7 @@ def _verify_primary_existence(
         if not isinstance(r_obj, Mapping):
             return False, "not found", resolved_repo, meta
         if r_obj.get("private") is True:
-            # Record private visibility in DB and reject with identical "not found" reason (A5)
+            # Record private visibility in DB and reject with identical "not found" reason
             gh_eid = f"gh:{resolved_repo}"
             ctx.db.execute(
                 "INSERT INTO entities(entity_id, kind, name, repo, visibility, created_at) "
@@ -1131,7 +1211,7 @@ def _verify_primary_existence(
 
 
 def enrich(ctx: Ctx, run_id: str) -> dict[str, Any]:
-    """Verify `shortlist.json` proposals (A5/A8 privacy gate + T10) and write `enriched.jsonl`."""
+    """Verify `shortlist.json` proposals (privacy gate + T10) and write `enriched.jsonl`."""
     ctx.reload_profile()
     run_dir = ctx.paths.run_dir(run_id)
     shortlist_path = run_dir / "shortlist.json"
@@ -1176,7 +1256,7 @@ def enrich(ctx: Ctx, run_id: str) -> dict[str, Any]:
         source_url = str(prop["source_url"]).strip()
         replaces = str(prop["replaces"]).strip() if prop.get("replaces") else None
 
-        # Step 1: A5/A8 privacy pre-check — zero outbound calls if matching private scopes/entities
+        # Step 1: Privacy pre-check — zero outbound calls if matching private scopes/entities
         if _is_known_private_proposal(ctx, name, repo, scopes):
             suppressed_private += 1
             continue

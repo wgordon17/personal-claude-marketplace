@@ -1,4 +1,4 @@
-"""Lifecycle signals and alerts for used and watchlist entities (Spec 07 §3, Spec 12 A3/A22)."""
+"""Lifecycle signals and alerts for used and watchlist entities."""
 
 from __future__ import annotations
 
@@ -138,7 +138,7 @@ def _renovate_suppresses_npm_deprecation(ctx: Ctx, entity_id: str) -> bool:
 
 
 def _covered_entities(ctx: Ctx) -> dict[str, dict[str, Any]]:
-    """Return public used + `interest:watchlist` entities (Spec 12 A22)."""
+    """Return public used + `interest:watchlist` entities."""
     rows = ctx.db.execute(
         "SELECT e.entity_id, e.kind, e.ecosystem, e.name, e.repo, e.visibility, "
         "u.context, u.version, u.direct "
@@ -543,7 +543,7 @@ def evaluate(
     ctx: Ctx,
     results: Sequence[SourceResult] = (),
 ) -> list[int]:
-    """Evaluate Spec 07 §3 lifecycle checks over `results` and covered entities."""
+    """Evaluate lifecycle checks over `results` and covered entities."""
     covered = _covered_entities(ctx)
     repo_to_eid: dict[str, str] = {}
     name_to_eid: dict[str, str] = {}
@@ -626,7 +626,7 @@ def evaluate(
                     )
                 )
 
-        # LIFE-09 via gh_discussions_announce (Spec 03 SRC-CODE-13, Spec 07 §3)
+        # LIFE-09 via gh_discussions_announce (SRC-CODE-13)
         elif sig.source_id == "gh_discussions_announce" and eid and eid in covered:
             repo_slug = str(payload.get("repo") or covered[eid].get("repo") or "").lower()
             disc_text = f"{sig.title}\n{sig.untrusted_excerpt}\n{payload.get('body') or ''}"

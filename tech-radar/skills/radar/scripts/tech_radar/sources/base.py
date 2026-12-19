@@ -1,4 +1,4 @@
-"""Source archetype definitions, default RSS/Atom feed parser, and source runner (Spec 03)."""
+"""Source archetype definitions, default RSS/Atom feed parser, and source runner."""
 
 from __future__ import annotations
 
@@ -93,7 +93,7 @@ class SourceResult:
 
 @dataclass(frozen=True)
 class SourceSpec:
-    """Declarative source specification (Spec 03 § Archetypes)."""
+    """Declarative source specification."""
 
     id: str
     req: tuple[str, ...]
@@ -306,7 +306,13 @@ def make_feed_parser(
     return _parser
 
 
-def persist_raw_signal(ctx: Ctx, sig: RawSignal, *, fetched_at: str | None = None) -> int:
+def persist_raw_signal(
+    ctx: Ctx,
+    sig: RawSignal,
+    *,
+    fetched_at: str | None = None,
+    commit: bool = True,
+) -> int:
     """Insert or update a RawSignal in the SQLite `signals` table and return `signal_id`."""
     ts = fetched_at or ctx.now_iso
     dedupe = sig.dedupe_key or f"{sig.source_id}|{sig.type}|{sig.external_id}"
@@ -416,6 +422,7 @@ def persist_raw_signal(ctx: Ctx, sig: RawSignal, *, fetched_at: str | None = Non
         untrusted_excerpt=sig.untrusted_excerpt,
         payload_json=payload_str,
         withdrawn=sig.withdrawn,
+        commit=commit,
     )
     sig._persisted_signal_id = row_id
     sig._persisted_key = (id(ctx.db), ts, sig.withdrawn, payload_str)
@@ -536,7 +543,7 @@ def run_source(spec: SourceSpec, ctx: Ctx) -> SourceResult:
             raise FetchError(f"unsupported archetype {spec.archetype} without runner for {spec.id}")
 
         for sig in signals:
-            persist_raw_signal(ctx, sig, fetched_at=ctx.now_iso)
+            persist_raw_signal(ctx, sig, fetched_at=ctx.now_iso, commit=False)
         if not signals and spec.archetype == "subprocess":
             degraded_reason = "degraded: empty output"
             record_source_skipped(ctx, spec.id, degraded_reason)
@@ -549,6 +556,7 @@ def run_source(spec: SourceSpec, ctx: Ctx) -> SourceResult:
         record_source_ok(ctx, spec.id, len(signals))
         return SourceResult(source_id=spec.id, signals=signals, ok=True)
     except (RadarError, Exception) as exc:
+        ctx.db.rollback()
         record_source_error(ctx, spec.id, str(exc))
         return SourceResult(
             source_id=spec.id,

@@ -77,6 +77,25 @@ def test_db_and_cache_file_modes_0600() -> None:
         cache_conn.close()
 
 
+def test_db_connect_rejects_symlinked_db_and_parent(tmp_path: Path) -> None:
+    """db.connect raises WriteDenied if the target DB or its parent directory is a symlink."""
+    from tech_radar.errors import WriteDenied
+
+    real_db = tmp_path / "real.db"
+    real_db.touch()
+    sym_db = tmp_path / "sym.db"
+    sym_db.symlink_to(real_db)
+    with pytest.raises(WriteDenied):
+        db.connect(sym_db)
+
+    real_dir = tmp_path / "real_dir"
+    real_dir.mkdir()
+    sym_dir = tmp_path / "sym_dir"
+    sym_dir.symlink_to(real_dir)
+    with pytest.raises(WriteDenied):
+        db.connect(sym_dir / "radar.db")
+
+
 def test_signals_fts_and_digests_fts_sync_on_insert_update_delete() -> None:
     """FTS5 triggers keep signals_fts and digests_fts synchronized on insert, update, and delete."""
     conn = db.connect(auto_migrate=True)

@@ -21,14 +21,14 @@ CREATE TABLE projects (
   last_commit_at TEXT, active INTEGER NOT NULL, renovate_json TEXT, excluded INTEGER NOT NULL DEFAULT 0,
   root_source TEXT NOT NULL CHECK (root_source IN ('active_projects','launchd','dotfiles','manual')),
   visibility TEXT NOT NULL DEFAULT 'unknown' CHECK (visibility IN ('public','private','unknown')),
-  alias TEXT UNIQUE,                       -- 'private-project-N' for non-public projects, public slug otherwise (spec 12 A8)
-  manifest_files_json TEXT                 -- absolute manifest/lockfile paths + mtime/size, for hourly refresh (spec 12 A27)
+  alias TEXT UNIQUE,                       -- 'private-project-N' for non-public projects, public slug otherwise
+  manifest_files_json TEXT                 -- absolute manifest/lockfile paths + mtime/size, for hourly refresh
 );
 CREATE TABLE usages (
   entity_id TEXT NOT NULL REFERENCES entities ON DELETE CASCADE,
   context TEXT NOT NULL,                   -- system:brew, system:mise, project:<key>, launchd:<label>, harness:claude, harness:t3
   version TEXT, direct INTEGER NOT NULL,
-  first_seen TEXT NOT NULL, last_seen TEXT NOT NULL, attrs_json TEXT,   -- attrs_json.source_file = absolute manifest path (A27)
+  first_seen TEXT NOT NULL, last_seen TEXT NOT NULL, attrs_json TEXT,   -- attrs_json.source_file = absolute manifest path
   PRIMARY KEY (entity_id, context)
 );
 CREATE TABLE fingerprints (
@@ -69,7 +69,7 @@ CREATE TABLE items (
   in_use INTEGER NOT NULL DEFAULT 0,
   momentum REAL, quality REAL, quality_adj REAL, fit REAL, total REAL,
   confidence TEXT CHECK (confidence IN ('high','medium','low')),
-  gates_json TEXT, red_flags_json TEXT, reported_json TEXT,   -- reported_json = computed-but-non-gating criteria (spec 05)
+  gates_json TEXT, red_flags_json TEXT, reported_json TEXT,   -- reported_json = computed-but-non-gating criteria
   rationale TEXT, last_deep_inspect_at TEXT, created_at TEXT NOT NULL
 );
 CREATE TABLE ring_history (
@@ -82,7 +82,7 @@ CREATE TABLE decisions (
   verb TEXT NOT NULL CHECK (verb IN ('adopt','trial','assess','hold','reject','snooze')),
   reason TEXT,
   channel TEXT NOT NULL CHECK (channel IN ('thread','decisions_md','cli','bootstrap')),
-  actor TEXT NOT NULL CHECK (actor IN ('user')),   -- agents cannot author decisions (spec 06 T12)
+  actor TEXT NOT NULL CHECK (actor IN ('user')),   -- agents cannot author decisions
   created_at TEXT NOT NULL, expires_at TEXT, wake_triggers_json TEXT,
   superseded_by INTEGER REFERENCES decisions
 );
@@ -97,7 +97,7 @@ CREATE TABLE alerts (
   notify_attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT,
   payload_json TEXT                        -- advisory id, published/modified dates, exposure report path, rotation checklist
 );
-CREATE TABLE pending (                     -- staged agent-reachable changes (spec 12 A41)
+CREATE TABLE pending (                     -- staged agent-reachable changes
   pending_id INTEGER PRIMARY KEY,
   batch_id INTEGER REFERENCES confirm_batches,
   kind TEXT NOT NULL CHECK (kind IN ('decision','feedback','taste')),
@@ -135,3 +135,9 @@ CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);  -- decisions_md_ha
 CREATE INDEX usages_context ON usages(context);
 CREATE INDEX signals_entity ON signals(entity_id, type);
 CREATE INDEX items_rotation ON items(state, last_deep_inspect_at);
+CREATE INDEX IF NOT EXISTS digest_items_ref ON digest_items(ref, run_id);
+CREATE INDEX IF NOT EXISTS ring_history_item ON ring_history(item_id, at);
+CREATE INDEX IF NOT EXISTS alerts_state_kind ON alerts(state, kind);
+CREATE INDEX IF NOT EXISTS alerts_entity ON alerts(entity_id, kind);
+CREATE INDEX IF NOT EXISTS alerts_signal_state ON alerts(signal_id, state);
+CREATE INDEX IF NOT EXISTS signals_source ON signals(source_id);

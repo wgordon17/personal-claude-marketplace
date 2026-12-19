@@ -9,7 +9,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from . import config, redact, sanitize
+from . import config, errors, redact, sanitize
 
 _PKG_DIR = Path(__file__).resolve().parent
 SCHEMA_SQL = (_PKG_DIR / "schema.sql").read_text(encoding="utf-8")
@@ -23,6 +23,32 @@ def _apply_pragmas(conn: sqlite3.Connection) -> None:
     conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute("PRAGMA foreign_keys=ON;")
     conn.execute("PRAGMA busy_timeout=30000;")
+
+
+def _check_no_symlink_ancestors(target: Path) -> None:
+    if target.is_symlink() or target.parent.is_symlink():
+        raise errors.WriteDenied(f"refusing to open symlinked database or parent: {target}")
+    p = config.paths(ensure_dirs=False)
+    sync_resolved = p.sync.resolve()
+    try:
+        target_resolved = target.resolve()
+        if target_resolved == sync_resolved or target_resolved.is_relative_to(sync_resolved):
+            return
+    except OSError:
+        pass
+    home_candidates = list(dict.fromkeys([p.home.expanduser(), p.home.expanduser().resolve()]))
+    for home_dir in home_candidates:
+        try:
+            rel = target.relative_to(home_dir)
+        except ValueError:
+            continue
+        cur = home_dir
+        for part in rel.parts[:-1]:
+            cur = cur / part
+            if cur.is_symlink():
+                raise errors.WriteDenied(
+                    f"refusing to open database under symlinked ancestor: {cur}"
+                )
 
 
 def connect(
@@ -41,6 +67,7 @@ def connect(
 
     is_memory = str(target) == ":memory:" or str(target).startswith("file::memory:")
     if not is_memory:
+        _check_no_symlink_ancestors(target)
         target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chmod(target.parent, 0o700)
 
@@ -99,6 +126,8 @@ def migrate(
         main_file = _resolve_main_db_file(conn, db_path)
         if main_file is not None and main_file.exists():
             backup_path = main_file.parent / (main_file.name + ".pre-v" + str(current))
+            if backup_path.is_symlink():
+                raise errors.WriteDenied(f"refusing to write backup to symlink: {backup_path}")
             backup_conn = sqlite3.connect(str(backup_path))
             try:
                 conn.backup(backup_conn)
@@ -167,6 +196,7 @@ def insert_signal(
     payload_json: str | None = None,
     last_surfaced_at: str | None = None,
     withdrawn: int = 0,
+    commit: bool = True,
 ) -> int:
     """Insert or update a signal row with scrubbed text and sanitized untrusted_excerpt."""
     safe_title = redact.scrub(sanitize.clean(title, limit=300))
@@ -206,7 +236,8 @@ def insert_signal(
             withdrawn,
         ),
     ).fetchone()
-    conn.commit()
+    if commit:
+        conn.commit()
     return int(row[0]) if row else 0
 
 

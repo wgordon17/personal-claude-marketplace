@@ -1,4 +1,4 @@
-"""Project discovery, worktree dedupe, manifest parsing (A27), visibility/alias (A8), and intent."""
+"""Project discovery, worktree dedupe, manifest parsing, visibility/alias, and intent."""
 
 from __future__ import annotations
 
@@ -132,7 +132,7 @@ class ProjectsInventoryOutput:
 
 
 def is_ai_sdk(name: str) -> bool:
-    """Return True if a package name matches Spec 04 [AIH-12] AI SDK patterns."""
+    """Return True if a package name matches [AIH-12] AI SDK patterns."""
     norm = re.sub(r"[-_.]+", "-", name.strip().lower())
     if norm in AI_SDK_EXACT or name.strip().lower() in AI_SDK_EXACT:
         return True
@@ -145,7 +145,7 @@ def normalize_pypi_name(name: str) -> str:
 
 
 def is_never_read(path: Path | str) -> bool:
-    """Return True if path matches Spec 04's never-read secret file patterns."""
+    """Return True if path matches never-read secret file patterns."""
     p = Path(path)
     name = p.name
     low = name.lower()
@@ -223,7 +223,7 @@ def normalize_origin_url(raw_url: str | None, fallback_path: Path | None = None)
 
 
 def entity_for_usage(entity_id: str) -> EntityRecord:
-    """Build an EntityRecord from a canonical entity_id prefix per Spec 04."""
+    """Build an EntityRecord from a canonical entity_id prefix."""
     if entity_id.startswith("pkg:"):
         rest = entity_id[len("pkg:") :]
         eco, name = rest.split("/", 1) if "/" in rest else ("unknown", rest)
@@ -511,7 +511,7 @@ def _context_for_project_key(project_key: str) -> str:
 
 
 def parse_manifest(path: Path | str, project_key: str) -> list[UsageRecord]:
-    """Single per-file manifest/lockfile parser used by both collect and hourly (Spec 12 A27)."""
+    """Single per-file manifest/lockfile parser used by both collect and hourly."""
     manifest_path = Path(path).expanduser()
     if is_never_read(manifest_path):
         return []
@@ -1188,7 +1188,7 @@ def _classify_project_visibility_and_alias(
     existing_aliases: dict[str, str],
     used_private_numbers: set[int],
 ) -> tuple[str, str]:
-    """Determine project visibility via gh api repos/o/r and assign stable alias (Spec 12 A8)."""
+    """Determine project visibility via gh api repos/o/r and assign stable alias."""
     gh_match = _GITHUB_KEY_RE.match(project_key)
     visibility = "private"
     public_slug: str | None = None
@@ -1535,7 +1535,7 @@ def collect(
 
 
 def refresh_manifests(ctx: Ctx) -> list[UsageRecord]:
-    """Refresh changed manifests and uv tool receipts for `hourly` (Spec 07 §6, Spec 12 A27).
+    """Refresh changed manifests and uv tool receipts for `hourly`.
 
     Stats recorded `manifest_files_json` paths, `usages.attrs_json.source_file` paths,
     and `uv tool dir` receipts; re-parses changed files via `parse_manifest`; upserts
@@ -1548,6 +1548,7 @@ def refresh_manifests(ctx: Ctx) -> list[UsageRecord]:
     checked_paths: set[str] = set()
 
     def _apply_parsed_usages(parsed: list[UsageRecord]) -> None:
+        to_classify: list[str] = []
         for u in parsed:
             refreshed.append(u)
             ent_row = ctx.db.execute(
@@ -1603,10 +1604,12 @@ def refresh_manifests(ctx: Ctx) -> list[UsageRecord]:
                     safe_attrs,
                 ),
             )
-            ctx.db.commit()
-
             if needs_classify:
-                classify.visibility(ctx, u.entity_id)
+                to_classify.append(u.entity_id)
+
+        ctx.db.commit()
+        for eid in to_classify:
+            classify.visibility(ctx, eid)
 
     proj_rows = ctx.db.execute(
         "SELECT project_key, manifest_files_json FROM projects WHERE active = 1"
@@ -1633,15 +1636,18 @@ def refresh_manifests(ctx: Ctx) -> list[UsageRecord]:
             if dataless or st is None:
                 updated_entries.append(item)
                 continue
+            prev_mtime = item.get("mtime")
+            prev_size = item.get("size")
+            prev_sha = item.get("sha256")
+            if prev_mtime == st.st_mtime and prev_size == st.st_size and bool(prev_sha):
+                updated_entries.append(item)
+                continue
             try:
                 cur_sha = hashlib.sha256(mpath.read_bytes()).hexdigest()
             except OSError:
                 updated_entries.append(item)
                 continue
 
-            prev_mtime = item.get("mtime")
-            prev_size = item.get("size")
-            prev_sha = item.get("sha256")
             is_changed = (
                 prev_mtime != st.st_mtime
                 or prev_size != st.st_size
@@ -1695,11 +1701,18 @@ def refresh_manifests(ctx: Ctx) -> list[UsageRecord]:
         st, dataless = _stat_file(sf_path)
         if dataless or st is None:
             continue
+        prev = extra_sf_state.get(sf_str)
+        if (
+            prev is not None
+            and prev.get("mtime") == st.st_mtime
+            and prev.get("size") == st.st_size
+            and bool(prev.get("sha256"))
+        ):
+            continue
         try:
             cur_sha = hashlib.sha256(sf_path.read_bytes()).hexdigest()
         except OSError:
             continue
-        prev = extra_sf_state.get(sf_str)
         if (
             prev is None
             or prev.get("mtime") != st.st_mtime
@@ -1726,11 +1739,18 @@ def refresh_manifests(ctx: Ctx) -> list[UsageRecord]:
             st, dataless = _stat_file(receipt)
             if dataless or st is None:
                 continue
+            prev = extra_sf_state.get(rec_str)
+            if (
+                prev is not None
+                and prev.get("mtime") == st.st_mtime
+                and prev.get("size") == st.st_size
+                and bool(prev.get("sha256"))
+            ):
+                continue
             try:
                 cur_sha = hashlib.sha256(receipt.read_bytes()).hexdigest()
             except OSError:
                 continue
-            prev = extra_sf_state.get(rec_str)
             if (
                 prev is None
                 or prev.get("mtime") != st.st_mtime

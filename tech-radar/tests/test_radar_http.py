@@ -124,6 +124,65 @@ def test_redirect_chain_revalidates_each_hop_and_caps_hops() -> None:
         http.fetch("https://pypi.org/pypi/litellm/json", transport=too_many)
 
 
+def test_cross_origin_redirect_strips_sensitive_headers_and_post_downgrade() -> None:
+    """Cross-origin redirects strip Authorization/Cookie/tokens; same-origin preserves them."""
+    cross_origin = _FakeTransport(
+        [
+            (302, {"Location": "https://github.com/astral-sh/uv"}, b""),
+            (200, {}, b"ok"),
+        ]
+    )
+    res = http.fetch(
+        "https://api.github.com/repos/astral-sh/uv",
+        headers={
+            "Authorization": "Bearer secret-tok",
+            "Cookie": "sess=123",
+            "X-Api-Key": "secret-key",
+            "Accept": "application/json",
+        },
+        transport=cross_origin,
+    )
+    assert res.status == 200
+    assert len(cross_origin.calls) == 2
+    second_headers = {k.lower(): v for k, v in cross_origin.calls[1][3].items()}
+    assert "authorization" not in second_headers
+    assert "cookie" not in second_headers
+    assert "x-api-key" not in second_headers
+    assert second_headers.get("accept") == "application/json"
+
+    same_origin = _FakeTransport(
+        [
+            (302, {"Location": "https://api.github.com/repositories/1"}, b""),
+            (200, {}, b"ok"),
+        ]
+    )
+    http.fetch(
+        "https://api.github.com/repos/astral-sh/uv",
+        headers={"Authorization": "Bearer keep-me"},
+        transport=same_origin,
+    )
+    assert same_origin.calls[1][3].get("Authorization") == "Bearer keep-me"
+
+    post_downgrade = _FakeTransport(
+        [
+            (302, {"Location": "https://api.osv.dev/v1/vulns/MAL-1"}, b""),
+            (200, {}, b"{}"),
+        ]
+    )
+    http.fetch(
+        "https://api.osv.dev/v1/querybatch",
+        method="POST",
+        body=b'{"queries":[]}',
+        headers={"Content-Type": "application/json", "Content-Length": "14"},
+        transport=post_downgrade,
+    )
+    assert post_downgrade.calls[1][0] == "GET"
+    assert post_downgrade.calls[1][2] is None
+    downgraded_hdrs = {k.lower(): v for k, v in post_downgrade.calls[1][3].items()}
+    assert "content-type" not in downgraded_hdrs
+    assert "content-length" not in downgraded_hdrs
+
+
 def test_oversize_body_and_gzip_ratio_cap_raise_fetch_error() -> None:
     """25 MB raw body or >100x gzip ratio raises FetchError."""
     oversize_25mb = b"x" * (25 * 1024 * 1024)
@@ -443,3 +502,234 @@ def test_allowlist_matches_registry() -> None:
 
     for broken_host in disabled_hosts:
         assert broken_host not in http.EGRESS_ALLOWLIST
+
+
+def test_live_transport_connection_reuse_close_and_stale_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """LiveTransport reuses keep-alive conns, honours close(), and retries stale GET."""
+    from http.client import RemoteDisconnected
+    from typing import Any
+
+    class _FakeHttpResp:
+        def __init__(
+            self,
+            status: int,
+            headers: list[tuple[str, str]],
+            body: bytes,
+            *,
+            will_close: bool = False,
+        ) -> None:
+            self.status = status
+            self._headers = headers
+            self._body = body
+            self._offset = 0
+            self.will_close = will_close
+
+        def getheaders(self) -> list[tuple[str, str]]:
+            return list(self._headers)
+
+        def read(self, amt: int = -1) -> bytes:
+            if self._offset >= len(self._body):
+                return b""
+            if amt < 0:
+                chunk = self._body[self._offset :]
+                self._offset = len(self._body)
+                return chunk
+            chunk = self._body[self._offset : self._offset + amt]
+            self._offset += len(chunk)
+            return chunk
+
+    created_conns: list[Any] = []
+    # Each entry in scripted_outcomes is either an Exception to raise in request/getresponse
+    # or a _FakeHttpResp to return.
+    scripted_outcomes: list[Any] = []
+
+    class _FakePinnedConn:
+        def __init__(self, host: str, port: int = 443, **_kwargs: Any) -> None:
+            self.host = host
+            self.port = port
+            self.closed = False
+            self.requests: list[tuple[str, str]] = []
+            created_conns.append(self)
+
+        def request(
+            self,
+            method: str,
+            path: str,
+            body: bytes | None = None,
+            headers: dict[str, str] | None = None,
+        ) -> None:
+            _ = (body, headers)
+            self.requests.append((method, path))
+
+        def getresponse(self) -> _FakeHttpResp:
+            outcome = scripted_outcomes.pop(0)
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+
+        def close(self) -> None:
+            self.closed = True
+
+    monkeypatch.setattr(http, "_PinnedHTTPSConnection", _FakePinnedConn)
+    live = http.LiveTransport(resolver=lambda _host, _port: ["151.101.0.223"])
+
+    # (a) Two sequential GET requests to the same (host, port) reuse 1 connection
+    scripted_outcomes.extend(
+        [
+            _FakeHttpResp(
+                200, [("Content-Type", "application/json")], b'{"n":1}', will_close=False
+            ),
+            _FakeHttpResp(
+                200, [("Content-Type", "application/json")], b'{"n":2}', will_close=False
+            ),
+        ]
+    )
+    r1 = http.fetch("https://pypi.org/pypi/litellm/json", transport=live)
+    r2 = http.fetch("https://pypi.org/pypi/requests/json", transport=live)
+    assert r1.body == b'{"n":1}'
+    assert r2.body == b'{"n":2}'
+    assert len(created_conns) == 1
+    assert len(created_conns[0].requests) == 2
+    assert created_conns[0].closed is False
+
+    # (b1) Connection: close closes the pooled connection and forces a new one next time
+    scripted_outcomes.extend(
+        [
+            _FakeHttpResp(200, [("Connection", "close")], b'{"n":3}', will_close=False),
+            _FakeHttpResp(200, [], b'{"n":4}', will_close=False),
+        ]
+    )
+    r3 = http.fetch("https://pypi.org/pypi/litellm/json", transport=live)
+    assert r3.body == b'{"n":3}'
+    assert created_conns[0].closed is True
+
+    r4 = http.fetch("https://pypi.org/pypi/litellm/json", transport=live)
+    assert r4.body == b'{"n":4}'
+    assert len(created_conns) == 2
+    assert created_conns[1].closed is False
+
+    # (b2) live.close() closes pooled connections and forces a new one next time
+    live.close()
+    assert created_conns[1].closed is True
+
+    # (c1) Reused GET raising RemoteDisconnected retries once on a fresh connection and succeeds
+    scripted_outcomes.extend(
+        [
+            _FakeHttpResp(200, [], b'{"n":5}', will_close=False),
+            RemoteDisconnected("stale"),
+            _FakeHttpResp(200, [], b'{"n":6}', will_close=False),
+        ]
+    )
+    r5 = http.fetch("https://pypi.org/pypi/litellm/json", transport=live)
+    assert r5.body == b'{"n":5}'
+    assert len(created_conns) == 3
+
+    r6 = http.fetch("https://pypi.org/pypi/litellm/json", transport=live)
+    assert r6.body == b'{"n":6}'
+    assert len(created_conns) == 4
+    assert created_conns[2].closed is True
+    assert created_conns[3].closed is False
+
+    # (c2) Non-reused GET raising RemoteDisconnected raises FetchError without retrying
+    live.close()
+    scripted_outcomes.append(RemoteDisconnected("fresh-drop"))
+    with pytest.raises(FetchError, match="HTTP transport error"):
+        http.fetch("https://pypi.org/pypi/litellm/json", transport=live)
+
+    assert len(created_conns) == 5
+
+    # (c3) Reused POST raising RemoteDisconnected raises FetchError without retrying
+    scripted_outcomes.extend(
+        [
+            _FakeHttpResp(200, [], b'{"results":[]}', will_close=False),
+            RemoteDisconnected("post-drop"),
+        ]
+    )
+    p1 = http.fetch(
+        "https://api.osv.dev/v1/querybatch",
+        method="POST",
+        body=b'{"queries":[]}',
+        transport=live,
+    )
+    assert p1.body == b'{"results":[]}'
+    assert len(created_conns) == 6
+    with pytest.raises(FetchError, match="HTTP transport error"):
+        http.fetch(
+            "https://api.osv.dev/v1/querybatch",
+            method="POST",
+            body=b'{"queries":[]}',
+            transport=live,
+        )
+    assert len(created_conns) == 6
+    assert created_conns[5].closed is True
+
+
+def test_live_transport_incomplete_read_closes_conn_and_raises_fetch_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """http.client.IncompleteRead closes conn and raises FetchError."""
+    from http.client import IncompleteRead
+    from typing import Any
+
+    created_conns: list[Any] = []
+
+    class _IncompleteConn:
+        def __init__(self, _host: str, port: int = 443, **_kwargs: Any) -> None:
+            _ = port
+            self.closed = False
+            created_conns.append(self)
+
+        def request(
+            self,
+            _method: str,
+            _path: str,
+            body: bytes | None = None,
+            headers: dict[str, str] | None = None,
+        ) -> None:
+            _ = (body, headers)
+
+        def getresponse(self) -> Any:
+            raise IncompleteRead(b"partial", 100)
+
+        def close(self) -> None:
+            self.closed = True
+
+    monkeypatch.setattr(http, "_PinnedHTTPSConnection", _IncompleteConn)
+    live = http.LiveTransport(resolver=lambda _host, _port: ["151.101.0.223"])
+    with pytest.raises(FetchError, match="HTTP protocol error"):
+        http.fetch("https://pypi.org/pypi/litellm/json", transport=live)
+    assert len(created_conns) == 1
+    assert created_conns[0].closed is True
+
+
+def test_ephemeral_live_transport_closed_on_fetch_without_transport(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """http.fetch(transport=None) closes its temporary LiveTransport on completion and error."""
+    from typing import Any
+
+    closed_count = 0
+
+    class _SpyLiveTransport:
+        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def request(
+            self,
+            _method: str,
+            _url: str,
+            _body: bytes | None,
+            _headers: Mapping[str, str],
+        ) -> tuple[int, dict[str, str], bytes]:
+            return (200, {"Content-Type": "application/json"}, b'{"ok":true}')
+
+        def close(self) -> None:
+            nonlocal closed_count
+            closed_count += 1
+
+    monkeypatch.setattr(http, "LiveTransport", _SpyLiveTransport)
+    resp = http.fetch("https://pypi.org/pypi/litellm/json", transport=None)
+    assert resp.status == 200
+    assert closed_count == 1

@@ -1,4 +1,4 @@
-"""Pinned inline verifier for the hourly launchd job (stdlib only, Spec 07 §7, Spec 12 A25)."""
+"""Pinned inline verifier for the hourly launchd job (stdlib only)."""
 
 from __future__ import annotations
 
@@ -43,13 +43,14 @@ def _alert_once(
     prefix16 = (manifest_sha.strip() or "unknown")[:16].lower()
     prefix16 = re.sub(r"[^0-9a-f]", "0", prefix16).ljust(16, "0")[:16]
     marker = state_dir / f"integrity-alerted-{prefix16}"
-    if marker.exists():
+    if marker.is_symlink() or marker.exists():
         return
     with contextlib.suppress(Exception):
         notify(ALERT_MESSAGE)
     with contextlib.suppress(OSError):
         state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        fd = os.open(str(marker), os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+        flags = os.O_CREAT | os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(marker), flags, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(f"{manifest_sha}\n")
         os.chmod(marker, 0o600)
@@ -177,7 +178,17 @@ def main(
 
     env: dict[str, str] = {}
     replay_active = bool(os.environ.get("TECH_RADAR_REPLAY_DIR"))
-    allowed_passthrough = {"PATH", "HOME", "TMPDIR", "USER", "LANG"}
+    allowed_passthrough = {
+        "PATH",
+        "HOME",
+        "TMPDIR",
+        "USER",
+        "LANG",
+        "TECH_RADAR_LOGS",
+        "TECH_RADAR_RUN_ROOT",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+    }
     if replay_active:
         allowed_passthrough.update(
             {

@@ -182,7 +182,7 @@ def parse_hn_algolia(data: bytes, meta: FetchMeta) -> list[RawSignal]:
 
 
 def _run_hn_algolia(spec: SourceSpec, ctx: Ctx) -> list[RawSignal]:
-    """Issue one plain-word query per public term (Spec 12 A42)."""
+    """Issue one plain-word query per public term."""
     since_epoch = int(lookback_since(ctx, timedelta(days=7)).timestamp())
     terms = _plain_algolia_terms(ctx)
     seen_ids: set[str] = set()
@@ -219,13 +219,13 @@ def _run_hn_algolia(spec: SourceSpec, ctx: Ctx) -> list[RawSignal]:
 
 
 def is_ai_pricing_story(title: str, excerpt: str, url: str | None = None) -> bool:
-    """Return True if an HN pricing hit mentions AI/LLM/coding context (Spec 12 A42)."""
+    """Return True if an HN pricing hit mentions AI/LLM/coding context."""
     combined = f"{title} {excerpt} {url or ''}"
     return bool(_AI_PRICING_CONTEXT_RE.search(combined))
 
 
 def parse_hn_pricing(data: bytes, meta: FetchMeta) -> list[RawSignal]:
-    """Parse HN Algolia pricing hits and keep only AI/LLM/coding stories locally (A42)."""
+    """Parse HN Algolia pricing hits and keep only AI/LLM/coding stories locally."""
     try:
         obj = json.loads(data.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -277,7 +277,7 @@ def parse_hn_pricing(data: bytes, meta: FetchMeta) -> list[RawSignal]:
 
 
 def _run_hn_pricing(spec: SourceSpec, ctx: Ctx) -> list[RawSignal]:
-    """Issue one HN Algolia request per pricing phrase and filter locally (Spec 12 A15, A42)."""
+    """Issue one HN Algolia request per pricing phrase and filter locally."""
     since_epoch = int(lookback_since(ctx, timedelta(days=1)).timestamp())
     seen_ids: set[str] = set()
     signals: list[RawSignal] = []
@@ -596,7 +596,7 @@ def parse_producthunt(data: bytes, meta: FetchMeta) -> list[RawSignal]:
 
 
 def _run_producthunt(spec: SourceSpec, ctx: Ctx) -> list[RawSignal]:
-    """Run Product Hunt GraphQL query using Keychain token in memory only (Spec 06 T7)."""
+    """Run Product Hunt GraphQL query using Keychain token in memory only."""
     token = credentials.get(ctx, "producthunt")
     if not token:
         return []
@@ -728,6 +728,7 @@ def _run_reddit_top(spec: SourceSpec, ctx: Ctx) -> list[RawSignal]:
         "PATH": os.environ.get("PATH", "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin"),
         "HOME": str(ctx.paths.home),
         "TECH_RADAR_STATE": str(ctx.paths.state),
+        "UV_MALWARE_CHECK": "1",
     }
     argv = [
         "uv",

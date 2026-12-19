@@ -1,4 +1,4 @@
-"""Verdict contract validation, T10 verification gate, and partial apply (Spec 05 §5, Spec 12)."""
+"""Verdict contract validation, T10 verification gate, and partial apply."""
 
 from __future__ import annotations
 
@@ -47,7 +47,7 @@ def compose_install_command(
     entity_row: Mapping[str, Any],
     gate_inputs: Mapping[str, Any] | None = None,
 ) -> str | None:
-    """Compose an install command strictly from validated structured fields (Spec 05 §5).
+    """Compose an install command strictly from validated structured fields.
 
     Never copies text from `untrusted_excerpt` or LLM free text.
     """
@@ -91,7 +91,7 @@ def compose_install_command(
 
 
 def _is_generic_citation_url(url: str) -> bool:
-    """Return True if `url` is a generic root or single-segment non-repo URL (Spec 05 §5)."""
+    """Return True if `url` is a generic root or single-segment non-repo URL."""
     try:
         parsed = urllib.parse.urlsplit(url.strip())
     except ValueError:
@@ -376,7 +376,7 @@ def _validate_single_verdict_item(
                     }
                 )
 
-    # Structural relevance requirements (Spec 12 A6)
+    # Structural relevance requirements
     replaces = v_item.get("replaces")
     relevant_to = v_item.get("relevant_to")
     if not isinstance(relevant_to, list):
@@ -440,7 +440,7 @@ def validate(
     *,
     ctx: Ctx | None = None,
 ) -> list[dict[str, Any]]:
-    """Validate `verdicts.json` or a verdict object per Spec 05 §5 and Spec 11 §10.
+    """Validate `verdicts.json` or a single verdict object.
 
     Returns a list of field error dicts (empty when valid).
     """
@@ -494,7 +494,7 @@ def _check_t10_verification_gate(
     gate_inputs: Mapping[str, Any],
     prescored: Mapping[str, Any],
 ) -> tuple[str | None, list[str], str | None]:
-    """Check Spec 05 §5 T10 TRIAL/ADOPT verification gate.
+    """Check T10 TRIAL/ADOPT verification gate.
 
     Returns `(extra_cap, failed_reasons, pinned_sha)`.
     """
@@ -555,7 +555,7 @@ def _check_t10_verification_gate(
         if typo is not None:
             reasons.append(f"T10: typosquat of {typo}")
 
-    # 6. Independent popularity signal (EVID-01, Spec 12 A39)
+    # 6. Independent popularity signal (EVID-01)
     indep_cnt = int(reported.get("EVID-01") or 0)
     if indep_cnt < 2 and gate_inputs.get("independent_popularity") is not True:
         reasons.append("T10: missing independent popularity signal (EVID-01)")
@@ -632,7 +632,7 @@ def _record_surfaced_digest_item(
 
 
 def apply_verdicts(ctx: Ctx, run_id: str) -> dict[str, Any]:
-    """Validate and apply `{run_root}/runs/{run_id}/verdicts.json` (Spec 05 §5, A6, A9, A25)."""
+    """Validate and apply `{run_root}/runs/{run_id}/verdicts.json`."""
     run_dir = ctx.paths.run_dir(run_id)
     v_file = run_dir / "verdicts.json"
     if not v_file.is_file():
@@ -685,7 +685,7 @@ def apply_verdicts(ctx: Ctx, run_id: str) -> dict[str, Any]:
         tech_slug = v_item.get("technique_slug")
         citations = [str(c) for c in (v_item.get("citations") or [])]
 
-        # Handle Spec 12 A9 technique_slug / horizon signal promotion on S- refs
+        # Handle technique_slug / horizon signal promotion on S- refs
         if (
             ref_str.startswith("S-")
             and action != "drop"

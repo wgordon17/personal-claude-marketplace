@@ -13,6 +13,7 @@ _PRIVATE_KEY_BLOCK_RE = re.compile(
 )
 _PRIVATE_KEY_HEADER_RE = re.compile(r"-----BEGIN\s+[A-Z0-9 _-]*PRIVATE\s+KEY-----")
 _URL_USERINFO_RE = re.compile(r"(://)([^/\s:@]+:[^/\s@]+)(@)")
+_HTTP_TOKEN_USERINFO_RE = re.compile(r"(https?://)(?!\[REDACTED:)([^/\s@]+)(@)")
 _AWS_KEY_RE = re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")
 _GITHUB_TOKEN_RE = re.compile(
     r"\b(?:gh[pousr]_[A-Za-z0-9_]{36,255}|github_pat_[A-Za-z0-9_]{22,255})\b"
@@ -24,7 +25,22 @@ _API_KEY_RE = re.compile(
 _BEARER_RE = re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{16,}")
 _SLACK_TOKEN_RE = re.compile(r"\bxox[abprs]-[0-9A-Za-z-]{10,}\b")
 _CANDIDATE_TOKEN_RE = re.compile(
-    r"(?<![A-Za-z0-9+/=._:\[\]-])[A-Za-z0-9+/=_-]{32,}(?![A-Za-z0-9+/=._:\]-])"
+    r"(?<![A-Za-z0-9+/._:\[\]-])[A-Za-z0-9+/_-]{30,}(?:={0,2})(?![A-Za-z0-9+/=._:\]-])"
+)
+_VENDOR_SECRET_RE = re.compile(r"^[A-Za-z0-9]{2,16}[_-][A-Za-z0-9+/]{24,}={0,2}$")
+_UNIX_PATH_PREFIXES = (
+    "/Users/",
+    "/home/",
+    "/var/",
+    "/private/",
+    "/tmp/",
+    "/opt/",
+    "/usr/",
+    "/etc/",
+    "/Library/",
+    "/Applications/",
+    "/Volumes/",
+    "/System/",
 )
 
 _ORDERED_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -48,15 +64,34 @@ def shannon_entropy(token: str) -> float:
     return -sum((count / n) * math.log2(count / n) for count in counts.values())
 
 
-def _is_high_entropy_secret(token: str) -> bool:
-    if len(token) < 32:
-        return False
+def _has_mixed_entropy(token: str) -> bool:
     has_upper = any("A" <= ch <= "Z" for ch in token)
     has_lower = any("a" <= ch <= "z" for ch in token)
     has_digit = any("0" <= ch <= "9" for ch in token)
     if not (has_upper and has_lower and has_digit):
         return False
     return shannon_entropy(token) >= 4.0
+
+
+def _is_unix_filesystem_path(token: str) -> bool:
+    if "+" in token or token.endswith("="):
+        return False
+    if not token.startswith(_UNIX_PATH_PREFIXES):
+        return False
+    return all(not (len(seg) >= 32 and _has_mixed_entropy(seg)) for seg in token.split("/"))
+
+
+def _is_high_entropy_secret(token: str) -> bool:
+    if len(token) < 32:
+        return False
+    if (
+        "+" not in token
+        and not token.endswith("=")
+        and not _VENDOR_SECRET_RE.match(token)
+        and _is_unix_filesystem_path(token)
+    ):
+        return False
+    return _has_mixed_entropy(token)
 
 
 def scrub(text: str) -> str:
@@ -71,6 +106,7 @@ def scrub(text: str) -> str:
         return f"{match.group(1)}[REDACTED:url_userinfo]{match.group(3)}"
 
     out = _URL_USERINFO_RE.sub(_replace_userinfo, out)
+    out = _HTTP_TOKEN_USERINFO_RE.sub(_replace_userinfo, out)
 
     for kind, pattern in _ORDERED_PATTERNS:
 

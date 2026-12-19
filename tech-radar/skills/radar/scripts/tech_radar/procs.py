@@ -183,7 +183,7 @@ def _resolve_live(name: str) -> str | None:
 def resolve(name: str, *, force_live: bool = False, replay: bool = False) -> str | None:
     """Resolve an allowlisted binary name to its absolute path.
 
-    In replay/test mode (Spec 11 §1, Spec 12 A30), returns `/opt/homebrew/bin/<name>`
+    In replay/test mode, returns `/opt/homebrew/bin/<name>`
     for every allowlisted binary without searching the filesystem.
     """
     if name not in ALLOWED_BINARIES:
@@ -289,7 +289,7 @@ def normalize_argv(argv: Sequence[str]) -> list[str]:
 
 
 def procs_key(cwd: Path | str | None, argv: Sequence[str]) -> str:
-    """Compute the deterministic Spec 11 §1 ReplayProcs SHA-1 key."""
+    """Compute the deterministic ReplayProcs SHA-1 key."""
     norm_cwd = normalize_str(str(cwd)) if cwd is not None else None
     norm_argv = normalize_argv(argv)
     payload = json.dumps([norm_cwd, norm_argv], separators=(",", ":"))
@@ -330,7 +330,7 @@ class LiveProcs:
 
 @dataclass
 class ReplayProcs:
-    """Offline replay subprocess transport with optional real-git passthrough (Spec 12 A17)."""
+    """Offline replay subprocess transport with optional real-git passthrough."""
 
     roots: tuple[Path, ...]
     passthrough: frozenset[str] = field(default_factory=lambda: frozenset({"git"}))
@@ -502,7 +502,7 @@ def gh(
     transport: ProcsTransport | None = None,
     timeout: float = 60.0,
 ) -> ProcResult:
-    """Execute a read-only `gh api` request enforced by the Spec 12 A33 endpoint allowlist."""
+    """Execute a read-only `gh api` request enforced by the endpoint allowlist."""
     if not args or args[0] != "api":
         raise CommandDenied("gh wrapper only permits 'gh api'")
 

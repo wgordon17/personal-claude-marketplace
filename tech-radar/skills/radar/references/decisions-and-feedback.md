@@ -43,7 +43,7 @@ and reply to the user:
 
 ## 4. Alert Lifecycle Replies (Terminal-Only)
 
-- **`ack A-nn`, `resolve A-nn`, or `false-positive A-nn`:** Alert transitions are terminal-only (Spec 12 A4, A41). Do NOT run `$R` for alert transitions; reply with the exact command for the user to run in their terminal:
+- **`ack A-nn`, `resolve A-nn`, or `false-positive A-nn`:** Alert transitions are terminal-only. Do NOT run `$R` for alert transitions; reply with the exact command for the user to run in their terminal:
   `<RADAR_CMD> alert <ack|resolve|false-positive> A-nn --channel cli`
 
 ## 5. Taste Profile Updates from Feedback

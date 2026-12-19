@@ -507,3 +507,107 @@ def test_collect_degraded_source_returns_exit_code_3(
     assert rc == 3
     assert out["ok"] is True
     assert out["run_id"] == run_id
+
+
+def test_search_priv_map_cache_invalidation_and_item_why_lookup(
+    fixture_home: Any,
+    replay_http: Callable[..., Any],
+    replay_gh: Callable[..., Any],
+    replay_procs: Callable[..., Any],
+) -> None:
+    """- Public signal preceding private signal does not leak via stale _CompiledPrivMap;
+    - `runs.search(ctx, 'R-0001')` returns items with scores/gates/red_flags/citations;
+    - Private items in `items` results remain aliased/scrubbed.
+    """
+    _ = fixture_home
+    ctx = context.build(
+        transports=(replay_http(), replay_gh(), replay_procs()),
+        now=FIXED_NOW,
+    )
+
+    pub_eid = "pkg:pypi/public-search-pkg"
+    items.ensure_entity(ctx, pub_eid, classify_visibility=False)
+    ctx.db.execute(
+        "UPDATE entities SET visibility = 'public', name = 'public-search-pkg' WHERE entity_id = ?",
+        (pub_eid,),
+    )
+    pub_item_id, _ = items.ensure_item(ctx, pub_eid)
+    ctx.db.execute(
+        "UPDATE items SET ring = 'trial', quadrant = 'tools', state = 'active', "
+        "momentum = 4.0, quality = 4.5, quality_adj = 4.5, fit = 4.2, total = 4.3, "
+        "confidence = 'high', gates_json = ?, red_flags_json = ?, reported_json = ?, "
+        "rationale = ? WHERE item_id = ?",
+        (
+            json.dumps({"maintained": True}),
+            json.dumps(["none"]),
+            json.dumps({"citations": ["https://github.com/example/public-search-pkg"]}),
+            "Strong adoption and clean release cadence.",
+            pub_item_id,
+        ),
+    )
+
+    priv_eid = "pkg:pypi/stealth-internal-sdk"
+    items.ensure_entity(ctx, priv_eid, classify_visibility=False)
+    ctx.db.execute(
+        "UPDATE entities SET visibility = 'private', name = 'stealth-internal-sdk' "
+        "WHERE entity_id = ?",
+        (priv_eid,),
+    )
+    priv_item_id, _ = items.ensure_item(ctx, priv_eid)
+    ctx.db.execute(
+        "UPDATE items SET ring = 'assess', quadrant = 'platforms', state = 'active', "
+        "rationale = 'Used with stealth-internal-sdk in internal workflows' WHERE item_id = ?",
+        (priv_item_id,),
+    )
+
+    # Insert private signal FIRST (lower signal_id) and public signal SECOND (higher signal_id),
+    # because search orders by signal_id DESC so the public signal is processed first!
+    db.insert_signal(
+        ctx.db,
+        source_id="pypi_meta",
+        signal_type="feature",
+        entity_id=priv_eid,
+        title="Release notes for stealth-internal-sdk",
+        untrusted_excerpt=(
+            "stealth-internal-sdk (pkg:pypi/stealth-internal-sdk) added cachekey support"
+        ),
+        fetched_at=FIXED_NOW,
+        dedupe_key="pypi_meta|feature|stealth-internal-sdk",
+    )
+    db.insert_signal(
+        ctx.db,
+        source_id="pypi_meta",
+        signal_type="feature",
+        entity_id=pub_eid,
+        title="Release notes for public-search-pkg",
+        untrusted_excerpt="public-search-pkg added cachekey support",
+        fetched_at=FIXED_NOW,
+        dedupe_key="pypi_meta|feature|public-search-pkg",
+    )
+    ctx.db.commit()
+
+    # Verify _CompiledPrivMap invalidates when mutated after public signal compiles it
+    sig_search = runs.search(ctx, "cachekey")
+    dumped_sig = json.dumps(sig_search)
+    assert len(sig_search["results"]) == 2
+    assert "stealth-internal-sdk" not in dumped_sig
+    assert "pkg:pypi/stealth-internal-sdk" not in dumped_sig
+
+    # Verify `why R-0001` lookup returns item details
+    item_search = runs.search(ctx, pub_item_id)
+    assert item_search["count"] >= 1
+    assert len(item_search["items"]) == 1
+    found = item_search["items"][0]
+    assert found["item_id"] == pub_item_id
+    assert found["scores"]["total"] == 4.3
+    assert found["scores"]["confidence"] == "high"
+    assert found["gates"] == {"maintained": True}
+    assert found["red_flags"] == ["none"]
+    assert found["citations"] == ["https://github.com/example/public-search-pkg"]
+
+    # Verify private item lookup by item_id scrubs entity name and ID
+    priv_item_search = runs.search(ctx, priv_item_id)
+    dumped_priv_item = json.dumps(priv_item_search)
+    assert len(priv_item_search["items"]) == 1
+    assert "stealth-internal-sdk" not in dumped_priv_item
+    assert priv_item_search["items"][0]["visibility"] == "private"

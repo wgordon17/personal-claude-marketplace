@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import urllib.parse
 from collections.abc import Mapping, Sequence
 from datetime import timedelta
@@ -98,13 +99,15 @@ def entity_id_from_osv_package(ecosystem: str | None, name: str | None) -> str |
     if not prefix:
         return None
     clean_name = name.strip()
-    if eco_low in ("pypi", "github actions", "github-actions"):
+    if eco_low == "pypi":
+        clean_name = re.sub(r"[-_.]+", "-", clean_name.lower())
+    elif eco_low in ("github actions", "github-actions"):
         clean_name = clean_name.lower()
     return f"{prefix}{clean_name}"
 
 
 def is_mal_advisory(vuln: Mapping[str, Any]) -> bool:
-    """Return True if an OSV or GHSA advisory record represents malware/compromise (Spec 07 §1)."""
+    """Return True if an OSV or GHSA advisory record represents malware/compromise."""
     vuln_id = str(vuln.get("id") or vuln.get("ghsa_id") or "").strip().upper()
     if vuln_id.startswith("MAL-"):
         return True
@@ -154,7 +157,7 @@ def is_stub_worth_fetching_in_hourly(
     is_direct: bool,
     kev_cves: frozenset[str] = frozenset(),
 ) -> bool:
-    """Determine if a querybatch stub should have its `/v1/vulns/{id}` detail fetched (A36).
+    """Determine if a querybatch stub should have its `/v1/vulns/{id}` detail fetched.
 
     Transitive usages only keep MAL-* advisories. Direct usages fetch MAL-*, GHSA-*
     (which may be malware or have MAL/KEV aliases), or known KEV CVEs.
@@ -179,7 +182,7 @@ def is_stub_worth_fetching_in_hourly(
 def build_osv_queries(
     usages_rows: Sequence[Mapping[str, Any]],
 ) -> list[dict[str, Any]]:
-    """Build sorted, deduplicated OSV query items from usages rows (Spec 12 A36).
+    """Build sorted, deduplicated OSV query items from usages rows.
 
     Each item has keys: `ecosystem`, `name`, `version`, `entity_id`, `direct`.
     Sorted by `(ecosystem, name, version)`.
@@ -222,7 +225,7 @@ def chunk_osv_queries(
     queries: Sequence[dict[str, Any]],
     chunk_size: int = OSV_CHUNK_SIZE,
 ) -> list[list[dict[str, Any]]]:
-    """Split sorted OSV query items into chunks of at most `chunk_size` (default 1,000, A36)."""
+    """Split sorted OSV query items into chunks of at most `chunk_size` (default 1,000)."""
     if chunk_size <= 0:
         chunk_size = OSV_CHUNK_SIZE
     return [list(queries[i : i + chunk_size]) for i in range(0, len(queries), chunk_size)]
@@ -428,7 +431,7 @@ def _fetch_osv_vuln_detail(
     vuln_id: str,
     modified: str | None,
 ) -> dict[str, Any] | None:
-    """Fetch `/v1/vulns/{id}` with `(id, modified)` caching in `cache.db` (Spec 12 A36)."""
+    """Fetch `/v1/vulns/{id}` with `(id, modified)` caching in `cache.db`."""
     cache_key = f"osv_vuln|{vuln_id}|{modified or ''}"
     if modified and ctx.cache_db is not None:
         cached = db.cache_get(ctx.cache_db, cache_key)
@@ -824,7 +827,7 @@ def parse_hn_compromise(data: bytes, meta: FetchMeta) -> list[RawSignal]:
 
 
 def _run_hn_compromise(spec: SourceSpec, ctx: Ctx) -> list[RawSignal]:
-    """Issue one HN Algolia request per keyword (4 requests total, no package names — A42)."""
+    """Issue one HN Algolia request per keyword (4 requests total, no package names)."""
     since_epoch = int((ctx.now - timedelta(hours=2)).timestamp())
     seen_ids: set[str] = set()
     signals: list[RawSignal] = []

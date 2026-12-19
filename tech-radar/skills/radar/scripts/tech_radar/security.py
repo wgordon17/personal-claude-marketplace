@@ -1,4 +1,4 @@
-"""Compromise, incident, KEV, integrity, chatter, and scanner evaluation (Spec 07 §1, Spec 12)."""
+"""Compromise, incident, KEV, integrity, chatter, and scanner evaluation."""
 
 from __future__ import annotations
 
@@ -34,7 +34,7 @@ from .sources.security_feeds import (
 if TYPE_CHECKING:
     from .context import Ctx
 
-# Set from spike-results.md ## uv audit (changed_files: [], venv_created: no)
+# Verified safe for isolated copies: `uv audit` leaves no modified files or venv behind
 UV_AUDIT_ENABLED: bool = True
 
 CHATTER_STOPLIST: frozenset[str] = frozenset(
@@ -213,7 +213,7 @@ def version_is_affected(installed_version: str | None, payload: Mapping[str, Any
 
 
 def is_within_days(iso_ts: str | None, now: datetime, days: int = 30) -> bool:
-    """Return True if `iso_ts` is within `days` of `now` (Spec 12 A1 30-day window)."""
+    """Return True if `iso_ts` is within `days` of `now` (30-day window)."""
     if not iso_ts:
         return True
     try:
@@ -226,7 +226,7 @@ def is_within_days(iso_ts: str | None, now: datetime, days: int = 30) -> bool:
 
 
 def is_baseline_collect(ctx: Ctx) -> bool:
-    """Return True if this is the first source-running collect (Spec 12 A3 baseline rule)."""
+    """Return True if this is the first source-running collect (baseline rule)."""
     cached = getattr(ctx, "_is_baseline_run", None)
     if isinstance(cached, bool):
         return cached
@@ -249,7 +249,7 @@ def upsert_alert(
     notified_at: str | None = None,
     payload: Mapping[str, Any] | None = None,
 ) -> tuple[int, bool]:
-    """Insert or update an alert row, applying the Spec 12 A3 baseline rule on creation.
+    """Insert or update an alert row, applying the baseline rule on creation.
 
     Returns `(alert_id, is_new)`.
     """
@@ -352,8 +352,9 @@ def matches_package_context_a28(
     ecosystem: str,
     name: str,
     repo: str | None,
+    _has_security_kw: bool = False,
 ) -> bool:
-    """Match a public direct dependency name in package context per Spec 12 A28."""
+    """Match a public direct dependency name in package context."""
     clean_name = name.strip()
     if not clean_name:
         return False
@@ -361,7 +362,12 @@ def matches_package_context_a28(
     in_stoplist = low_name in CHATTER_STOPLIST
 
     combined_text = f"{title}\n{excerpt}\n{url or ''}"
-    if not CHATTER_SECURITY_KEYWORDS_RE.search(combined_text):
+    combined_lower = combined_text.lower()
+    repo_low = repo.strip().lower() if repo else ""
+    if low_name not in combined_lower and (not repo_low or repo_low not in combined_lower):
+        return False
+
+    if not _has_security_kw and not CHATTER_SECURITY_KEYWORDS_RE.search(combined_text):
         return False
 
     esc_name = re.escape(clean_name)
@@ -567,7 +573,7 @@ def _attach_auto_exposure_report(
     payload: dict[str, Any],
     excerpt: str,
 ) -> dict[str, Any]:
-    """Run automatic read-only exposure check for new compromise/incident alerts (Spec 12 A2)."""
+    """Run automatic read-only exposure check for new compromise/incident alerts."""
     exp_res = exposure.check(
         ctx,
         entity_id,
@@ -592,7 +598,7 @@ def _attach_auto_exposure_report(
 def _run_daily_scanners(
     ctx: Ctx,
 ) -> tuple[list[RawSignal], list[str]]:
-    """Run `uv audit` (on isolated copies, A20) and `osv-scanner` for all-public projects (A32)."""
+    """Run `uv audit` (on isolated copies) and `osv-scanner` for all-public projects."""
     scanner_signals: list[RawSignal] = []
     coverage_notes: list[str] = []
 
@@ -768,12 +774,13 @@ def _parse_uv_audit_output(
         dep = vuln.get("dependency")
         if not isinstance(dep, Mapping):
             continue
-        pkg_name = str(dep.get("name") or "").strip().lower()
+        raw_name = str(dep.get("name") or "").strip()
         ver = str(dep.get("version") or "").strip()
         vid = str(vuln.get("id") or vuln.get("display_id") or "").strip()
-        if not pkg_name or not vid:
+        eid = entity_id_from_osv_package("PyPI", raw_name)
+        if not eid or not vid:
             continue
-        eid = f"pkg:pypi/{pkg_name}"
+        pkg_name = eid.removeprefix("pkg:pypi/")
         pub = str(vuln.get("published") or vuln.get("modified") or fetched_at)
         out.append(
             RawSignal(
@@ -805,12 +812,13 @@ def _parse_uv_audit_output(
             continue
         raw_dep = adv.get("dependency")
         adv_dep: Mapping[str, Any] = raw_dep if isinstance(raw_dep, Mapping) else adv
-        pkg_name = str(adv_dep.get("name") or "").strip().lower()
+        raw_name = str(adv_dep.get("name") or "").strip()
         ver = str(adv_dep.get("version") or "").strip()
         status_str = str(adv.get("status") or adv.get("reason") or "quarantined").strip().lower()
-        if not pkg_name:
+        eid = entity_id_from_osv_package("PyPI", raw_name)
+        if not eid:
             continue
-        eid = f"pkg:pypi/{pkg_name}"
+        pkg_name = eid.removeprefix("pkg:pypi/")
         adv_id = f"PEP792-{pkg_name}-{status_str}"
         out.append(
             RawSignal(
@@ -1295,7 +1303,7 @@ def evaluate(
                             excerpt=sig.untrusted_excerpt,
                         )
                 elif is_any_direct:
-                    # Spec 12 A1: Package-level incident (installed version not affected)
+                    # Package-level incident (installed version not affected)
                     confirmed_compromised_entities.add(eid)
                     installed_vers = sorted({str(u["version"]) for u in usages if u.get("version")})
                     ver_key = installed_vers[0] if installed_vers else "any"
@@ -1321,6 +1329,7 @@ def evaluate(
                         "entity_id": eid,
                         "installed_version": ver_key,
                         "affected_versions": bad_vers,
+                        "projects": proj_keys,
                         "title": "incident in a package you use (installed version not affected)",
                         "published": payload.get("published") or sig.published_at,
                         "modified": pub_or_mod,
@@ -1382,12 +1391,20 @@ def evaluate(
                                     new_alert_ids.append(t_aid)
 
             elif matched_kevs and is_any_direct and affected_usages:
-                # Spec 07 §1 [SEC-04]: CISA KEV exact CVE match
+                # [SEC-04]: CISA KEV exact CVE match
                 cve_id = matched_kevs[0]
                 matched_vers = sorted(
                     {str(u["version"]) for u in affected_usages if u.get("version")}
                 )
                 ver_key = matched_vers[0] if matched_vers else "any"
+                kev_proj_keys = sorted(
+                    {
+                        str(u["context"])[len("project:") :]
+                        for u in affected_usages
+                        if str(u.get("context") or "").startswith("project:")
+                    }
+                )
+                first_kev_proj = kev_proj_keys[0] if kev_proj_keys else None
                 epss_val = payload.get("epss")
                 if epss_val is None and isinstance(sig.metrics, Mapping):
                     epss_val = sig.metrics.get("epss")
@@ -1409,6 +1426,7 @@ def evaluate(
                     confidence="confirmed",
                     entity_id=eid,
                     signal_id=sig_id,
+                    project_key=first_kev_proj,
                     dedupe_key=dedupe,
                     notified_at=None,
                     payload={
@@ -1416,6 +1434,8 @@ def evaluate(
                         "cve_id": cve_id,
                         "entity_id": eid,
                         "version": ver_key,
+                        "affected_versions": matched_vers,
+                        "projects": kev_proj_keys,
                         "epss": epss_val,
                     },
                 )
@@ -1426,10 +1446,13 @@ def evaluate(
     if mode == "daily":
         new_alert_ids.extend(_evaluate_integrity_regressions(ctx, all_signals, usage_by_entity))
 
-    # 3. Community / blog / HN / Reddit chatter matching (Spec 07 §1, Spec 12 A28)
+    # 3. Community / blog / HN / Reddit chatter matching
     date_str = ctx.now_iso[:10]
     for sig in all_signals:
         if sig.confidence != "unconfirmed" or sig.type != "compromise":
+            continue
+        sig_combined = f"{sig.title}\n{sig.untrusted_excerpt}\n{sig.url or ''}"
+        if not CHATTER_SECURITY_KEYWORDS_RE.search(sig_combined):
             continue
         for dep in direct_public_deps:
             eid = str(dep["entity_id"])
@@ -1445,6 +1468,7 @@ def evaluate(
                 ecosystem=eco,
                 name=name,
                 repo=repo,
+                _has_security_kw=True,
             ):
                 sig_id = persist_raw_signal(ctx, sig, fetched_at=ctx.now_iso)
                 dedupe = f"chatter|{eid}|{date_str}"
@@ -1492,9 +1516,12 @@ def evaluate(
                 },
                 separators=(",", ":"),
             ),
+            commit=False,
         )
+    if repeat_rows:
+        ctx.db.commit()
 
-    # Mark baseline_done after the first daily source-running evaluation (Spec 12 A3)
+    # Mark baseline_done after the first daily source-running evaluation
     if mode == "daily" and was_baseline and results:
         db.kv_set(ctx.db, "baseline_done", ctx.now_iso)
 

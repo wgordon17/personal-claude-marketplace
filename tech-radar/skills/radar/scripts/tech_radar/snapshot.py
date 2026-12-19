@@ -1,4 +1,4 @@
-"""SQLite snapshot backup to the sync directory (Spec 02, Spec 09)."""
+"""SQLite snapshot backup to the sync directory."""
 
 from __future__ import annotations
 

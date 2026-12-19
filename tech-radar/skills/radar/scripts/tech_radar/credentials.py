@@ -1,4 +1,4 @@
-"""Keychain credential access and setup guide for keyed sources (Spec 06 T7, Spec 11 §4)."""
+"""Keychain credential access and setup guide for keyed sources."""
 
 from __future__ import annotations
 

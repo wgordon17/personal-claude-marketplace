@@ -9,6 +9,7 @@ import json
 import socket
 import sqlite3
 import ssl
+import threading
 import urllib.parse
 import zlib
 from collections.abc import Callable, Mapping, Sequence
@@ -119,7 +120,7 @@ class Transport(Protocol):
 
 
 def replay_key(method: str, url: str, body: bytes | None = None) -> str:
-    """Compute the deterministic Spec 11 §1 replay/cache SHA-1 key."""
+    """Compute the deterministic replay/cache SHA-1 key."""
     norm_method = method.upper()
     body_part = (" " + hashlib.sha1(body).hexdigest()) if body else ""
     raw = f"{norm_method} {url}{body_part}"
@@ -160,6 +161,10 @@ def _validate_url_and_method(url: str, method: str) -> tuple[urllib.parse.SplitR
         raise EgressDenied(f"disallowed URL scheme {parsed.scheme!r}; only https is permitted")
     if parsed.username is not None or parsed.password is not None:
         raise EgressDenied("URL userinfo is not permitted")
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise EgressDenied(f"invalid URL port in {url!r}") from exc
 
     host = (parsed.hostname or "").lower()
     if not host or host not in EGRESS_ALLOWLIST:
@@ -245,8 +250,9 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
         connect_timeout: float = CONNECT_TIMEOUT,
         read_timeout: float = READ_TIMEOUT,
         connect_factory: Callable[[tuple[str, int], float], socket.socket] | None = None,
+        ssl_context: ssl.SSLContext | None = None,
     ) -> None:
-        ssl_ctx = ssl.create_default_context()
+        ssl_ctx = ssl_context if ssl_context is not None else ssl.create_default_context()
         super().__init__(
             host,
             port=port,
@@ -278,7 +284,7 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
 
 
 class LiveTransport:
-    """Live HTTPS transport with DNS and connected-peer IP validation."""
+    """Live HTTPS transport with DNS and connected-peer IP validation and connection reuse."""
 
     def __init__(
         self,
@@ -292,6 +298,39 @@ class LiveTransport:
         self._connect = connect
         self._connect_timeout = connect_timeout
         self._read_timeout = read_timeout
+        self._ssl_context = ssl.create_default_context()
+        self._pool_lock = threading.Lock()
+        self._pool: dict[tuple[str, int], _PinnedHTTPSConnection] = {}
+
+    def close(self) -> None:
+        """Close all pooled connections."""
+        with self._pool_lock:
+            conns = list(self._pool.values())
+            self._pool.clear()
+        for conn in conns:
+            conn.close()
+
+    def _acquire_conn(self, host: str, port: int) -> tuple[_PinnedHTTPSConnection, bool]:
+        with self._pool_lock:
+            pooled = self._pool.pop((host, port), None)
+        if pooled is not None:
+            return pooled, True
+        conn = _PinnedHTTPSConnection(
+            host,
+            port=port,
+            connect_timeout=self._connect_timeout,
+            read_timeout=self._read_timeout,
+            connect_factory=self._connect,
+            ssl_context=self._ssl_context,
+        )
+        return conn, False
+
+    def _release_conn(self, host: str, port: int, conn: _PinnedHTTPSConnection) -> None:
+        with self._pool_lock:
+            old = self._pool.get((host, port))
+            self._pool[(host, port)] = conn
+        if old is not None and old is not conn:
+            old.close()
 
     def request(
         self,
@@ -311,37 +350,60 @@ class LiveTransport:
         for ip_str in resolved_ips:
             validate_ip(ip_str)
 
-        conn = _PinnedHTTPSConnection(
-            host,
-            port=port,
-            connect_timeout=self._connect_timeout,
-            read_timeout=self._read_timeout,
-            connect_factory=self._connect,
-        )
         req_headers = {"User-Agent": "tech-radar/0.1.0", **dict(headers)}
-        try:
-            conn.request(method, path, body=body, headers=req_headers)
-            resp = conn.getresponse()
-            resp_headers = {k.lower(): v for k, v in resp.getheaders()}
-            chunks: list[bytes] = []
-            total = 0
-            while True:
-                chunk = resp.read(65536)
-                if not chunk:
-                    break
-                total += len(chunk)
-                if total > MAX_BODY_BYTES:
-                    raise FetchError(f"response body exceeds {MAX_BODY_BYTES} byte cap")
-                chunks.append(chunk)
-            return int(resp.status), resp_headers, b"".join(chunks)
-        except (EgressDenied, FetchError):
-            raise
-        except TimeoutError as exc:
-            raise FetchError(f"HTTP request timed out for {url}") from exc
-        except OSError as exc:
-            raise FetchError(f"HTTP transport error for {url}: {exc}") from exc
-        finally:
-            conn.close()
+        norm_method = method.upper()
+        max_attempts = 2 if norm_method in ("GET", "HEAD") else 1
+
+        for attempt in range(max_attempts):
+            conn, reused = self._acquire_conn(host, port)
+            keep_alive = False
+            try:
+                conn.request(norm_method, path, body=body, headers=req_headers)
+                resp = conn.getresponse()
+                resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+                chunks: list[bytes] = []
+                total = 0
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > MAX_BODY_BYTES:
+                        raise FetchError(f"response body exceeds {MAX_BODY_BYTES} byte cap")
+                    chunks.append(chunk)
+                conn_hdr = resp_headers.get("connection", "").lower()
+                if not resp.will_close and "close" not in conn_hdr:
+                    keep_alive = True
+                result = (int(resp.status), resp_headers, b"".join(chunks))
+            except (
+                http.client.RemoteDisconnected,
+                http.client.BadStatusLine,
+                BrokenPipeError,
+            ) as exc:
+                conn.close()
+                if reused and attempt + 1 < max_attempts:
+                    continue
+                raise FetchError(f"HTTP transport error for {url}: {exc}") from exc
+            except http.client.HTTPException as exc:
+                conn.close()
+                raise FetchError(f"HTTP protocol error for {url}: {exc}") from exc
+            except (EgressDenied, FetchError):
+                conn.close()
+                raise
+            except TimeoutError as exc:
+                conn.close()
+                raise FetchError(f"HTTP request timed out for {url}") from exc
+            except OSError as exc:
+                conn.close()
+                raise FetchError(f"HTTP transport error for {url}: {exc}") from exc
+
+            if keep_alive:
+                self._release_conn(host, port, conn)
+            else:
+                conn.close()
+            return result
+
+        raise FetchError(f"HTTP transport error for {url}")
 
 
 def _extract_osv_tuples(raw_queries: Any) -> list[tuple[str, str, str]] | None:
@@ -538,6 +600,14 @@ class RecordingHttp:
 _parse_iso = db.parse_iso
 
 
+def _origin(url: str) -> tuple[str, str, int]:
+    parsed = urllib.parse.urlsplit(url)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    port = parsed.port or (443 if scheme == "https" else 80)
+    return (scheme, host, port)
+
+
 def fetch(
     spec_or_url: str | Any,
     *,
@@ -558,121 +628,141 @@ def fetch(
     else:
         req_body = None
 
-    active_transport: Transport = transport if transport is not None else LiveTransport()
+    owned_transport = transport is None
+    ephemeral_live: LiveTransport | None = LiveTransport() if owned_transport else None
+    active_transport: Transport = (
+        transport if transport is not None else ephemeral_live  # type: ignore[assignment]
+    )
     req_headers: dict[str, str] = dict(headers) if headers else {}
 
-    if now is None:
-        now_dt = datetime.now(UTC)
-    elif isinstance(now, str):
-        now_dt = _parse_iso(now) or datetime.now(UTC)
-    else:
-        now_dt = now if now.tzinfo is not None else now.replace(tzinfo=UTC)
-    now_iso = now_dt.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    try:
+        if now is None:
+            now_dt = datetime.now(UTC)
+        elif isinstance(now, str):
+            now_dt = _parse_iso(now) or datetime.now(UTC)
+        else:
+            now_dt = now if now.tzinfo is not None else now.replace(tzinfo=UTC)
+        now_iso = now_dt.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-    current_url = url
-    current_method = method.upper()
-    current_body = req_body
+        current_url = url
+        current_method = method.upper()
+        current_body = req_body
 
-    _validate_url_and_method(current_url, current_method)
+        _validate_url_and_method(current_url, current_method)
 
-    cache_key = replay_key(current_method, current_url, current_body)
-    cached_row: dict[str, Any] | None = None
-    if current_method in ("GET", "POST") and cache_conn is not None:
-        cached_row = db.cache_get(cache_conn, cache_key)
-        if cached_row is not None and ttl_hours > 0:
-            fetched_dt = _parse_iso(cached_row["fetched_at"])
-            if fetched_dt is not None and (now_dt - fetched_dt) < timedelta(hours=ttl_hours):
+        cache_key = replay_key(current_method, current_url, current_body)
+        cached_row: dict[str, Any] | None = None
+        if current_method in ("GET", "POST") and cache_conn is not None:
+            cached_row = db.cache_get(cache_conn, cache_key)
+            if cached_row is not None and ttl_hours > 0:
+                fetched_dt = _parse_iso(cached_row["fetched_at"])
+                if fetched_dt is not None and (now_dt - fetched_dt) < timedelta(hours=ttl_hours):
+                    return HttpResponse(
+                        status=cached_row["status"],
+                        headers={
+                            k: v
+                            for k, v in (
+                                ("etag", cached_row.get("etag")),
+                                ("last-modified", cached_row.get("last_modified")),
+                            )
+                            if v
+                        },
+                        body=cached_row["body"],
+                        url=current_url,
+                        from_cache=True,
+                    )
+            if current_method == "GET" and cached_row is not None:
+                if cached_row.get("etag") and "If-None-Match" not in req_headers:
+                    req_headers["If-None-Match"] = str(cached_row["etag"])
+                if cached_row.get("last_modified") and "If-Modified-Since" not in req_headers:
+                    req_headers["If-Modified-Since"] = str(cached_row["last_modified"])
+
+        for hop in range(MAX_REDIRECTS + 1):
+            _validate_url_and_method(current_url, current_method)
+            status, resp_headers, raw_resp_body = active_transport.request(
+                current_method,
+                current_url,
+                current_body,
+                req_headers,
+            )
+            norm_headers = {k.lower(): v for k, v in resp_headers.items()}
+
+            if status in (301, 302, 303, 307, 308):
+                if hop >= MAX_REDIRECTS:
+                    raise FetchError(f"redirect limit ({MAX_REDIRECTS}) exceeded for {url}")
+                location = norm_headers.get("location")
+                if not location:
+                    raise FetchError(f"redirect status {status} missing Location header")
+                next_url = urllib.parse.urljoin(current_url, location)
+                if status in (301, 302, 303) and current_method == "POST":
+                    current_method = "GET"
+                    current_body = None
+                    req_headers = {
+                        k: v
+                        for k, v in req_headers.items()
+                        if k.lower() not in ("content-type", "content-length")
+                    }
+                _validate_url_and_method(next_url, current_method)
+                if _origin(current_url) != _origin(next_url):
+                    req_headers = {
+                        k: v
+                        for k, v in req_headers.items()
+                        if k.lower() not in ("authorization", "proxy-authorization", "cookie")
+                        and not any(sub in k.lower() for sub in _SENSITIVE_HEADER_SUBSTRINGS)
+                    }
+                current_url = next_url
+                continue
+
+            if status == 304 and cached_row is not None and cache_conn is not None:
+                db.cache_put(
+                    cache_conn,
+                    key=cache_key,
+                    url=current_url,
+                    etag=cached_row.get("etag"),
+                    last_modified=cached_row.get("last_modified"),
+                    fetched_at=now_iso,
+                    status=cached_row["status"],
+                    body=cached_row["body"],
+                )
                 return HttpResponse(
                     status=cached_row["status"],
-                    headers={
-                        k: v
-                        for k, v in (
-                            ("etag", cached_row.get("etag")),
-                            ("last-modified", cached_row.get("last_modified")),
-                        )
-                        if v
-                    },
+                    headers=norm_headers,
                     body=cached_row["body"],
                     url=current_url,
                     from_cache=True,
                 )
-        if current_method == "GET" and cached_row is not None:
-            if cached_row.get("etag") and "If-None-Match" not in req_headers:
-                req_headers["If-None-Match"] = str(cached_row["etag"])
-            if cached_row.get("last_modified") and "If-Modified-Since" not in req_headers:
-                req_headers["If-Modified-Since"] = str(cached_row["last_modified"])
 
-    for hop in range(MAX_REDIRECTS + 1):
-        _validate_url_and_method(current_url, current_method)
-        status, resp_headers, raw_resp_body = active_transport.request(
-            current_method,
-            current_url,
-            current_body,
-            req_headers,
-        )
-        norm_headers = {k.lower(): v for k, v in resp_headers.items()}
+            decoded_body = _enforce_body_caps(raw_resp_body, norm_headers)
 
-        if status in (301, 302, 303, 307, 308):
-            if hop >= MAX_REDIRECTS:
-                raise FetchError(f"redirect limit ({MAX_REDIRECTS}) exceeded for {url}")
-            location = norm_headers.get("location")
-            if not location:
-                raise FetchError(f"redirect status {status} missing Location header")
-            next_url = urllib.parse.urljoin(current_url, location)
-            if status in (301, 302, 303) and current_method == "POST":
-                current_method = "GET"
-                current_body = None
-            _validate_url_and_method(next_url, current_method)
-            current_url = next_url
-            continue
+            if status >= 400:
+                raise FetchError(f"HTTP {status} for {current_url}", status=status)
 
-        if status == 304 and cached_row is not None and cache_conn is not None:
-            db.cache_put(
-                cache_conn,
-                key=cache_key,
-                url=current_url,
-                etag=cached_row.get("etag"),
-                last_modified=cached_row.get("last_modified"),
-                fetched_at=now_iso,
-                status=cached_row["status"],
-                body=cached_row["body"],
-            )
+            if (
+                current_method in ("GET", "POST")
+                and cache_conn is not None
+                and status == 200
+                and (current_method == "GET" or ttl_hours > 0)
+            ):
+                db.cache_put(
+                    cache_conn,
+                    key=cache_key,
+                    url=current_url,
+                    etag=norm_headers.get("etag"),
+                    last_modified=norm_headers.get("last-modified"),
+                    fetched_at=now_iso,
+                    status=status,
+                    body=decoded_body,
+                )
+
             return HttpResponse(
-                status=cached_row["status"],
-                headers=norm_headers,
-                body=cached_row["body"],
-                url=current_url,
-                from_cache=True,
-            )
-
-        decoded_body = _enforce_body_caps(raw_resp_body, norm_headers)
-
-        if status >= 400:
-            raise FetchError(f"HTTP {status} for {current_url}", status=status)
-
-        if (
-            current_method in ("GET", "POST")
-            and cache_conn is not None
-            and status == 200
-            and (current_method == "GET" or ttl_hours > 0)
-        ):
-            db.cache_put(
-                cache_conn,
-                key=cache_key,
-                url=current_url,
-                etag=norm_headers.get("etag"),
-                last_modified=norm_headers.get("last-modified"),
-                fetched_at=now_iso,
                 status=status,
+                headers=norm_headers,
                 body=decoded_body,
+                url=current_url,
+                from_cache=False,
             )
 
-        return HttpResponse(
-            status=status,
-            headers=norm_headers,
-            body=decoded_body,
-            url=current_url,
-            from_cache=False,
-        )
-
-    raise FetchError(f"redirect limit ({MAX_REDIRECTS}) exceeded for {url}")
+        raise FetchError(f"redirect limit ({MAX_REDIRECTS}) exceeded for {url}")
+    finally:
+        if ephemeral_live is not None:
+            ephemeral_live.close()

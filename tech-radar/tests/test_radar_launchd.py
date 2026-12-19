@@ -121,10 +121,13 @@ def test_plist_golden_and_app_copy_structure(
     normalized_rendered = (
         rendered_text.replace(str(ctx.paths.state), "{STATE}")
         .replace(str(ctx.paths.logs), "{LOGS}")
+        .replace(str(ctx.paths.run_root), "{RUN_ROOT}")
         .replace(res.manifest_sha, "{MANIFEST_SHA256}")
     )
     golden_text = GOLDEN_PLIST.read_text(encoding="utf-8")
-    assert normalized_rendered == golden_text
+    rendered_parsed = plistlib.loads(normalized_rendered.encode("utf-8"))
+    golden_parsed = plistlib.loads(golden_text.encode("utf-8"))
+    assert rendered_parsed == golden_parsed
 
     parsed = plistlib.loads(pfile.read_bytes())
     prog_args = parsed["ProgramArguments"]
@@ -397,3 +400,126 @@ def test_launchd_install_uninstall_status_and_tty_gate(
     assert "TECH_RADAR_CUSTOM_INJECT" not in captured_env
     assert captured_env["UV_MALWARE_CHECK"] == "1"
     assert captured_env["PYTHONDONTWRITEBYTECODE"] == "1"
+
+
+def test_app_sync_rejects_symlinked_library_under_home(
+    fixture_home: Any,
+    replay_http: Callable[..., http.ReplayHttp],
+    replay_gh: Callable[..., procs.ReplayProcs],
+    replay_procs: Callable[..., procs.ReplayProcs],
+    tmp_path: Path,
+) -> None:
+    """appsync.sync rejects <fakehome>/Library -> <real_like>/Library with WriteDenied."""
+    import shutil
+
+    from tech_radar.errors import WriteDenied
+
+    home = fixture_home(scenario="baseline", marketplace="present")
+    real_like_lib = tmp_path / "real_like_Library"
+    (real_like_lib / "LaunchAgents").mkdir(parents=True)
+    fake_lib = home / "Library"
+    if fake_lib.is_symlink():
+        fake_lib.unlink()
+    elif fake_lib.exists():
+        shutil.rmtree(fake_lib)
+    fake_lib.symlink_to(real_like_lib)
+
+    ctx = _make_ctx(replay_http, replay_gh, replay_procs)
+    with pytest.raises(WriteDenied):
+        appsync.sync(ctx)
+
+
+def test_render_plist_xdg_forwarding(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """render_plist forwards absolute XDG_DATA_HOME/XDG_STATE_HOME iff TECH_RADAR_HOME is unset."""
+    from tech_radar import config
+
+    xdg_data = str(tmp_path / "xdg_data")
+    xdg_state = str(tmp_path / "xdg_state")
+    for var in ("TECH_RADAR_HOME", "TECH_RADAR_STATE", "TECH_RADAR_RUN_ROOT", "TECH_RADAR_LOGS"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("XDG_DATA_HOME", xdg_data)
+    monkeypatch.setenv("XDG_STATE_HOME", xdg_state)
+
+    paths_obj = config.paths(ensure_dirs=False)
+    env_vars = plistlib.loads(
+        launchd.render_plist(paths_obj, manifest_sha="deadbeef", uv_path="/opt/homebrew/bin/uv")
+    )["EnvironmentVariables"]
+    assert env_vars["XDG_DATA_HOME"] == xdg_data
+    assert env_vars["XDG_STATE_HOME"] == xdg_state
+
+    # Omitted when TECH_RADAR_HOME is set
+    monkeypatch.setenv("TECH_RADAR_HOME", str(tmp_path / "custom_home"))
+    env_vars_home = plistlib.loads(
+        launchd.render_plist(paths_obj, manifest_sha="deadbeef", uv_path="/opt/homebrew/bin/uv")
+    )["EnvironmentVariables"]
+    assert "XDG_DATA_HOME" not in env_vars_home
+    assert "XDG_STATE_HOME" not in env_vars_home
+
+    # Omitted when XDG values are relative
+    monkeypatch.delenv("TECH_RADAR_HOME", raising=False)
+    monkeypatch.setenv("XDG_DATA_HOME", "relative/data")
+    monkeypatch.setenv("XDG_STATE_HOME", "relative/state")
+    env_vars_rel = plistlib.loads(
+        launchd.render_plist(paths_obj, manifest_sha="deadbeef", uv_path="/opt/homebrew/bin/uv")
+    )["EnvironmentVariables"]
+    assert "XDG_DATA_HOME" not in env_vars_rel
+    assert "XDG_STATE_HOME" not in env_vars_rel
+
+
+def test_launchd_live_procs_refuses_outside_real_launch_agents(
+    fixture_home: Any,
+    replay_http: Callable[..., http.ReplayHttp],
+    replay_gh: Callable[..., procs.ReplayProcs],
+    tmp_path: Path,
+) -> None:
+    """bootout/bootstrap raise CommandDenied with LiveProcs outside ~/Library/LaunchAgents."""
+    from tech_radar.errors import CommandDenied
+
+    _ = fixture_home
+    ctx = context.build(
+        transports={
+            "http": replay_http(),
+            "gh": replay_gh(),
+            "procs": procs.LiveProcs(),
+        },
+        now=FIXED_NOW,
+    )
+    plist_file = tmp_path / "com.user.tech-radar.hourly.plist"
+    plist_file.write_text("<plist/>", encoding="utf-8")
+
+    with pytest.raises(CommandDenied, match="outside user ~/Library/LaunchAgents"):
+        launchd.bootout(ctx)
+
+    with pytest.raises(CommandDenied, match="outside user ~/Library/LaunchAgents"):
+        launchd.bootstrap(ctx, plist_file)
+
+
+def test_app_sync_isolated_home_rejects_default_protected_roots(
+    fixture_home: Any,
+    replay_http: Callable[..., http.ReplayHttp],
+    replay_gh: Callable[..., procs.ReplayProcs],
+    replay_procs: Callable[..., procs.ReplayProcs],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Isolated-home appsync.sync refuses targets inside default_protected_roots."""
+    from dataclasses import replace
+
+    from tech_radar import config
+    from tech_radar.errors import WriteDenied
+
+    _ = fixture_home
+    ctx = _make_ctx(replay_http, replay_gh, replay_procs)
+    protected_dir = tmp_path / "protected_root"
+    protected_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(config, "default_protected_roots", lambda: (protected_dir,))
+
+    bad_app_ctx = replace(ctx, paths=replace(ctx.paths, app=protected_dir / "app"))
+    with pytest.raises(WriteDenied, match="cannot target protected path"):
+        appsync.sync(bad_app_ctx)
+
+    bad_la_ctx = replace(
+        ctx, paths=replace(ctx.paths, launch_agents=protected_dir / "LaunchAgents")
+    )
+    with pytest.raises(WriteDenied, match="cannot target protected path"):
+        appsync.sync(bad_la_ctx)

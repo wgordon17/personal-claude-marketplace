@@ -1,4 +1,4 @@
-"""User decisions, wake triggers, and DECISIONS.md staging/application (Spec 05 §6, Spec 12 A41)."""
+"""User decisions, wake triggers, and DECISIONS.md staging/application."""
 
 from __future__ import annotations
 
@@ -130,7 +130,7 @@ def resolve_item_id(ctx: Ctx, item_or_entity: str) -> tuple[str, str, str | None
 
 
 def alias_for_item(ctx: Ctx, item_id: str) -> tuple[str, str, bool]:
-    """Return `(display_alias, visibility, is_private)` for `item_id` per Spec 12 A8."""
+    """Return `(display_alias, visibility, is_private)` for `item_id`."""
     row = ctx.db.execute(
         "SELECT i.item_id, i.entity_id, e.name, e.visibility "
         "FROM items i JOIN entities e ON e.entity_id = i.entity_id "
@@ -362,7 +362,7 @@ def _check_wake_fired(
 
 
 def evaluate_due(ctx: Ctx) -> list[dict[str, Any]]:
-    """Return active decisions that have expired or had a wake trigger fire (Spec 05 §6)."""
+    """Return active decisions that have expired or had a wake trigger fire."""
     rows = ctx.db.execute(
         "SELECT d.decision_id, d.item_id, d.verb, d.reason, d.channel, d.created_at, "
         "d.expires_at, d.wake_triggers_json, i.entity_id, i.ring, i.state, "
@@ -404,7 +404,7 @@ def evaluate_due(ctx: Ctx) -> list[dict[str, Any]]:
         item_id = str(r["item_id"])
         disp_alias, vis, is_priv = alias_for_item(ctx, item_id)
         if is_priv and str(r["kind"]) == "package":
-            # Private packages are excluded from per-item brief lists (Spec 12 A8)
+            # Private packages are excluded from per-item brief lists
             continue
 
         due_list.append(
@@ -427,7 +427,7 @@ def evaluate_due(ctx: Ctx) -> list[dict[str, Any]]:
 
 
 def stage_decisions_md(ctx: Ctx) -> dict[str, Any]:
-    """Hash-gated parser that stages `DECISIONS.md` edits into `pending` (Spec 05 §6, A41)."""
+    """Hash-gated parser that stages `DECISIONS.md` edits into `pending`."""
     from . import pending
 
     dec_path = ctx.paths.sync / "DECISIONS.md"

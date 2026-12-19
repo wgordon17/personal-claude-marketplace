@@ -1,4 +1,4 @@
-"""Digest rendering, Markdown projections, BYOR/HTML exports, and run finalization (Spec 09)."""
+"""Digest rendering, Markdown projections, BYOR/HTML exports, and run finalization."""
 
 from __future__ import annotations
 
@@ -27,6 +27,7 @@ from . import (
     redact,
     runlog,
     sanitize,
+    security,
     snapshot,
     verdict,
 )
@@ -175,7 +176,7 @@ def _entity_display_for_agent(
 
 
 def _check_settings_prefix_mismatch(ctx: Ctx) -> bool:
-    """Return True if `{run_root}/.claude/settings.json` prefix disagrees with `RADAR_CMD` (A25)."""
+    """Return True if `{run_root}/.claude/settings.json` prefix disagrees with `RADAR_CMD`."""
     _settings_present, prefix_matches, _reason = doctor.check_settings_prefix(ctx)
     return not prefix_matches
 
@@ -220,7 +221,7 @@ def _item_changed_since_prior_digest(
     run_id: str,
     prev_started_at: str | None,
 ) -> bool:
-    """Evaluate Spec 09 § Changed-since rule for an item."""
+    """Evaluate the changed-since rule for an item."""
     iid = str(item_row["item_id"])
     if prev_started_at is None:
         return True
@@ -382,7 +383,7 @@ def _record_surfaced(
 
 
 def _render_monthly_precision_and_usage(ctx: Ctx) -> list[str]:
-    """Compute monthly `## Precision` and `## Usage` sections from SQLite (Spec 09 §9)."""
+    """Compute monthly `## Precision` and `## Usage` sections from SQLite."""
     lines: list[str] = ["## Precision", ""]
     cutoff_30 = (ctx.now - timedelta(days=35)).astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -501,7 +502,7 @@ def _render_coverage_section(
     *,
     sync_available: bool = True,
 ) -> list[str]:
-    """Render `## Coverage` per Spec 09 §10 (FMT-08, A5, A8, A18, A25, A26)."""
+    """Render `## Coverage` (FMT-08)."""
     sh_rows = ctx.db.execute(
         "SELECT source_id, last_ok_at, last_error, consecutive_failures, skipped_reason "
         "FROM source_health ORDER BY source_id ASC"
@@ -683,7 +684,7 @@ def render_digest(
     price_entries = _load_surfaced_section_entries(ctx, run_id, "pricing", prev_started_at)
     due_decisions = decisions.evaluate_due(ctx)
 
-    # Filter contenders to total >= 70 (Spec 09 §5)
+    # Filter contenders to total >= 70
     filtered_contenders: list[dict[str, Any]] = []
     for entry in cont_entries:
         if entry["kind"] == "item":
@@ -1190,7 +1191,7 @@ def render_digest(
                 )
             lines.append("")
 
-        # AI ecosystem roundup (Spec 12 A21)
+        # AI ecosystem roundup
         ai_roundup: list[str] = []
         for entry in [*filtered_contenders, *filtered_horizon]:
             r = entry["row"]
@@ -1297,7 +1298,7 @@ def render_digest(
 
 
 def render_tech_radar_md(ctx: Ctx) -> Path:
-    """Render `{sync}/TECH_RADAR.md` with Spec 12 A8 privacy aliasing."""
+    """Render `{sync}/TECH_RADAR.md` with privacy aliasing."""
     priv_map = brief._private_scrub_map(ctx)
     proj_lookup = brief._project_alias_lookup(ctx)
 
@@ -1393,7 +1394,7 @@ def render_tech_radar_md(ctx: Ctx) -> Path:
 
 
 def render_decisions_md(ctx: Ctx) -> Path:
-    """Render `{sync}/DECISIONS.md` and update `kv['decisions_md_hash']` (Spec 09, A41)."""
+    """Render `{sync}/DECISIONS.md` and update `kv['decisions_md_hash']`."""
     target = ctx.paths.sync / "DECISIONS.md"
     if target.is_file():
         with contextlib.suppress(OSError, errors.RadarError):
@@ -1445,7 +1446,7 @@ def render_decisions_md(ctx: Ctx) -> Path:
 
 
 def render_inventory_md(ctx: Ctx) -> Path:
-    """Render `{sync}/INVENTORY.md` with context sections and project alias mapping (Spec 09)."""
+    """Render `{sync}/INVENTORY.md` with context sections and project alias mapping."""
     u_rows = ctx.db.execute(
         "SELECT u.entity_id, u.context, u.version, u.direct, e.name, e.kind, e.visibility "
         "FROM usages u JOIN entities e ON e.entity_id = u.entity_id "
@@ -1533,7 +1534,7 @@ def compose_project_alert_title(
     url: str | None,
     check: str | None = None,
 ) -> str:
-    """Compose a session-start alert title strictly from validated structured fields (Spec 12 A24).
+    """Compose a session-start alert title strictly from validated structured fields.
 
     Never reads or includes fetched signal titles.
     """
@@ -1566,19 +1567,40 @@ def compose_project_alert_title(
     )
 
 
+def _payload_for_version_check(payload: Mapping[str, Any]) -> Mapping[str, Any]:
+    if (
+        payload.get("affected_versions")
+        or payload.get("affected_ranges")
+        or payload.get("vulnerable_version_ranges")
+        or payload.get("vulnerabilities")
+        or payload.get("queried_version")
+    ):
+        return payload
+    norm: dict[str, Any] = dict(payload)
+    if isinstance(payload.get("ranges"), list):
+        norm["affected_ranges"] = payload["ranges"]
+    if isinstance(payload.get("affected"), list):
+        versions: list[str] = []
+        ranges: list[Any] = []
+        for aff in payload["affected"]:
+            if isinstance(aff, Mapping):
+                if isinstance(aff.get("versions"), list):
+                    versions.extend(str(v) for v in aff["versions"] if v)
+                if isinstance(aff.get("ranges"), list):
+                    ranges.extend(aff["ranges"])
+        if versions:
+            norm["affected_versions"] = versions
+        if ranges:
+            norm["affected_ranges"] = ranges
+    return norm
+
+
 def render_project_alerts_json(
     ctx: Ctx,
     *,
     sync_available: bool = True,
 ) -> tuple[Path, Path | None]:
-    """Render `project-alerts.json` to `{state}` and `{sync}` (Spec 09, Spec 12 A24)."""
-    proj_rows = ctx.db.execute(
-        "SELECT project_key FROM projects ORDER BY project_key ASC"
-    ).fetchall()
-    remote_keys = [
-        str(r["project_key"]) for r in proj_rows if str(r["project_key"]).startswith("https://")
-    ]
-
+    """Render hashed per-project alerts to `{state}/project-alerts/` and `{sync}`."""
     alert_rows = ctx.db.execute(
         "SELECT a.alert_id, a.tier, a.kind, a.entity_id, a.project_key, a.confidence, "
         "a.payload_json, e.name AS pkg_name, s.source_id AS sig_source, s.url AS sig_url "
@@ -1590,8 +1612,6 @@ def render_project_alerts_json(
     ).fetchall()
 
     projects_map: dict[str, list[dict[str, str]]] = {}
-    for pkey in remote_keys:
-        projects_map[pkey] = []
 
     for ar in alert_rows:
         aid = int(ar["alert_id"])
@@ -1618,18 +1638,58 @@ def render_project_alerts_json(
         affected_pkeys: list[str] = []
         if ar["project_key"] and str(ar["project_key"]).startswith("https://"):
             affected_pkeys.append(str(ar["project_key"]))
-        if eid:
+        raw_proj_list = payload.get("projects")
+        if isinstance(raw_proj_list, list):
+            for pk in raw_proj_list:
+                if isinstance(pk, str) and pk.startswith("https://") and pk not in affected_pkeys:
+                    affected_pkeys.append(pk)
+        raw_proj_single = payload.get("project_key")
+        if (
+            isinstance(raw_proj_single, str)
+            and raw_proj_single.startswith("https://")
+            and raw_proj_single not in affected_pkeys
+        ):
+            affected_pkeys.append(raw_proj_single)
+
+        if affected_pkeys:
+            if not ver and eid:
+                v_row = ctx.db.execute(
+                    "SELECT version FROM usages WHERE entity_id = ? AND context = ?",
+                    (eid, f"project:{affected_pkeys[0]}"),
+                ).fetchone()
+                if v_row is not None and v_row["version"]:
+                    ver = str(v_row["version"])
+        elif eid:
             u_rows = ctx.db.execute(
                 "SELECT context, version FROM usages "
                 "WHERE entity_id = ? AND context LIKE 'project:https://%'",
                 (eid,),
             ).fetchall()
+            check_payload = _payload_for_version_check(payload)
+            has_ver_info = any(
+                bool(check_payload.get(k))
+                for k in (
+                    "affected_versions",
+                    "affected_ranges",
+                    "vulnerable_version_ranges",
+                    "vulnerabilities",
+                    "queried_version",
+                )
+            )
             for ur in u_rows:
                 ukey = str(ur["context"])[len("project:") :]
+                u_ver = str(ur["version"] or "").strip()
+                if (
+                    kind != "incident"
+                    and has_ver_info
+                    and u_ver
+                    and not security.version_is_affected(u_ver, check_payload)
+                ):
+                    continue
                 if ukey not in affected_pkeys:
                     affected_pkeys.append(ukey)
-                if not ver and ur["version"]:
-                    ver = str(ur["version"])
+                if not ver and u_ver:
+                    ver = u_ver
 
         title = compose_project_alert_title(
             tier=tier,
@@ -1653,37 +1713,61 @@ def render_project_alerts_json(
         for pkey in affected_pkeys:
             projects_map.setdefault(pkey, []).append(entry)
 
-    # Sort each project's alerts by tier then alert_id
+    # Sort each project's alerts by tier then alert_id and omit 0-alert projects
     for pkey in list(projects_map.keys()):
+        if not projects_map[pkey]:
+            del projects_map[pkey]
+            continue
         projects_map[pkey].sort(
             key=lambda x: (TIER_SORT_KEY.get(x["tier"], 9), x["item_or_alert_id"])
         )
 
-    doc = {
-        "generated_at": ctx.now_iso,
-        "projects": projects_map,
-    }
-    raw_json = redact.scrub(json.dumps(doc, indent=2, sort_keys=True) + "\n")
+    alerts_dir = ctx.paths.state / "project-alerts"
+    if alerts_dir.is_symlink():
+        raise errors.WriteDenied(f"refusing to write into symlinked alerts dir: {alerts_dir}")
+    alerts_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(alerts_dir, 0o700)
+    active_stems: set[str] = set()
+    for pkey, alerts in projects_map.items():
+        sha256_hex = hashlib.sha256(pkey.encode("utf-8")).hexdigest()
+        active_stems.add(sha256_hex)
+        per_proj_doc = {
+            "generated_at": ctx.now_iso,
+            "alerts": alerts,
+        }
+        per_proj_raw = redact.scrub(json.dumps(per_proj_doc, indent=2, sort_keys=True) + "\n")
+        fsguard.safe_write(
+            alerts_dir / f"{sha256_hex}.json",
+            per_proj_raw,
+            mode=0o600,
+            root=ctx.paths.state,
+        )
 
-    state_target = fsguard.safe_write(
-        ctx.paths.state / "project-alerts.json",
-        raw_json,
-        mode=0o600,
-        root=ctx.paths.state,
-    )
+    for stale_file in alerts_dir.glob("*.json"):
+        if stale_file.stem not in active_stems and not stale_file.is_symlink():
+            stale_file.unlink(missing_ok=True)
+    legacy_alerts = ctx.paths.state / "project-alerts.json"
+    if legacy_alerts.exists() and not legacy_alerts.is_symlink():
+        legacy_alerts.unlink(missing_ok=True)
+
     sync_target: Path | None = None
     if sync_available:
+        doc = {
+            "generated_at": ctx.now_iso,
+            "projects": projects_map,
+        }
+        raw_json = redact.scrub(json.dumps(doc, indent=2, sort_keys=True) + "\n")
         sync_target = fsguard.safe_write(
             ctx.paths.sync / "project-alerts.json",
             raw_json,
             mode=0o600,
             root=ctx.paths.sync,
         )
-    return state_target, sync_target
+    return alerts_dir, sync_target
 
 
 def render_byor_json(ctx: Ctx) -> Path:
-    """Render `{sync}/radar.byor.json` in Thoughtworks BYOR schema (Spec 09 [RADAR-05])."""
+    """Render `{sync}/radar.byor.json` in Thoughtworks BYOR schema ([RADAR-05])."""
     cutoff_30 = (ctx.now - timedelta(days=30)).astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     rows = ctx.db.execute(
         "SELECT i.item_id, i.entity_id, i.ring, i.quadrant, i.rationale, i.created_at, "
@@ -1938,7 +2022,7 @@ def render_run(
             sync_available=sync_ok,
         )
 
-        # Always write `{state}/project-alerts.json` (and `{sync}/project-alerts.json` when sync_ok)
+        # Write `{state}/project-alerts/<sha256>.json` and `{sync}/project-alerts.json`
         state_alerts_path, sync_alerts_path = render_project_alerts_json(
             ctx,
             sync_available=sync_ok,

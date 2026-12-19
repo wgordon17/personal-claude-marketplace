@@ -1,4 +1,4 @@
-"""First-run bootstrap (`init`, `apply`, `lockdown`) and answers validation (Spec 08, A43)."""
+"""First-run bootstrap (`init`, `apply`, `lockdown`) and answers validation."""
 
 from __future__ import annotations
 
@@ -29,15 +29,15 @@ if TYPE_CHECKING:
 _PKG_DIR = Path(__file__).resolve().parent
 _SETTINGS_TEMPLATE_PATH = _PKG_DIR / "templates" / "run-project-settings.json"
 
-# Recorded from spike-results.md ## T3 enforcement (Spec 12 A34):
-# ENFORCEMENT_HONOURED: no -> False
-# ALLOWED_MCP_WORKS: no (fetchaller server connection error during probe; MCP tools kept per A25)
-# SKILL_NEEDS_ALLOW_RULE: yes -> Skill(tech-radar:radar) and ToolSearch kept in template
+# T3 enforcement defaults:
+# ENFORCEMENT_HONOURED: False (template settings not written by default)
+# ALLOWED_MCP_WORKS: False (MCP tools kept in template)
+# SKILL_NEEDS_ALLOW_RULE: True (Skill(tech-radar:radar) and ToolSearch kept in template)
 ENFORCEMENT_HONOURED: bool = False
 ALLOWED_MCP_WORKS: bool = False
 SKILL_NEEDS_ALLOW_RULE: bool = True
 
-# Spec 08 § Bootstrap constants (checked WATCH-* rows)
+# Default categories for TASTE_PROFILE.md
 DEFAULT_CATEGORIES: tuple[str, ...] = (
     "context/token reducers",
     "codebase packers/context builders",
@@ -69,7 +69,7 @@ DEFAULT_CATEGORIES: tuple[str, ...] = (
     "docs/diagram tooling",
 )
 
-# Spec 08 § Bootstrap constants (unchecked WATCH-* rows)
+# Bootstrap constants (unchecked WATCH-* rows)
 DEFAULT_ANTI_INTERESTS: tuple[str, ...] = (
     "agent observability and cost tracking",
     "local inference",
@@ -115,7 +115,7 @@ def render_taste_profile_markdown(
     subscriptions: Sequence[str],
     watchlist: Sequence[str] = (),
 ) -> str:
-    """Render `TASTE_PROFILE.md` with all Spec 04 section headings."""
+    """Render `TASTE_PROFILE.md` with all standard section headings."""
     sections: list[tuple[str, list[str]]] = [
         ("Categories", _dedupe_preserve(categories)),
         ("Anti-interests", _dedupe_preserve(anti_interests)),
@@ -144,14 +144,13 @@ def render_watchlist_markdown(watchlist: Sequence[str]) -> str:
 
 
 def build_radar_cmd(ctx: Ctx) -> str:
-    """Build the single-line `RADAR_CMD` string (Spec 12 A25)."""
-    uv_bin = ctx.procs.resolve("uv") or "/opt/homebrew/bin/uv"
+    """Build the single-line `RADAR_CMD` string."""
     app_radar = os.path.abspath(ctx.paths.app / "radar.py")
-    return f"{uv_bin} run --script --locked --isolated {app_radar}"
+    return f"uv run --script --locked --isolated {app_radar}"
 
 
 def build_interview_context(ctx: Ctx) -> dict[str, Any]:
-    """Build `{run_root}/runs/bootstrap/interview-context.json` (Spec 08, Spec 11 §9, Spec 12 A8).
+    """Build `{run_root}/runs/bootstrap/interview-context.json`.
 
     Contains only public entity names and `private-project-N` aliases.
     """
@@ -208,7 +207,7 @@ def build_interview_context(ctx: Ctx) -> dict[str, Any]:
 
 
 def init(ctx: Ctx) -> dict[str, Any]:
-    """Execute `radar.py bootstrap init --channel cli` (Spec 08, Spec 11 §9, Spec 12 A25, A43)."""
+    """Execute `radar.py bootstrap init --channel cli`."""
     sync_dir = ctx.paths.sync
     if sync_dir.is_symlink() or not sync_dir.parent.is_dir():
         raise errors.Refused(f"sync directory parent missing or sync is a symlink: {sync_dir}")
@@ -293,7 +292,7 @@ def validate_answers(
     *,
     ctx: Ctx | None = None,
 ) -> list[dict[str, Any]]:
-    """Validate bootstrap `answers.json` per Spec 08 and Spec 11 §9–§10.
+    """Validate bootstrap `answers.json` schema and field constraints.
 
     Returns a list of field error dicts (empty when valid).
     """
@@ -400,7 +399,7 @@ def validate_answers(
 
 
 def apply_answers(ctx: Ctx, answers_path: Path | str) -> dict[str, Any]:
-    """Validate and apply bootstrap `answers.json`, then delete the file (Spec 12 A8/A43)."""
+    """Validate and apply bootstrap `answers.json`, then delete the file."""
     apath = Path(answers_path).expanduser()
     if not apath.is_file():
         raise errors.ValidationError(
@@ -472,7 +471,7 @@ def apply_answers(ctx: Ctx, answers_path: Path | str) -> dict[str, Any]:
         )
         applied_decisions.append(res)
 
-    # Spec 12 A8: delete answers.json after a successful ingest
+    # Delete answers.json after a successful ingest
     apath.unlink()
 
     return {
@@ -503,7 +502,7 @@ def expand_settings_template(ctx: Ctx) -> dict[str, Any]:
 
 
 def lockdown(ctx: Ctx) -> dict[str, Any]:
-    """Execute `radar.py bootstrap lockdown --channel cli` (Spec 08, Spec 12 A25, A34, A43).
+    """Execute `radar.py bootstrap lockdown --channel cli`.
 
     Writes `{run_root}/.claude/settings.json` iff `ENFORCEMENT_HONOURED` is True.
     """

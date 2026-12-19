@@ -56,13 +56,14 @@ Understand:
 
 ### Step 3b: Tech radar alerts
 
-If `~/.local/share/tech-radar/project-alerts.json` exists:
 1. Run `git remote get-url origin`. If there is no `origin` remote (or the command fails), skip silently.
-2. Normalize the origin URL per Spec 04 (`project_key` normalization):
+2. Normalize the origin URL to its canonical `project_key`:
    - Convert SCP/SSH forms (`git@host:o/r(.git)` and `ssh://git@host/o/r(.git)`) to `https://host/o/r`
    - Strip userinfo (`user@` / `user:pass@`), lowercase the host and `owner/repo` path, and strip any trailing `.git` or `/`
-3. Read `~/.local/share/tech-radar/project-alerts.json` with the Read tool and look up `projects[<normalized_key>]`.
-4. If the key has open alerts (non-empty array), print a block (where `title` is already script-composed from validated fields per Spec 12 A24, and `id` is `item_or_alert_id`):
+3. Hash the normalized `project_key` with SHA-256 (lowercase hex) and compute the per-project alert file path:
+   `${TECH_RADAR_STATE:-${XDG_DATA_HOME:-$HOME/.local/share}/tech-radar}/project-alerts/<sha256>.json`
+4. If that file does not exist, skip silently. Otherwise read ONLY that single file with the Read tool and inspect its `alerts` array.
+5. If `alerts` is non-empty, print a block (where `title` is already script-composed from validated fields, and `id` is `item_or_alert_id`):
 ```markdown
 **Tech radar alerts:**
 - [tier] title (id)

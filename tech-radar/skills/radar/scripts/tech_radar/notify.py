@@ -1,4 +1,4 @@
-"""macOS notifications and Spec 12 A3 notification policy/templates (Spec 07 §8, §8a, T11)."""
+"""macOS notifications and notification policy/templates."""
 
 from __future__ import annotations
 
@@ -26,13 +26,13 @@ _UNSAFE_TOKEN_CHARS_RE = re.compile(r"[^A-Za-z0-9@._/:+=-]+")
 
 
 def esc(msg: str) -> str:
-    """Escape `\\` and `"` and strip control chars for AppleScript string literal (Spec 07 §8)."""
+    """Escape `\\` and `"` and strip control chars for AppleScript string literal."""
     no_ctrl = _CTRL_CHARS_RE.sub(" ", msg)
     return no_ctrl.replace("\\", "\\\\").replace('"', '\\"')
 
 
 def group_id(dedupe_key: str) -> str:
-    """Return `sha1(dedupe_key)[:16]` notification group identifier (Spec 07 §8a, Spec 12 A37)."""
+    """Return `sha1(dedupe_key)[:16]` notification group identifier."""
     if _HEX16_RE.match(dedupe_key):
         return dedupe_key
     return hashlib.sha1(dedupe_key.encode("utf-8")).hexdigest()[:16]
@@ -64,9 +64,9 @@ def format_alert_message(
     *,
     entity_name: str | None = None,
 ) -> str:
-    """Compose a notification message strictly from validated structured fields (Spec 12 A3, T11).
+    """Compose a notification message strictly from validated structured fields.
 
-    Templates (Spec 12 A3):
+    Templates:
     - compromise: "tech-radar: MALWARE <name> <version> (<advisory>) — in <n> project(s)"
     - incident:   "tech-radar: incident in <name> (your version not affected) — <advisory>"
     - kev:        "tech-radar: exploited vuln <CVE> in <name>"
@@ -134,7 +134,7 @@ def format_confirm_code_message(
     count: int,
     summary_items: list[str] | None = None,
 ) -> str:
-    """Format an A41 confirmation-code notification message capped at 120 characters."""
+    """Format a confirmation-code notification message capped at 120 characters."""
     safe_code = _safe_token(code, default="000000", max_len=12)
     n = max(1, int(count))
     if not summary_items:
@@ -145,7 +145,7 @@ def format_confirm_code_message(
     if len(full) <= MAX_MESSAGE_LEN:
         return _clamp_message(full)
 
-    # Truncate with `+N more — run radar.py pending list in your terminal` (Spec 12 A41)
+    # Truncate with `+N more — run radar.py pending list in your terminal`
     kept: list[str] = []
     for idx, item_str in enumerate(summary_items):
         remaining = len(summary_items) - idx
@@ -208,12 +208,6 @@ def send(
         return True, None
 
     runner = procs_runner if procs_runner is not None else (ctx.procs if ctx is not None else procs)
-    active_transport = getattr(runner, "transport", None)
-    if os.environ.get("TECH_RADAR_HOME") and (
-        isinstance(active_transport, procs.LiveProcs)
-        or (active_transport is None and not procs.is_replay_mode())
-    ):
-        return True, None
     tn_bin = runner.resolve("terminal-notifier")
     if tn_bin is not None:
         argv = [
@@ -248,7 +242,7 @@ def send(
 
 
 def is_alert_notifiable(alert: Mapping[str, Any], *, now: Any = None) -> bool:
-    """Return True if `alert` satisfies the Spec 12 A3 notification policy."""
+    """Return True if `alert` satisfies the notification policy."""
     if str(alert.get("state") or "") != "open":
         return False
     if alert.get("notified_at") is not None:
@@ -282,7 +276,7 @@ def is_alert_notifiable(alert: Mapping[str, Any], *, now: Any = None) -> bool:
 
 
 def deliver_pending(ctx: Ctx) -> int:
-    """Send notifications for all open, unnotified, notifiable alerts (Spec 07 §8a, Spec 12 A3).
+    """Send notifications for all open, unnotified, notifiable alerts.
 
     Increments `notify_attempts` on failure and sets `notified_at` after 3 failed attempts.
     Returns the number of notifications successfully delivered.
@@ -335,7 +329,7 @@ def deliver_pending(ctx: Ctx) -> int:
 
 
 def notify_schema_guard_once(ctx: Ctx, user_version: int) -> bool:
-    """Send one `app_integrity` notification per unsupported schema version marker (Spec 12 A31)."""
+    """Send one `app_integrity` notification per unsupported schema version marker."""
     marker_hash = hashlib.sha256(f"schema-version-{user_version}".encode()).hexdigest()[:16]
     marker_path = ctx.paths.state / f"integrity-alerted-{marker_hash}"
     if marker_path.exists():
@@ -347,5 +341,5 @@ def notify_schema_guard_once(ctx: Ctx, user_version: int) -> bool:
 
 
 def notify_test(ctx: Ctx | None = None) -> tuple[bool, str | None]:
-    """Send one test notification (`radar.py notify-test`, Spec 07 §8)."""
+    """Send one test notification (`radar.py notify-test`)."""
     return send("tech-radar: test notification", group_id("notify-test"), ctx=ctx)
