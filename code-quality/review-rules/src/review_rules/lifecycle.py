@@ -352,6 +352,40 @@ def _validate_and_prepare_changes(
     return serialized, full_commit_msg
 
 
+def _push_origin_main(
+    resolved_repo: Path,
+    *,
+    committed: bool,
+    commit_sha: str | None,
+    rel_paths: Sequence[str],
+    message: str,
+) -> None:
+    try:
+        push_proc = rules.run_git(resolved_repo, ["push", "origin", "main"], timeout=30.0)
+    except (OSError, subprocess.TimeoutExpired, UnicodeDecodeError) as exc:
+        res = CommitResult(
+            committed=committed,
+            pushed=False,
+            commit_sha=commit_sha,
+            paths=tuple(rel_paths),
+            message=message.strip(),
+        )
+        raise PushFailedError(f"git push origin main failed: {exc}", result=res) from exc
+
+    if push_proc.returncode != 0:
+        detail = (
+            push_proc.stderr.strip() or push_proc.stdout.strip() or f"exit {push_proc.returncode}"
+        )
+        res = CommitResult(
+            committed=committed,
+            pushed=False,
+            commit_sha=commit_sha,
+            paths=tuple(rel_paths),
+            message=message.strip(),
+        )
+        raise PushFailedError(f"git push origin main failed: {detail}", result=res)
+
+
 def commit_rule_changes(
     repo: Path | os.PathLike[str],
     changes: dict[str, dict[str, Any]],
@@ -449,6 +483,47 @@ def commit_rule_changes(
             pre_head_proc = rules.run_git(resolved_repo, ["rev-parse", "HEAD"], timeout=10.0)
             pre_head = pre_head_proc.stdout.strip() if pre_head_proc.returncode == 0 else None
 
+            if all(snapshots.get(resolved_repo / rp) == serialized[rp] for rp in rel_paths):
+                try:
+                    ahead_proc = rules.run_git(
+                        resolved_repo,
+                        ["rev-list", "--count", "origin/main..HEAD"],
+                        timeout=10.0,
+                    )
+                except (OSError, subprocess.TimeoutExpired, UnicodeDecodeError) as exc:
+                    res = CommitResult(
+                        committed=False,
+                        pushed=False,
+                        commit_sha=pre_head,
+                        paths=tuple(rel_paths),
+                        message=message.strip(),
+                    )
+                    raise PushFailedError(
+                        f"git rev-list origin/main..HEAD failed: {exc}", result=res
+                    ) from exc
+
+                needs_push = True
+                if ahead_proc.returncode == 0:
+                    try:
+                        needs_push = int(ahead_proc.stdout.strip() or "0") > 0
+                    except ValueError:
+                        needs_push = True
+                if needs_push:
+                    _push_origin_main(
+                        resolved_repo,
+                        committed=False,
+                        commit_sha=pre_head,
+                        rel_paths=rel_paths,
+                        message=message,
+                    )
+                return CommitResult(
+                    committed=False,
+                    pushed=True,
+                    commit_sha=pre_head,
+                    paths=tuple(rel_paths),
+                    message=message.strip(),
+                )
+
             tmp_dir = resolved_repo / ".git"
             try:
                 for rel_path in rel_paths:
@@ -503,32 +578,13 @@ def commit_rule_changes(
             sha_proc = rules.run_git(resolved_repo, ["rev-parse", "HEAD"], timeout=10.0)
             commit_sha = sha_proc.stdout.strip() if sha_proc.returncode == 0 else None
 
-            try:
-                push_proc = rules.run_git(resolved_repo, ["push", "origin", "main"], timeout=30.0)
-            except (OSError, subprocess.TimeoutExpired, UnicodeDecodeError) as exc:
-                res = CommitResult(
-                    committed=True,
-                    pushed=False,
-                    commit_sha=commit_sha,
-                    paths=tuple(rel_paths),
-                    message=message.strip(),
-                )
-                raise PushFailedError(f"git push origin main failed: {exc}", result=res) from exc
-
-            if push_proc.returncode != 0:
-                detail = (
-                    push_proc.stderr.strip()
-                    or push_proc.stdout.strip()
-                    or f"exit {push_proc.returncode}"
-                )
-                res = CommitResult(
-                    committed=True,
-                    pushed=False,
-                    commit_sha=commit_sha,
-                    paths=tuple(rel_paths),
-                    message=message.strip(),
-                )
-                raise PushFailedError(f"git push origin main failed: {detail}", result=res)
+            _push_origin_main(
+                resolved_repo,
+                committed=True,
+                commit_sha=commit_sha,
+                rel_paths=rel_paths,
+                message=message,
+            )
 
             return CommitResult(
                 committed=True,

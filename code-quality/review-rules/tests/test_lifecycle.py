@@ -1989,3 +1989,94 @@ class TestAutoActivateGate:
         assert set(res["activated"]) == set(cand_ids)
         assert fetch_calls == 1
         assert scan_calls == 1
+
+    def test_same_day_noop_edit_skips_empty_commit_while_auto_activate_edit_commits(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        rules_repo: RulesRepo,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        _set_env(monkeypatch, tmp_path, rules_repo)
+        today_iso = date.today().isoformat()
+        review_by_iso = (date.today() + timedelta(days=90)).isoformat()
+
+        empty_edits = tmp_path / "empty_edits.json"
+        empty_edits.write_text("{}", encoding="utf-8")
+
+        owner_rule = _make_rule_dict(
+            "r-owner-same-day",
+            status="active",
+            approved={"by": "owner", "at": today_iso},
+            review_by=review_by_iso,
+        )
+        rules_repo.commit_file("rules/r-owner-same-day.yaml", _dump_yaml(owner_rule))
+        owner_path = rules_repo.path / "rules" / "r-owner-same-day.yaml"
+        owner_sha = _file_sha256(owner_path)
+        head_before_noop = rules_repo.head_sha()
+
+        results: list[lifecycle.CommitResult] = []
+        real_commit = lifecycle.commit_rule_changes
+
+        def _spy_commit(*args: Any, **kwargs: Any) -> lifecycle.CommitResult:
+            res = real_commit(*args, **kwargs)
+            results.append(res)
+            return res
+
+        monkeypatch.setattr(lifecycle, "commit_rule_changes", _spy_commit)
+        capsys.readouterr()
+
+        assert (
+            main(
+                [
+                    "edit",
+                    "r-owner-same-day",
+                    "--expect-sha256",
+                    owner_sha,
+                    "--edits-file",
+                    str(empty_edits),
+                ]
+            )
+            == 0
+        )
+        assert "pushed: yes" in capsys.readouterr().out
+        assert len(results) == 1
+        assert results[0].committed is False
+        assert results[0].pushed is True
+        assert results[0].commit_sha == head_before_noop
+        assert rules_repo.head_sha() == head_before_noop
+
+        # Same-day edit on an auto-activated rule changes approved.by -> owner and MUST commit
+        auto_rule = _make_rule_dict(
+            "r-auto-same-day",
+            status="active",
+            approved={"by": "auto-activate", "at": today_iso},
+            review_by=review_by_iso,
+        )
+        rules_repo.commit_file("rules/r-auto-same-day.yaml", _dump_yaml(auto_rule))
+        auto_path = rules_repo.path / "rules" / "r-auto-same-day.yaml"
+        auto_sha = _file_sha256(auto_path)
+        head_before_auto = rules_repo.head_sha()
+        capsys.readouterr()
+
+        assert (
+            main(
+                [
+                    "edit",
+                    "r-auto-same-day",
+                    "--expect-sha256",
+                    auto_sha,
+                    "--edits-file",
+                    str(empty_edits),
+                ]
+            )
+            == 0
+        )
+        assert "pushed: yes" in capsys.readouterr().out
+        assert len(results) == 2
+        assert results[1].committed is True
+        assert results[1].pushed is True
+        assert rules_repo.head_sha() != head_before_auto
+        assert results[1].commit_sha == rules_repo.head_sha()
+        edited_auto = yaml.safe_load(auto_path.read_text(encoding="utf-8"))
+        assert edited_auto["approved"] == {"by": "owner", "at": today_iso}
