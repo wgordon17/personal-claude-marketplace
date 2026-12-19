@@ -14,6 +14,7 @@ import time
 import uuid
 from pathlib import Path
 
+from review_rules import select
 from review_rules.db import SCHEMA_VERSION, connect
 from review_rules.paths import (
     CONFIG_DEFAULTS,
@@ -404,9 +405,22 @@ def build_parser() -> argparse.ArgumentParser:
         description="Manage learned code and plan review rules.",
     )
     subparsers = parser.add_subparsers(dest="command")
-    subparsers.add_parser("init", help="Initialize the private store and default config.")
-    subparsers.add_parser("doctor", help="Verify store permissions, DB health, and dependencies.")
-    subparsers.add_parser("scratch", help="Create and print a 0700 scratch directory.")
+
+    init_parser = subparsers.add_parser(
+        "init", help="Initialize the private store and default config."
+    )
+    init_parser.set_defaults(func=lambda _args: _cmd_init())
+
+    doctor_parser = subparsers.add_parser(
+        "doctor", help="Verify store permissions, DB health, and dependencies."
+    )
+    doctor_parser.set_defaults(func=lambda _args: _cmd_doctor())
+
+    scratch_parser = subparsers.add_parser(
+        "scratch", help="Create and print a 0700 scratch directory."
+    )
+    scratch_parser.set_defaults(func=lambda _args: _cmd_scratch())
+
     lint_parser = subparsers.add_parser(
         "lint",
         help="Validate learned rules from pinned origin/main, worktree, or directory.",
@@ -429,6 +443,15 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Skip git fetch origin main before inspecting refs/remotes/origin/main.",
     )
+    lint_parser.set_defaults(
+        func=lambda args: _cmd_lint(
+            worktree=bool(args.worktree),
+            dir_path=args.dir,
+            no_fetch=bool(args.no_fetch),
+        )
+    )
+
+    select.register_subparsers(subparsers)
     return parser
 
 
@@ -440,18 +463,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     old_umask = os.umask(0o077)
     try:
-        if args.command == "init":
-            return _cmd_init()
-        if args.command == "scratch":
-            return _cmd_scratch()
-        if args.command == "doctor":
-            return _cmd_doctor()
-        if args.command == "lint":
-            return _cmd_lint(
-                worktree=bool(args.worktree),
-                dir_path=args.dir,
-                no_fetch=bool(args.no_fetch),
-            )
+        handler = getattr(args, "func", None)
+        if handler is not None:
+            return int(handler(args))
     except StoreInsecure as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2

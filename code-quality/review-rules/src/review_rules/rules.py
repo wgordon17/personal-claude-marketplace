@@ -14,7 +14,6 @@ import stat
 import subprocess
 import time
 import unicodedata
-import uuid
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, timedelta
@@ -30,12 +29,14 @@ from review_rules.paths import (
     get_store_dir,
     read_regular_nofollow,
     verify_private_path,
+    write_atomic_nofollow,
 )
 
 __all__ = [
     "ALLOWED_IMPERATIVES",
     "CATEGORY_DEFAULT_REVIEWERS",
     "FETCH_STAMP_TTL_SECONDS",
+    "FORBIDDEN_UNICODE_CATEGORIES",
     "MAX_RULE_BYTES",
     "LoadResult",
     "Rejection",
@@ -47,11 +48,17 @@ __all__ = [
     "RuleSafeLoader",
     "RuleScope",
     "RulesUnavailable",
+    "acquire_rules_repo_lock",
     "closed_form_violations",
     "default_rule_metadata",
+    "iter_rule_strings",
     "lint_directory",
     "load_rules",
+    "normalize_text",
+    "parse_yaml_mapping",
+    "read_rule_yaml",
     "run_git",
+    "run_git_bytes",
     "validate_rule",
     "verify_worktree_schema",
 ]
@@ -294,15 +301,17 @@ _GIT_REPO_ENV_VARS: tuple[str, ...] = (
 )
 
 
-def _run_git_bytes(
+def run_git_bytes(
     repo_path: Path | os.PathLike[str],
     args: Sequence[str],
     *,
     timeout: float = 10.0,
     env_overrides: Mapping[str, str] | None = None,
     input_bytes: bytes | None = None,
+    ceiling: bool = True,
+    extra_config: Sequence[str] = (),
 ) -> subprocess.CompletedProcess[bytes]:
-    """Run git against repo_path in bytes mode with isolated env and ceiling dir."""
+    """Run git against repo_path in bytes mode with isolated env and optional ceiling dir."""
     resolved_repo = Path(repo_path).resolve()
     env = os.environ.copy()
     for var in _GIT_REPO_ENV_VARS:
@@ -311,9 +320,10 @@ def _run_git_bytes(
         {
             "GIT_TERMINAL_PROMPT": "0",
             "GIT_SSH_COMMAND": "ssh -o BatchMode=yes -o ConnectTimeout=5",
-            "GIT_CEILING_DIRECTORIES": str(resolved_repo.parent),
         }
     )
+    if ceiling:
+        env["GIT_CEILING_DIRECTORIES"] = str(resolved_repo.parent)
     if env_overrides:
         env.update(env_overrides)
     cmd = [
@@ -322,10 +332,10 @@ def _run_git_bytes(
         "core.fsmonitor=false",
         "-c",
         "protocol.ext.allow=never",
-        "-C",
-        str(resolved_repo),
-        *args,
     ]
+    for cfg in extra_config:
+        cmd.extend(["-c", cfg])
+    cmd.extend(["-C", str(resolved_repo), *args])
     return subprocess.run(
         cmd,
         input=input_bytes,
@@ -343,13 +353,19 @@ def run_git(
     *,
     timeout: float = 10.0,
     env_overrides: Mapping[str, str] | None = None,
+    ceiling: bool = True,
+    extra_config: Sequence[str] = (),
+    input_text: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run git against repo_path with fsmonitor/ext disabled, isolated env, and strict UTF-8."""
-    proc = _run_git_bytes(
+    proc = run_git_bytes(
         repo_path,
         args,
         timeout=timeout,
         env_overrides=env_overrides,
+        input_bytes=input_text.encode("utf-8") if input_text is not None else None,
+        ceiling=ceiling,
+        extra_config=extra_config,
     )
     stdout = proc.stdout.decode("utf-8", errors="strict")
     stderr = proc.stderr.decode("utf-8", errors="replace")
@@ -368,7 +384,7 @@ def _vendored_schema_info() -> tuple[str, dict[str, Any], jsonschema.Draft202012
     return digest, schema, validator
 
 
-def _normalize_text(text: str) -> str:
+def normalize_text(text: str) -> str:
     nfkc = unicodedata.normalize("NFKC", text)
     folded = (
         nfkc.replace(chr(0x2018), "'")
@@ -381,7 +397,7 @@ def _normalize_text(text: str) -> str:
 
 def _normalize_data(obj: Any) -> Any:
     if isinstance(obj, str):
-        return _normalize_text(obj)
+        return normalize_text(obj)
     if isinstance(obj, list):
         return [_normalize_data(item) for item in obj]
     if isinstance(obj, dict):
@@ -389,29 +405,30 @@ def _normalize_data(obj: Any) -> Any:
     return obj
 
 
-def _iter_rule_strings(obj: Any, path: str = "") -> Iterator[tuple[str, str]]:
+def iter_rule_strings(obj: Any, path: str = "") -> Iterator[tuple[str, str]]:
     if isinstance(obj, str):
         yield path, obj
     elif isinstance(obj, list):
         for idx, item in enumerate(obj):
-            yield from _iter_rule_strings(item, f"{path}[{idx}]")
+            yield from iter_rule_strings(item, f"{path}[{idx}]")
     elif isinstance(obj, dict):
         for key, value in obj.items():
             if isinstance(key, str):
                 key_path = f"{path}.{key}" if path else key
                 yield key_path, key
-                yield from _iter_rule_strings(value, key_path)
+                yield from iter_rule_strings(value, key_path)
 
 
-_FORBIDDEN_UNICODE_CATEGORIES: frozenset[str] = frozenset({"Cf", "Co", "Cn", "Zl", "Zp"})
+FORBIDDEN_UNICODE_CATEGORIES: frozenset[str] = frozenset({"Cc", "Cf", "Co", "Cn", "Zl", "Zp"})
 
 
 def _first_forbidden_unicode(field_path: str, val: str, *, allow_tab: bool) -> str | None:
     for ch in val:
         cat = unicodedata.category(ch)
-        allowed_cc = (allow_tab and ch == "\t") or (field_path == "rationale" and ch == "\n")
-        if (cat == "Cc" and not allowed_cc) or cat in _FORBIDDEN_UNICODE_CATEGORIES:
-            return f"forbidden_unicode ({field_path}): disallowed U+{ord(ch):04X} ({cat})"
+        if cat in FORBIDDEN_UNICODE_CATEGORIES:
+            allowed_cc = (allow_tab and ch == "\t") or (field_path == "rationale" and ch == "\n")
+            if not allowed_cc:
+                return f"forbidden_unicode ({field_path}): disallowed U+{ord(ch):04X} ({cat})"
     return None
 
 
@@ -419,8 +436,8 @@ def closed_form_violations(rule: dict[str, Any]) -> list[str]:
     """Return all closed-form and strengthen-only violations on a rule mapping."""
     violations: list[str] = []
 
-    for field_path, raw_val in _iter_rule_strings(rule):
-        norm_val = _normalize_text(raw_val)
+    for field_path, raw_val in iter_rule_strings(rule):
+        norm_val = normalize_text(raw_val)
         if _URL_RE.search(norm_val):
             violations.append(f"forbidden_url ({field_path}): URLs are not allowed")
         if _SHELL_OP_RE.search(norm_val):
@@ -434,7 +451,7 @@ def closed_form_violations(rule: dict[str, Any]) -> list[str]:
 
     raw_stmt = rule.get("statement")
     if isinstance(raw_stmt, str):
-        stmt = _normalize_text(raw_stmt)
+        stmt = normalize_text(raw_stmt)
         if "\n" in stmt or "\r" in stmt or chr(0x2028) in stmt or chr(0x2029) in stmt:
             violations.append("statement_multiline: statement must be a single line")
         if not _IMPERATIVE_RE.match(stmt):
@@ -456,7 +473,7 @@ def closed_form_violations(rule: dict[str, Any]) -> list[str]:
             )
         for idx, entry in enumerate(raw_dnaw):
             if isinstance(entry, str):
-                norm_entry = _normalize_text(entry)
+                norm_entry = normalize_text(entry)
                 for clause_id, pattern in _SUPPRESSION_CLAUSES:
                     if pattern.search(norm_entry):
                         violations.append(
@@ -467,7 +484,7 @@ def closed_form_violations(rule: dict[str, Any]) -> list[str]:
     status = rule.get("status")
     raw_rationale = rule.get("rationale")
     if status != "retired" and isinstance(raw_rationale, str):
-        norm_rat = _normalize_text(raw_rationale)
+        norm_rat = normalize_text(raw_rationale)
         for clause_id, pattern in _SUPPRESSION_CLAUSES:
             if pattern.search(norm_rat):
                 violations.append(
@@ -479,7 +496,7 @@ def closed_form_violations(rule: dict[str, Any]) -> list[str]:
 
 def _raw_unicode_violations(data: dict[str, Any]) -> list[str]:
     violations: list[str] = []
-    for field_path, raw_val in _iter_rule_strings(data):
+    for field_path, raw_val in iter_rule_strings(data):
         unicode_violation = _first_forbidden_unicode(field_path, raw_val, allow_tab=True)
         if unicode_violation is not None:
             violations.append(unicode_violation)
@@ -543,7 +560,7 @@ def default_rule_metadata(category: str, created_at: str) -> dict[str, Any]:
     }
 
 
-def _parse_yaml_mapping(text: str) -> dict[str, Any]:
+def parse_yaml_mapping(text: str) -> dict[str, Any]:
     ev_loader = RuleSafeLoader(text)
     doc_count = 0
     try:
@@ -569,6 +586,13 @@ def _parse_yaml_mapping(text: str) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise yaml.YAMLError("rule YAML root must be a mapping")
     return data
+
+
+def read_rule_yaml(path: Path) -> dict[str, Any]:
+    """Read and parse a single rule YAML file via O_NOFOLLOW within MAX_RULE_BYTES."""
+    raw = read_regular_nofollow(path, max_bytes=MAX_RULE_BYTES, require_private=False)
+    text = raw.decode("utf-8", errors="strict")
+    return parse_yaml_mapping(text)
 
 
 def _build_rule(norm: dict[str, Any]) -> Rule:
@@ -630,7 +654,7 @@ def _parse_and_validate_rule(
     display_path: str,
 ) -> tuple[Rule | None, Rejection | None]:
     try:
-        raw_data = _parse_yaml_mapping(text)
+        raw_data = parse_yaml_mapping(text)
     except (yaml.YAMLError, UnicodeDecodeError, RecursionError, TypeError) as exc:
         detail = _one_line(str(exc)) or type(exc).__name__
         return None, Rejection(display_path, f"yaml_parse: {detail}")
@@ -673,29 +697,8 @@ def _is_fetch_stamp_fresh(stamp_path: Path) -> bool:
 
 
 def _write_fetch_stamp(stamp_path: Path) -> None:
-    tmp_path = stamp_path.parent / f".{stamp_path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}"
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        fd = os.open(tmp_path, flags, 0o600)
-    except OSError:
-        return
-    try:
-        payload = f"{time.time():.6f}\n".encode()
-        view = memoryview(payload)
-        written = 0
-        while written < len(payload):
-            written += os.write(fd, view[written:])
-    except OSError:
-        os.close(fd)
-        with contextlib.suppress(OSError):
-            os.unlink(tmp_path)
-        return
-    os.close(fd)
-    try:
-        os.replace(tmp_path, stamp_path)
-    except OSError:
-        with contextlib.suppress(OSError):
-            os.unlink(tmp_path)
+    with contextlib.suppress(OSError):
+        write_atomic_nofollow(stamp_path, f"{time.time():.6f}\n", mode=0o600)
 
 
 def _open_fetch_lock(lock_path: Path) -> int:
@@ -720,6 +723,39 @@ def _open_fetch_lock(lock_path: Path) -> int:
         os.close(fd)
         raise
     return fd
+
+
+@contextlib.contextmanager
+def acquire_rules_repo_lock(
+    store_dir: Path | None = None,
+    *,
+    timeout: float = 30.0,
+) -> Iterator[None]:
+    """Acquire an exclusive flock on <store_dir>/rules-repo.lock with timeout."""
+    target_store = Path(store_dir) if store_dir is not None else get_store_dir()
+    verify_private_path(target_store, is_dir=True)
+    lock_path = target_store / "rules-repo.lock"
+    lock_fd = _open_fetch_lock(lock_path)
+    locked = False
+    try:
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+                break
+            except BlockingIOError as exc:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(
+                        f"Timed out waiting for rules repo lock {lock_path} after {timeout}s"
+                    ) from exc
+                time.sleep(0.05)
+        yield
+    finally:
+        if locked:
+            with contextlib.suppress(OSError):
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        os.close(lock_fd)
 
 
 def _run_fetch_origin_main(resolved_repo: Path) -> tuple[bool, str | None]:
@@ -752,21 +788,16 @@ def _maybe_fetch_origin_main(
     if _is_fetch_stamp_fresh(stamp_path):
         return False, None
 
-    lock_path = stamp_path.parent / "rules-repo.lock"
-    lock_fd = _open_fetch_lock(lock_path)
     try:
-        fcntl.flock(lock_fd, fcntl.LOCK_EX)
-        if _is_fetch_stamp_fresh(stamp_path):
-            return False, None
-        fetched, fetch_error = _run_fetch_origin_main(resolved_repo)
-        if fetched:
-            _write_fetch_stamp(stamp_path)
-        return fetched, fetch_error
-    finally:
-        try:
-            fcntl.flock(lock_fd, fcntl.LOCK_UN)
-        finally:
-            os.close(lock_fd)
+        with acquire_rules_repo_lock(stamp_path.parent):
+            if _is_fetch_stamp_fresh(stamp_path):
+                return False, None
+            fetched, fetch_error = _run_fetch_origin_main(resolved_repo)
+            if fetched:
+                _write_fetch_stamp(stamp_path)
+            return fetched, fetch_error
+    except TimeoutError as exc:
+        return False, _one_line(str(exc)) or "timed out waiting for rules repo lock"
 
 
 def _partition_rule(
@@ -806,7 +837,7 @@ def _batch_read_blobs(
         return []
     stdin_payload = "".join(f"{oid}\n" for _rel, oid in entries).encode("ascii")
     try:
-        batch_proc = _run_git_bytes(
+        batch_proc = run_git_bytes(
             resolved_repo,
             ["cat-file", "--batch"],
             input_bytes=stdin_payload,
