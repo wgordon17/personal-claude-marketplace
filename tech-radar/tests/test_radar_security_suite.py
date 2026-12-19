@@ -895,14 +895,14 @@ def test_d_script_dependencies_locks_and_isolation(
             pkg_part, ver_part = dep.split("==", 1)
             assert pkg_part.strip() and ver_part.strip()
             assert "[" not in pkg_part, f"Unexpected extras in {dep!r} ({script.name})"
-        # exclude-newer must be valid ISO date at least 8 days before 2026-10-29
+        # exclude-newer must be valid ISO date at or before the lock refresh cutoff
         excl_dt = datetime.fromisoformat(exclude_newer)
         if excl_dt.tzinfo is None:
             excl_dt = excl_dt.replace(tzinfo=UTC)
-        assert excl_dt <= datetime(2026, 10, 21, tzinfo=UTC)
+        assert excl_dt <= datetime(2026, 12, 16, tzinfo=UTC)
 
     reddit_deps, _ = _parse_pep723_block(reddit_py)
-    assert reddit_deps == ["wafer-py==0.7.7"]
+    assert reddit_deps == ["wafer-py==0.7.14"]
 
     # AST check: reddit_pull.py imports nothing from tech_radar
     reddit_src = reddit_py.read_text(encoding="utf-8")
@@ -956,7 +956,8 @@ def test_d_script_dependencies_locks_and_isolation(
     assert len(recorded_calls) == 1
     _argv, passed_env, passed_timeout = recorded_calls[0]
     assert passed_timeout == 600.0
-    assert set(passed_env.keys()) <= {"PATH", "HOME", "TECH_RADAR_STATE"}
+    assert set(passed_env.keys()) <= {"PATH", "HOME", "TECH_RADAR_STATE", "UV_MALWARE_CHECK"}
+    assert passed_env.get("UV_MALWARE_CHECK") == "1"
 
 
 def test_e_t9_cli_fuzz_and_db_integrity(
@@ -1208,9 +1209,12 @@ def test_f_confirmation_codes_and_terminal_only_refusal(
 
 def test_docs_and_traceability_contracts() -> None:
     """Verify `tech-radar/README.md`, root `README.md`, and `specs/10-traceability.md` contracts."""
+    marketplace = json.loads(
+        (_REPO_ROOT / ".claude-plugin" / "marketplace.json").read_text(encoding="utf-8")
+    )
+    plugin_count = len(marketplace["plugins"])
     root_readme = (_REPO_ROOT / "README.md").read_text(encoding="utf-8")
-    assert "14 plugins" in root_readme
-    assert "13 plugins" not in root_readme
+    assert f"{plugin_count} plugins" in root_readme
     assert "claude plugin install tech-radar@personal-claude-marketplace" in root_readme
     assert "**tech-radar**" in root_readme
 

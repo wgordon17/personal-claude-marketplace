@@ -162,3 +162,186 @@ def test_t3_scheduled_tasks_and_claude_transcript_dedupe(
     dump = repr(out)
     assert "SECRET_PROMPT_DO_NOT_RECORD" not in dump
     assert "SECRET_WEBHOOK_TOKEN_DO_NOT_RECORD" not in dump
+
+
+def test_inventory_collect_persists_t3_scheduled_task_as_private_service(
+    fixture_home: Path,
+    replay_http: Callable[..., http.ReplayHttp],
+    replay_gh: Callable[..., procs.ReplayProcs],
+    replay_procs: Callable[..., procs.ReplayProcs],
+) -> None:
+    """inventory.collect(ctx) persists enabled T3 scheduled_tasks as service/private."""
+    t3_db = fixture_home / ".t3" / "userdata" / "statev2.sqlite"
+    conn = sqlite3.connect(str(t3_db))
+    try:
+        conn.execute(
+            "INSERT INTO scheduled_tasks("
+            "task_id, title, prompt, enabled, schedule_json, project_id, "
+            "workspace_strategy_json, model_selection_json, runtime_mode, interaction_mode, "
+            "created_by, creation_source, created_at, updated_at, last_run_status, "
+            "run_count, webhook_secret"
+            ") VALUES (?, ?, ?, 1, '{}', 'proj-radar-1', '{}', '{}', 'auto', 'default', "
+            "'user', 'ui', '2026-10-20T00:00:00Z', '2026-10-20T00:00:00Z', 'ok', 1, ?)",
+            (
+                "sched-private-check",
+                "Private Internal Sync",
+                "SECRET_PROMPT_DO_NOT_RECORD",
+                "SECRET_WEBHOOK_DO_NOT_RECORD",
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    ctx = _make_ctx(replay_http, replay_gh, replay_procs)
+    inventory.collect(ctx)
+
+    row = ctx.db.execute(
+        "SELECT kind, visibility, name FROM entities WHERE entity_id = ?",
+        ("svc:t3-schedule/sched-private-check",),
+    ).fetchone()
+    assert row is not None
+    assert row["kind"] == "service"
+    assert row["visibility"] == "private"
+    assert row["name"] == "Private Internal Sync"
+
+
+def test_transcript_pain_labels_respect_project_visibility(
+    fixture_home: Path,
+    replay_http: Callable[..., http.ReplayHttp],
+    replay_gh: Callable[..., procs.ReplayProcs],
+    replay_procs: Callable[..., procs.ReplayProcs],
+) -> None:
+    import json
+
+    pub_dir = fixture_home / "Projects" / "public-proj"
+    priv_dir = fixture_home / "Projects" / "private-proj"
+    unmapped_dir = fixture_home / "Projects" / "unmapped-proj"
+    for d in (pub_dir, priv_dir, unmapped_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    claude_proj = fixture_home / ".claude" / "projects" / "vis-test"
+    claude_proj.mkdir(parents=True, exist_ok=True)
+    lines = [
+        {
+            "type": "user",
+            "cwd": str(pub_dir / "src"),
+            "message": {"role": "user", "content": "error in public pipeline"},
+        },
+        {
+            "type": "user",
+            "cwd": str(priv_dir / "src"),
+            "message": {"role": "user", "content": "broken private-secret-token-xyz"},
+        },
+        {
+            "type": "user",
+            "cwd": str(unmapped_dir),
+            "message": {"role": "user", "content": "bug in unmapped-secret-abc"},
+        },
+    ]
+    (claude_proj / "vis.jsonl").write_text(
+        "\n".join(json.dumps(ln) for ln in lines) + "\n",
+        encoding="utf-8",
+    )
+
+    ctx = _make_ctx(replay_http, replay_gh, replay_procs)
+    ctx.db.execute(
+        "INSERT INTO projects("
+        "project_key, display_path, main_worktree, active, root_source, visibility"
+        ") VALUES (?, ?, ?, 1, 'active_projects', ?)",
+        ("https://github.com/example-org/public-proj", str(pub_dir), str(pub_dir), "public"),
+    )
+    ctx.db.execute(
+        "INSERT INTO projects("
+        "project_key, display_path, main_worktree, active, root_source, visibility"
+        ") VALUES (?, ?, ?, 1, 'active_projects', ?)",
+        ("https://github.com/example-org/private-proj", str(priv_dir), str(priv_dir), "private"),
+    )
+    ctx.db.commit()
+
+    out = inventory.harness.collect(ctx)
+    pain_fps = [f for f in out.fingerprints if f.token.startswith("pain:")]
+    assert len(pain_fps) == 1
+    assert pain_fps[0].context == "project:https://github.com/example-org/public-proj"
+    assert "error in public pipeline" in pain_fps[0].token
+    assert not any("private-secret-token-xyz" in f.token for f in pain_fps)
+    assert not any("unmapped-secret-abc" in f.token for f in pain_fps)
+
+
+def test_private_project_mcp_and_skills_not_exported_public_and_symlink_cwd_fails_closed(
+    fixture_home: Path,
+    replay_http: Callable[..., http.ReplayHttp],
+    replay_gh: Callable[..., procs.ReplayProcs],
+    replay_procs: Callable[..., procs.ReplayProcs],
+) -> None:
+    """Private repo .mcp.json/.claude/skills stay non-public and symlinked cwd fails closed."""
+    import json
+
+    pub_dir = fixture_home / "Projects" / "very-long-public-repo-name"
+    priv_dir = fixture_home / "Projects" / "priv"
+    pub_dir.mkdir(parents=True, exist_ok=True)
+    priv_dir.mkdir(parents=True, exist_ok=True)
+
+    # Private repo has .mcp.json and .claude/skills/secret-skill/SKILL.md
+    (priv_dir / ".mcp.json").write_text(
+        json.dumps({"mcpServers": {"secret-internal-mcp": {"command": "node"}}}),
+        encoding="utf-8",
+    )
+    skill_dir = priv_dir / ".claude" / "skills" / "secret-internal-skill"
+    skill_dir.mkdir(parents=True, exist_ok=True)
+    (skill_dir / "SKILL.md").write_text("---\nname: secret-internal-skill\n---\n", encoding="utf-8")
+
+    # Symlink private repo inside public repo
+    linked_priv = pub_dir / "linked-priv"
+    linked_priv.symlink_to(priv_dir)
+
+    claude_proj = fixture_home / ".claude" / "projects" / "overlap-test"
+    claude_proj.mkdir(parents=True, exist_ok=True)
+    (claude_proj / "overlap.jsonl").write_text(
+        json.dumps(
+            {
+                "type": "user",
+                "cwd": str(linked_priv / "src"),
+                "message": {"role": "user", "content": "error in symlinked private repo"},
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    ctx = _make_ctx(replay_http, replay_gh, replay_procs)
+    projects = [
+        inventory.projects.ProjectRecord(
+            project_key="https://github.com/example-org/public-repo",
+            display_path=str(pub_dir),
+            main_worktree=str(pub_dir),
+            active=1,
+            root_source="active_projects",
+            visibility="public",
+            last_commit_at=None,
+            renovate_json=0,
+            excluded=0,
+        ),
+        inventory.projects.ProjectRecord(
+            project_key="https://github.com/example-org/priv",
+            display_path=str(priv_dir),
+            main_worktree=str(priv_dir),
+            active=1,
+            root_source="active_projects",
+            visibility="private",
+            last_commit_at=None,
+            renovate_json=0,
+            excluded=0,
+        ),
+    ]
+    out = inventory.harness.collect(ctx, projects=projects)
+
+    # Private MCP & skill must NOT have visibility="public"
+    priv_mcps = [e for e in out.entities if e.entity_id == "mcp:secret-internal-mcp"]
+    assert priv_mcps and all(e.visibility == "private" for e in priv_mcps)
+    priv_skills = [e for e in out.entities if e.entity_id == "skill:secret-internal-skill"]
+    assert priv_skills and all(e.visibility == "private" for e in priv_skills)
+
+    # Symlinked cwd into private repo must NOT emit pain labels
+    pain_fps = [f for f in out.fingerprints if f.token.startswith("pain:")]
+    assert not any("symlinked private repo" in f.token for f in pain_fps)

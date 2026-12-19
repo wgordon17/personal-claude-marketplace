@@ -416,7 +416,19 @@ def test_collect_union_monday_runs_hourly_daily_and_weekly_once(
         executed_ids.append(spec.id)
         return sources.SourceResult(source_id=spec.id, signals=[], ok=True)
 
+    def _spy_prefetch(
+        spec: SourceSpec,
+        _ctx: Any,
+        *,
+        req_headers: dict[str, str] | None = None,
+        cached_row: dict[str, Any] | None = None,
+    ) -> tuple[http.HttpResponse | None, list[RawSignal]]:
+        _ = (req_headers, cached_row)
+        executed_ids.append(spec.id)
+        return (None, [])
+
     monkeypatch.setattr(sources.registry, "run_source", _spy_run_source)
+    monkeypatch.setattr(sources.registry, "_fetch_and_parse_pure", _spy_prefetch)
     sources.run_collect_sources(ctx)
 
     expected_set = {
@@ -426,3 +438,82 @@ def test_collect_union_monday_runs_hourly_daily_and_weekly_once(
     }
     assert len(executed_ids) == len(set(executed_ids))
     assert set(executed_ids) == expected_set
+
+
+def test_run_collect_sources_off_thread_prefetch_with_cache_conn(
+    monkeypatch: Any,
+) -> None:
+    """Off-thread HTTP prefetch works when cache_conn is present and writes cache on main thread."""
+    from collections.abc import Mapping
+
+    from tech_radar import db
+
+    class _MockFeedTransport:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        def request(
+            self,
+            _method: str,
+            url: str,
+            _body: bytes | None,
+            _headers: Mapping[str, str],
+        ) -> tuple[int, dict[str, str], bytes]:
+            self.calls.append(url)
+            rss = (
+                b'<?xml version="1.0" encoding="UTF-8"?>'
+                b"<rss><channel><title>Test</title>"
+                b"<item><title>Item</title><link>https://example.com/1</link>"
+                b"<guid>id-1</guid><description>Summary</description></item>"
+                b"</channel></rss>"
+            )
+            return (200, {"Content-Type": "application/rss+xml", "ETag": '"v1"'}, rss)
+
+    transport = _MockFeedTransport()
+    cache_conn = db.connect_cache()
+    try:
+        ctx = context.build(
+            transports={
+                "http": transport,
+                "gh": procs.ReplayProcs([]),
+                "procs": procs.ReplayProcs([]),
+            },
+            cache_conn=cache_conn,
+            now=FIXED_NOW,
+        )
+        spec_a = SourceSpec(
+            id="feed_a",
+            req=("TEST-A",),
+            archetype="feed",
+            url="https://socket.dev/api/blog/feed.xml",
+            cadence="hourly",
+            hosts=("socket.dev",),
+            signal_types=("compromise",),
+            ttl_hours=24,
+        )
+        spec_b = SourceSpec(
+            id="feed_b",
+            req=("TEST-B",),
+            archetype="feed",
+            url="https://www.stepsecurity.io/blog/rss.xml",
+            cadence="hourly",
+            hosts=("www.stepsecurity.io",),
+            signal_types=("compromise",),
+            ttl_hours=24,
+        )
+        monkeypatch.setattr(
+            sources.registry, "collect_sources_for_run", lambda _ctx, mode=None: (spec_a, spec_b)
+        )
+
+        res1 = sources.run_collect_sources(ctx)
+        assert [r.source_id for r in res1] == ["feed_a", "feed_b"]
+        assert all(r.ok and len(r.signals) == 1 for r in res1)
+        assert len(transport.calls) == 2
+
+        # Second run within TTL hits cache on main thread with zero network calls
+        res2 = sources.run_collect_sources(ctx)
+        assert [r.source_id for r in res2] == ["feed_a", "feed_b"]
+        assert all(r.ok and len(r.signals) == 1 for r in res2)
+        assert len(transport.calls) == 2
+    finally:
+        cache_conn.close()

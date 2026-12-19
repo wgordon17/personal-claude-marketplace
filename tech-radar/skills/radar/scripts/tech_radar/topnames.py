@@ -1,4 +1,4 @@
-"""Top-names cache and Damerau-Levenshtein typosquat check (Spec 05 §5 T10, Spec 12 A5)."""
+"""Top-names cache and Damerau-Levenshtein typosquat check."""
 
 from __future__ import annotations
 

@@ -1,4 +1,4 @@
-"""Read-only exposure check for compromised dependencies (Spec 07 §2, Spec 12 A2)."""
+"""Read-only exposure check for compromised dependencies."""
 
 from __future__ import annotations
 
@@ -494,7 +494,7 @@ def check(
     published_at: str | None = None,
     payload_text: str = "",
 ) -> ExposureReport:
-    """Run read-only SEC-03 exposure checks and write `{state}/exposure/<id>.md` (Spec 12 A2)."""
+    """Run read-only SEC-03 exposure checks and write `{state}/exposure/<id>.md`."""
     clean_purl = purl.strip()
     if not clean_purl or not procs.is_safe_arg(clean_purl):
         raise UnsafeArg(f"unsafe purl argument: {purl!r}")

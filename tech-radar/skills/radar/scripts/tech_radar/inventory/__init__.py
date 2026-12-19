@@ -37,7 +37,7 @@ __all__ = [
 
 @dataclass
 class InventoryResult:
-    """Result returned by inventory.collect(ctx) (Spec 04 § Output)."""
+    """Result returned by inventory.collect(ctx)."""
 
     added: list[tuple[str, str]] = field(default_factory=list)
     removed: list[tuple[str, str]] = field(default_factory=list)
@@ -323,6 +323,7 @@ def collect(ctx: Ctx) -> InventoryResult:
                     {"change": "added", "entity_id": eid, "context": uctx},
                     separators=(",", ":"),
                 ),
+                commit=False,
             )
         for eid, uctx in removed:
             db.insert_signal(
@@ -337,7 +338,10 @@ def collect(ctx: Ctx) -> InventoryResult:
                     {"change": "removed", "entity_id": eid, "context": uctx},
                     separators=(",", ":"),
                 ),
+                commit=False,
             )
+        if added or removed:
+            ctx.db.commit()
 
     dataless_total = sys_out.dataless_skipped + prj_out.dataless_skipped + har_out.dataless_skipped
     total_entities = int(ctx.db.execute("SELECT COUNT(*) FROM entities").fetchone()[0])

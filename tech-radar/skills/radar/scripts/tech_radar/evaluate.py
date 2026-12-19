@@ -1,4 +1,4 @@
-"""Gates, red flags, reported-only criteria, scoring, and ring caps (Spec 05 §1–§3, Spec 12)."""
+"""Gates, red flags, reported-only criteria, scoring, and ring caps."""
 
 from __future__ import annotations
 
@@ -76,7 +76,7 @@ def compute_star_velocity(
     entity_id: str,
     gate_inputs: Mapping[str, Any] | None = None,
 ) -> float | None:
-    """Compute star velocity per Spec 11 §6 (`(stars_now - stars_prev)/days` or source velocity)."""
+    """Compute star velocity from `(stars_now - stars_prev)/days` or source velocity."""
     rows = ctx.db.execute(
         "SELECT value, observed_at FROM metrics "
         "WHERE entity_id = ? AND metric = 'stars' AND value IS NOT NULL "
@@ -172,7 +172,7 @@ def _practitioner_signal_count(
 
 
 def _scale_practitioner_count(count: int) -> float:
-    """Scale practitioner count per Spec 05 §2: 0→0, 1→40, 3→70, 6+→100."""
+    """Scale practitioner count: 0→0, 1→40, 3→70, 6+→100."""
     if count <= 0:
         return 0.0
     if count == 1:
@@ -188,9 +188,8 @@ def _scale_practitioner_count(count: int) -> float:
     return 100.0
 
 
-def _compute_velocity_percentile(ctx: Ctx, entity_id: str, vel: float | None) -> float | None:
-    if vel is None:
-        return None
+def compute_candidate_velocities(ctx: Ctx) -> list[float]:
+    """Compute star velocity distribution across all current candidate items."""
     star_rows = ctx.db.execute(
         "SELECT entity_id, value, observed_at FROM metrics "
         "WHERE metric = 'stars' AND value IS NOT NULL "
@@ -225,7 +224,23 @@ def _compute_velocity_percentile(ctx: Ctx, entity_id: str, vel: float | None) ->
         val = float(r["value"])
         computed_by_entity[eid] = round(val / 7.0, 4) if str(r["metric"]) == "stars_7d" else val
 
-    all_vels = list(computed_by_entity.values())
+    return list(computed_by_entity.values())
+
+
+def _compute_velocity_percentile(
+    ctx: Ctx,
+    entity_id: str,
+    vel: float | None,
+    *,
+    candidate_velocities: Sequence[float] | None = None,
+) -> float | None:
+    if vel is None:
+        return None
+    all_vels = (
+        list(candidate_velocities)
+        if candidate_velocities is not None
+        else compute_candidate_velocities(ctx)
+    )
     if len(all_vels) >= 3:
         below_or_eq = sum(1 for v in all_vels if v <= vel)
         return round(100.0 * below_or_eq / len(all_vels), 2)
@@ -395,6 +410,7 @@ def _evaluate_core(
     quality_adj: float | None = None,
     requested_ring: str | None = None,
     effort: str | None = None,
+    candidate_velocities: Sequence[float] | None = None,
 ) -> dict[str, Any]:
     entity_id = str(item_row["entity_id"])
     kind = str(item_row.get("kind") or "package")
@@ -536,7 +552,7 @@ def _evaluate_core(
         "GATE-14": gate_14,
     }
 
-    # RED FLAGS (Spec 05 §1)
+    # RED FLAGS
     red_flags: list[str] = []
     extra_flags: list[str] = []
 
@@ -593,7 +609,7 @@ def _evaluate_core(
     ):
         red_flags.append("REDF-10")
 
-    # REPORTED-ONLY criteria (Spec 05 §1 — never affect score or ring)
+    # REPORTED-ONLY criteria (never affect score or ring)
     lic_norm = lic_str.upper() if lic_str else "UNKNOWN"
     top_share = gate_inputs.get("top_contributor_share")
     bus_factor = gate_inputs.get("bus_factor")
@@ -639,12 +655,17 @@ def _evaluate_core(
     if extra_flags:
         reported["flags"] = extra_flags
 
-    # SCORES (Spec 05 §2)
+    # SCORES
     if isinstance(gate_inputs.get("momentum_override"), int | float):
         momentum = round(min(100.0, max(0.0, float(gate_inputs["momentum_override"]))), 2)
     else:
         components: list[float] = []
-        vel_pct = _compute_velocity_percentile(ctx, entity_id, vel)
+        vel_pct = _compute_velocity_percentile(
+            ctx,
+            entity_id,
+            vel,
+            candidate_velocities=candidate_velocities,
+        )
         if vel_pct is not None:
             components.append(vel_pct)
         dl_pct = _compute_download_percentile(ctx, entity_id, gate_inputs)
@@ -749,6 +770,7 @@ def prescore(
     item: str | Mapping[str, Any],
     *,
     gate_inputs: Mapping[str, Any] | None = None,
+    candidate_velocities: Sequence[float] | None = None,
 ) -> dict[str, Any]:
     """Compute script-observable gates, red flags, reported criteria, and base scores."""
     item_row = _resolve_item_row(ctx, item)
@@ -763,6 +785,7 @@ def prescore(
         fit=None,
         quality_adj=None,
         requested_ring=item_row.get("ring"),
+        candidate_velocities=candidate_velocities,
     )
 
     ctx.db.execute(
@@ -896,7 +919,7 @@ def create_or_finalize_technique(
     *,
     evidence_count: int = 1,
 ) -> dict[str, Any]:
-    """Create `technique:<slug>` entity + item (quadrant `techniques`) and score it (Spec 12 A9)."""
+    """Create `technique:<slug>` entity + item (quadrant `techniques`) and score it."""
     clean_slug = slug.strip().lower()
     entity_id = f"technique:{clean_slug}"
     ensure_res = items.ensure_entity(

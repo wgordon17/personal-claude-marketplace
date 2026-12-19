@@ -1,4 +1,4 @@
-"""AI harness inventory collector: Claude Code, MCP, skills, transcripts (A13), and T3 state DB."""
+"""AI harness inventory collector: Claude Code, MCP, skills, transcripts, and T3 state DB."""
 
 from __future__ import annotations
 
@@ -113,6 +113,10 @@ def _extract_mcp_pin(args: Any) -> dict[str, str]:
 def _collect_mcp_servers_from_obj(
     mcp_servers: Any,
     out: HarnessInventoryOutput,
+    *,
+    visibility: str = "public",
+    context: str = "harness:claude",
+    extra_attrs: dict[str, Any] | None = None,
 ) -> None:
     if not isinstance(mcp_servers, dict):
         return
@@ -120,7 +124,7 @@ def _collect_mcp_servers_from_obj(
         sname = str(server_name).strip()
         if not sname or not isinstance(cfg, dict):
             continue
-        attrs: dict[str, Any] = {}
+        attrs: dict[str, Any] = dict(extra_attrs) if extra_attrs else {}
         cmd = cfg.get("command")
         if isinstance(cmd, str) and cmd.strip():
             cmd_base = os.path.basename(cmd.strip())
@@ -128,7 +132,7 @@ def _collect_mcp_servers_from_obj(
                 attrs["command"] = cmd_base
                 out.fingerprints.append(
                     fp.FingerprintRecord(
-                        context="harness:claude",
+                        context=context,
                         kind="cmd",
                         token=cmd_base,
                     )
@@ -144,13 +148,13 @@ def _collect_mcp_servers_from_obj(
                 ecosystem="mcp",
                 name=sname,
                 repo=pin_info.get("repo"),
-                visibility="public",
+                visibility=visibility,
             )
         )
         out.usages.append(
             UsageRecord(
                 entity_id=entity_id,
-                context="harness:claude",
+                context=context,
                 version=pin_info.get("pin"),
                 direct=1,
                 attrs=attrs,
@@ -158,7 +162,14 @@ def _collect_mcp_servers_from_obj(
         )
 
 
-def _scan_skill_dir(skills_root: Path, out: HarnessInventoryOutput) -> None:
+def _scan_skill_dir(
+    skills_root: Path,
+    out: HarnessInventoryOutput,
+    *,
+    visibility: str = "public",
+    context: str = "harness:claude",
+    extra_attrs: dict[str, Any] | None = None,
+) -> None:
     if not skills_root.is_dir():
         return
     for skill_md in sorted(skills_root.glob("*/SKILL.md")):
@@ -181,15 +192,16 @@ def _scan_skill_dir(skills_root: Path, out: HarnessInventoryOutput) -> None:
                 kind="skill",
                 ecosystem="agent-skills",
                 name=skill_name,
-                visibility="public",
+                visibility=visibility,
             )
         )
         out.usages.append(
             UsageRecord(
                 entity_id=entity_id,
-                context="harness:claude",
+                context=context,
                 version=None,
                 direct=1,
+                attrs=dict(extra_attrs) if extra_attrs else {},
             )
         )
 
@@ -409,14 +421,31 @@ def _collect_claude_settings_and_plugins(
         if not proj.active:
             continue
         pdir = Path(proj.main_worktree)
-        _scan_skill_dir(pdir / ".claude" / "skills", out)
-        _scan_agents_and_commands(pdir / ".claude", out)
+        is_public = proj.visibility == "public"
+        proj_vis = "public" if is_public else "private"
+        proj_ctx = "harness:claude" if is_public else f"project:{proj.project_key}"
+        proj_attrs = None if is_public else {"private": True}
+        _scan_skill_dir(
+            pdir / ".claude" / "skills",
+            out,
+            visibility=proj_vis,
+            context=proj_ctx,
+            extra_attrs=proj_attrs,
+        )
+        if is_public:
+            _scan_agents_and_commands(pdir / ".claude", out)
         proj_mcp = pdir / ".mcp.json"
         if proj_mcp.is_file():
             try:
                 m_obj = json.loads(proj_mcp.read_text(encoding="utf-8", errors="ignore"))
                 if isinstance(m_obj, dict):
-                    _collect_mcp_servers_from_obj(m_obj.get("mcpServers", m_obj), out)
+                    _collect_mcp_servers_from_obj(
+                        m_obj.get("mcpServers", m_obj),
+                        out,
+                        visibility=proj_vis,
+                        context=proj_ctx,
+                        extra_attrs=proj_attrs,
+                    )
             except (OSError, json.JSONDecodeError):
                 pass
 
@@ -467,15 +496,117 @@ def _measure_tool_result_bytes(content_val: Any) -> int:
     return len(json.dumps(content_val).encode("utf-8", errors="ignore"))
 
 
-def _collect_transcripts(ctx: Ctx, out: HarnessInventoryOutput) -> None:
-    """Scan ~/.claude/projects/*/*.jsonl (90d) for tool counts, token/byte metrics (A13), and pain.
+def _build_project_roots(
+    ctx: Ctx,
+    projects: Sequence[ProjectRecord],
+) -> list[tuple[str, str, str]]:
+    """Build longest-prefix-first `(normalized_root, project_key, visibility)` tuples."""
+    home_str = str(ctx.paths.home)
+    entries: dict[str, tuple[str, str]] = {}
 
-    Never stores assistant output or tool_result bodies.
+    def _norm(raw_path: str | None) -> str | None:
+        if not raw_path or not raw_path.strip():
+            return None
+        p = raw_path.strip()
+        if p == "~":
+            p = home_str
+        elif p.startswith("~/"):
+            p = os.path.join(home_str, p[2:])
+        return os.path.normpath(p)
+
+    def _add(raw_path: str | None, pkey: str, vis: str) -> None:
+        np = _norm(raw_path)
+        if np:
+            entries[np] = (pkey, vis)
+            try:
+                rp = os.path.realpath(np)
+                if rp != np and rp not in entries:
+                    entries[rp] = (pkey, vis)
+            except OSError:
+                pass
+
+    for pr in projects:
+        vis = pr.visibility or "private"
+        _add(pr.main_worktree, pr.project_key, vis)
+        _add(pr.display_path, pr.project_key, vis)
+
+    db_rows = ctx.db.execute(
+        "SELECT project_key, display_path, main_worktree, visibility FROM projects"
+    ).fetchall()
+    for row in db_rows:
+        pkey = str(row["project_key"] or "")
+        vis = str(row["visibility"] or "private")
+        if not pkey:
+            continue
+        _add(str(row["main_worktree"] or ""), pkey, vis)
+        _add(str(row["display_path"] or ""), pkey, vis)
+
+    return sorted(
+        ((root, pkey, vis) for root, (pkey, vis) in entries.items()),
+        key=lambda item: len(item[0]),
+        reverse=True,
+    )
+
+
+def _match_cwd_project(
+    cwd: str | None,
+    project_roots: Sequence[tuple[str, str, str]],
+) -> tuple[str, str] | None:
+    """Return `(project_key, visibility)` for `cwd`, failing closed to `private` on overlap."""
+    if not cwd or not cwd.strip():
+        return None
+    norm_cwd = os.path.normpath(os.path.expanduser(cwd.strip()))
+    candidates = [norm_cwd]
+    try:
+        real_cwd = os.path.realpath(norm_cwd)
+        if real_cwd != norm_cwd:
+            candidates.append(real_cwd)
+    except OSError:
+        pass
+
+    per_cand_best: list[tuple[int, str, str]] = []
+    for cand in candidates:
+        cand_matches = [
+            (len(root), pkey, vis)
+            for root, pkey, vis in project_roots
+            if cand == root or cand.startswith(root + os.sep)
+        ]
+        if not cand_matches:
+            continue
+        cand_max = max(m[0] for m in cand_matches)
+        top = [m for m in cand_matches if m[0] == cand_max]
+        non_pub = [m for m in top if m[2] != "public"]
+        if non_pub:
+            per_cand_best.append((non_pub[0][0], non_pub[0][1], "private"))
+        elif len({m[1] for m in top}) > 1:
+            per_cand_best.append((top[0][0], top[0][1], "private"))
+        else:
+            per_cand_best.append(top[0])
+
+    if not per_cand_best:
+        return None
+    priv_best = [m for m in per_cand_best if m[2] != "public"]
+    if priv_best:
+        return (priv_best[0][1], "private")
+    best = max(per_cand_best, key=lambda m: m[0])
+    return (best[1], best[2])
+
+
+def _collect_transcripts(
+    ctx: Ctx,
+    projects: Sequence[ProjectRecord],
+    out: HarnessInventoryOutput,
+) -> None:
+    """Scan ~/.claude/projects/*/*.jsonl (90d) for tool counts, token/byte metrics, and pain.
+
+    Never stores assistant output or tool_result bodies. Only records user-prompt
+    pain labels when the transcript `cwd` maps to a verified `public` project.
     """
     projects_dir = ctx.paths.home / ".claude" / "projects"
     if not projects_dir.is_dir():
         return
 
+    project_roots = _build_project_roots(ctx, projects)
     cutoff_ts = (ctx.now - timedelta(days=90)).timestamp()
     tool_calls: Counter[str] = Counter()
     tool_errors: Counter[str] = Counter()
@@ -491,6 +622,7 @@ def _collect_transcripts(ctx: Ctx, out: HarnessInventoryOutput) -> None:
                 continue
             if st.st_mtime < cutoff_ts and not os.environ.get("TECH_RADAR_HOME"):
                 continue
+            file_cwd: str | None = None
             with open(jsonl_path, encoding="utf-8", errors="ignore") as fh:
                 for raw_line in fh:
                     if not raw_line.strip():
@@ -501,6 +633,11 @@ def _collect_transcripts(ctx: Ctx, out: HarnessInventoryOutput) -> None:
                         continue
                     if not isinstance(rec, dict):
                         continue
+
+                    raw_cwd = rec.get("cwd")
+                    if isinstance(raw_cwd, str) and raw_cwd.strip():
+                        file_cwd = raw_cwd.strip()
+                    rec_cwd = file_cwd
 
                     raw_msg = rec.get("message")
                     msg: dict[str, Any] = raw_msg if isinstance(raw_msg, dict) else rec
@@ -566,9 +703,21 @@ def _collect_transcripts(ctx: Ctx, out: HarnessInventoryOutput) -> None:
                                     if block.get("is_error") is True:
                                         tool_errors[tname] += 1
                                 elif btype == "text" and isinstance(block.get("text"), str):
-                                    _extract_user_pain_label(block["text"], out)
+                                    matched = _match_cwd_project(rec_cwd, project_roots)
+                                    if matched is not None and matched[1] == "public":
+                                        _extract_user_pain_label(
+                                            block["text"],
+                                            out,
+                                            context=f"project:{matched[0]}",
+                                        )
                         elif isinstance(content_val, str):
-                            _extract_user_pain_label(content_val, out)
+                            matched = _match_cwd_project(rec_cwd, project_roots)
+                            if matched is not None and matched[1] == "public":
+                                _extract_user_pain_label(
+                                    content_val,
+                                    out,
+                                    context=f"project:{matched[0]}",
+                                )
         except OSError:
             continue
 
@@ -625,7 +774,12 @@ def _collect_transcripts(ctx: Ctx, out: HarnessInventoryOutput) -> None:
         )
 
 
-def _extract_user_pain_label(user_text: str, out: HarnessInventoryOutput) -> None:
+def _extract_user_pain_label(
+    user_text: str,
+    out: HarnessInventoryOutput,
+    *,
+    context: str,
+) -> None:
     first_120 = user_text.strip()[:120]
     if not first_120:
         return
@@ -637,7 +791,7 @@ def _extract_user_pain_label(user_text: str, out: HarnessInventoryOutput) -> Non
     if any(w in low for w in ("error", "fail", "slow", "broken", "bug", "pain", "fix", "issue")):
         out.fingerprints.append(
             fp.FingerprintRecord(
-                context="harness:claude",
+                context=context,
                 kind="tool_name",
                 token=f"pain:{cleaned[:80]}",
             )
@@ -728,7 +882,7 @@ def _collect_t3(ctx: Ctx, out: HarnessInventoryOutput) -> None:
             _record_t3_skipped(ctx, "t3 schema not recognized")
             return
 
-        # Spec 12 A19: deduplicate T3 threads that already have a Claude JSONL transcript
+        # Deduplicate T3 threads that already have a Claude JSONL transcript
         claude_transcript_ids: set[str] = set()
         projects_dir = ctx.paths.home / ".claude" / "projects"
         if projects_dir.is_dir():
@@ -828,7 +982,7 @@ def _collect_t3(ctx: Ctx, out: HarnessInventoryOutput) -> None:
                     )
                 )
 
-        # Spec 04 [AIH-07]: scheduled tasks (never read prompt/webhook_token/webhook_secret)
+        # [AIH-07]: scheduled tasks (never read prompt/webhook_token/webhook_secret)
         if "scheduled_tasks" in present_tables:
             sched_cols = {
                 str(r["name"])
@@ -853,10 +1007,10 @@ def _collect_t3(ctx: Ctx, out: HarnessInventoryOutput) -> None:
                         out.entities.append(
                             EntityRecord(
                                 entity_id=sched_eid,
-                                kind="svc",
+                                kind="service",
                                 ecosystem="t3",
                                 name=safe_title or task_id,
-                                visibility="public",
+                                visibility="private",
                             )
                         )
                         out.usages.append(
@@ -902,7 +1056,7 @@ def collect(
     """Collect Claude Code settings/plugins/skills/MCP/transcripts and T3 state DB."""
     out = HarnessInventoryOutput()
     _collect_claude_settings_and_plugins(ctx, projects, out)
-    _collect_transcripts(ctx, out)
+    _collect_transcripts(ctx, projects, out)
     _collect_t3(ctx, out)
     out.fingerprints = fp.merge_fingerprints(out.fingerprints)
     return out

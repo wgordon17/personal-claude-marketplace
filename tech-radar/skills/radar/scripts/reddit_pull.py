@@ -1,10 +1,10 @@
 # /// script
 # requires-python = ">=3.13"
-# dependencies = ["wafer-py==0.7.7"]
+# dependencies = ["wafer-py==0.7.14"]
 # [tool.uv]
-# exclude-newer = "2026-10-20T00:00:00Z"
+# exclude-newer = "2026-12-15T00:00:00Z"
 # ///
-"""Isolated PEP 723 Reddit top-posts puller using wafer-py (Spec 01, Spec 03, Spec 06 T5)."""
+"""Isolated PEP 723 Reddit top-posts puller using wafer-py."""
 
 from __future__ import annotations
 
@@ -222,13 +222,16 @@ def pull_subreddits(
 ) -> list[dict[str, Any]]:
     """Fetch top posts for `subreddits` and write one JSON object per line to `stdout`."""
     out_stream = stdout if stdout is not None else sys.stdout
-    raw_state = (
-        Path(state_dir).expanduser()
-        if state_dir is not None
-        else Path(
-            os.environ.get("TECH_RADAR_STATE") or Path.home() / ".local" / "share" / "tech-radar"
-        ).expanduser()
-    )
+    if state_dir is not None:
+        raw_state = Path(state_dir).expanduser()
+    elif env_state := os.environ.get("TECH_RADAR_STATE"):
+        raw_state = Path(env_state).expanduser()
+    else:
+        xdg_data = os.environ.get("XDG_DATA_HOME", "").strip()
+        if xdg_data and Path(xdg_data).is_absolute():
+            raw_state = Path(xdg_data) / "tech-radar"
+        else:
+            raw_state = Path.home() / ".local" / "share" / "tech-radar"
     cache_dir = _ensure_wafer_cache_dir(raw_state)
 
     if session_factory is None:

@@ -1,4 +1,4 @@
-"""Visibility classification (T3 control, Spec 04, Spec 12 A8) and public_terms() builder."""
+"""Visibility classification (T3 control) and public_terms() builder."""
 
 from __future__ import annotations
 
@@ -284,7 +284,7 @@ def classify_all(ctx: Ctx, *, force_refresh: bool = False) -> dict[str, str]:
 
 
 def public_terms(ctx: Ctx) -> list[str]:
-    """Return sorted public package/repo names + TASTE_PROFILE category terms (Spec 04, Spec 12 A8).
+    """Return sorted public package/repo names + TASTE_PROFILE category terms.
 
     Never includes project names, local paths, `local:` keys, or any private package/repo/scope.
     """

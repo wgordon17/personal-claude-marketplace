@@ -1,4 +1,4 @@
-"""launchd plist rendering and job management (Spec 07 §7, §8a, §9, Spec 12 A25)."""
+"""launchd plist rendering and job management."""
 
 from __future__ import annotations
 
@@ -60,7 +60,13 @@ def render_plist(
     app_str = str(paths.app)
 
     env_vars = dict(tmpl_dict.get("EnvironmentVariables") or {})
+    env_vars["TECH_RADAR_LOGS"] = logs_str
+    env_vars["TECH_RADAR_RUN_ROOT"] = str(paths.run_root)
     env_vars["TECH_RADAR_STATE"] = state_str
+    for xdg_key in ("XDG_DATA_HOME", "XDG_STATE_HOME"):
+        xdg_val = os.environ.get(xdg_key, "").strip()
+        if xdg_val and Path(xdg_val).is_absolute() and not os.environ.get("TECH_RADAR_HOME"):
+            env_vars[xdg_key] = xdg_val
     tmpl_dict["EnvironmentVariables"] = env_vars
 
     tmpl_dict["ProgramArguments"] = [
@@ -94,15 +100,19 @@ def read_pinned_manifest_sha(plist_file: Path) -> str | None:
     return None
 
 
+def _real_user_launch_agents() -> Path:
+    return (config.os_user_home() / "Library" / "LaunchAgents").resolve()
+
+
 def bootout(ctx: Ctx) -> procs.ProcResult:
     """Run `launchctl bootout gui/$UID/com.user.tech-radar.hourly` (ignoring not-loaded)."""
     target = launchctl_service_target()
-    if os.environ.get("TECH_RADAR_HOME") and isinstance(ctx.procs.transport, procs.LiveProcs):
-        return procs.ProcResult(
-            returncode=0,
-            stdout="",
-            stderr="",
-            argv=("launchctl", "bootout", target),
+    if (
+        isinstance(ctx.procs.transport, procs.LiveProcs)
+        and ctx.paths.launch_agents.resolve() != _real_user_launch_agents()
+    ):
+        raise CommandDenied(
+            "refusing to run live launchctl bootout outside user ~/Library/LaunchAgents"
         )
     try:
         return ctx.procs.run(["launchctl", "bootout", target])
@@ -121,12 +131,11 @@ def bootstrap(ctx: Ctx, plist_file: Path) -> procs.ProcResult:
     """Run `launchctl bootstrap gui/$UID <plist>`."""
     domain = launchctl_domain()
     plist_str = str(plist_file)
-    if os.environ.get("TECH_RADAR_HOME") and isinstance(ctx.procs.transport, procs.LiveProcs):
-        return procs.ProcResult(
-            returncode=0,
-            stdout="",
-            stderr="",
-            argv=("launchctl", "bootstrap", domain, plist_str),
+    if isinstance(ctx.procs.transport, procs.LiveProcs) and not plist_file.resolve().is_relative_to(
+        _real_user_launch_agents()
+    ):
+        raise CommandDenied(
+            "refusing to run live launchctl bootstrap outside user ~/Library/LaunchAgents"
         )
     try:
         return ctx.procs.run(["launchctl", "bootstrap", domain, plist_str])

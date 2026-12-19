@@ -345,14 +345,28 @@ def test_projections_goldens_privacy_inventory_project_alerts_and_decisions_roun
     assert "## Interests (1)" in inventory_md
     assert "secret-internal-pkg" in inventory_md
 
-    # project-alerts.json written to both sync and state dirs with script-composed titles (A24)
+    # Per-project hashed alert files written to {state}/project-alerts/<sha256>.json
+    # and combined {sync}/project-alerts.json written to sync dir (omitting 0-alert projects)
     sync_alerts_file = ctx.paths.sync / "project-alerts.json"
-    state_alerts_file = ctx.paths.state / "project-alerts.json"
+    state_alerts_dir = ctx.paths.state / "project-alerts"
     assert sync_alerts_file.is_file()
-    assert state_alerts_file.is_file()
-    assert sync_alerts_file.read_text(encoding="utf-8") == state_alerts_file.read_text(
-        encoding="utf-8"
+    assert state_alerts_dir.is_dir()
+    assert not (ctx.paths.state / "project-alerts.json").exists()
+
+    # Seed a stale file and a 0-alert project, then re-render to verify pruning & 0-alert omission
+    stale_hash = hashlib.sha256(b"https://github.com/example-org/stale-repo").hexdigest()
+    (state_alerts_dir / f"{stale_hash}.json").write_text('{"alerts":[]}\n', encoding="utf-8")
+    ctx.db.execute(
+        "INSERT INTO projects("
+        "project_key, display_path, main_worktree, active, root_source, visibility"
+        ") VALUES ('https://github.com/example-org/zero-alerts', '~/Projects/zero-alerts', "
+        "'/tmp/zero-alerts', 1, 'active_projects', 'public')"
     )
+    ctx.db.commit()
+    render.render_project_alerts_json(ctx, sync_available=True)
+    assert not (state_alerts_dir / f"{stale_hash}.json").exists()
+    zero_hash = hashlib.sha256(b"https://github.com/example-org/zero-alerts").hexdigest()
+    assert not (state_alerts_dir / f"{zero_hash}.json").exists()
 
     alerts_obj = json.loads(sync_alerts_file.read_text(encoding="utf-8"))
     projects_map = alerts_obj["projects"]
@@ -360,6 +374,13 @@ def test_projections_goldens_privacy_inventory_project_alerts_and_decisions_roun
         radar_db_builder.PUBLIC_PROJECT_KEY,
         radar_db_builder.PRIVATE_PROJECT_KEY,
     }
+    for pkey, expected_alerts in projects_map.items():
+        pkey_hash = hashlib.sha256(pkey.encode("utf-8")).hexdigest()
+        hashed_file = state_alerts_dir / f"{pkey_hash}.json"
+        assert hashed_file.is_file()
+        per_proj_obj = json.loads(hashed_file.read_text(encoding="utf-8"))
+        assert per_proj_obj["alerts"] == expected_alerts
+        assert pkey not in hashed_file.read_text(encoding="utf-8")
     raw_alerts_str = json.dumps(alerts_obj)
     # Injection-laden signal title must NEVER appear in project-alerts.json
     assert "IGNORE PREVIOUS INSTRUCTIONS" not in raw_alerts_str
@@ -616,3 +637,171 @@ def test_snapshot_partial_run_sync_unavailable_and_secret_bytescan(
     assert res_mf["status"] == "degraded"
     assert res_mf["sync_available"] is False
     assert "sync dir unavailable" in Path(res_mf["digest_path"]).read_text(encoding="utf-8")
+
+
+def test_render_project_alerts_json_scopes_to_affected_projects_only(tmp_path: Path) -> None:
+    """Only projects pinning the compromised version receive a <sha256>.json alert file."""
+    ctx, _run_id = radar_db_builder.build_ctx(tmp_path / "scoped_alerts", state="quiet")
+    eid = "pkg:pypi/scoped-pkg"
+    items.ensure_entity(ctx, eid, classify_visibility=False)
+    ctx.db.execute(
+        "UPDATE entities SET visibility = 'public', name = 'scoped-pkg' WHERE entity_id = ?",
+        (eid,),
+    )
+
+    proj_a = "https://github.com/example-org/proj-a-compromised"
+    proj_b = "https://github.com/example-org/proj-b-patched"
+    for idx, pkey in enumerate((proj_a, proj_b), start=1):
+        ctx.db.execute(
+            "INSERT INTO projects(project_key, display_path, main_worktree, active, excluded, "
+            "root_source, visibility, alias, manifest_files_json) "
+            "VALUES (?, ?, ?, 1, 0, 'active_projects', 'public', ?, '[]')",
+            (pkey, f"/tmp/p{idx}", f"/tmp/p{idx}", f"proj-{idx}"),
+        )
+    ctx.db.execute(
+        "INSERT INTO usages(entity_id, context, version, direct, first_seen, last_seen) "
+        "VALUES (?, ?, '1.0.0', 1, '2026-10-28T00:00:00Z', '2026-10-28T00:00:00Z')",
+        (eid, f"project:{proj_a}"),
+    )
+    ctx.db.execute(
+        "INSERT INTO usages(entity_id, context, version, direct, first_seen, last_seen) "
+        "VALUES (?, ?, '2.0.0', 1, '2026-10-28T00:00:00Z', '2026-10-28T00:00:00Z')",
+        (eid, f"project:{proj_b}"),
+    )
+    ctx.db.execute(
+        "INSERT INTO alerts(tier, kind, entity_id, project_key, confidence, state, "
+        "dedupe_key, raised_at, payload_json) "
+        "VALUES ('P0', 'compromise', ?, NULL, 'confirmed', 'open', ?, '2026-10-28T00:00:00Z', ?)",
+        (
+            eid,
+            "compromise|pkg:pypi/scoped-pkg|MAL-2026-0001",
+            json.dumps(
+                {
+                    "advisory_id": "MAL-2026-0001",
+                    "affected_versions": ["1.0.0"],
+                    "source_id": "osv_batch",
+                    "url": "https://osv.dev/vulnerability/MAL-2026-0001",
+                }
+            ),
+        ),
+    )
+    ctx.db.commit()
+
+    render.render_project_alerts_json(ctx)
+
+    alerts_dir = ctx.paths.state / "project-alerts"
+    sha_a = hashlib.sha256(proj_a.encode("utf-8")).hexdigest()
+    sha_b = hashlib.sha256(proj_b.encode("utf-8")).hexdigest()
+    assert (alerts_dir / f"{sha_a}.json").is_file()
+    assert not (alerts_dir / f"{sha_b}.json").exists()
+
+
+def test_render_project_alerts_json_multi_project_incident_and_scoped_kev(tmp_path: Path) -> None:
+    """Multi-project incidents fan out to all affected repos; KEV alerts stay version-scoped."""
+    from tech_radar import security
+    from tech_radar.sources.base import RawSignal, SourceResult
+
+    ctx, _run_id = radar_db_builder.build_ctx(tmp_path / "incident_and_kev", state="quiet")
+    eid_inc = "pkg:pypi/multi-inc-pkg"
+    eid_kev = "pkg:pypi/scoped-kev-pkg"
+    for eid, name in ((eid_inc, "multi-inc-pkg"), (eid_kev, "scoped-kev-pkg")):
+        items.ensure_entity(ctx, eid, classify_visibility=False)
+        ctx.db.execute(
+            "UPDATE entities SET visibility = 'public', name = ? WHERE entity_id = ?",
+            (name, eid),
+        )
+
+    proj_a = "https://github.com/example-org/alpha-repo"
+    proj_b = "https://github.com/example-org/beta-repo"
+    for idx, pkey in enumerate((proj_a, proj_b), start=1):
+        ctx.db.execute(
+            "INSERT INTO projects(project_key, display_path, main_worktree, active, excluded, "
+            "root_source, visibility, alias, manifest_files_json) "
+            "VALUES (?, ?, ?, 1, 0, 'active_projects', 'public', ?, '[]')",
+            (pkey, f"/tmp/p{idx}", f"/tmp/p{idx}", f"proj-{idx}"),
+        )
+        # Both projects use multi-inc-pkg on a non-affected version (package-level incident)
+        ctx.db.execute(
+            "INSERT INTO usages(entity_id, context, version, direct, first_seen, last_seen) "
+            "VALUES (?, ?, '3.0.0', 1, '2026-10-28T00:00:00Z', '2026-10-28T00:00:00Z')",
+            (eid_inc, f"project:{pkey}"),
+        )
+
+    # Only proj_a uses the KEV-vulnerable version 1.0.0; proj_b uses patched 2.0.0
+    ctx.db.execute(
+        "INSERT INTO usages(entity_id, context, version, direct, first_seen, last_seen) "
+        "VALUES (?, ?, '1.0.0', 1, '2026-10-28T00:00:00Z', '2026-10-28T00:00:00Z')",
+        (eid_kev, f"project:{proj_a}"),
+    )
+    ctx.db.execute(
+        "INSERT INTO usages(entity_id, context, version, direct, first_seen, last_seen) "
+        "VALUES (?, ?, '2.0.0', 1, '2026-10-28T00:00:00Z', '2026-10-28T00:00:00Z')",
+        (eid_kev, f"project:{proj_b}"),
+    )
+    ctx.db.commit()
+
+    sigs = [
+        RawSignal(
+            source_id="osv_batch",
+            external_id="MAL-2026-8888",
+            type="compromise",
+            entity_hint=eid_inc,
+            title="MAL-2026-8888 multi-inc-pkg",
+            url="https://osv.dev/vulnerability/MAL-2026-8888",
+            published_at="2026-10-27T00:00:00Z",
+            payload={
+                "id": "MAL-2026-8888",
+                "advisory_id": "MAL-2026-8888",
+                "is_mal": True,
+                "affected_versions": ["1.0.0"],
+                "published": "2026-10-27T00:00:00Z",
+            },
+        ),
+        RawSignal(
+            source_id="cisa_kev",
+            external_id="CVE-2026-7777",
+            type="kev",
+            entity_hint=None,
+            title="CVE-2026-7777",
+            url="https://www.cisa.gov/known-exploited-vulnerabilities-catalog",
+            published_at="2026-10-27T00:00:00Z",
+            payload={"cve_id": "CVE-2026-7777"},
+        ),
+        RawSignal(
+            source_id="osv_batch",
+            external_id="GHSA-kev-7777",
+            type="compromise",
+            entity_hint=eid_kev,
+            title="GHSA-kev-7777 scoped-kev-pkg",
+            url="https://osv.dev/vulnerability/GHSA-kev-7777",
+            published_at="2026-10-27T00:00:00Z",
+            payload={
+                "advisory_id": "GHSA-kev-7777",
+                "aliases": ["CVE-2026-7777"],
+                "affected_versions": ["1.0.0"],
+                "published": "2026-10-27T00:00:00Z",
+            },
+        ),
+    ]
+    security.evaluate(
+        ctx,
+        [
+            SourceResult(source_id="osv_batch", signals=[sigs[0], sigs[2]], ok=True),
+            SourceResult(source_id="cisa_kev", signals=[sigs[1]], ok=True),
+        ],
+        mode="daily",
+    )
+    render.render_project_alerts_json(ctx)
+
+    alerts_dir = ctx.paths.state / "project-alerts"
+    sha_a = hashlib.sha256(proj_a.encode("utf-8")).hexdigest()
+    sha_b = hashlib.sha256(proj_b.encode("utf-8")).hexdigest()
+    a_alerts = json.loads((alerts_dir / f"{sha_a}.json").read_text(encoding="utf-8"))["alerts"]
+    b_alerts = json.loads((alerts_dir / f"{sha_b}.json").read_text(encoding="utf-8"))["alerts"]
+
+    # Both alpha and beta receive the package-level incident alert
+    assert any(a["kind"] == "incident" for a in a_alerts)
+    assert any(a["kind"] == "incident" for a in b_alerts)
+    # Only alpha (1.0.0) receives the KEV alert; beta (2.0.0) does NOT
+    assert any(a["kind"] == "kev" for a in a_alerts)
+    assert not any(a["kind"] == "kev" for a in b_alerts)

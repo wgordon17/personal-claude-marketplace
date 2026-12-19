@@ -694,3 +694,89 @@ def test_integrity_regressions_sec10_sec11_sec12_and_package_level_osv_incident(
         if str(r["kind"]) == "incident" and str(r["entity_id"]) == "pkg:pypi/acme-lib"
     ]
     assert len(inc_rows) == 1
+
+
+def test_pypi_pep503_normalization_matches_inventory_and_raises_alert(
+    fixture_home: Any,
+    replay_http: Callable[..., http.ReplayHttp],
+    replay_gh: Callable[..., procs.ReplayProcs],
+    replay_procs: Callable[..., procs.ReplayProcs],
+    monkeypatch: Any,
+) -> None:
+    """PyPI PEP-503 normalization maps typing_extensions -> pkg:pypi/typing-extensions and
+    ruamel.yaml -> pkg:pypi/ruamel-yaml across OSV/GHSA and uv audit, raising alerts.
+    """
+    _ = fixture_home
+    monkeypatch.setattr(security, "UV_AUDIT_ENABLED", False)
+    assert (
+        sources.security_feeds.entity_id_from_osv_package("PyPI", "typing_extensions")
+        == "pkg:pypi/typing-extensions"
+    )
+    assert (
+        sources.security_feeds.entity_id_from_osv_package("PyPI", "ruamel.yaml")
+        == "pkg:pypi/ruamel-yaml"
+    )
+
+    ctx = context.build(
+        transports={
+            "http": replay_http(),
+            "gh": replay_gh(),
+            "procs": replay_procs(),
+        },
+        now=FIXED_NOW,
+    )
+
+    for eid, name in (
+        ("pkg:pypi/typing-extensions", "typing-extensions"),
+        ("pkg:pypi/ruamel-yaml", "ruamel-yaml"),
+    ):
+        ctx.db.execute(
+            "INSERT INTO entities(entity_id, kind, ecosystem, name, visibility, created_at) "
+            "VALUES (?, 'package', 'pypi', ?, 'public', ?)",
+            (eid, name, ctx.now_iso),
+        )
+        ctx.db.execute(
+            "INSERT INTO usages(entity_id, context, version, direct, first_seen, last_seen) "
+            "VALUES (?, 'project:https://github.com/example-org/app', '1.0.0', 1, ?, ?)",
+            (eid, ctx.now_iso, ctx.now_iso),
+        )
+    ctx.db.commit()
+
+    uv_sigs = security._parse_uv_audit_output(
+        json.dumps(
+            {
+                "vulnerabilities": [
+                    {
+                        "id": "MAL-2026-7777",
+                        "dependency": {"name": "typing_extensions", "version": "1.0.0"},
+                        "summary": "Malware in typing_extensions",
+                    }
+                ],
+                "adverse_statuses": [
+                    {
+                        "dependency": {"name": "ruamel.yaml", "version": "1.0.0"},
+                        "status": "quarantined",
+                    }
+                ],
+            }
+        ),
+        "https://github.com/example-org/app",
+        ctx.now_iso,
+        strict=True,
+    )
+    assert {s.entity_hint for s in uv_sigs} == {
+        "pkg:pypi/typing-extensions",
+        "pkg:pypi/ruamel-yaml",
+    }
+
+    new_ids = security.evaluate(
+        ctx,
+        [SourceResult(source_id="uv_audit", signals=uv_sigs)],
+        mode="daily",
+    )
+    assert len(new_ids) == 2
+    alert_eids = {
+        str(r["entity_id"])
+        for r in ctx.db.execute("SELECT entity_id FROM alerts WHERE kind = 'compromise'").fetchall()
+    }
+    assert alert_eids == {"pkg:pypi/typing-extensions", "pkg:pypi/ruamel-yaml"}

@@ -1,4 +1,4 @@
-"""Alert lifecycle CLI transitions and automatic resolution (Spec 12 A4)."""
+"""Alert lifecycle CLI transitions and automatic resolution."""
 
 from __future__ import annotations
 
@@ -33,7 +33,7 @@ def parse_alert_id(raw: str | int) -> int:
 
 
 def transition(ctx: Ctx, action: str, alert_id_raw: str | int) -> dict[str, Any]:
-    """Transition an alert to `acked`, `resolved`, or `false_positive` (Spec 12 A4)."""
+    """Transition an alert to `acked`, `resolved`, or `false_positive`."""
     clean_action = str(action).strip().lower()
     if clean_action not in ACTION_TO_STATE:
         raise errors.ValidationError(
@@ -186,7 +186,7 @@ def _lifecycle_condition_cleared(
 
 
 def auto_resolve(ctx: Ctx) -> list[int]:
-    """Auto-resolve version-specific alerts that left `usages` and cleared lifecycle alerts (A4)."""
+    """Auto-resolve version-specific alerts that left `usages` and cleared lifecycle alerts."""
     open_rows = ctx.db.execute(
         "SELECT alert_id, kind, entity_id, dedupe_key, payload_json "
         "FROM alerts WHERE state = 'open' ORDER BY alert_id ASC"

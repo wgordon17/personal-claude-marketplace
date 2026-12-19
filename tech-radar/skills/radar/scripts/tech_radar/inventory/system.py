@@ -1,4 +1,4 @@
-"""System inventory collector (Spec 04 § System sources, Spec 12 A12, A14)."""
+"""System inventory collector."""
 
 from __future__ import annotations
 
@@ -59,7 +59,7 @@ class UsageRecord:
 
     @property
     def source_file(self) -> str | None:
-        """Return attrs['source_file'] when present (Spec 12 A27)."""
+        """Return attrs['source_file'] when present."""
         val = self.attrs.get("source_file")
         return str(val) if val is not None else None
 
@@ -697,7 +697,22 @@ def _collect_apps_and_mas(ctx: Ctx, out: SystemInventoryOutput) -> None:
             bundle_id: str | None = None
             version: str | None = None
 
-            if " " not in str(info_plist):
+            try:
+                plist_data = plistlib.loads(info_plist.read_bytes())
+                if isinstance(plist_data, dict):
+                    bundle_id = str(plist_data.get("CFBundleIdentifier") or "").strip() or None
+                    version = (
+                        str(
+                            plist_data.get("CFBundleShortVersionString")
+                            or plist_data.get("CFBundleVersion")
+                            or ""
+                        ).strip()
+                        or None
+                    )
+            except Exception:
+                pass
+
+            if not bundle_id and " " not in str(info_plist):
                 bid_out = _safe_run(
                     ctx,
                     ["defaults", "read", str(info_plist), "CFBundleIdentifier"],
@@ -710,23 +725,6 @@ def _collect_apps_and_mas(ctx: Ctx, out: SystemInventoryOutput) -> None:
                     bundle_id = bid_out.strip()
                 if ver_out and ver_out.strip():
                     version = ver_out.strip()
-
-            if not bundle_id:
-                try:
-                    plist_data = plistlib.loads(info_plist.read_bytes())
-                    if isinstance(plist_data, dict):
-                        bundle_id = str(plist_data.get("CFBundleIdentifier") or "").strip() or None
-                        version = (
-                            version
-                            or str(
-                                plist_data.get("CFBundleShortVersionString")
-                                or plist_data.get("CFBundleVersion")
-                                or ""
-                            ).strip()
-                            or None
-                        )
-                except Exception:
-                    pass
 
             if bundle_id:
                 entity_id = f"app:{bundle_id}"
@@ -1071,7 +1069,7 @@ def _collect_macos_xcode(ctx: Ctx, out: SystemInventoryOutput) -> None:
 
 
 def _collect_manual_binaries(ctx: Ctx, out: SystemInventoryOutput) -> None:
-    """Scan ~/.local/bin, ~/bin, /usr/local/bin for non-package-manager binaries (A14).
+    """Scan ~/.local/bin, ~/bin, /usr/local/bin for non-package-manager binaries.
 
     Never executes discovered binaries.
     """
@@ -1118,7 +1116,7 @@ def _collect_manual_binaries(ctx: Ctx, out: SystemInventoryOutput) -> None:
 
 
 def collect(ctx: Ctx) -> SystemInventoryOutput:
-    """Run all Spec 04 system inventory collectors and return aggregated records."""
+    """Run all system inventory collectors and return aggregated records."""
     out = SystemInventoryOutput()
     out.known_clis.update(fp.DEFAULT_KNOWN_CLIS)
 

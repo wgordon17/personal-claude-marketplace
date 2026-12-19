@@ -1,4 +1,4 @@
-"""Feature candidate extraction (Spec 07 §4), LIFE-15 consolidation, and pricing signals (§5)."""
+"""Feature candidate extraction, LIFE-15 consolidation, and pricing signals."""
 
 from __future__ import annotations
 
@@ -403,7 +403,7 @@ def evaluate(
     ctx: Ctx,
     results: Sequence[SourceResult] = (),
 ) -> dict[str, list[int]]:
-    """Evaluate feature (§4) and pricing (§5) signals from `results`."""
+    """Evaluate feature and pricing signals from `results`."""
     domain = _load_fingerprint_domain(ctx)
     inventoried_tools: Mapping[str, str] = domain["inventoried_tools"]
     covered_entities: set[str] = domain["covered_entities"]
@@ -419,7 +419,7 @@ def evaluate(
     pricing_signal_ids: list[int] = []
 
     for sig in all_signals:
-        # Pricing signals (§5, Spec 12 A15)
+        # Pricing signals
         combined = f"{sig.title}\n{sig.untrusted_excerpt}\n{sig.payload.get('body') or ''}"
         if sig.source_id in (
             "claude_code_changelog",
@@ -449,7 +449,7 @@ def evaluate(
             p_id = persist_raw_signal(ctx, p_sig, fetched_at=ctx.now_iso)
             pricing_signal_ids.append(p_id)
 
-        # Feature candidate extraction (§4)
+        # Feature candidate extraction
         if sig.source_id not in (
             "gh_releases",
             "gh_changelog_file",

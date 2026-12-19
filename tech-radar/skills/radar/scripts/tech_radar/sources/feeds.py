@@ -1,4 +1,4 @@
-"""Curated RSS/Atom feed sources (Spec 03)."""
+"""Curated RSS/Atom feed sources."""
 
 from __future__ import annotations
 

@@ -163,3 +163,26 @@ def test_safe_replace_tree_rotates_prev_excludes_bytecode_and_rejects_symlinks(
     (src_dir / "evil_link.py").symlink_to(outside_secret)
     with pytest.raises(WriteDenied):
         fsguard.safe_replace_tree(src_dir, dst_app, root=p.state)
+
+
+def test_safe_write_rejects_symlinked_library_ancestor_under_home(tmp_path: Path) -> None:
+    """<fakehome>/Library -> <real_like>/Library is rejected with WriteDenied."""
+    p = config.paths(ensure_dirs=False)
+    real_lib = tmp_path / "real_Library"
+    (real_lib / "LaunchAgents").mkdir(parents=True)
+    fake_lib = p.home / "Library"
+    if fake_lib.exists() or fake_lib.is_symlink():
+        import shutil
+
+        if fake_lib.is_symlink():
+            fake_lib.unlink()
+        else:
+            shutil.rmtree(fake_lib)
+    fake_lib.symlink_to(real_lib)
+
+    with pytest.raises(WriteDenied, match="symlinked ancestor directory"):
+        fsguard.safe_write(
+            p.launch_agents / "com.user.tech-radar.hourly.plist",
+            b"<plist/>",
+            root=p.launch_agents,
+        )

@@ -59,7 +59,7 @@ def _repo_from_meta(meta: FetchMeta, obj: Mapping[str, Any] | None = None) -> st
 
 
 def covered_public_repos(ctx: Ctx) -> list[tuple[str, str]]:
-    """Return sorted `(repo_slug, entity_id)` for used public entities + watchlist (Spec 12 A22)."""
+    """Return sorted `(repo_slug, entity_id)` for used public entities + watchlist."""
     rows = ctx.db.execute(
         "SELECT DISTINCT e.entity_id, e.repo "
         "FROM entities e JOIN usages u ON u.entity_id = e.entity_id "
@@ -689,7 +689,7 @@ def _run_gh_topics(spec: SourceSpec, ctx: Ctx) -> list[RawSignal]:
 
 
 def parse_gh_tastemaker_stars(data: bytes, meta: FetchMeta) -> list[RawSignal]:
-    """Parse `users/{login}/starred` JSON list into horizon `RawSignal`s (context only, A22)."""
+    """Parse `users/{login}/starred` JSON list into horizon `RawSignal`s (context only)."""
     try:
         arr = json.loads(data.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:

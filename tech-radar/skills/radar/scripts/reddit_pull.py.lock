@@ -3,10 +3,10 @@ revision = 5
 requires-python = ">=3.13"
 
 [options]
-exclude-newer = "2026-10-20T00:00:00Z"
+exclude-newer = "2026-12-15T00:00:00Z"
 
 [manifest]
-requirements = [{ name = "wafer-py", specifier = "==0.7.7" }]
+requirements = [{ name = "wafer-py", specifier = "==0.7.14" }]
 
 [[package]]
 name = "cffi"
@@ -155,15 +155,15 @@ wheels = [
 
 [[package]]
 name = "wafer-py"
-version = "0.7.7"
+version = "0.7.14"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "cryptography" },
     { name = "wreq" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/b6/d0/e37a9bc4d015927f7a52965c0690c060900a1c8c1eae7c81645090a2ef8c/wafer_py-0.7.7.tar.gz", hash = "sha256:4e25680bc0d694c5b57b5fa7961426a682ec6ed9be8951cd1acb5f97b2e6a53b", size = 1671279, upload-time = "2026-10-08T22:32:19.64Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/8d/72/80409000403d9a2acfa46ba3e25431f08d22c2ccef1f550715b281358fa7/wafer_py-0.7.14.tar.gz", hash = "sha256:55bf8747f8eb55e4090badc78076ec7f82617db1445398950d51e52aaa963ad2", size = 1935964, upload-time = "2026-11-06T14:48:31.175Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/09/d9/3ba17d39ac390414385e0c6c3f215ea1b65d8b50232dae43a745224d0681/wafer_py-0.7.7-py3-none-any.whl", hash = "sha256:e3269c7552c3aeced59bf55ab043210adeeb7be649e22ff17cbc408b58795bea", size = 620808, upload-time = "2026-10-08T22:32:17.606Z" },
+    { url = "https://files.pythonhosted.org/packages/df/3b/ad3d3345b2ee1bc338aa0a667da41dae5c6a5fb97133896826cb299bfab3/wafer_py-0.7.14-py3-none-any.whl", hash = "sha256:795d0ab7e0c94146888f4d1356585582da749c5999a32f8fdfe31ec242054859", size = 675768, upload-time = "2026-11-06T14:48:29.57Z" },
 ]
 
 [[package]]

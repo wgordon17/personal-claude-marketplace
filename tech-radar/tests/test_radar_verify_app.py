@@ -83,6 +83,42 @@ def test_verify_app_clean_tree_execve_args_and_env(
     assert exec_env["TECH_RADAR_STATE"] == str(ctx.paths.state)
 
 
+def test_verify_app_passes_through_xdg_and_tech_radar_dirs(
+    fixture_home: Any,
+    replay_http: Callable[..., http.ReplayHttp],
+    replay_gh: Callable[..., procs.ReplayProcs],
+    replay_procs: Callable[..., procs.ReplayProcs],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """verify_app.main() passes through TECH_RADAR_LOGS/RUN_ROOT and XDG_DATA/STATE_HOME."""
+    ctx, manifest_sha = _sync_clean_app(fixture_home, replay_http, replay_gh, replay_procs)
+    app_dir = ctx.paths.app
+
+    custom_logs = str(tmp_path / "logs")
+    custom_run = str(tmp_path / "run_root")
+    custom_xdg_data = str(tmp_path / "xdg_data")
+    custom_xdg_state = str(tmp_path / "xdg_state")
+    monkeypatch.setenv("TECH_RADAR_LOGS", custom_logs)
+    monkeypatch.setenv("TECH_RADAR_RUN_ROOT", custom_run)
+    monkeypatch.setenv("XDG_DATA_HOME", custom_xdg_data)
+    monkeypatch.setenv("XDG_STATE_HOME", custom_xdg_state)
+
+    recorded_exec: list[tuple[str, list[str], dict[str, str]]] = []
+    code = verify_app.main(
+        ["-c", manifest_sha, str(app_dir), "/opt/homebrew/bin/uv"],
+        execve=lambda p, a, e: recorded_exec.append((p, list(a), dict(e))),
+        notify=lambda _m: None,
+    )
+    assert code == 0
+    assert len(recorded_exec) == 1
+    exec_env = recorded_exec[0][2]
+    assert exec_env["TECH_RADAR_LOGS"] == custom_logs
+    assert exec_env["TECH_RADAR_RUN_ROOT"] == custom_run
+    assert exec_env["XDG_DATA_HOME"] == custom_xdg_data
+    assert exec_env["XDG_STATE_HOME"] == custom_xdg_state
+
+
 def test_verify_app_tampered_byte_alerts_once_and_exits_4(
     fixture_home: Any,
     replay_http: Callable[..., http.ReplayHttp],

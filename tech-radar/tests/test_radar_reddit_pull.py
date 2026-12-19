@@ -21,19 +21,19 @@ REDDIT_LOCK = SCRIPTS_DIR / "reddit_pull.py.lock"
 
 
 def test_a_pep723_header_exact_pin_exclude_newer_and_lockfile_exists() -> None:
-    """(a) PEP 723 header pins wafer-py==0.7.7 (exact ==) with exclude-newer, lockfile exists."""
+    """(a) PEP 723 header pins wafer-py==0.7.14 (exact ==) with exclude-newer, lockfile exists."""
     assert REDDIT_SCRIPT.is_file()
     assert REDDIT_LOCK.is_file()
 
     text = REDDIT_SCRIPT.read_text(encoding="utf-8")
     assert "# /// script" in text
-    assert '"wafer-py==0.7.7"' in text
-    assert 'exclude-newer = "2026-10-20T00:00:00Z"' in text
+    assert '"wafer-py==0.7.14"' in text
+    assert 'exclude-newer = "2026-12-15T00:00:00Z"' in text
     assert "tech_radar" not in text
 
     lock_text = REDDIT_LOCK.read_text(encoding="utf-8")
     assert 'name = "wafer-py"' in lock_text
-    assert 'version = "0.7.7"' in lock_text
+    assert 'version = "0.7.14"' in lock_text
 
 
 def test_b_reddit_top_invokes_procs_run_with_timeout_600_and_minimal_env(
@@ -108,8 +108,9 @@ def test_b_reddit_top_invokes_procs_run_with_timeout_600_and_minimal_env(
     norm_argv, env_keys = p_tr.calls[0]
     assert norm_argv == expected_norm_argv
     assert "{S}/reddit_pull.py" in norm_argv
-    assert env_keys <= frozenset({"PATH", "HOME", "TECH_RADAR_STATE"})
+    assert env_keys <= frozenset({"PATH", "HOME", "TECH_RADAR_STATE", "UV_MALWARE_CHECK"})
     assert "TECH_RADAR_STATE" in env_keys
+    assert "UV_MALWARE_CHECK" in env_keys
 
 
 def test_b2_is_allowed_reddit_host() -> None:
@@ -425,3 +426,44 @@ def test_e_consecutive_rate_limits_cap_at_60s_and_abort_on_second_consecutive(
     assert sleeps == [60.0]
     assert not any("invalid" in u for u in requested_urls)
     assert not any("sub4" in u for u in requested_urls)
+
+
+def test_f_pull_subreddits_xdg_data_home_fallback(tmp_path: Path, monkeypatch: Any) -> None:
+    """(f) pull_subreddits(state_dir=None) uses absolute XDG_DATA_HOME and ignores relative."""
+    captured_cache_dirs: list[str] = []
+
+    class _FakeSession:
+        def __init__(self, **kwargs: Any) -> None:
+            captured_cache_dirs.append(str(kwargs["cache_dir"]))
+
+        def get(self, _url: str, headers: dict[str, str] | None = None) -> _FakeResponse:
+            _ = headers
+            return _FakeResponse(200, {"kind": "Listing", "data": {"children": []}})
+
+    fake_home = tmp_path / "fake_home"
+    fake_home.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.delenv("TECH_RADAR_STATE", raising=False)
+
+    # 1. Absolute XDG_DATA_HOME -> <xdg_data>/tech-radar/wafer_cache
+    xdg_data = tmp_path / "xdg_data"
+    monkeypatch.setenv("XDG_DATA_HOME", str(xdg_data))
+    reddit_pull.pull_subreddits(
+        [],
+        state_dir=None,
+        session_factory=_FakeSession,
+        stdout=io.StringIO(),
+    )
+    assert captured_cache_dirs[-1] == str(xdg_data / "tech-radar" / "wafer_cache")
+
+    # 2. Relative XDG_DATA_HOME -> ignored, falls back to HOME/.local/share/tech-radar/wafer_cache
+    monkeypatch.setenv("XDG_DATA_HOME", "relative/xdg_data")
+    reddit_pull.pull_subreddits(
+        [],
+        state_dir=None,
+        session_factory=_FakeSession,
+        stdout=io.StringIO(),
+    )
+    assert captured_cache_dirs[-1] == str(
+        fake_home / ".local" / "share" / "tech-radar" / "wafer_cache"
+    )

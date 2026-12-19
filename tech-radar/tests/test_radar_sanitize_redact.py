@@ -91,6 +91,44 @@ def test_scrub_redacts_every_generated_sample_and_preserves_plain_text() -> None
     assert redact.get_redaction_count() == before
 
 
+def test_scrub_preserves_unix_worktree_paths_and_urls() -> None:
+    """Unix filesystem paths and long URLs are not misclassified as high-entropy secrets."""
+    redact.reset_redaction_count()
+    worktree_path = (
+        "/Users/example-user/SynologyDrive/ActiveProjects/t3-projects/worktrees/"
+        "private-claude-marketplace/t3-0b68e9c4-f1c9c520be56f722"
+    )
+    long_url = "https://github.com/owner/Some-Long-Repo-Name-With-Mixed-Case-1234567890"
+    assert redact.scrub(worktree_path) == worktree_path
+    assert redact.scrub(long_url) == long_url
+    assert redact.get_redaction_count() == 0
+
+
+def test_scrub_redacts_key_value_base64_and_vendor_prefixed_secrets() -> None:
+    """Key=value base64, vendor-prefixed, and leading-slash secrets are all redacted."""
+    redact.reset_redaction_count()
+    b64_body = "".join(["aB3cD4eF5gH6", "/", "iJ7kL8mN9oP0", "qR1sT2uV3wX4", "=="])
+    aws_body = "".join(["wJalrXUtnFEMI", "/", "K7MDENG", "/", "bPxRfiCY", "EXAMPLEKEY"])
+    whsec_body = "".join(["whsec", "_", b64_body])
+    slash_body = "".join(["/", "JalrXUtnFEMI", "/", "K7MDENG", "/", "bPxRfiCY", "EXAMPLEKEY"])
+
+    out_aws = redact.scrub("AWS_SECRET_ACCESS_KEY=" + aws_body)
+    assert aws_body not in out_aws
+    assert "[REDACTED:high_entropy]" in out_aws
+
+    out_api = redact.scrub("api_key=" + b64_body)
+    assert b64_body not in out_api
+    assert "[REDACTED:high_entropy]" in out_api
+
+    out_whsec = redact.scrub("SIGNING_SECRET=" + whsec_body)
+    assert whsec_body not in out_whsec
+    assert "[REDACTED:high_entropy]" in out_whsec
+
+    out_slash = redact.scrub(slash_body)
+    assert slash_body not in out_slash
+    assert "[REDACTED:high_entropy]" in out_slash
+
+
 def test_scrub_negative_control_detects_canary_when_monkeypatched(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -138,3 +176,25 @@ def test_parse_xml_valid_and_billion_laughs_rejected() -> None:
 
     with pytest.raises(FetchError):
         sanitize.parse_xml(b"<unclosed")
+
+
+def test_scrub_redacts_token_only_http_url_userinfo_and_keeps_normal_urls_and_emails() -> None:
+    """Token-only HTTP(S) URL credentials are redacted while normal URLs and emails stay intact."""
+    redact.reset_redaction_count()
+    gl_tok = "".join(["gl", "pat", "-", "1234567890abcdef"])
+    gitlab_url = f"https://{gl_tok}@gitlab.example.com/org/repo"
+    github_url = "https://my-pat-token@github.com/org/repo"
+    normal_url = "https://github.com/org/repo"
+    mailto_str = "mailto:user@example.com and user@example.com"
+
+    out_gl = redact.scrub(gitlab_url)
+    assert out_gl == "https://[REDACTED:url_userinfo]@gitlab.example.com/org/repo"
+    assert gl_tok not in out_gl
+
+    out_gh = redact.scrub(github_url)
+    assert out_gh == "https://[REDACTED:url_userinfo]@github.com/org/repo"
+    assert "my-pat-token" not in out_gh
+
+    assert redact.get_redaction_counts()["url_userinfo"] == 2
+    assert redact.scrub(normal_url) == normal_url
+    assert redact.scrub(mailto_str) == mailto_str

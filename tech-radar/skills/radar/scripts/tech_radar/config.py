@@ -66,30 +66,107 @@ def _ensure_dir_0700(path: Path) -> None:
     os.chmod(path, 0o700)
 
 
+def _xdg_dir(env_name: str, fallback: Path) -> Path:
+    """Return an absolute XDG directory when TECH_RADAR_HOME is unset, else fallback."""
+    if os.environ.get("TECH_RADAR_HOME"):
+        return fallback
+    val = os.environ.get(env_name, "").strip()
+    if val:
+        candidate = Path(val)
+        if candidate.is_absolute():
+            return candidate
+    return fallback
+
+
+def os_user_home() -> Path:
+    """Return the real OS user's home directory from passwd (immune to $HOME spoofing)."""
+    try:
+        import pwd
+
+        return Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
+    except (ImportError, KeyError, AttributeError):
+        return Path(os.path.expanduser("~")).resolve()
+
+
 def default_user_paths() -> tuple[Path, Path]:
     """Return the default real user state and run_root paths (ignoring TECH_RADAR_HOME)."""
-    real_home = Path(os.path.expanduser("~")).resolve()
+    real_home = os_user_home()
     return (
         (real_home / ".local" / "share" / "tech-radar").resolve(),
         (real_home / ".local" / "share" / "tech-radar-run").resolve(),
     )
 
 
+def default_protected_roots() -> tuple[Path, ...]:
+    """Return all real user protected installation roots (ignoring TECH_RADAR_HOME)."""
+    candidate_homes = list(dict.fromkeys([os_user_home(), Path(os.path.expanduser("~")).resolve()]))
+    roots: list[Path] = []
+    for real_home in candidate_homes:
+        roots.extend(
+            [
+                (real_home / ".local" / "share" / "tech-radar").resolve(),
+                (real_home / ".local" / "share" / "tech-radar-run").resolve(),
+                (real_home / ".local" / "state" / "tech-radar").resolve(),
+                (
+                    real_home / "SynologyDrive" / "ActiveProjects" / "personal" / "tech-radar-data"
+                ).resolve(),
+                (real_home / "Library" / "LaunchAgents").resolve(),
+            ]
+        )
+    xdg_data = os.environ.get("XDG_DATA_HOME", "").strip()
+    if xdg_data and Path(xdg_data).is_absolute():
+        roots.append((Path(xdg_data) / "tech-radar").resolve())
+        roots.append((Path(xdg_data) / "tech-radar-run").resolve())
+    xdg_state = os.environ.get("XDG_STATE_HOME", "").strip()
+    if xdg_state and Path(xdg_state).is_absolute():
+        roots.append((Path(xdg_state) / "tech-radar").resolve())
+    return tuple(dict.fromkeys(roots))
+
+
 def test_hooks_safe(p: Paths | None = None) -> bool:
     """Verify test-only env hooks are not active against the default installation paths."""
     if not (os.environ.get("TECH_RADAR_REPLAY_DIR") or os.environ.get("TECH_RADAR_NOTIFY_SINK")):
         return True
-    if not os.environ.get("TECH_RADAR_STATE") or not os.environ.get("TECH_RADAR_RUN_ROOT"):
+    required_vars = (
+        "TECH_RADAR_HOME",
+        "TECH_RADAR_STATE",
+        "TECH_RADAR_RUN_ROOT",
+        "TECH_RADAR_SYNC",
+        "TECH_RADAR_LOGS",
+    )
+    if any(not os.environ.get(var) for var in required_vars):
         return False
     resolved = p if p is not None else paths(ensure_dirs=False)
-    default_state, default_run_root = default_user_paths()
-    state_resolved = resolved.state.resolve()
-    run_root_resolved = resolved.run_root.resolve()
-    if state_resolved == default_state or state_resolved.is_relative_to(default_state):
+    if resolved.db.is_symlink() or resolved.cache_db.is_symlink():
         return False
-    return not (
-        run_root_resolved == default_run_root or run_root_resolved.is_relative_to(default_run_root)
+    protected = default_protected_roots()
+    raw_sink = os.environ.get("TECH_RADAR_NOTIFY_SINK", "").strip()
+    if raw_sink:
+        sink_path = Path(raw_sink).expanduser()
+        if sink_path.is_symlink() or sink_path.parent.is_symlink():
+            return False
+        sink_resolved = sink_path.resolve()
+        for prot in protected:
+            if (
+                sink_resolved == prot
+                or sink_resolved.is_relative_to(prot)
+                or prot.is_relative_to(sink_resolved)
+            ):
+                return False
+    targets = (
+        resolved.state.resolve(),
+        resolved.run_root.resolve(),
+        resolved.sync.resolve(),
+        resolved.logs.resolve(),
+        resolved.launch_agents.resolve(),
+        resolved.db.resolve(),
+        resolved.cache_db.resolve(),
     )
+    for target in targets:
+        for prot in protected:
+            if target == prot or target.is_relative_to(prot) or prot.is_relative_to(target):
+                return False
+    return True
 
 
 def paths(*, ensure_dirs: bool = True) -> Paths:
@@ -99,17 +176,25 @@ def paths(*, ensure_dirs: bool = True) -> Paths:
     home = Path(raw_home).expanduser() if raw_home else Path.home()
 
     raw_state = os.environ.get("TECH_RADAR_STATE")
-    state = Path(raw_state).expanduser() if raw_state else home / ".local" / "share" / "tech-radar"
+    state = (
+        Path(raw_state).expanduser()
+        if raw_state
+        else _xdg_dir("XDG_DATA_HOME", home / ".local" / "share") / "tech-radar"
+    )
 
     raw_run_root = os.environ.get("TECH_RADAR_RUN_ROOT")
     run_root = (
         Path(raw_run_root).expanduser()
         if raw_run_root
-        else home / ".local" / "share" / "tech-radar-run"
+        else _xdg_dir("XDG_DATA_HOME", home / ".local" / "share") / "tech-radar-run"
     )
 
     raw_logs = os.environ.get("TECH_RADAR_LOGS")
-    logs = Path(raw_logs).expanduser() if raw_logs else home / ".local" / "state" / "tech-radar"
+    logs = (
+        Path(raw_logs).expanduser()
+        if raw_logs
+        else _xdg_dir("XDG_STATE_HOME", home / ".local" / "state") / "tech-radar"
+    )
 
     raw_sync = os.environ.get("TECH_RADAR_SYNC")
     sync = (

@@ -1,4 +1,4 @@
-"""Environment and precondition health check (`radar.py doctor`) (Spec 06 T4, Spec 12 A25)."""
+"""Environment and precondition health check (`radar.py doctor`)."""
 
 from __future__ import annotations
 
@@ -28,7 +28,7 @@ OPTIONAL_TOOLS: tuple[str, ...] = (
 
 
 def _check_browser_executable(home: Path) -> tuple[bool, str | None, str | None]:
-    """Validate `BROWSER_EXECUTABLE_PATH` in `~/.claude/settings.json` `env` (Spec 06 T4).
+    """Validate `BROWSER_EXECUTABLE_PATH` in `~/.claude/settings.json` `env`.
 
     Refuses unset paths or paths whose realpath resolves under `/Applications/Google Chrome.app`.
     """
@@ -83,7 +83,7 @@ def _check_browser_executable(home: Path) -> tuple[bool, str | None, str | None]
 
 
 def _check_system_python3(ctx: Ctx) -> tuple[bool, str | None]:
-    """Verify `/usr/bin/python3 -I -c pass` succeeds (Xcode CLT installed, Spec 12 A25)."""
+    """Verify `/usr/bin/python3 -I -c pass` succeeds (Xcode CLT installed)."""
     cmd = ["/usr/bin/python3", "-I", "-c", "pass"]
     transport = ctx.procs.transport
     try:
@@ -175,7 +175,7 @@ def run_doctor(ctx: Ctx) -> dict[str, Any]:
     refusals: list[str] = []
     warnings: list[str] = []
 
-    # 1. BROWSER_EXECUTABLE_PATH check (Spec 06 T4)
+    # 1. BROWSER_EXECUTABLE_PATH check
     browser_ok, browser_path, browser_err = _check_browser_executable(ctx.paths.home)
     if not browser_ok and browser_err:
         refusals.append(browser_err)
@@ -188,7 +188,7 @@ def run_doctor(ctx: Ctx) -> dict[str, Any]:
         if tool_name in REQUIRED_TOOLS and not resolved:
             refusals.append(f"required tool {tool_name!r} not found in allowlisted directories")
 
-    # 3. /usr/bin/python3 -I -c pass check (Spec 12 A25)
+    # 3. /usr/bin/python3 -I -c pass check
     py3_ok, py3_err = _check_system_python3(ctx)
     if not py3_ok and py3_err:
         refusals.append(py3_err)

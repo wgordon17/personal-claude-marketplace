@@ -308,7 +308,7 @@ def build(
     db_conn: sqlite3.Connection | None = None,
     cache_conn: sqlite3.Connection | None = None,
 ) -> Ctx:
-    """Create a live or replay Ctx (Spec 04 § Run context, Spec 11 §1, §4, Spec 12 A17)."""
+    """Create a live or replay Ctx."""
     pre_paths = config.paths(ensure_dirs=False)
     if not config.test_hooks_safe(pre_paths):
         raise Refused(

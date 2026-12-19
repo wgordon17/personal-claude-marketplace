@@ -1,4 +1,4 @@
-"""Source registry and runner re-exports (Spec 03, Spec 11 §5)."""
+"""Source registry and runner re-exports."""
 
 from __future__ import annotations
 

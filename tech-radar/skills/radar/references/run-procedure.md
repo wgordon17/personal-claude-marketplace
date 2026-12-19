@@ -11,7 +11,7 @@ Follow these numbered steps in exact order using `$R` (the single line read verb
    - Next read `~/.local/share/tech-radar-run/runs/<run_id>/brief/context.json` (contract in [./brief-and-verdict-schema.md](./brief-and-verdict-schema.md)) to load the user's categories, preferences, anti-interests, languages, subscriptions, watchlist, in-use public entities by quadrant, project aliases (`private-project-N` or public repo slugs), public pain labels, starred topics, and token-heavy tools.
    - Read each section JSONL file listed in `index.json`, starting with `security.jsonl` and `lifecycle.jsonl`, then `features.jsonl`, `pricing.jsonl`, `contenders.jsonl`, `horizon.jsonl`, `technique.jsonl`, `rotation.jsonl`, `decisions_due.jsonl`, and `inventory_changes.jsonl`.
    - When `mode` is `monthly`, also read `~/.local/share/tech-radar-run/runs/<run_id>/brief/stale.jsonl` (items in `assess`, `trial`, or `watch` with no ring change for more than 60 days).
-4. **Rotation contender discovery (A10):** For each item in `rotation.jsonl` (up to 4 oldest-inspected in-use public items per run), run `WebSearch` and `search_reddit` for `"alternatives to <public_name>"` and `"<public_name> vs"`:
+4. **Rotation contender discovery:** For each item in `rotation.jsonl` (up to 4 oldest-inspected in-use public items per run), run `WebSearch` and `search_reddit` for `"alternatives to <public_name>"` and `"<public_name> vs"`:
    - On `daily` runs: record promising alternatives as `watch` notes inside the rotation item's verdict `why` field.
    - On `weekly` and `monthly` runs: add verified alternative candidates to `shortlist.json` `proposals` with `"replaces": "<entity_id>"` pointing to the rotated in-use entity.
 5. **Weekly and monthly enrichment:** When `mode` is `weekly` or `monthly`:
@@ -28,7 +28,7 @@ Follow these numbered steps in exact order using `$R` (the single line read verb
    - Execute `$R render --run <run_id>` (releases the run lock and writes projections and the snapshot).
    - Read the rendered digest file from `digest_path` in the JSON status line (`~/.local/share/tech-radar-run/runs/<run_id>/digest.md`, formatted per [./digest-format.md](./digest-format.md)) and post the digest Markdown to this thread as your reply.
 8. **Publish visual radar on weekly/monthly runs:** When `mode` is `weekly` or `monthly`, read `TECH_RADAR.md` in the sync directory for context if needed; `$R render` writes `~/.local/share/tech-radar-run/runs/<run_id>/radar.html`. Preview it with `html_preview` and publish it to the thread with `html_render`.
-9. **Monthly review and taste profile proposal (A11):** When `mode` is `monthly`:
+9. **Monthly review and taste profile proposal:** When `mode` is `monthly`:
    - Include re-verdicts for all items in `stale.jsonl` during step 6.
    - Review the monthly `## Precision` table (acted divided by surfaced per section and source). If user feedback and decision patterns imply a durable change to categories, anti-interests, or preferences, write `TASTE_PROFILE.proposed.md` in the sync directory, run `$R taste diff`, post the unified diff in the thread, and stage it with `$R taste propose`.
 10. **Request confirmation code when changes are staged:** If `pending > 0` from `$R plan-run` (such as staged `DECISIONS.md` edits) or if `$R taste propose` staged a taste update in step 9, run `$R request-confirm --run <run_id>` and tell the user: `"a confirmation code was sent as a macOS notification — reply confirm <code> here to apply N change(s)"`.

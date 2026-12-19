@@ -51,6 +51,30 @@ def _check_no_symlink_in_relpath(base_resolved: Path, target_parent_raw: Path) -
             raise WriteDenied(f"symlinked directory component not permitted: {item}")
 
 
+def _check_no_symlink_under_home(raw_target: Path, *, matched_root: Path) -> None:
+    """Reject symlinked ancestor directories under home (unless writing strictly to sync)."""
+    p = config.paths(ensure_dirs=False)
+    non_sync_roots = {
+        p.state.resolve(),
+        p.run_root.resolve(),
+        p.logs.resolve(),
+        p.launch_agents.resolve(),
+    }
+    if matched_root == p.sync.resolve() and matched_root not in non_sync_roots:
+        return
+    home_candidates = list(dict.fromkeys([p.home.expanduser(), p.home.expanduser().resolve()]))
+    for home_dir in home_candidates:
+        try:
+            rel_to_home = raw_target.relative_to(home_dir)
+        except ValueError:
+            continue
+        cur = home_dir
+        for part in rel_to_home.parts[:-1]:
+            cur = cur / part
+            if cur.is_symlink():
+                raise WriteDenied(f"symlinked ancestor directory under home not permitted: {cur}")
+
+
 def safe_write(
     path: Path | str,
     data: bytes | str,
@@ -86,6 +110,7 @@ def safe_write(
     if matched_root is None:
         raise WriteDenied(f"write target {target_resolved} is outside allowed roots {roots}")
 
+    _check_no_symlink_under_home(raw_path, matched_root=matched_root)
     _check_no_symlink_in_relpath(matched_root, parent_raw)
 
     parent_resolved.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -119,7 +144,7 @@ EXCLUDED_APP_NAMES: frozenset[str] = frozenset({"__pycache__", ".DS_Store", ".py
 
 
 def is_excluded_app_path(rel_path: Path) -> bool:
-    """Return True if `rel_path` matches the Spec 11 §8 source exclusion filter."""
+    """Return True if `rel_path` matches the app source exclusion filter."""
     return any(part in EXCLUDED_APP_NAMES or part.endswith(".pyc") for part in rel_path.parts)
 
 
@@ -143,6 +168,8 @@ def safe_replace_tree(
         raise WriteDenied(f"invalid or symlinked source tree: {src}")
 
     raw_dst = Path(dst).expanduser()
+    if ".." in raw_dst.parts:
+        raise WriteDenied(f"path traversal '..' not allowed in {raw_dst}")
     if raw_dst.is_symlink():
         raise WriteDenied(f"refusing to replace symlink target: {dst}")
 
@@ -163,6 +190,7 @@ def safe_replace_tree(
     if matched_root is None:
         raise WriteDenied(f"tree target {dst_resolved} is outside allowed roots {roots}")
 
+    _check_no_symlink_under_home(raw_dst, matched_root=matched_root)
     _check_no_symlink_in_relpath(matched_root, parent_raw)
     parent_resolved.mkdir(parents=True, exist_ok=True, mode=0o700)
 

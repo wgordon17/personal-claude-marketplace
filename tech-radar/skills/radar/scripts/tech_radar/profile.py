@@ -88,7 +88,7 @@ def parse_private_scopes_value(raw: str | None) -> list[str]:
 
 
 def load_private_scopes(conn: sqlite3.Connection | None = None) -> list[str]:
-    """Load private_scopes exclusively from radar.db kv['private_scopes'] (Spec 12 A8)."""
+    """Load private_scopes exclusively from radar.db kv['private_scopes']."""
     if conn is not None:
         raw = db.kv_get(conn, "private_scopes")
         return parse_private_scopes_value(raw)

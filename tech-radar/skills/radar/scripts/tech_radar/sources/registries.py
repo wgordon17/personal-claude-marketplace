@@ -1297,7 +1297,7 @@ def fetch_metrics(
     *,
     ttl_hours: int = 24 * 7,
 ) -> dict[str, Any]:
-    """Fetch A5 gate inputs and popularity metrics for a verified-public entity (7-day cache).
+    """Fetch gate inputs and popularity metrics for a verified-public entity (7-day cache).
 
     Queries primary registries, GitHub repo/releases/commits/contributors, ecosyste.ms,
     deps.dev, pypistats/npm_downloads, OSV `/v1/query` (no version), and Homebrew bottle info.
@@ -1537,7 +1537,7 @@ def fetch_metrics(
         except (RadarError, json.JSONDecodeError):
             pass
 
-    # 2. OSV `/v1/query` by package name (no version) for GATE-05 / GATE-06 (A5)
+    # 2. OSV `/v1/query` by package name (no version) for GATE-05 / GATE-06
     osv_eco_map = {"pypi": "PyPI", "npm": "npm", "cargo": "crates.io", "crates.io": "crates.io"}
     osv_eco = osv_eco_map.get(eco)
     if osv_eco and name:
@@ -1591,7 +1591,7 @@ def fetch_metrics(
         except (RadarError, UnicodeDecodeError, json.JSONDecodeError):
             pass
 
-    # 3. GitHub repo + sub-endpoints (only if `private == false` on `repos/{o}/{r}`, Spec 12 A5)
+    # 3. GitHub repo + sub-endpoints (only if `private == false` on `repos/{o}/{r}`)
     if repo and "/" in repo:
         try:
             res_repo = ctx.gh.api(f"repos/{repo}")

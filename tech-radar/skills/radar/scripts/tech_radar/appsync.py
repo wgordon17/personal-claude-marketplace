@@ -1,4 +1,4 @@
-"""Verified app sync with git commit provenance and atomic rollback (Spec 07 §7, Spec 12 A25)."""
+"""Verified app sync with git commit provenance and atomic rollback."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from . import db, fsguard, launchd, notify, security
+from . import config, db, fsguard, launchd, notify, security
 from .errors import RadarError, WriteDenied
 
 if TYPE_CHECKING:
@@ -58,7 +58,7 @@ def git_blob_sha1(data: bytes) -> str:
 
 
 def collect_source_files(src_dir: Path) -> dict[str, bytes]:
-    """Walk `src_dir` excluding Spec 11 §8 paths and rejecting symlinks."""
+    """Walk `src_dir` excluding bytecode/OS metadata paths and rejecting symlinks."""
     if not src_dir.exists() or not src_dir.is_dir() or src_dir.is_symlink():
         raise WriteDenied(f"source scripts directory missing or symlink: {src_dir}")
 
@@ -220,7 +220,7 @@ def _raise_provenance_alert(ctx: Ctx, commit_sha: str, detail: str) -> tuple[int
 def _verify_installed_provenance(
     ctx: Ctx,
 ) -> tuple[Path | None, dict[str, bytes] | None, SyncResult | None]:
-    """Resolve `installed_plugins.json` and verify scripts against git provenance (Spec 12 A25).
+    """Resolve `installed_plugins.json` and verify scripts against git provenance.
 
     Returns `(src_scripts_dir, src_files, early_result)`.
     """
@@ -428,6 +428,16 @@ def _verify_installed_provenance(
 
 def sync(ctx: Ctx, *, from_path: Path | str | None = None) -> SyncResult:
     """Sync the verified plugin scripts tree to `{state}/app` and reload the launchd plist."""
+    real_home = config.os_user_home()
+    if ctx.paths.home.resolve() != real_home:
+        protected = config.default_protected_roots()
+        for candidate in (ctx.paths.launch_agents.resolve(), ctx.paths.app.resolve()):
+            for prot in protected:
+                if candidate == prot or candidate.is_relative_to(prot):
+                    raise WriteDenied(
+                        f"isolated home {ctx.paths.home} cannot target protected path {candidate}"
+                    )
+
     if from_path is not None:
         src_scripts = Path(from_path).expanduser()
         src_files = collect_source_files(src_scripts)
@@ -443,7 +453,7 @@ def sync(ctx: Ctx, *, from_path: Path | str | None = None) -> SyncResult:
     app_dir = ctx.paths.app
     target_plist = launchd.plist_path(ctx.paths)
 
-    # Check A25/§8a no-op criterion:
+    # Check no-op criterion:
     # 1. Existing MANIFEST.sha256 header `# tree <sha256>` == tree_sha
     # 2. Plist pins manifest_sha
     # 3. app/ verifies against manifest_sha with no unlisted files or symlinks
@@ -474,7 +484,7 @@ def sync(ctx: Ctx, *, from_path: Path | str | None = None) -> SyncResult:
         verify_app_code=verify_code,
     )
 
-    # Step 1 (A25): render plist to a temp file BEFORE swapping app
+    # Step 1: render plist to a temp file BEFORE swapping app
     plist_tmp = target_plist.parent / f".{target_plist.name}.staged"
     fsguard.safe_write(
         plist_tmp,
@@ -494,7 +504,7 @@ def sync(ctx: Ctx, *, from_path: Path | str | None = None) -> SyncResult:
         mfile.write_text(manifest_text, encoding="utf-8")
         os.chmod(mfile, 0o600)
 
-    # Step 2 (A25): build app.tmp + MANIFEST.sha256, swap app -> app.prev, app.tmp -> app
+    # Step 2: build app.tmp + MANIFEST.sha256, swap app -> app.prev, app.tmp -> app
     try:
         fsguard.safe_replace_tree(
             src_scripts,
@@ -502,7 +512,7 @@ def sync(ctx: Ctx, *, from_path: Path | str | None = None) -> SyncResult:
             root=ctx.paths.state,
             prepare_tmp=_write_manifest_into_tmp,
         )
-        # Step 3 (A25): write plist
+        # Step 3: write plist
         fsguard.safe_write(
             target_plist,
             rendered_plist_bytes,
@@ -514,7 +524,7 @@ def sync(ctx: Ctx, *, from_path: Path | str | None = None) -> SyncResult:
             with contextlib.suppress(OSError):
                 plist_tmp.unlink()
 
-    # Step 4 (A25): launchctl bootout + bootstrap; rollback on bootstrap failure
+    # Step 4: launchctl bootout + bootstrap; rollback on bootstrap failure
     boot_res = launchd.reload_job(ctx, target_plist)
     if boot_res.returncode != 0:
         app_prev = app_dir.parent / f"{app_dir.name}.prev"

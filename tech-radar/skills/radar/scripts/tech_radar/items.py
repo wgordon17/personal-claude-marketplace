@@ -1,4 +1,4 @@
-"""Candidate promotion, default quadrant mapping, and A5 prescore relevance filter (Spec 11 §6)."""
+"""Candidate promotion, default quadrant mapping, and prescore relevance filter."""
 
 from __future__ import annotations
 
@@ -76,7 +76,7 @@ def default_quadrant(
     entity_id: str | None = None,
     existing_quadrant: str | None = None,
 ) -> str:
-    """Return the Spec 05 §3 quadrant for an entity kind."""
+    """Return the default quadrant for an entity kind."""
     if existing_quadrant and existing_quadrant in ALL_QUADRANTS:
         return existing_quadrant
     if entity_id:
@@ -430,7 +430,7 @@ def _matches_relevance_criteria(
     relevance_re: re.Pattern[str] | None = None,
     in_use_re: re.Pattern[str] | None = None,
 ) -> bool:
-    """Return True if candidate matches A5 relevance criteria:
+    """Return True if candidate matches relevance criteria:
     (quadrant/category matches profile.categories OR entity matches watchlist/starred/taste-maker
     OR signal names an in-use public entity as the thing it replaces/competes with).
     """
@@ -565,7 +565,7 @@ def promote(
     inventory_only: bool = False,
     fetch_gates: bool = True,
 ) -> dict[str, Any]:
-    """Promote in-use entities and relevant discovery candidates into `items` (Spec 11 §6, A5)."""
+    """Promote in-use entities and relevant discovery candidates into `items`."""
     ctx.reload_profile()
 
     # 1. Sync in_use items from usages (non-interest contexts, direct dependencies only)
@@ -756,7 +756,7 @@ def promote(
                 (eid, sig_id),
             )
 
-        # Write source-provided metrics each time (Spec 11 §6)
+        # Write source-provided metrics each time
         obs_at = info["observed_at"]
         for m_name, m_val in info["metrics"].items():
             ctx.db.execute(
@@ -789,6 +789,7 @@ def promote(
     promoted_items: list[str] = []
     created_items: list[str] = []
     fetched_count = 0
+    prescore_batch: list[tuple[str, dict[str, Any]]] = []
 
     for cand in selected:
         eid = str(cand["entity_id"])
@@ -812,7 +813,16 @@ def promote(
                 f"gate_inputs:{eid}",
                 json.dumps(gate_inputs, separators=(",", ":"), sort_keys=True),
             )
-        evaluate.prescore(ctx, item_id, gate_inputs=gate_inputs)
+        prescore_batch.append((item_id, gate_inputs))
+
+    candidate_velocities = evaluate.compute_candidate_velocities(ctx) if prescore_batch else []
+    for item_id, gate_inputs in prescore_batch:
+        evaluate.prescore(
+            ctx,
+            item_id,
+            gate_inputs=gate_inputs,
+            candidate_velocities=candidate_velocities,
+        )
 
     stats = {
         "in_use_created": in_use_created,

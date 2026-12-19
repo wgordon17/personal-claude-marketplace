@@ -1,4 +1,4 @@
-"""Staged pending changes and macOS notification confirmation codes (Spec 12 A41, A8)."""
+"""Staged pending changes and macOS notification confirmation codes."""
 
 from __future__ import annotations
 
@@ -45,7 +45,7 @@ def stage_decision(
     wake: str | dict[str, Any] | None = None,
     channel: str = "thread",
 ) -> int:
-    """Stage a decision in `pending` (`decide-pending` or `DECISIONS.md` ingest, Spec 12 A41)."""
+    """Stage a decision in `pending` (`decide-pending` or `DECISIONS.md` ingest)."""
     clean_verb = str(verb).strip().lower()
     if clean_verb not in decisions.VALID_VERBS:
         raise errors.ValidationError([{"field": "verb", "error": f"invalid verb: {verb}"}])
@@ -86,7 +86,7 @@ def stage_feedback(
     *,
     channel: str = "thread",
 ) -> int:
-    """Stage digest-item feedback (`useful|not_useful|acted`) in `pending` (Spec 05 §6, A41)."""
+    """Stage digest-item feedback (`useful|not_useful|acted`) in `pending`."""
     clean_fb = str(feedback_val).strip().lower()
     if clean_fb not in FEEDBACK_VALUES:
         raise errors.ValidationError(
@@ -137,7 +137,7 @@ def taste_diff(ctx: Ctx) -> dict[str, Any]:
 
 
 def stage_taste(ctx: Ctx, *, channel: str = "thread") -> dict[str, Any]:
-    """Stage the current content and sha256 of `TASTE_PROFILE.proposed.md` (Spec 12 A41)."""
+    """Stage the current content and sha256 of `TASTE_PROFILE.proposed.md`."""
     proposed_path = ctx.paths.sync / "TASTE_PROFILE.proposed.md"
     if not proposed_path.is_file():
         raise errors.Refused("TASTE_PROFILE.proposed.md not found in sync dir")
@@ -188,7 +188,7 @@ def _summarize_pending_row(
     ctx: Ctx,
     row: Any,
 ) -> tuple[str, dict[str, Any]]:
-    """Return `(notification_token, summary_dict)` with Spec 12 A8 privacy aliasing."""
+    """Return `(notification_token, summary_dict)` with privacy aliasing."""
     kind = str(row["kind"])
     try:
         payload = json.loads(str(row["payload_json"]))
@@ -335,7 +335,7 @@ def _apply_feedback_row(ctx: Ctx, ref: str, feedback_val: str) -> None:
 
 
 def confirm(ctx: Ctx, code: str) -> dict[str, Any]:
-    """Verify `code` and apply the active confirmation batch (Spec 12 A41)."""
+    """Verify `code` and apply the active confirmation batch."""
     clean_code = str(code or "").strip().upper()
     if not clean_code:
         raise errors.Refused("confirmation code is required")
@@ -400,7 +400,7 @@ def confirm(ctx: Ctx, code: str) -> dict[str, Any]:
         (batch_id,),
     ).fetchall()
 
-    # Pre-validate all taste entries before mutating anything (Spec 12 A41)
+    # Pre-validate all taste entries before mutating anything
     parsed_rows: list[tuple[Any, dict[str, Any]]] = []
     for r in rows:
         try:

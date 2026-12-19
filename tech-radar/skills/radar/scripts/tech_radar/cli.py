@@ -90,7 +90,7 @@ def _format_terminal_command(raw_argv: Sequence[str]) -> str:
 
 
 def require_terminal(args: argparse.Namespace, raw_argv: Sequence[str] | None = None) -> int | None:
-    """Enforce the A41 terminal-only rule (--channel cli + interactive TTY on stdin and stdout).
+    """Enforce the terminal-only rule (--channel cli + interactive TTY on stdin and stdout).
 
     Returns None when allowed, or exits/returns exit code 4 after emitting the refusal JSON.
     No environment variable can bypass this check.
@@ -421,10 +421,9 @@ def _handle_usage_record(args: argparse.Namespace, _raw_argv: Sequence[str]) -> 
 
 
 def _handle_app(args: argparse.Namespace, raw_argv: Sequence[str]) -> int:
-    if getattr(args, "from_path", None) is not None or getattr(args, "channel", None) is not None:
-        refused = require_terminal(args, raw_argv)
-        if refused is not None:
-            return refused
+    refused = require_terminal(args, raw_argv)
+    if refused is not None:
+        return refused
     try:
         ctx = context.build()
         res = appsync.sync(ctx, from_path=getattr(args, "from_path", None))
@@ -628,7 +627,7 @@ def _handle_sources(args: argparse.Namespace, _raw_argv: Sequence[str]) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """Build the argparse parser for all Spec 01 CLI subcommands."""
+    """Build the argparse parser for all CLI subcommands."""
     epilog = (
         "Subcommands:\n"
         "  doctor\n"
@@ -652,7 +651,7 @@ def build_parser() -> argparse.ArgumentParser:
         "  exposure PURL --versions V[,V] | exposure --show ALERT_ID\n"
         "  hourly\n"
         "  launchd install|uninstall|status --channel cli (terminal-only)\n"
-        "  app sync [--from S --channel cli]\n"
+        "  app sync [--from S] --channel cli  (terminal-only)\n"
         "  notify-test\n"
         "  sources list | sources check [--live]\n"
         "  search QUERY\n"

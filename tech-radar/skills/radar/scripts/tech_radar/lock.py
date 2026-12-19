@@ -1,4 +1,4 @@
-"""Persistent O_EXCL lockfiles for run.lock and hourly.lock (Spec 11 §3, Spec 12 A26)."""
+"""Persistent O_EXCL lockfiles for run.lock and hourly.lock."""
 
 from __future__ import annotations
 
@@ -219,7 +219,7 @@ def release(
         expected_owner = owner or name_or_owner.owner
         lpath = name_or_owner.path
     elif owner is None:
-        # 1-arg form: `release(run_id)` defaults to `run.lock` per Spec 11 §3
+        # 1-arg form: `release(run_id)` defaults to `run.lock`
         clean_name = "run"
         expected_owner = str(name_or_owner)
         lpath = lock_path(clean_name, state_dir=state_dir)

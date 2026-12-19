@@ -328,11 +328,10 @@ def test_terminal_only_requires_both_stdin_and_stdout_tty(
     out = json.loads(capsys.readouterr().out.strip())
     assert "--channel cli" in out["command"]
 
-    # app sync without --from/--channel is allowed without TTY (used internally by plan-run),
-    # whereas app sync --from /dir without TTY or --channel cli is refused with exit 4
+    # app sync is terminal-only even without --from/--channel
     monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
     monkeypatch.setattr(sys.stdout, "isatty", lambda: False)
-    assert cli.main(["app", "sync"]) == 1
+    assert cli.main(["app", "sync"]) == 4
     capsys.readouterr()
     assert cli.main(["app", "sync", "--from", "/some/dir"]) == 4
     capsys.readouterr()
@@ -379,3 +378,119 @@ def test_every_error_class_subclasses_radar_error() -> None:
     refused_err = errors.Refused("denied")
     assert isinstance(refused_err, errors.RadarError)
     assert refused_err.exit_code == 4
+
+
+def test_xdg_fallbacks_and_precedence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """XDG_DATA_HOME/XDG_STATE_HOME honored when TECH_RADAR_HOME is unset and path is absolute."""
+    xdg_data = tmp_path / "xdg_data"
+    xdg_state = tmp_path / "xdg_state"
+    for var in (
+        "TECH_RADAR_HOME",
+        "TECH_RADAR_STATE",
+        "TECH_RADAR_RUN_ROOT",
+        "TECH_RADAR_LOGS",
+        "TECH_RADAR_SYNC",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("XDG_DATA_HOME", str(xdg_data))
+    monkeypatch.setenv("XDG_STATE_HOME", str(xdg_state))
+
+    p = config.paths(ensure_dirs=False)
+    assert p.state == xdg_data / "tech-radar"
+    assert p.run_root == xdg_data / "tech-radar-run"
+    assert p.logs == xdg_state / "tech-radar"
+
+    # Relative XDG paths are ignored per XDG Base Directory Spec
+    monkeypatch.setenv("XDG_DATA_HOME", "relative/data")
+    monkeypatch.setenv("XDG_STATE_HOME", "relative/state")
+    p_rel = config.paths(ensure_dirs=False)
+    assert p_rel.state == Path.home() / ".local" / "share" / "tech-radar"
+    assert p_rel.run_root == Path.home() / ".local" / "share" / "tech-radar-run"
+    assert p_rel.logs == Path.home() / ".local" / "state" / "tech-radar"
+
+    # TECH_RADAR_* takes precedence over XDG_*
+    explicit_state = tmp_path / "explicit_state"
+    monkeypatch.setenv("XDG_DATA_HOME", str(xdg_data))
+    monkeypatch.setenv("TECH_RADAR_STATE", str(explicit_state))
+    p_override = config.paths(ensure_dirs=False)
+    assert p_override.state == explicit_state
+    assert p_override.run_root == xdg_data / "tech-radar-run"
+
+    # _xdg_dir ignores XDG_* when TECH_RADAR_HOME is set
+    fallback_dir = tmp_path / "fallback_dir"
+    monkeypatch.setenv("TECH_RADAR_HOME", str(tmp_path / "custom_home"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(xdg_data))
+    assert config._xdg_dir("XDG_DATA_HOME", fallback_dir) == fallback_dir
+
+
+def test_test_hooks_safe_protects_xdg_derived_roots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """test_hooks_safe() rejects targets inside XDG_DATA_HOME/XDG_STATE_HOME-derived roots."""
+    xdg_data = tmp_path / "xdg_data"
+    xdg_state = tmp_path / "xdg_state"
+    iso = tmp_path / "isolated"
+    monkeypatch.setenv("TECH_RADAR_NOTIFY_SINK", str(tmp_path / "sink.txt"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(xdg_data))
+    monkeypatch.setenv("XDG_STATE_HOME", str(xdg_state))
+    monkeypatch.setenv("TECH_RADAR_HOME", str(iso / "home"))
+    monkeypatch.setenv("TECH_RADAR_SYNC", str(iso / "sync"))
+
+    # Baseline isolated -> True
+    monkeypatch.setenv("TECH_RADAR_STATE", str(iso / "state"))
+    monkeypatch.setenv("TECH_RADAR_RUN_ROOT", str(iso / "run_root"))
+    monkeypatch.setenv("TECH_RADAR_LOGS", str(iso / "logs"))
+    assert config.test_hooks_safe() is True
+
+    # State under XDG_DATA_HOME/tech-radar -> False
+    monkeypatch.setenv("TECH_RADAR_STATE", str(xdg_data / "tech-radar"))
+    assert config.test_hooks_safe() is False
+    monkeypatch.setenv("TECH_RADAR_STATE", str(iso / "state"))
+
+    # Run root under XDG_DATA_HOME/tech-radar-run -> False
+    monkeypatch.setenv("TECH_RADAR_RUN_ROOT", str(xdg_data / "tech-radar-run" / "sub"))
+    assert config.test_hooks_safe() is False
+    monkeypatch.setenv("TECH_RADAR_RUN_ROOT", str(iso / "run_root"))
+
+    # Logs under XDG_STATE_HOME/tech-radar -> False
+    monkeypatch.setenv("TECH_RADAR_LOGS", str(xdg_state / "tech-radar"))
+    assert config.test_hooks_safe() is False
+
+
+def test_test_hooks_safe_symlink_db_unset_sync_and_notify_no_bypass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """test_hooks_safe rejects symlink DB/unset SYNC; TECH_RADAR_HOME does not bypass notify."""
+    from tech_radar import notify, procs
+
+    monkeypatch.setenv("TECH_RADAR_NOTIFY_SINK", str(tmp_path / "sink.txt"))
+
+    # 1. Unset TECH_RADAR_SYNC fails test_hooks_safe
+    monkeypatch.delenv("TECH_RADAR_SYNC", raising=False)
+    assert config.test_hooks_safe() is False
+
+    # 2. Symlinked radar.db -> real default DB fails test_hooks_safe
+    monkeypatch.setenv("TECH_RADAR_SYNC", str(tmp_path / "sync"))
+    p = config.paths(ensure_dirs=True)
+    default_state, _ = config.default_user_paths()
+    p.db.symlink_to(default_state / "radar.db")
+    assert config.test_hooks_safe(p) is False
+
+    # 3. TECH_RADAR_HOME alone does not suppress notify.send() under LiveProcs
+    monkeypatch.delenv("TECH_RADAR_REPLAY_DIR", raising=False)
+    monkeypatch.delenv("TECH_RADAR_NOTIFY_SINK", raising=False)
+    called: list[list[str]] = []
+
+    class _FakeLiveRunner:
+        transport = procs.LiveProcs()
+
+        def resolve(self, name: str) -> str | None:
+            return f"/usr/bin/{name}" if name == "osascript" else None
+
+        def run(self, argv: list[str], **_kw: object) -> procs.ProcResult:
+            called.append(argv)
+            return procs.ProcResult(returncode=0, stdout="", stderr="", argv=tuple(argv))
+
+    ok, err = notify.send("hello", procs_runner=_FakeLiveRunner())
+    assert ok is True and err is None
+    assert len(called) == 1

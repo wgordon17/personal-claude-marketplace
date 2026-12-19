@@ -60,7 +60,7 @@ def isolated_radar_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[
     monkeypatch.setenv("TECH_RADAR_SYNC", str(sync))
     monkeypatch.setenv("TECH_RADAR_PROJECT_ROOTS", str(proj_root))
     monkeypatch.delenv("TECH_RADAR_REPLAY_DIR", raising=False)
-    monkeypatch.delenv("TECH_RADAR_NOTIFY_SINK", raising=False)
+    monkeypatch.setenv("TECH_RADAR_NOTIFY_SINK", str(tmp_path / "notify_sink.txt"))
     monkeypatch.delenv("UV_FROZEN", raising=False)
 
     return {

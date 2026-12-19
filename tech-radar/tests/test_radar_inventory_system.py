@@ -151,3 +151,36 @@ def test_shell_history_keeps_command_names_only_and_drops_secrets(
     )
     for secret_name, canary in secret_samples.raw_canary_substrings().items():
         assert canary not in all_serialized, f"leaked {secret_name} in system inventory"
+
+
+def test_app_info_plist_parsed_with_plistlib_without_defaults_subprocess(
+    fixture_home: Path,
+    replay_http: Callable[..., http.ReplayHttp],
+    replay_gh: Callable[..., procs.ReplayProcs],
+    replay_procs: Callable[..., procs.ReplayProcs],
+) -> None:
+    app_contents = fixture_home / "Applications" / "SampleApp.app" / "Contents"
+    app_contents.mkdir(parents=True, exist_ok=True)
+    (app_contents / "Info.plist").write_text(
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
+        '"http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+        '<plist version="1.0"><dict>'
+        "<key>CFBundleIdentifier</key><string>com.example.sample</string>"
+        "<key>CFBundleShortVersionString</key><string>2.1.0</string>"
+        "</dict></plist>\n",
+        encoding="utf-8",
+    )
+
+    procs_tr = replay_procs()
+    ctx = context.build(
+        transports={
+            "http": replay_http("classify"),
+            "gh": replay_gh(),
+            "procs": procs_tr,
+        },
+        now=FIXED_NOW,
+    )
+    out = inventory.system.collect(ctx)
+    assert any(e.entity_id == "app:com.example.sample" for e in out.entities)
+    assert not any(call and call[0] == "defaults" for call in getattr(procs_tr, "calls", []))

@@ -864,3 +864,34 @@ def test_verdict_validation_fixtures_t10_gates_and_forged_enriched_rejection(
         )
         == "fast_tool"
     )
+
+
+def test_brief_excludes_unmatched_cisa_kev_signals(tmp_path: Path) -> None:
+    import radar_db_builder
+
+    ctx, run_id = radar_db_builder.build_ctx(tmp_path / "proj", state="weekly")
+    db.insert_signal(
+        ctx.db,
+        source_id="cisa_kev",
+        signal_type="kev",
+        entity_id=None,
+        title="CVE-2026-99999 Unmatched Catalog Entry",
+        fetched_at=FIXED_NOW,
+        dedupe_key="cisa_kev|kev|unmatched|CVE-2026-99999",
+    )
+    ctx.db.commit()
+
+    brief.generate(ctx, run_id)
+    sec_lines = [
+        json.loads(ln)
+        for ln in (ctx.paths.run_dir(run_id) / "brief" / "security.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if ln.strip()
+    ]
+    excerpts = " ".join(
+        ev.get("untrusted_excerpt", "") for obj in sec_lines for ev in obj.get("evidence", [])
+    )
+    assert "CVE-2026-99999" not in excerpts
+    # Matched KEV signal from radar_db_builder IS surfaced
+    assert "CVE-2026-12345" in excerpts

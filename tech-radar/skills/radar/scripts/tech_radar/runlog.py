@@ -1,4 +1,4 @@
-"""Run lifecycle logging in the SQLite runs table (Spec 02, Spec 07 §8a)."""
+"""Run lifecycle logging in the SQLite runs table."""
 
 from __future__ import annotations
 
