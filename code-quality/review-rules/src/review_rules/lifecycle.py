@@ -688,7 +688,31 @@ def get_recent_auto(
     target_repo = Path(repo_path) if repo_path is not None else get_repo_path()
     with _locked_read_repo(target_repo, fetch=fetch) as resolved_repo:
         try:
-            log_proc = rules.run_git(resolved_repo, ["log", "--format=%s"], timeout=10.0)
+            boundary_proc = rules.run_git(
+                resolved_repo,
+                [
+                    "log",
+                    "-n",
+                    "1",
+                    "--extended-regexp",
+                    "--grep=^rules: (activate|edit|reject|retire) ",
+                    "--format=%H",
+                ],
+                timeout=10.0,
+            )
+        except (OSError, subprocess.TimeoutExpired, UnicodeDecodeError) as exc:
+            raise LifecycleError(f"git log failed: {exc}") from exc
+        if boundary_proc.returncode != 0:
+            raise LifecycleError(f"git log failed: {boundary_proc.stderr.strip() or 'git error'}")
+
+        boundary_sha = boundary_proc.stdout.strip()
+        log_args = (
+            ["log", "--format=%s", f"{boundary_sha}..HEAD"]
+            if boundary_sha
+            else ["log", "-n", "200", "--format=%s"]
+        )
+        try:
+            log_proc = rules.run_git(resolved_repo, log_args, timeout=10.0)
         except (OSError, subprocess.TimeoutExpired, UnicodeDecodeError) as exc:
             raise LifecycleError(f"git log failed: {exc}") from exc
         if log_proc.returncode != 0:
@@ -740,54 +764,67 @@ def get_candidates(
         (data, sha256) for _rel, data, sha256 in entries if data.get("status") == "candidate"
     ]
 
+    candidate_ev_ids: list[tuple[dict[str, Any], str, int, list[str]]] = []
+    all_ev_ids: list[str] = []
+    seen_ev_ids: set[str] = set()
+    for data, sha256 in candidates:
+        ev_list = data.get("evidence", [])
+        ev_ids = list(
+            dict.fromkeys(
+                ev["event_id"]
+                for ev in ev_list
+                if isinstance(ev, dict) and isinstance(ev.get("event_id"), str)
+            )
+        )
+        candidate_ev_ids.append((data, sha256, len(ev_list), ev_ids))
+        for eid in ev_ids:
+            if eid not in seen_ev_ids:
+                seen_ev_ids.add(eid)
+                all_ev_ids.append(eid)
+
     conn = db.connect()
     try:
+        by_id: dict[str, sqlite3.Row] = {}
+        for start in range(0, len(all_ev_ids), 500):
+            chunk = all_ev_ids[start : start + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = conn.execute(
+                f"""
+                SELECT e.event_id, e.session_id, e.pr_url, e.ts, e.text
+                FROM events e
+                WHERE e.event_id IN ({placeholders})
+                """,
+                tuple(chunk),
+            ).fetchall()
+            for row in rows:
+                by_id[str(row["event_id"])] = row
+
         items: list[dict[str, Any]] = []
-        for data, sha256 in candidates:
-            ev_list = data.get("evidence", [])
-            ev_ids = list(
-                dict.fromkeys(
-                    ev["event_id"]
-                    for ev in ev_list
-                    if isinstance(ev, dict) and isinstance(ev.get("event_id"), str)
-                )
-            )
+        for data, sha256, ev_count, ev_ids in candidate_ev_ids:
             sessions: set[str] = set()
             prs: set[str] = set()
             days: set[str] = set()
             excerpts: list[str] = []
             resolved_events = 0
 
-            if ev_ids:
-                placeholders = ",".join("?" for _ in ev_ids)
-                # Use LEFT JOIN over a VALUES/CTE-like lookup via events table
-                rows = conn.execute(
-                    f"""
-                    SELECT e.event_id, e.session_id, e.pr_url, e.ts, e.text
-                    FROM events e
-                    WHERE e.event_id IN ({placeholders})
-                    """,
-                    tuple(ev_ids),
-                ).fetchall()
-                by_id = {str(r["event_id"]): r for r in rows}
-                for eid in ev_ids:
-                    row = by_id.get(eid)
-                    if row is None:
-                        continue
-                    resolved_events += 1
-                    sid = row["session_id"]
-                    if isinstance(sid, str) and sid:
-                        sessions.add(sid)
-                    pr = row["pr_url"]
-                    if isinstance(pr, str) and pr:
-                        prs.add(pr)
-                    ts = row["ts"]
-                    if isinstance(ts, str) and len(ts) >= 10:
-                        days.add(ts[:10])
-                    if len(excerpts) < 2 and isinstance(row["text"], str):
-                        sanitized = sanitize_excerpt(row["text"])
-                        if sanitized is not None:
-                            excerpts.append(sanitized)
+            for eid in ev_ids:
+                row = by_id.get(eid)
+                if row is None:
+                    continue
+                resolved_events += 1
+                sid = row["session_id"]
+                if isinstance(sid, str) and sid:
+                    sessions.add(sid)
+                pr = row["pr_url"]
+                if isinstance(pr, str) and pr:
+                    prs.add(pr)
+                ts = row["ts"]
+                if isinstance(ts, str) and len(ts) >= 10:
+                    days.add(ts[:10])
+                if len(excerpts) < 2 and isinstance(row["text"], str):
+                    sanitized = sanitize_excerpt(row["text"])
+                    if sanitized is not None:
+                        excerpts.append(sanitized)
 
             items.append(
                 {
@@ -796,7 +833,7 @@ def get_candidates(
                     "statement": data["statement"],
                     "scope": data["scope"],
                     "provenance": data["provenance"],
-                    "evidence_count": len(ev_list),
+                    "evidence_count": ev_count,
                     "events": resolved_events,
                     "sessions": len(sessions),
                     "prs": len(prs),
@@ -1408,6 +1445,17 @@ def _fetch_evidence_rows(conn: sqlite3.Connection, event_ids: Sequence[str]) -> 
     return [by_id[eid] for eid in deduped if eid in by_id]
 
 
+def _rev_parse_head(resolved_repo: Path) -> str | None:
+    try:
+        proc = rules.run_git(resolved_repo, ["rev-parse", "HEAD"], timeout=10.0)
+    except (OSError, subprocess.TimeoutExpired, UnicodeDecodeError):
+        return None
+    if proc.returncode != 0:
+        return None
+    sha = proc.stdout.strip()
+    return sha or None
+
+
 def auto_activate_rules(
     *,
     dry_run: bool = False,
@@ -1438,6 +1486,7 @@ def auto_activate_rules(
         with rules.acquire_rules_repo_lock(timeout=30.0):
             resolved_repo = _maybe_pull_for_read_unlocked(target_repo, fetch=True)
             entries = _iter_worktree_rules(resolved_repo)
+            known_head = _rev_parse_head(resolved_repo)
 
             active_statements: set[str] = {
                 rules.normalize_text(str(data["statement"]))
@@ -1450,62 +1499,85 @@ def auto_activate_rules(
                 if data.get("status") == "candidate"
             ]
 
-            conn = db.connect()
-            try:
-                for rel_path, data, sha256 in candidates:
-                    rid = str(data["id"])
-                    ev_ids = [
+            candidate_entries: list[tuple[str, dict[str, Any], str, list[str]]] = []
+            all_ev_ids: list[str] = []
+            for rel_path, data, sha256 in candidates:
+                ev_ids = list(
+                    dict.fromkeys(
                         ev["event_id"]
                         for ev in data.get("evidence", [])
                         if isinstance(ev, dict) and isinstance(ev.get("event_id"), str)
-                    ]
-                    ev_rows = _fetch_evidence_rows(conn, ev_ids)
-                    ok, reason = evaluate_auto_activate_candidate(data, ev_rows, active_statements)
-                    if not ok:
-                        skipped.append((rid, reason or "threshold not met"))
-                        continue
+                    )
+                )
+                candidate_entries.append((rel_path, data, sha256, ev_ids))
+                all_ev_ids.extend(ev_ids)
 
-                    norm_stmt = rules.normalize_text(str(data["statement"]))
-                    if dry_run:
-                        active_statements.add(norm_stmt)
-                        activated.append(rid)
-                        continue
-
-                    updated = copy.deepcopy(data)
-                    updated["status"] = "active"
-                    updated["trial"] = True
-                    updated["approved"] = {"by": "auto-activate", "at": today_iso}
-                    updated["review_by"] = review_by_iso
-
-                    def _check_post_pull_duplicates(repo_root: Path, stmt: str = norm_stmt) -> None:
-                        latest_entries = _iter_worktree_rules(repo_root)
-                        latest_active = {
-                            rules.normalize_text(str(d["statement"]))
-                            for _p, d, _s in latest_entries
-                            if d.get("status") == "active"
-                        }
-                        active_statements.update(latest_active)
-                        if stmt in latest_active:
-                            raise _DuplicateStatementSkip
-
-                    try:
-                        res = commit_rule_changes(
-                            resolved_repo,
-                            {rel_path: updated},
-                            f"rules: auto-activate {rid}",
-                            expected_sha256={rel_path: sha256},
-                            _lock_held=True,
-                            _pre_write_check=_check_post_pull_duplicates,
-                        )
-                    except _DuplicateStatementSkip:
-                        skipped.append((rid, "duplicate active statement"))
-                        continue
-
-                    any_pushed = res.pushed
-                    active_statements.add(norm_stmt)
-                    activated.append(rid)
+            conn = db.connect()
+            try:
+                all_rows = _fetch_evidence_rows(conn, all_ev_ids)
+                rows_by_id: dict[str, sqlite3.Row] = {str(row["event_id"]): row for row in all_rows}
             finally:
                 conn.close()
+
+            for rel_path, data, sha256, ev_ids in candidate_entries:
+                rid = str(data["id"])
+                ev_rows = [rows_by_id[eid] for eid in ev_ids if eid in rows_by_id]
+                ok, reason = evaluate_auto_activate_candidate(data, ev_rows, active_statements)
+                if not ok:
+                    skipped.append((rid, reason or "threshold not met"))
+                    continue
+
+                norm_stmt = rules.normalize_text(str(data["statement"]))
+                if dry_run:
+                    active_statements.add(norm_stmt)
+                    activated.append(rid)
+                    continue
+
+                updated = copy.deepcopy(data)
+                updated["status"] = "active"
+                updated["trial"] = True
+                updated["approved"] = {"by": "auto-activate", "at": today_iso}
+                updated["review_by"] = review_by_iso
+
+                def _check_post_pull_duplicates(repo_root: Path, stmt: str = norm_stmt) -> None:
+                    nonlocal known_head
+                    post_pull_head = _rev_parse_head(repo_root)
+                    if (
+                        known_head is not None
+                        and post_pull_head is not None
+                        and post_pull_head == known_head
+                    ):
+                        if stmt in active_statements:
+                            raise _DuplicateStatementSkip
+                        return
+                    latest_entries = _iter_worktree_rules(repo_root)
+                    latest_active = {
+                        rules.normalize_text(str(d["statement"]))
+                        for _p, d, _s in latest_entries
+                        if d.get("status") == "active"
+                    }
+                    active_statements.update(latest_active)
+                    known_head = post_pull_head
+                    if stmt in latest_active:
+                        raise _DuplicateStatementSkip
+
+                try:
+                    res = commit_rule_changes(
+                        resolved_repo,
+                        {rel_path: updated},
+                        f"rules: auto-activate {rid}",
+                        expected_sha256={rel_path: sha256},
+                        _lock_held=True,
+                        _pre_write_check=_check_post_pull_duplicates,
+                    )
+                except _DuplicateStatementSkip:
+                    skipped.append((rid, "duplicate active statement"))
+                    continue
+
+                any_pushed = res.pushed
+                known_head = res.commit_sha
+                active_statements.add(norm_stmt)
+                activated.append(rid)
     except TimeoutError as exc:
         raise LifecycleError(str(exc)) from exc
 

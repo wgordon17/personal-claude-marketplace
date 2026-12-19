@@ -1897,3 +1897,95 @@ class TestAutoActivateGate:
             assert "error:" in cap_push_fail.err
         finally:
             pre_recv.unlink()
+
+    def test_batching_chunking_post_pull_skip_and_bounded_recent_auto(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        rules_repo: RulesRepo,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        _set_env(monkeypatch, tmp_path, rules_repo, auto_activate=True)
+
+        # 1. show --json -- <id> parses --json before --
+        r_auto = _make_rule_dict(
+            "r-auto-only", status="active", approved={"by": "auto-activate", "at": "2026-12-10"}
+        )
+        rules_repo.commit_file(
+            "rules/r-auto-only.yaml",
+            _dump_yaml(r_auto),
+            message="rules: auto-activate r-auto-only",
+        )
+        capsys.readouterr()
+        assert main(["show", "--json", "--no-fetch", "--", "r-auto-only"]) == 0
+        shown = json.loads(capsys.readouterr().out)
+        assert shown["id"] == "r-auto-only"
+
+        # 2. get_recent_auto without any manual boundary commit uses bounded -n 200 log
+        recent = lifecycle.get_recent_auto(fetch=False)
+        assert [item["id"] for item in recent] == ["r-auto-only"]
+
+        # 3. get_candidates handles >500 event IDs across candidates in 500-item chunks
+        conn = db.connect()
+        try:
+            for i in range(520):
+                _insert_event(
+                    conn,
+                    event_id=f"ev-{i:016x}",
+                    session_id=f"s-chunk-{i % 4}",
+                    ts=f"2026-12-{(i % 5) + 1:02d}T10:00:00Z",
+                    pr_url=f"https://github.com/osac-project/demo/pull/{(i % 4) + 1}",
+                    branch=f"b-chunk-{i % 4}",
+                    label="correction",
+                )
+        finally:
+            conn.close()
+
+        cand_ids = [f"r-chunk-{idx:02d}" for idx in range(13)]
+        for idx, rid in enumerate(cand_ids):
+            start = idx * 40
+            cand = _make_rule_dict(
+                rid,
+                statement=f"Always batch SQLite IN queries for chunk {idx}",
+                evidence=[
+                    {
+                        "event_id": f"ev-{i:016x}",
+                        "kind": "user-correction",
+                        "strength": "strong",
+                        "author_class": "owner",
+                    }
+                    for i in range(start, start + 40)
+                ],
+            )
+            rules_repo.commit_file(f"rules/{rid}.yaml", _dump_yaml(cand))
+
+        cands = lifecycle.get_candidates(fetch=False)
+        by_cid = {c["id"]: c for c in cands}
+        for rid in cand_ids:
+            assert by_cid[rid]["events"] == 40
+
+        # 4. auto_activate_rules batches _fetch_evidence_rows once and skips post-pull
+        # rules/ re-scan when git pull --rebase leaves HEAD unchanged.
+        fetch_calls = 0
+        real_fetch = lifecycle._fetch_evidence_rows
+
+        def _spy_fetch(c: sqlite3.Connection, event_ids: Any) -> list[sqlite3.Row]:
+            nonlocal fetch_calls
+            fetch_calls += 1
+            return real_fetch(c, event_ids)
+
+        scan_calls = 0
+        real_scan = lifecycle._iter_worktree_rules
+
+        def _spy_scan(repo_root: Path) -> list[tuple[str, dict[str, Any], str]]:
+            nonlocal scan_calls
+            scan_calls += 1
+            return real_scan(repo_root)
+
+        monkeypatch.setattr(lifecycle, "_fetch_evidence_rows", _spy_fetch)
+        monkeypatch.setattr(lifecycle, "_iter_worktree_rules", _spy_scan)
+
+        res = lifecycle.auto_activate_rules()
+        assert set(res["activated"]) == set(cand_ids)
+        assert fetch_calls == 1
+        assert scan_calls == 1

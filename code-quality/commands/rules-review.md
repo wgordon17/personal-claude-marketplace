@@ -44,7 +44,7 @@ If `$ARGUMENTS` is non-empty, validate `$ARGUMENTS` against `^r-[a-z0-9]+(?:-[a-
 
 ```bash
 UV_PROJECT_ENVIRONMENT="${REVIEW_RULES_VENV:-$HOME/.cache/review-rules/venv}" \
-  uv run --frozen --project "${CLAUDE_PLUGIN_ROOT}/review-rules" review-rules show -- "$ARGUMENTS" --json
+  uv run --frozen --project "${CLAUDE_PLUGIN_ROOT}/review-rules" review-rules show --json -- "$ARGUMENTS"
 ```
 
 - If `status == "active"`: jump directly to prompting `Edit`, `Retire`, or `Skip` via `AskUserQuestion` using the returned `sha256`:
