@@ -385,7 +385,7 @@ def run_git(
 
 
 @functools.lru_cache(maxsize=1)
-def _vendored_schema_info() -> tuple[str, dict[str, Any], jsonschema.Draft202012Validator]:
+def _vendored_schema_info() -> tuple[str, jsonschema.Draft202012Validator]:
     raw = _VENDORED_SCHEMA_PATH.read_bytes()
     digest = hashlib.sha256(raw).hexdigest()
     schema = json.loads(raw.decode("utf-8"))
@@ -393,7 +393,7 @@ def _vendored_schema_info() -> tuple[str, dict[str, Any], jsonschema.Draft202012
         schema,
         format_checker=jsonschema.FormatChecker(),
     )
-    return digest, schema, validator
+    return digest, validator
 
 
 def normalize_text(text: str) -> str:
@@ -517,7 +517,7 @@ def _raw_unicode_violations(data: dict[str, Any]) -> list[str]:
 
 def validate_rule(data: dict[str, Any], stem: str) -> list[str]:
     """Validate a parsed rule mapping against the vendored schema, stem, and closed-form checks."""
-    _, _, validator = _vendored_schema_info()
+    _, validator = _vendored_schema_info()
     errors: list[str] = []
     seen: set[str] = set()
 
@@ -829,7 +829,7 @@ def _partition_rule(
 def verify_worktree_schema(repo_path: Path | os.PathLike[str]) -> None:
     """Verify <repo>/schema/rule.schema.json matches the vendored schema SHA-256."""
     schema_path = Path(repo_path) / "schema" / "rule.schema.json"
-    vendored_digest, _, _ = _vendored_schema_info()
+    vendored_digest, _ = _vendored_schema_info()
     try:
         raw = read_regular_nofollow(schema_path, max_bytes=1_048_576, require_private=False)
     except FileNotFoundError as exc:
@@ -932,7 +932,7 @@ def load_rules(
     if not _GIT_SHA_RE.fullmatch(sha):
         raise RulesUnavailable(f"Invalid commit SHA from rev-parse: {sha!r}")
 
-    vendored_digest, _, _ = _vendored_schema_info()
+    vendored_digest, _ = _vendored_schema_info()
     try:
         tree_proc = run_git(
             resolved_repo,

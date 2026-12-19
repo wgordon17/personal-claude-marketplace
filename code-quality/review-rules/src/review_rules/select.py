@@ -408,6 +408,24 @@ def select_rules(
             reviewers=unique_reviewers,
         )
 
+    def _unavailable(reason: str, *, repo_val: str | None = resolved_repo) -> dict[str, Any]:
+        return _insert_unavailable_run(
+            conn,
+            run_id=run_id,
+            skill=skill,
+            repo=repo_val,
+            toplevel=toplevel,
+            pr=pr,
+            branch=resolved_branch,
+            base_sha=base_sha,
+            head_sha=head_sha,
+            scratch=scratch,
+            worktree_anchors=worktree_anchors,
+            started_at=started_at,
+            reason=reason,
+            reviewers=unique_reviewers,
+        )
+
     try:
         try:
             cfg = load_config()
@@ -418,60 +436,15 @@ def select_rules(
                 reviewers=unique_reviewers,
             )
         except (ValueError, OSError) as exc:
-            return _insert_unavailable_run(
-                conn,
-                run_id=run_id,
-                skill=skill,
-                repo=resolved_repo,
-                toplevel=toplevel,
-                pr=pr,
-                branch=resolved_branch,
-                base_sha=base_sha,
-                head_sha=head_sha,
-                scratch=scratch,
-                worktree_anchors=worktree_anchors,
-                started_at=started_at,
-                reason=f"config: {_sanitize_banner_text(str(exc))}",
-                reviewers=unique_reviewers,
-            )
+            return _unavailable(f"config: {_sanitize_banner_text(str(exc))}")
 
         if resolved_repo is None:
-            return _insert_unavailable_run(
-                conn,
-                run_id=run_id,
-                skill=skill,
-                repo=None,
-                toplevel=toplevel,
-                pr=pr,
-                branch=resolved_branch,
-                base_sha=base_sha,
-                head_sha=head_sha,
-                scratch=scratch,
-                worktree_anchors=worktree_anchors,
-                started_at=started_at,
-                reason="no repo",
-                reviewers=unique_reviewers,
-            )
+            return _unavailable("no repo", repo_val=None)
 
         try:
             changed_files = _read_files_from(files_from, stdin_stream=stdin_stream)
         except (OSError, ValueError, StoreInsecure, UnicodeDecodeError) as exc:
-            return _insert_unavailable_run(
-                conn,
-                run_id=run_id,
-                skill=skill,
-                repo=resolved_repo,
-                toplevel=toplevel,
-                pr=pr,
-                branch=resolved_branch,
-                base_sha=base_sha,
-                head_sha=head_sha,
-                scratch=scratch,
-                worktree_anchors=worktree_anchors,
-                started_at=started_at,
-                reason=_sanitize_banner_text(str(exc)),
-                reviewers=unique_reviewers,
-            )
+            return _unavailable(_sanitize_banner_text(str(exc)))
 
         try:
             load_result = rules_loader(fetch=not no_fetch)
@@ -482,22 +455,7 @@ def select_rules(
                 reviewers=unique_reviewers,
             )
         except RulesUnavailable as exc:
-            return _insert_unavailable_run(
-                conn,
-                run_id=run_id,
-                skill=skill,
-                repo=resolved_repo,
-                toplevel=toplevel,
-                pr=pr,
-                branch=resolved_branch,
-                base_sha=base_sha,
-                head_sha=head_sha,
-                scratch=scratch,
-                worktree_anchors=worktree_anchors,
-                started_at=started_at,
-                reason=_sanitize_banner_text(str(exc)),
-                reviewers=unique_reviewers,
-            )
+            return _unavailable(_sanitize_banner_text(str(exc)))
 
         return _rank_render_and_record(
             conn,
@@ -615,36 +573,13 @@ def _rank_render_and_record(
         matched_count_cache[rule.id] = m_count
         base_matching.append(rule)
 
-    counters_cache: dict[str, dict[str, int]] = {}
+    counters_cache: dict[str, tuple[int, int]] = {}
     if base_matching:
-        for row in conn.execute(
-            """
-            SELECT rule_id, loaded, fired, verified, false_positive, accepted, dismissed
-            FROM rule_counters
-            """
-        ):
-            counters_cache[str(row["rule_id"])] = {
-                "loaded": int(row["loaded"]),
-                "fired": int(row["fired"]),
-                "verified": int(row["verified"]),
-                "false_positive": int(row["false_positive"]),
-                "accepted": int(row["accepted"]),
-                "dismissed": int(row["dismissed"]),
-            }
-
-    zero_counters: dict[str, int] = {
-        "loaded": 0,
-        "fired": 0,
-        "verified": 0,
-        "false_positive": 0,
-        "accepted": 0,
-        "dismissed": 0,
-    }
+        for row in conn.execute("SELECT rule_id, fired, accepted FROM rule_counters"):
+            counters_cache[str(row["rule_id"])] = (int(row["fired"]), int(row["accepted"]))
 
     def _sort_key(rule: Rule) -> tuple[bool, float, int, str]:
-        c = counters_cache.get(rule.id, zero_counters)
-        fired = c["fired"]
-        accepted = c["accepted"]
+        fired, accepted = counters_cache.get(rule.id, (0, 0))
         rate = (accepted / fired) if fired >= 3 else 0.5
         return (rule.trial, -rate, matched_count_cache[rule.id], rule.id)
 
