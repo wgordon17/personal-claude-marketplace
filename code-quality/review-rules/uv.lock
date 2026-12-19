@@ -492,16 +492,16 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "anthropic", specifier = ">=2.3.0,<3" },
-    { name = "jsonschema", specifier = ">=4.23.0" },
-    { name = "pyyaml", specifier = ">=6.0.2" },
+    { name = "anthropic", specifier = "==2.6.0" },
+    { name = "jsonschema", specifier = "==4.26.0" },
+    { name = "pyyaml", specifier = "==6.0.3" },
 ]
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "pyright", specifier = ">=1.1.408" },
-    { name = "pytest", specifier = ">=8" },
-    { name = "ruff", specifier = ">=0.9" },
+    { name = "pyright", specifier = "==1.1.414" },
+    { name = "pytest", specifier = "==9.2.0" },
+    { name = "ruff", specifier = "==0.15.1" },
 ]
 
 [[package]]
