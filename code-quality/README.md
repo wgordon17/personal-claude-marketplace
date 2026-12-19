@@ -45,7 +45,7 @@ in the environment or `settings.json`.
 | `/summarize` | Distills project-memory artifacts and PRs into human-readable summaries; optionally audits and archives | Manual |
 | `/test-plan` | User-guided test plan generation with personas, Given/When/Then scenarios, manual UAT steps, and optional BDD .feature files | Manual |
 
-## Commands (4)
+## Commands (6)
 
 | Command | Description |
 |---------|-------------|
@@ -53,10 +53,12 @@ in the environment or `settings.json`.
 | `/code-quality:session-end` | Sync project memory before ending |
 | `/code-quality:review-project` | Comprehensive TODO validation |
 | `/code-quality:lsp-status` | Check LSP server status |
+| `/code-quality:rules-review` | Review, approve, edit, or retire learned review rules |
+| `/code-quality:rules-stats` | Show effectiveness counters, overdue reviews, and retirement suggestions for learned review rules |
 
 ## `review-rules` CLI
 
-The isolated Python package in `code-quality/review-rules/` provides the `review-rules` CLI for managing the local private store and validating learned review rules from the pinned `origin/main` commit of the private rules repository:
+The isolated Python package in `code-quality/review-rules/` provides the `review-rules` CLI for managing the local private store, selecting/recording learned review rules from the pinned `origin/main` commit of the private rules repository, and managing the rule lifecycle:
 
 ```bash
 UV_PROJECT_ENVIRONMENT="${REVIEW_RULES_VENV:-$HOME/.cache/review-rules/venv}" \
@@ -69,6 +71,34 @@ UV_PROJECT_ENVIRONMENT="${REVIEW_RULES_VENV:-$HOME/.cache/review-rules/venv}" \
 | `doctor` | Prune scratch dirs older than 1 day (without following symlinks), verify `0700`/`0600` modes via `lstat`, check `schema_version`, and report optional checks (`REVIEW_RULES_REPO`, `anthropic.key`, `gh auth status`, `spool.jsonl`) |
 | `scratch` | Create and print a `0700` per-run scratch directory under `~/.local/share/review-rules/scratch/<uuid>/` |
 | `lint` | Validate learned rule YAML files from pinned `refs/remotes/origin/main^{commit}` (`--no-fetch` skips `git fetch`), or locally via `--worktree` / `--dir PATH` |
+| `select` | Select and rank active learned rules for `--skill`, `--files-from`, and `--reviewer`, record the run and loaded rules in `review.db`, and emit per-reviewer `~~~learned-rules` checklist blocks and `{rules_banner}` |
+| `record` | Record verified findings from `--findings-file`, verify/redact source anchors, compute deterministic `finding_key`s, and mark findings suppressed by prior dismissals |
+| `outcome` | Record finding outcomes (`accepted`, `dismissed`, `fixed`) via `--outcomes-file` or single-item flags (forcing `weak` strength on `fix` and `dev-guard` carry-overs) and update `suppressions` |
+| `reconcile` | Infer weak `fixed` (`source=anchor-diff`) outcomes for earlier PR findings whose anchor line disappeared at the current `head_sha` |
+| `merge-check` | Query merged PRs via `gh` and upgrade weak `source=fix` outcomes to strong `accepted` (`source=merge`) once the flagged anchor is absent on the merge commit |
+| `finalize` | Mark a run `finalized` in `review.db` and safely remove its `0700` scratch directory |
+| `stats` | Display per-rule effectiveness counters (`loaded`, `fired`, `verified`, `false_positive`, `accepted`, `dismissed`, `last_fired`) and operational warnings (`open_runs`, `never_fired`, `overdue_review`, `invalid_citations_30d`) |
+| `show` | Inspect a rule's fields and current on-disk SHA-256 (`--no-fetch` optional) |
+| `recent-auto` | List active rules auto-activated since the last manual lifecycle commit |
+| `candidates` | List `candidate` rules enriched with DB evidence counts and `[EXCERPT-DATA]`-sanitized excerpts |
+| `approve` | Approve a `candidate` rule to `active` (`--expect-sha256`, optional `--edits-file`), commit, and push |
+| `edit` | Edit an `active` rule (or refresh `review_by` with `{}`) via `--edits-file`, commit, and push |
+| `reject` | Reject a `candidate` rule to `retired` with `--reason` / `--reason-file`, commit, and push |
+| `retire` | Retire an `active` rule with `--reason` / `--reason-file`, commit, and push |
+| `graduate` | Graduate active `trial` rules with at least one strong acceptance to `trial: false` (`--dry-run` supported) |
+| `suggestions` | Flag active rules with high dismissal/false-positive rates, unused loads, or overdue `review_by` dates |
+| `auto-activate` | Evaluate `candidate` rules against local DB evidence when `auto_activate = true` in `config.toml` (`--dry-run` supported) |
+| `seed list` | Walk a root directory (`os.walk(..., followlinks=False)` up to `--max-depth`), parse `LESSONS.md` entries, and emit redacted `seed-<16hex>` inventory |
+| `seed manual` | Compute a redacted `seed-<16hex>` entry for a specific `--source` and `--line` (`--text` avoids requiring gitignored files on disk) |
+| `seed commit` | Validate candidate rules from `--from-file` (plus optional `--message-file`), reject local paths/secrets/existing IDs, and commit/push via `lifecycle.commit_rule_changes` (`--dry-run` supported) |
+
+**`/pr-review` learned-rules integration:**
+
+- **Banner & graceful degradation:** Runs `select` into a `0700` scratch directory and prints `{rules_banner}` (`rules: <sha>, N loaded, run <run_id>` or `rules: unavailable (...)`), falling back without blocking the review if `review-rules` or `REVIEW_RULES_REPO` is unavailable.
+- **Merge-base project rules:** Reads `CLAUDE.md` and `CONTRIBUTING.md` exclusively from `{merge_base}` via `git cat-file -p` rather than from the untrusted PR head worktree.
+- **Suppression & `▸fk:` suffix:** Records findings before filtering (`record`), drops `suppressed: true` findings prior to `AskUserQuestion`, appends ` ▸fk:{finding_key}` to finding lines in the report, records `AskUserQuestion` answers (`outcome`), reconciles disappeared anchors (`reconcile`), and removes the scratch dir (`finalize`).
+- **`.txt` scratch payloads:** Changed-file lists, findings, outcomes, edits, and reasons are written with `.txt` extensions via `Write` (rather than `.json`/`.yaml` or shell interpolation) so `dev-guard`'s comment-narration guard does not block JSON payloads containing `#` or `https://`.
+- **Known `finding_key` determinism limits:** `finding_key` is a 32-hex SHA-256 prefix over normalized `(repo, path, cls, anchor_part, occurrence)` where `cls` is the cited rule ID (or `reviewer:category`) and `anchor_part` is the verified source line (falling back to `desc_sha256` when `line` is `null` or unavailable). Editing the anchored line, changing the cited rule or verifier category, or rewording a description under the fallback path produces a new `finding_key`.
 
 **Store security & permissions:**
 
@@ -82,7 +112,7 @@ UV_PROJECT_ENVIRONMENT="${REVIEW_RULES_VENV:-$HOME/.cache/review-rules/venv}" \
 ## Requirements
 
 - **At least one LSP plugin** — Required for `/lsp-navigation` (pyright-uvx, vtsls-npx, gopls-go, etc.).
-- **`uv` and `gh` CLI** — Required for running `review-rules` (`uv run --frozen`) and GitHub CLI checks in `review-rules doctor`.
+- **`uv` and `gh` CLI** — Required for running `review-rules` (`uv run --frozen`) and GitHub PR/auth/merge checks (`gh` in `review-rules doctor` and `review-rules merge-check`, as well as `/pr-review`).
 - **Context7 MCP** — Required for `/file-audit` library validation (deprecated APIs, wrong signatures).
 - **Serena MCP** — Optional. Enhances `/incremental-planning` Phase 1 and `/deep-research` Bridged mode with `get_symbols_overview`.
 - **Sequential-Thinking MCP** — Optional. Used in `/incremental-planning` and `/roadmap` for scope boundary reasoning.

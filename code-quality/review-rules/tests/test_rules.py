@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
@@ -9,6 +10,7 @@ import stat
 import subprocess
 import time
 import unicodedata
+from collections.abc import Iterator
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -303,6 +305,30 @@ class TestPinnedLoading:
         assert (store_dir / "rules-repo.lock").exists()
         assert stat.S_IMODE(os.lstat(store_dir / "rules-repo.lock").st_mode) == 0o600
 
+    def test_fetch_lock_timeout_falls_back_cleanly(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, rules_repo: RulesRepo
+    ) -> None:
+        store_dir = tmp_path / "store"
+        monkeypatch.setenv("REVIEW_RULES_DB", str(store_dir / "review.db"))
+        ensure_store_dir()
+
+        rules_repo.commit_file(
+            "rules/r-locked.yaml",
+            _dump_rule_yaml(_make_rule_dict("r-locked")),
+            push=True,
+        )
+
+        @contextlib.contextmanager
+        def _timeout_lock(*_args: Any, **_kwargs: Any) -> Iterator[None]:
+            raise TimeoutError("Timed out waiting for rules repo lock")
+            yield
+
+        monkeypatch.setattr("review_rules.rules.acquire_rules_repo_lock", _timeout_lock)
+        res = load_rules(rules_repo.path, fetch=True)
+        assert res.fetched is False
+        assert res.fetch_error == "Timed out waiting for rules repo lock"
+        assert [r.id for r in res.candidates] == ["r-locked"]
+
     def test_load_rules_batches_blobs_via_single_cat_file_call(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, rules_repo: RulesRepo
     ) -> None:
@@ -314,15 +340,15 @@ class TestPinnedLoading:
                 push=(idx == 4),
             )
 
-        orig_run = subprocess.run
+        orig_popen = subprocess.Popen
         git_cmds: list[list[str]] = []
 
-        def _spy_run(cmd: list[str], *args: Any, **kwargs: Any) -> Any:
+        def _spy_popen(cmd: list[str], *args: Any, **kwargs: Any) -> Any:
             if isinstance(cmd, list) and cmd and cmd[0] == "git":
                 git_cmds.append(cmd)
-            return orig_run(cmd, *args, **kwargs)
+            return orig_popen(cmd, *args, **kwargs)
 
-        monkeypatch.setattr(subprocess, "run", _spy_run)
+        monkeypatch.setattr(subprocess, "Popen", _spy_popen)
         res = load_rules(rules_repo.path, fetch=False)
         assert len(res.active) == 5
         cat_file_calls = [c for c in git_cmds if "cat-file" in c and "--batch" in c]

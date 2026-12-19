@@ -7,6 +7,8 @@ import errno
 import os
 import sqlite3
 import stat
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +26,7 @@ __all__ = [
     "StoreInsecure",
     "connect",
     "counters",
+    "transaction",
 ]
 
 SCHEMA_VERSION = 1
@@ -311,6 +314,21 @@ def _enforce_sidecar_0600(path: Path) -> None:
             os.fchmod(fd, 0o600)
     finally:
         os.close(fd)
+
+
+@contextmanager
+def transaction(conn: sqlite3.Connection) -> Iterator[None]:
+    """Execute a block inside an explicit BEGIN IMMEDIATE / COMMIT / ROLLBACK transaction."""
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+    except BaseException:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    else:
+        if conn.in_transaction:
+            conn.execute("COMMIT")
 
 
 def _current_schema_version(conn: sqlite3.Connection) -> int:
