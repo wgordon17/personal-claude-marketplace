@@ -33,7 +33,7 @@ All 14 plugins also ship dual manifests: Claude Code manifests in `<plugin>/.cla
 
 | Plugin | Description | Components | Docs |
 |--------|-------------|------------|------|
-| code-quality | Code quality agents, development utilities, and orchestration skills | 8 agents, 21 skills, 4 commands | [README](code-quality/README.md) |
+| code-quality | Code quality agents, development utilities, and orchestration skills | 8 agents, 21 skills, 6 commands | [README](code-quality/README.md) |
 
 **Prerequisite for `/swarm` and `/unfuck`:** these skills spawn multiple named teammates that
 communicate via `SendMessage`, which requires `CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1` to be set
@@ -77,6 +77,8 @@ in the environment or `settings.json`.
 - `/code-quality:session-end` - Sync project memory before ending
 - `/code-quality:review-project` - Comprehensive TODO validation
 - `/code-quality:lsp-status` - Check LSP server status
+- `/code-quality:rules-review` - Review, approve, edit, or retire learned review rules
+- `/code-quality:rules-stats` - Show effectiveness counters, overdue reviews, and retirement suggestions for learned review rules
 
 ### Git Tools
 
@@ -185,7 +187,7 @@ claude plugin install rust-analyzer-rustup@personal-claude-marketplace
 
 ### For All Non-LSP Plugins
 
-- **uv**: `brew install uv` or `pip install uv` — Required by dev-guard and chai-bot (all hooks use `uv run`), code-quality (test-runner, uv-python), git-tools (hook installation), fetchaller-mcp (`uvx --from git+`), and standup (`standup-tool` CLI via `uv run`)
+- **uv**: `brew install uv` or `pip install uv` — Required by dev-guard and chai-bot (all hooks use `uv run`), code-quality (`review-rules` CLI via `uv run --frozen`, `test-runner`, `uv-python`), git-tools (hook installation), fetchaller-mcp (`uvx --from git+`), and standup (`standup-tool` CLI via `uv run`)
 
 ### For GitHub MCP
 
@@ -273,8 +275,9 @@ Plugins in this marketplace have external tool requirements and optional MCP ser
 
 | Tool | Required By | Purpose |
 |------|------------|---------|
-| [`uv`](https://docs.astral.sh/uv/) | **All Python/MCP plugins** | dev-guard and chai-bot hooks (`uv run`), code-quality (`test-runner`, `uv-python`), git-tools (hook installation), fetchaller-mcp (`uvx --from git+`), standup (`standup-tool` CLI via `uv run`) |
+| [`uv`](https://docs.astral.sh/uv/) | **All Python/MCP plugins** | dev-guard and chai-bot hooks (`uv run`), code-quality (`review-rules` CLI via `uv run --frozen`, `test-runner`, `uv-python`), git-tools (hook installation), fetchaller-mcp (`uvx --from git+`), standup (`standup-tool` CLI via `uv run`) |
 | [`uv`](https://docs.astral.sh/uv/) | pyright-uvx | Runs Pyright via `uvx` |
+| [`gh`](https://cli.github.com/) | code-quality | PR metadata in `/pr-review`, auth checks in `review-rules doctor`, and merged-fix verification in `review-rules merge-check` |
 | [`git-branchless`](https://github.com/arxanas/git-branchless) | git-tools | `/git-history` skill, `/git-tools:review-commits` command |
 | [`betterleaks`](https://github.com/betterleaks/betterleaks) | git-tools | Global `prepare-commit-msg` secret scanner hook and rule-overlay compiler |
 | [`pre-commit`](https://pre-commit.com/) | git-tools | Defense-in-depth git hook scripts |
@@ -320,7 +323,7 @@ Rows = plugins, columns = dependencies. **HARD** = breaks without it. **soft** =
 
 | Plugin | LSP plugins | Context7 | Serena | seq-thinking | claude-mem | uv | pre-commit | git-branchless | Rovo MCP |
 |--------|-------------|----------|--------|-------------|-----------|-----|-----------|----------------|----------|
-| **code-quality** | soft | HARD | soft | soft | soft | soft | -- | -- | -- |
+| **code-quality** | soft | HARD | soft | soft | soft | HARD | -- | -- | -- |
 | **git-tools** | -- | soft | -- | -- | -- | HARD | soft | HARD | -- |
 | **dev-guard** | -- | -- | -- | -- | -- | HARD | -- | -- | -- |
 | **github-mcp** | -- | -- | -- | -- | -- | -- | -- | -- | -- |

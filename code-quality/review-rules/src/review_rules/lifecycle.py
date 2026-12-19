@@ -298,6 +298,60 @@ def _git_identity_env_overrides(resolved_repo: Path) -> dict[str, str]:
     return overrides
 
 
+def _validate_and_prepare_changes(
+    resolved_repo: Path,
+    changes: dict[str, dict[str, Any]],
+    rel_paths: Sequence[str],
+    stems: dict[str, str],
+    message: str,
+    expected_sha256: dict[str, str] | None,
+    *,
+    body_extra: str | None,
+    refuse_existing: bool,
+) -> tuple[dict[str, bytes], str]:
+    if refuse_existing:
+        for rel_path in rel_paths:
+            target = resolved_repo / rel_path
+            try:
+                os.lstat(target)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                raise LifecycleError(f"Cannot inspect {rel_path}: {exc}") from exc
+            raise LifecycleError(f"Rule already exists: {rel_path}")
+
+    if expected_sha256 is not None:
+        for rel_path, exp_hash in expected_sha256.items():
+            target = resolved_repo / rel_path
+            try:
+                raw = read_regular_nofollow(
+                    target, max_bytes=rules.MAX_RULE_BYTES, require_private=False
+                )
+            except FileNotFoundError as exc:
+                raise LifecycleError("rule changed since you reviewed it") from exc
+            except (OSError, ValueError, StoreInsecure) as exc:
+                raise LifecycleError(f"Cannot read {rel_path}: {exc}") from exc
+            if hashlib.sha256(raw).hexdigest() != exp_hash:
+                raise LifecycleError("rule changed since you reviewed it")
+
+    serialized: dict[str, bytes] = {}
+    for rel_path in rel_paths:
+        rule_dict = changes[rel_path]
+        if not isinstance(rule_dict, dict):
+            raise LifecycleError(f"Rule payload for {rel_path} must be a mapping")
+        errs = rules.validate_rule(rule_dict, stems[rel_path])
+        if errs:
+            raise LifecycleError(f"Rule validation failed for {rel_path}: {'; '.join(errs)}")
+        _check_all_rule_strings_redaction(rule_dict)
+        yaml_bytes = yaml.safe_dump(rule_dict, sort_keys=False, allow_unicode=True).encode("utf-8")
+        if len(yaml_bytes) > rules.MAX_RULE_BYTES:
+            raise LifecycleError(f"Serialized {rel_path} exceeds {rules.MAX_RULE_BYTES} bytes")
+        serialized[rel_path] = yaml_bytes
+
+    full_commit_msg = _build_commit_message(message, changes, body_extra)
+    return serialized, full_commit_msg
+
+
 def commit_rule_changes(
     repo: Path | os.PathLike[str],
     changes: dict[str, dict[str, Any]],
@@ -306,6 +360,8 @@ def commit_rule_changes(
     *,
     body_extra: str | None = None,
     lock_timeout: float = 30.0,
+    refuse_existing: bool = False,
+    dry_run: bool = False,
 ) -> CommitResult:
     """Validate, redact, atomically write, commit, and push rule changes to origin main."""
     if not changes:
@@ -323,11 +379,33 @@ def commit_rule_changes(
             if exp_path not in changes:
                 raise LifecycleError(f"expected_sha256 contains path not in changes: {exp_path}")
 
+    repo_path = Path(repo)
+    if dry_run:
+        resolved_repo = _verify_repo_structure(
+            repo_path, rel_paths, require_clean=False, check_schema=True
+        )
+        _validate_and_prepare_changes(
+            resolved_repo,
+            changes,
+            rel_paths,
+            stems,
+            message,
+            expected_sha256,
+            body_extra=body_extra,
+            refuse_existing=refuse_existing,
+        )
+        return CommitResult(
+            committed=False,
+            pushed=False,
+            commit_sha=None,
+            paths=tuple(rel_paths),
+            message=message.strip(),
+        )
+
     ensure_store_dir()
     try:
         lock_ctx = rules.acquire_rules_repo_lock(timeout=lock_timeout)
         with lock_ctx:
-            repo_path = Path(repo)
             resolved_repo = _verify_repo_structure(
                 repo_path, rel_paths, require_clean=True, check_schema=False
             )
@@ -338,41 +416,16 @@ def commit_rule_changes(
                 repo_path, rel_paths, require_clean=False, check_schema=True
             )
 
-            if expected_sha256 is not None:
-                for rel_path, exp_hash in expected_sha256.items():
-                    target = resolved_repo / rel_path
-                    try:
-                        raw = read_regular_nofollow(
-                            target, max_bytes=rules.MAX_RULE_BYTES, require_private=False
-                        )
-                    except FileNotFoundError as exc:
-                        raise LifecycleError("rule changed since you reviewed it") from exc
-                    except (OSError, ValueError, StoreInsecure) as exc:
-                        raise LifecycleError(f"Cannot read {rel_path}: {exc}") from exc
-                    if hashlib.sha256(raw).hexdigest() != exp_hash:
-                        raise LifecycleError("rule changed since you reviewed it")
-
-            serialized: dict[str, bytes] = {}
-            for rel_path in rel_paths:
-                rule_dict = changes[rel_path]
-                if not isinstance(rule_dict, dict):
-                    raise LifecycleError(f"Rule payload for {rel_path} must be a mapping")
-                errs = rules.validate_rule(rule_dict, stems[rel_path])
-                if errs:
-                    raise LifecycleError(
-                        f"Rule validation failed for {rel_path}: {'; '.join(errs)}"
-                    )
-                _check_all_rule_strings_redaction(rule_dict)
-                yaml_bytes = yaml.safe_dump(rule_dict, sort_keys=False, allow_unicode=True).encode(
-                    "utf-8"
-                )
-                if len(yaml_bytes) > rules.MAX_RULE_BYTES:
-                    raise LifecycleError(
-                        f"Serialized {rel_path} exceeds {rules.MAX_RULE_BYTES} bytes"
-                    )
-                serialized[rel_path] = yaml_bytes
-
-            full_commit_msg = _build_commit_message(message, changes, body_extra)
+            serialized, full_commit_msg = _validate_and_prepare_changes(
+                resolved_repo,
+                changes,
+                rel_paths,
+                stems,
+                message,
+                expected_sha256,
+                body_extra=body_extra,
+                refuse_existing=refuse_existing,
+            )
 
             snapshots: dict[Path, bytes | None] = {}
             for rel_path in rel_paths:
