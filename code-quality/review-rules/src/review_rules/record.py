@@ -36,7 +36,7 @@ from review_rules.paths import (
 )
 from review_rules.redact import redact_event
 from review_rules.reviewers import resolve_reviewer
-from review_rules.rules import RulesUnavailable, load_rules, run_git
+from review_rules.rules import RulesUnavailable, load_rules, run_git, run_git_bytes
 from review_rules.select import resolve_repo
 
 __all__ = [
@@ -172,70 +172,152 @@ def run_safe_git(
     )
 
 
+_LS_TREE_BATCH_SIZE = 200
+
+
+def _inspect_committed_files(
+    repo_path: Path,
+    head_sha: str,
+    rel_paths: Sequence[str],
+) -> dict[str, tuple[str, str | None]]:
+    """Safely inspect committed blobs at head_sha in batched git subprocess calls.
+
+    Returns a mapping from each requested rel_path to ('ok', text), ('missing', None)
+    when the path is absent in head_sha's tree, or ('unavailable', None) when non-blob,
+    >2 MB, non-UTF-8, or git fails.
+    """
+    unique_paths = list(dict.fromkeys(rel_paths))
+    if not unique_paths:
+        return {}
+
+    validate_sha(head_sha)
+    for rel_path in unique_paths:
+        validate_repo_relpath(rel_path, reject_dot_git=True)
+
+    results: dict[str, tuple[str, str | None]] = {}
+    to_read: list[tuple[str, str]] = []
+
+    for start in range(0, len(unique_paths), _LS_TREE_BATCH_SIZE):
+        chunk = unique_paths[start : start + _LS_TREE_BATCH_SIZE]
+        try:
+            ls_proc = run_safe_git(
+                repo_path,
+                ["ls-tree", "-l", "-z", head_sha, "--", *chunk],
+                timeout=10.0,
+            )
+        except (OSError, subprocess.TimeoutExpired, UnicodeDecodeError):
+            for rel_path in chunk:
+                results[rel_path] = ("unavailable", None)
+            continue
+
+        if ls_proc.returncode != 0:
+            for rel_path in chunk:
+                results[rel_path] = ("unavailable", None)
+            continue
+
+        entries_by_path: dict[str, tuple[str, str, str, str] | None] = {}
+        for entry in ls_proc.stdout.split("\0"):
+            if not entry:
+                continue
+            meta_part, sep, entry_path = entry.partition("\t")
+            if not sep:
+                continue
+            parts = meta_part.split()
+            if len(parts) != 4:
+                entries_by_path[entry_path] = None
+            else:
+                entries_by_path[entry_path] = (parts[0], parts[1], parts[2], parts[3])
+
+        for rel_path in chunk:
+            if rel_path not in entries_by_path:
+                results[rel_path] = ("missing", None)
+                continue
+            parsed = entries_by_path[rel_path]
+            if parsed is None:
+                results[rel_path] = ("unavailable", None)
+                continue
+            mode, obj_type, oid, size_str = parsed
+            if mode not in {"100644", "100755"} or obj_type != "blob":
+                results[rel_path] = ("unavailable", None)
+                continue
+            try:
+                blob_size = int(size_str)
+            except ValueError:
+                results[rel_path] = ("unavailable", None)
+                continue
+            if blob_size < 0 or blob_size > MAX_FILE_READ_BYTES:
+                results[rel_path] = ("unavailable", None)
+                continue
+            to_read.append((rel_path, oid))
+
+    if not to_read:
+        return results
+
+    unique_oids = list(dict.fromkeys(oid for _path, oid in to_read))
+    stdin_payload = "".join(f"{oid}\n" for oid in unique_oids).encode("ascii")
+    oid_results: dict[str, tuple[str, str | None]] = {}
+
+    try:
+        batch_proc = run_git_bytes(
+            repo_path,
+            ["cat-file", "--batch"],
+            timeout=10.0,
+            input_bytes=stdin_payload,
+            ceiling=False,
+            extra_config=("diff.external=", "core.pager=cat"),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        batch_proc = None
+
+    if batch_proc is not None and batch_proc.returncode == 0:
+        raw = batch_proc.stdout
+        pos = 0
+        total = len(raw)
+        for expected_oid in unique_oids:
+            nl_idx = raw.find(b"\n", pos)
+            if nl_idx == -1:
+                break
+            header = raw[pos:nl_idx].decode("utf-8", errors="replace")
+            pos = nl_idx + 1
+            if header.endswith(" missing"):
+                oid_results[expected_oid] = ("missing", None)
+                continue
+            hdr_parts = header.split()
+            if len(hdr_parts) != 3 or hdr_parts[0] != expected_oid or hdr_parts[1] != "blob":
+                break
+            try:
+                blob_size = int(hdr_parts[2])
+            except ValueError:
+                break
+            if blob_size < 0 or pos + blob_size > total:
+                break
+            blob_bytes = raw[pos : pos + blob_size]
+            pos += blob_size
+            if pos < total and raw[pos : pos + 1] == b"\n":
+                pos += 1
+            if len(blob_bytes) > MAX_FILE_READ_BYTES:
+                oid_results[expected_oid] = ("unavailable", None)
+                continue
+            try:
+                text = blob_bytes.decode("utf-8", errors="strict")
+            except UnicodeDecodeError:
+                oid_results[expected_oid] = ("unavailable", None)
+                continue
+            oid_results[expected_oid] = ("ok", text)
+
+    for rel_path, oid in to_read:
+        results[rel_path] = oid_results.get(oid, ("unavailable", None))
+
+    return results
+
+
 def _inspect_committed_file(
     repo_path: Path,
     head_sha: str,
     rel_path: str,
 ) -> tuple[str, str | None]:
-    """Safely inspect a committed blob at head_sha:rel_path.
-
-    Returns ('ok', text), ('missing', None) when the path is absent in head_sha's tree,
-    or ('unavailable', None) when non-blob, >2 MB, or git fails.
-    """
-    validate_sha(head_sha)
-    validate_repo_relpath(rel_path, reject_dot_git=True)
-    try:
-        ls_proc = run_safe_git(
-            repo_path,
-            ["ls-tree", "-l", "-z", head_sha, "--", rel_path],
-            timeout=10.0,
-        )
-    except (OSError, subprocess.TimeoutExpired, UnicodeDecodeError):
-        return "unavailable", None
-
-    if ls_proc.returncode != 0:
-        return "unavailable", None
-
-    matched_entry: tuple[str, str, str] | None = None
-    for entry in ls_proc.stdout.split("\0"):
-        if not entry:
-            continue
-        meta_part, sep, entry_path = entry.partition("\t")
-        if not sep or entry_path != rel_path:
-            continue
-        parts = meta_part.split()
-        if len(parts) != 4:
-            return "unavailable", None
-        matched_entry = (parts[0], parts[1], parts[3])
-        break
-
-    if matched_entry is None:
-        return "missing", None
-
-    mode, obj_type, size_str = matched_entry
-    if mode not in {"100644", "100755"} or obj_type != "blob":
-        return "unavailable", None
-    try:
-        blob_size = int(size_str)
-    except ValueError:
-        return "unavailable", None
-    if blob_size < 0 or blob_size > MAX_FILE_READ_BYTES:
-        return "unavailable", None
-
-    try:
-        show_proc = run_safe_git(
-            repo_path,
-            ["show", "--no-textconv", "--no-ext-diff", f"{head_sha}:{rel_path}"],
-            timeout=10.0,
-        )
-    except (OSError, subprocess.TimeoutExpired, UnicodeDecodeError):
-        return "unavailable", None
-
-    if show_proc.returncode != 0:
-        return "unavailable", None
-    if len(show_proc.stdout.encode("utf-8", errors="replace")) > MAX_FILE_READ_BYTES:
-        return "unavailable", None
-    return "ok", show_proc.stdout
+    """Safely inspect a committed blob at head_sha:rel_path."""
+    return _inspect_committed_files(repo_path, head_sha, [rel_path])[rel_path]
 
 
 def _read_committed_file(repo_path: Path, head_sha: str, rel_path: str) -> str | None:
@@ -675,6 +757,12 @@ def record_findings(
                 continue
 
         file_cache: dict[str, str | None] = {}
+        if repo_path is not None and not worktree_anchors and head_sha is not None:
+            unique_paths = list(dict.fromkeys(item["path"] for item in validated_items))
+            if unique_paths:
+                inspected = _inspect_committed_files(repo_path, head_sha, unique_paths)
+                for norm_path, (status, text) in inspected.items():
+                    file_cache[norm_path] = text if status == "ok" else None
         seen_keys: set[str] = set()
         db_rows: list[tuple[Any, ...]] = []
         results: list[dict[str, Any]] = []
@@ -1332,8 +1420,9 @@ def reconcile_run(
         ).fetchall()
 
         seen_keys: set[str] = set()
-        file_cache: dict[str, tuple[str, str | None]] = {}
-        fixed_keys: list[str] = []
+        valid_candidates: list[tuple[str, str, str]] = []
+        unique_paths: list[str] = []
+        seen_paths: set[str] = set()
 
         for row in candidates:
             fk = str(row["finding_key"])
@@ -1348,8 +1437,15 @@ def reconcile_run(
             except ValueError:
                 continue
 
-            if rel_path not in file_cache:
-                file_cache[rel_path] = _inspect_committed_file(repo_path, validated_sha, rel_path)
+            valid_candidates.append((fk, rel_path, stored_anchor))
+            if rel_path not in seen_paths:
+                seen_paths.add(rel_path)
+                unique_paths.append(rel_path)
+
+        file_cache = _inspect_committed_files(repo_path, validated_sha, unique_paths)
+        fixed_keys: list[str] = []
+
+        for fk, rel_path, stored_anchor in valid_candidates:
             status, file_text = file_cache[rel_path]
             if status == "missing" or (
                 status == "ok"
@@ -1824,6 +1920,263 @@ def _process_merged_pr(
                     counts["merged"] += 1
 
 
+def _collect_merge_check_candidates(
+    conn: sqlite3.Connection,
+    *,
+    filter_repo: str | None,
+) -> tuple[
+    list[str],
+    dict[str, sqlite3.Row],
+    dict[str, list[tuple[str, str, str]]],
+]:
+    """Load weak fix outcomes, attribute them to eligible runs, and cap to MAX_MERGE_CHECK_RUNS."""
+    raw_outcomes = conn.execute(
+        """
+        SELECT o.finding_key, o.run_id, o.repo, o.branch
+        FROM outcomes o
+        WHERE o.kind = 'accepted'
+          AND o.strength = 'weak'
+          AND o.source = 'fix'
+          AND NOT EXISTS (
+              SELECT 1 FROM outcomes m
+              WHERE m.finding_key = o.finding_key AND m.source = 'merge'
+          )
+        ORDER BY o.rowid ASC
+        """
+    ).fetchall()
+
+    all_fks = list(dict.fromkeys(str(r["finding_key"]) for r in raw_outcomes))
+    all_out_run_ids = list(
+        dict.fromkeys(str(r["run_id"]) for r in raw_outcomes if r["run_id"] is not None)
+    )
+
+    runs_by_id: dict[str, sqlite3.Row] = {}
+    for start in range(0, len(all_out_run_ids), 500):
+        chunk = all_out_run_ids[start : start + 500]
+        placeholders = ",".join("?" for _ in chunk)
+        for r in conn.execute(
+            f"""
+            SELECT r.run_id, r.repo, COALESCE(r.pr, mc.pr) AS pr, r.branch, r.started_at,
+                   mc.state AS mc_state, mc.attempts AS mc_attempts,
+                   mc.checked_at AS mc_checked_at
+            FROM runs r
+            LEFT JOIN merge_checks mc ON mc.run_id = r.run_id
+            WHERE r.run_id IN ({placeholders})
+            """,
+            tuple(chunk),
+        ):
+            runs_by_id[str(r["run_id"])] = r
+
+    findings_by_run_fk: dict[tuple[str, str], sqlite3.Row] = {}
+    latest_by_fk_repo_branch: dict[tuple[str, str, str], sqlite3.Row] = {}
+    for start in range(0, len(all_fks), 500):
+        chunk = all_fks[start : start + 500]
+        placeholders = ",".join("?" for _ in chunk)
+        for r in conn.execute(
+            f"""
+            SELECT r.run_id, r.repo, COALESCE(r.pr, mc.pr) AS pr, r.branch, r.started_at,
+                   mc.state AS mc_state, mc.attempts AS mc_attempts,
+                   mc.checked_at AS mc_checked_at,
+                   f.finding_key AS finding_key,
+                   f.path AS path, f.anchor AS anchor, f.anchor_verified AS anchor_verified
+            FROM findings f
+            JOIN runs r ON r.run_id = f.run_id
+            LEFT JOIN merge_checks mc ON mc.run_id = r.run_id
+            WHERE f.finding_key IN ({placeholders})
+            ORDER BY r.started_at DESC, r.rowid DESC
+            """,
+            tuple(chunk),
+        ):
+            r_id = str(r["run_id"])
+            r_fk = str(r["finding_key"])
+            findings_by_run_fk[(r_id, r_fk)] = r
+            if r["repo"] is not None and r["branch"] is not None and r["branch"] != "":
+                rb_key = (r_fk, str(r["repo"]).lower(), str(r["branch"]))
+                if rb_key not in latest_by_fk_repo_branch:
+                    latest_by_fk_repo_branch[rb_key] = r
+
+    run_info: dict[str, sqlite3.Row] = {}
+    run_findings: dict[str, list[tuple[str, str, str]]] = {}
+    seen_run_fk: set[tuple[str, str]] = set()
+
+    for row in raw_outcomes:
+        fk = str(row["finding_key"])
+        out_run_id = str(row["run_id"]) if row["run_id"] is not None else None
+        out_repo = str(row["repo"]) if row["repo"] is not None else None
+        out_branch = str(row["branch"]) if row["branch"] is not None else None
+
+        attributed_run: sqlite3.Row | None = (
+            runs_by_id.get(out_run_id) if out_run_id is not None else None
+        )
+        finding_row: sqlite3.Row | None = (
+            findings_by_run_fk.get((out_run_id, fk))
+            if attributed_run is not None and out_run_id is not None
+            else None
+        )
+
+        if finding_row is None:
+            fb_repo = out_repo or (
+                str(attributed_run["repo"])
+                if attributed_run is not None and attributed_run["repo"] is not None
+                else None
+            )
+            fb_branch = out_branch or (
+                str(attributed_run["branch"])
+                if attributed_run is not None and attributed_run["branch"] is not None
+                else None
+            )
+            if fb_repo is not None and fb_branch is not None and fb_branch != "":
+                matched = latest_by_fk_repo_branch.get((fk, fb_repo.lower(), fb_branch))
+                if matched is not None:
+                    attributed_run = matched
+                    finding_row = matched
+
+        if attributed_run is None or finding_row is None:
+            continue
+        if finding_row["anchor"] is None or int(finding_row["anchor_verified"]) != 1:
+            continue
+        if finding_row["path"] is None:
+            continue
+
+        if attributed_run["mc_state"] in _TERMINAL_MERGE_STATES:
+            continue
+
+        run_repo = str(attributed_run["repo"]) if attributed_run["repo"] is not None else None
+        if filter_repo is not None and (
+            run_repo is None or run_repo.lower() != filter_repo.lower()
+        ):
+            continue
+
+        rid = str(attributed_run["run_id"])
+        run_info[rid] = attributed_run
+        if (rid, fk) not in seen_run_fk:
+            seen_run_fk.add((rid, fk))
+            run_findings.setdefault(rid, []).append(
+                (fk, str(finding_row["path"]), str(finding_row["anchor"]))
+            )
+
+    ordered_run_ids = sorted(
+        run_info.keys(),
+        key=lambda rid: (
+            str(run_info[rid]["mc_checked_at"] or ""),
+            str(run_info[rid]["started_at"]),
+            rid,
+        ),
+    )[:MAX_MERGE_CHECK_RUNS]
+    return ordered_run_ids, run_info, run_findings
+
+
+def _view_and_dispatch_pr(
+    conn: sqlite3.Connection,
+    *,
+    run_id: str,
+    pr_num: int,
+    valid_repo: str,
+    branch: str | None,
+    prev_attempts: int,
+    started_at_dt: datetime,
+    findings_list: list[tuple[str, str, str]],
+    pr_view_cache: dict[tuple[str, int], dict[str, Any] | None],
+    file_fetch_cache: dict[tuple[str, str, str], tuple[str, str | None]],
+    now_iso: str,
+    counts: dict[str, int],
+) -> None:
+    """Fetch PR state via cached gh pr view and apply the matching merge_checks transition."""
+    view_key = (valid_repo.lower(), pr_num)
+    if view_key not in pr_view_cache:
+        try:
+            view_proc = _run_gh_command(
+                [
+                    "pr",
+                    "view",
+                    str(pr_num),
+                    f"-R={valid_repo}",
+                    "--json",
+                    "state,mergedAt,mergeCommit",
+                ]
+            )
+            if view_proc.returncode != 0:
+                pr_view_cache[view_key] = None
+            else:
+                parsed_view = json.loads(view_proc.stdout)
+                pr_view_cache[view_key] = parsed_view if isinstance(parsed_view, dict) else None
+        except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
+            pr_view_cache[view_key] = None
+
+    pr_info = pr_view_cache[view_key]
+    if pr_info is None:
+        _record_merge_error(
+            conn,
+            run_id=run_id,
+            pr=pr_num,
+            checked_at=now_iso,
+            counts=counts,
+        )
+        return
+
+    pr_state = pr_info.get("state")
+    if pr_state == "OPEN":
+        with db.transaction(conn):
+            live = conn.execute(
+                "SELECT state FROM merge_checks WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+            if (live is None or live["state"] == "open") and _upsert_merge_check(
+                conn,
+                run_id=run_id,
+                pr=pr_num,
+                state="open",
+                attempts=0,
+                checked_at=now_iso,
+            ):
+                counts["open"] += 1
+        return
+
+    if pr_state == "CLOSED":
+        with db.transaction(conn):
+            live = conn.execute(
+                "SELECT state, attempts FROM merge_checks WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+            if live is None or live["state"] == "open":
+                cur_attempts = int(live["attempts"]) if live is not None else prev_attempts
+                if _upsert_merge_check(
+                    conn,
+                    run_id=run_id,
+                    pr=pr_num,
+                    state="closed",
+                    attempts=cur_attempts,
+                    checked_at=now_iso,
+                ):
+                    counts["closed"] += 1
+        return
+
+    if pr_state != "MERGED":
+        _record_merge_error(
+            conn,
+            run_id=run_id,
+            pr=pr_num,
+            checked_at=now_iso,
+            counts=counts,
+        )
+        return
+
+    _process_merged_pr(
+        conn,
+        run_id=run_id,
+        pr_num=pr_num,
+        valid_repo=valid_repo,
+        branch=branch,
+        prev_attempts=prev_attempts,
+        started_at_dt=started_at_dt,
+        pr_info=pr_info,
+        findings_list=findings_list,
+        file_fetch_cache=file_fetch_cache,
+        now_iso=now_iso,
+        counts=counts,
+    )
+
+
 def merge_check(
     *,
     repo: str | None = None,
@@ -1842,140 +2195,9 @@ def merge_check(
 
     conn = db.connect()
     try:
-        raw_outcomes = conn.execute(
-            """
-            SELECT o.finding_key, o.run_id, o.repo, o.branch
-            FROM outcomes o
-            WHERE o.kind = 'accepted'
-              AND o.strength = 'weak'
-              AND o.source = 'fix'
-              AND NOT EXISTS (
-                  SELECT 1 FROM outcomes m
-                  WHERE m.finding_key = o.finding_key AND m.source = 'merge'
-              )
-            ORDER BY o.rowid ASC
-            """
-        ).fetchall()
-
-        all_fks = list(dict.fromkeys(str(r["finding_key"]) for r in raw_outcomes))
-        all_out_run_ids = list(
-            dict.fromkeys(str(r["run_id"]) for r in raw_outcomes if r["run_id"] is not None)
+        ordered_run_ids, run_info, run_findings = _collect_merge_check_candidates(
+            conn, filter_repo=filter_repo
         )
-
-        runs_by_id: dict[str, sqlite3.Row] = {}
-        for start in range(0, len(all_out_run_ids), 500):
-            chunk = all_out_run_ids[start : start + 500]
-            placeholders = ",".join("?" for _ in chunk)
-            for r in conn.execute(
-                f"""
-                SELECT r.run_id, r.repo, COALESCE(r.pr, mc.pr) AS pr, r.branch, r.started_at,
-                       mc.state AS mc_state, mc.attempts AS mc_attempts,
-                       mc.checked_at AS mc_checked_at
-                FROM runs r
-                LEFT JOIN merge_checks mc ON mc.run_id = r.run_id
-                WHERE r.run_id IN ({placeholders})
-                """,
-                tuple(chunk),
-            ):
-                runs_by_id[str(r["run_id"])] = r
-
-        findings_by_run_fk: dict[tuple[str, str], sqlite3.Row] = {}
-        latest_by_fk_repo_branch: dict[tuple[str, str, str], sqlite3.Row] = {}
-        for start in range(0, len(all_fks), 500):
-            chunk = all_fks[start : start + 500]
-            placeholders = ",".join("?" for _ in chunk)
-            for r in conn.execute(
-                f"""
-                SELECT r.run_id, r.repo, COALESCE(r.pr, mc.pr) AS pr, r.branch, r.started_at,
-                       mc.state AS mc_state, mc.attempts AS mc_attempts,
-                       mc.checked_at AS mc_checked_at,
-                       f.finding_key AS finding_key,
-                       f.path AS path, f.anchor AS anchor, f.anchor_verified AS anchor_verified
-                FROM findings f
-                JOIN runs r ON r.run_id = f.run_id
-                LEFT JOIN merge_checks mc ON mc.run_id = r.run_id
-                WHERE f.finding_key IN ({placeholders})
-                ORDER BY r.started_at DESC, r.rowid DESC
-                """,
-                tuple(chunk),
-            ):
-                r_id = str(r["run_id"])
-                r_fk = str(r["finding_key"])
-                findings_by_run_fk[(r_id, r_fk)] = r
-                if r["repo"] is not None and r["branch"] is not None and r["branch"] != "":
-                    rb_key = (r_fk, str(r["repo"]).lower(), str(r["branch"]))
-                    if rb_key not in latest_by_fk_repo_branch:
-                        latest_by_fk_repo_branch[rb_key] = r
-
-        run_info: dict[str, sqlite3.Row] = {}
-        run_findings: dict[str, list[tuple[str, str, str]]] = {}
-        seen_run_fk: set[tuple[str, str]] = set()
-
-        for row in raw_outcomes:
-            fk = str(row["finding_key"])
-            out_run_id = str(row["run_id"]) if row["run_id"] is not None else None
-            out_repo = str(row["repo"]) if row["repo"] is not None else None
-            out_branch = str(row["branch"]) if row["branch"] is not None else None
-
-            attributed_run: sqlite3.Row | None = (
-                runs_by_id.get(out_run_id) if out_run_id is not None else None
-            )
-            finding_row: sqlite3.Row | None = (
-                findings_by_run_fk.get((out_run_id, fk))
-                if attributed_run is not None and out_run_id is not None
-                else None
-            )
-
-            if finding_row is None:
-                fb_repo = out_repo or (
-                    str(attributed_run["repo"])
-                    if attributed_run is not None and attributed_run["repo"] is not None
-                    else None
-                )
-                fb_branch = out_branch or (
-                    str(attributed_run["branch"])
-                    if attributed_run is not None and attributed_run["branch"] is not None
-                    else None
-                )
-                if fb_repo is not None and fb_branch is not None and fb_branch != "":
-                    matched = latest_by_fk_repo_branch.get((fk, fb_repo.lower(), fb_branch))
-                    if matched is not None:
-                        attributed_run = matched
-                        finding_row = matched
-
-            if attributed_run is None or finding_row is None:
-                continue
-            if finding_row["anchor"] is None or int(finding_row["anchor_verified"]) != 1:
-                continue
-            if finding_row["path"] is None:
-                continue
-
-            mc_state = attributed_run["mc_state"]
-            if mc_state in _TERMINAL_MERGE_STATES:
-                continue
-
-            run_repo = str(attributed_run["repo"]) if attributed_run["repo"] is not None else None
-            if filter_repo is not None and (
-                run_repo is None or run_repo.lower() != filter_repo.lower()
-            ):
-                continue
-
-            rid = str(attributed_run["run_id"])
-            run_info[rid] = attributed_run
-            if (rid, fk) not in seen_run_fk:
-                seen_run_fk.add((rid, fk))
-                run_findings.setdefault(rid, []).append(
-                    (fk, str(finding_row["path"]), str(finding_row["anchor"]))
-                )
-
-        ordered_run_ids = sorted(
-            run_info.keys(),
-            key=lambda rid: (
-                str(run_info[rid]["mc_checked_at"] or ""),
-                str(run_info[rid]["started_at"]),
-                rid,
-            ),
-        )[:MAX_MERGE_CHECK_RUNS]
 
         default_branch_cache: dict[str, str | None] = {}
         pr_view_cache: dict[tuple[str, int], dict[str, Any] | None] = {}
@@ -2064,88 +2286,7 @@ def merge_check(
                 )
                 continue
 
-            view_key = (valid_repo.lower(), pr_num)
-            if view_key not in pr_view_cache:
-                try:
-                    view_proc = _run_gh_command(
-                        [
-                            "pr",
-                            "view",
-                            str(pr_num),
-                            f"-R={valid_repo}",
-                            "--json",
-                            "state,mergedAt,mergeCommit",
-                        ]
-                    )
-                    if view_proc.returncode != 0:
-                        pr_view_cache[view_key] = None
-                    else:
-                        parsed_view = json.loads(view_proc.stdout)
-                        pr_view_cache[view_key] = (
-                            parsed_view if isinstance(parsed_view, dict) else None
-                        )
-                except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
-                    pr_view_cache[view_key] = None
-
-            pr_info = pr_view_cache[view_key]
-            if pr_info is None:
-                _record_merge_error(
-                    conn,
-                    run_id=rid,
-                    pr=pr_num,
-                    checked_at=now_iso,
-                    counts=counts,
-                )
-                continue
-
-            pr_state = pr_info.get("state")
-            if pr_state == "OPEN":
-                with db.transaction(conn):
-                    live = conn.execute(
-                        "SELECT state FROM merge_checks WHERE run_id = ?",
-                        (rid,),
-                    ).fetchone()
-                    if (live is None or live["state"] == "open") and _upsert_merge_check(
-                        conn,
-                        run_id=rid,
-                        pr=pr_num,
-                        state="open",
-                        attempts=0,
-                        checked_at=now_iso,
-                    ):
-                        counts["open"] += 1
-                continue
-
-            if pr_state == "CLOSED":
-                with db.transaction(conn):
-                    live = conn.execute(
-                        "SELECT state, attempts FROM merge_checks WHERE run_id = ?",
-                        (rid,),
-                    ).fetchone()
-                    if live is None or live["state"] == "open":
-                        cur_attempts = int(live["attempts"]) if live is not None else prev_attempts
-                        if _upsert_merge_check(
-                            conn,
-                            run_id=rid,
-                            pr=pr_num,
-                            state="closed",
-                            attempts=cur_attempts,
-                            checked_at=now_iso,
-                        ):
-                            counts["closed"] += 1
-                continue
-
-            if pr_state != "MERGED":
-                _record_merge_error(
-                    conn,
-                    run_id=rid,
-                    pr=pr_num,
-                    checked_at=now_iso,
-                    counts=counts,
-                )
-                continue
-
-            _process_merged_pr(
+            _view_and_dispatch_pr(
                 conn,
                 run_id=rid,
                 pr_num=pr_num,
@@ -2153,8 +2294,8 @@ def merge_check(
                 branch=branch,
                 prev_attempts=prev_attempts,
                 started_at_dt=started_at_dt,
-                pr_info=pr_info,
                 findings_list=run_findings[rid],
+                pr_view_cache=pr_view_cache,
                 file_fetch_cache=file_fetch_cache,
                 now_iso=now_iso,
                 counts=counts,
@@ -2306,11 +2447,19 @@ def get_stats(
             loaded_rules = None
 
         if loaded_rules is not None:
-            counters_by_id = {entry["rule_id"]: entry for entry in rules_list}
+            if rule_id is None:
+                counters_by_id: dict[str, dict[str, Any]] = {
+                    entry["rule_id"]: entry for entry in rules_list
+                }
+            elif loaded_rules.active:
+                counters_by_id = {
+                    str(r["rule_id"]): {"loaded": int(r["loaded"]), "fired": int(r["fired"])}
+                    for r in conn.execute("SELECT rule_id, loaded, fired FROM rule_counters")
+                }
+            else:
+                counters_by_id = {}
             for rule in sorted(loaded_rules.active, key=lambda r: r.id):
                 c = counters_by_id.get(rule.id)
-                if c is None and rule_id is not None:
-                    c = db.counters(conn, rule.id)
                 if c is not None and int(c["loaded"]) >= 10 and int(c["fired"]) == 0:
                     never_fired.append({"rule_id": rule.id, "loaded": int(c["loaded"])})
                 try:

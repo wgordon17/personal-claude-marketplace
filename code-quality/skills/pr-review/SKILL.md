@@ -288,7 +288,7 @@ principle as the Fixer verification protocol in `[{skill_dir}/../../references/f
 
 ### Categorize
 
-The verifier assigns each finding to one of the 7 categories defined in `reviewer-prompts.md`: `Testing Gaps`, `Correctness`, `Security`, `Architecture`, `Decisions Needed`, `Performance`, or `Style & Conventions`.
+The verifier assigns each finding to one of the 7 categories defined in `[{skill_dir}/references/reviewer-prompts.md](./references/reviewer-prompts.md)`: `Testing Gaps`, `Correctness`, `Security`, `Architecture`, `Decisions Needed`, `Performance`, or `Style & Conventions`.
 
 ### Record Findings
 

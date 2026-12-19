@@ -6,7 +6,9 @@ import hashlib
 import io
 import json
 import os
+import sqlite3
 import subprocess
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -1075,6 +1077,63 @@ def test_outcome_dp_carry_over_detection_and_validation(
     conn = db.connect()
     try:
         assert conn.execute("SELECT COUNT(*) FROM suppressions").fetchone()[0] == 0
+    finally:
+        conn.close()
+
+    # Same dp carry-over check when run_id is omitted (resolves started_at via latest_started_cache)
+    monkeypatch.chdir(repo_dir)
+    res_no_run = record_outcomes(
+        [
+            {
+                "finding_key": fk,
+                "kind": "dismissed",
+                "strength": "strong",
+                "source": "user-answer",
+                "ref": "Defer-no-run-id",
+                "dp": "src/a.py,1,Security,pr-review",
+            }
+        ]
+    )
+    assert res_no_run["outcomes"][0]["strength"] == "weak"
+    conn = db.connect()
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM suppressions").fetchone()[0] == 0
+    finally:
+        conn.close()
+
+    # Non-carried-over dp decision (decided_at >= started_at) stays strong and creates suppression
+    dec_path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "decisions": [
+                    {
+                        "fingerprint": fp,
+                        "decision": "Defer",
+                        "decided_at": "2026-12-10T10:05:00Z",  # >= 2026-12-10T10:00Z
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    res_same_run = record_outcomes(
+        [
+            {
+                "finding_key": fk,
+                "kind": "dismissed",
+                "strength": "strong",
+                "source": "user-answer",
+                "ref": "Defer-same-run",
+                "run_id": "r-dp",
+                "dp": "src/a.py,1,Security,pr-review",
+            }
+        ]
+    )
+    assert res_same_run["outcomes"][0]["strength"] == "strong"
+    conn = db.connect()
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM suppressions").fetchone()[0] == 1
     finally:
         conn.close()
 
@@ -2734,9 +2793,129 @@ def test_stats_warnings_and_graceful_degradation(
     assert main(["stats", "--json"]) == 0
     assert main(["stats", "--rule", "r-never-fired"]) == 0
 
+    # Filtered stats --rule batches rule_counters in one query instead of N+1 db.counters() calls
+    orig_counters = db.counters
+    counter_calls: list[str] = []
+
+    def _counting_counters(conn_arg: sqlite3.Connection, rid: str) -> dict[str, Any]:
+        counter_calls.append(rid)
+        return orig_counters(conn_arg, rid)
+
+    monkeypatch.setattr(db, "counters", _counting_counters)
+    st_filtered = get_stats(rule_id="r-overdue", now_fn=lambda: now)
+    assert [r["rule_id"] for r in st_filtered["rules"]] == ["r-overdue"]
+    assert st_filtered["warnings"]["never_fired"] == [{"rule_id": "r-never-fired", "loaded": 10}]
+    assert counter_calls == ["r-overdue"]
+    monkeypatch.setattr(db, "counters", orig_counters)
+
     # Degrades gracefully when rules repo is missing
     monkeypatch.setenv("REVIEW_RULES_REPO", str(tmp_path / "nonexistent-rules"))
     st_deg = get_stats(now_fn=lambda: now)
     assert st_deg["warnings"]["never_fired"] == []
     assert st_deg["warnings"]["overdue_review"] == []
     assert st_deg["warnings"]["invalid_citations_30d"] == 1
+
+
+def test_reconcile_batches_committed_file_inspection(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _set_env(monkeypatch, tmp_path)
+    repo_dir = tmp_path / "repo"
+    sha1 = _init_git_repo(
+        repo_dir,
+        files={
+            "a.py": "alpha = 1\n",
+            "b.py": "beta = 2\n",
+            "c.py": "gamma = 3\n",
+            "d.py": "delta = 4\n",
+        },
+    )
+    _insert_run(
+        run_id="r-batch-1",
+        repo="owner/repo",
+        repo_path=repo_dir,
+        pr=99,
+        head_sha=sha1,
+        started_at="2026-12-10T10:00:00Z",
+    )
+    rec1 = record_findings(
+        run_id="r-batch-1",
+        findings_file=_write_json(
+            tmp_path / "batch_f1.json",
+            [
+                {
+                    "reviewer": "Correctness",
+                    "category": "correctness",
+                    "rule": "none",
+                    "path": p,
+                    "line": 1,
+                    "anchor": None,
+                    "description": f"issue in {p}",
+                    "verdict": "verified",
+                    "classification": "needs-fix",
+                }
+                for p in ("a.py", "b.py", "c.py", "d.py")
+            ],
+        ),
+    )
+    paths_list = ("a.py", "b.py", "c.py", "d.py")
+    fk_by_path = {p: rec1["findings"][i]["finding_key"] for i, p in enumerate(paths_list)}
+    finalize_run(run_id="r-batch-1")
+
+    # Modify a.py, delete b.py, leave c.py unchanged, replace d.py with non-UTF-8 bytes
+    (repo_dir / "a.py").write_text("alpha = 999\n", encoding="utf-8")
+    (repo_dir / "b.py").unlink()
+    (repo_dir / "d.py").write_bytes(b"\xff\xfe\x00invalid-utf8\n")
+    subprocess.run(["git", "-C", str(repo_dir), "add", "-A"], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-C", str(repo_dir), "commit", "-m", "update four files"],
+        check=True,
+        capture_output=True,
+    )
+    sha2 = subprocess.run(
+        ["git", "-C", str(repo_dir), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+    _insert_run(
+        run_id="r-batch-2",
+        repo="owner/repo",
+        repo_path=repo_dir,
+        pr=99,
+        head_sha=sha2,
+        started_at="2026-12-10T11:00:00Z",
+    )
+
+    from review_rules import record as record_mod
+
+    ls_calls: list[list[str]] = []
+    batch_calls: list[list[str]] = []
+    orig_run_safe_git = record_mod.run_safe_git
+    orig_run_git_bytes = record_mod.run_git_bytes
+
+    def _spy_safe_git(rp: Path | str, args: Sequence[str], *, timeout: float = 10.0) -> Any:
+        ls_calls.append(list(args))
+        return orig_run_safe_git(rp, args, timeout=timeout)
+
+    def _spy_git_bytes(rp: Path | os.PathLike[str], args: Sequence[str], **kwargs: Any) -> Any:
+        batch_calls.append(list(args))
+        return orig_run_git_bytes(rp, args, **kwargs)
+
+    monkeypatch.setattr(record_mod, "run_safe_git", _spy_safe_git)
+    monkeypatch.setattr(record_mod, "run_git_bytes", _spy_git_bytes)
+
+    res = reconcile_run(run_id="r-batch-2")
+    assert res == {"reconciled": 2}
+    conn = db.connect()
+    try:
+        rows = conn.execute(
+            "SELECT finding_key FROM outcomes WHERE run_id = 'r-batch-2' AND source = 'anchor-diff'"
+        ).fetchall()
+        assert {str(r["finding_key"]) for r in rows} == {fk_by_path["a.py"], fk_by_path["b.py"]}
+    finally:
+        conn.close()
+    # 4 unique paths inspected in 1 ls-tree + 1 cat-file --batch (not 2*4 = 8 spawns)
+    assert [c[0] for c in ls_calls] == ["rev-parse", "ls-tree"]
+    assert [c[0] for c in batch_calls] == ["cat-file"]

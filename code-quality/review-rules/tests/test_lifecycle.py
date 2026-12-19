@@ -821,6 +821,50 @@ class TestLifecycleSubcommands:
         assert edited_auto["review_by"] == expected_review_by
         assert rules_repo.git("log", "-1", "--format=%s").stdout.strip() == "rules: edit r-auto-one"
 
+        # Partial scope merge preserves existing scope fields; non-dict scope is rejected
+        auto_sha_2 = _file_sha256(auto_path)
+        bad_scope_edits = tmp_path / "bad_scope.txt"
+        bad_scope_edits.write_text(json.dumps({"scope": ["not-a-dict"]}), encoding="utf-8")
+        assert (
+            main(
+                [
+                    "edit",
+                    "r-auto-one",
+                    "--expect-sha256",
+                    auto_sha_2,
+                    "--edits-file",
+                    str(bad_scope_edits),
+                ]
+            )
+            == 1
+        )
+        capsys.readouterr()
+
+        partial_scope_edits = tmp_path / "partial_scope.txt"
+        partial_scope_edits.write_text(
+            json.dumps({"scope": {"globs": ["lib/**/*.py"]}}), encoding="utf-8"
+        )
+        assert (
+            main(
+                [
+                    "edit",
+                    "r-auto-one",
+                    "--expect-sha256",
+                    auto_sha_2,
+                    "--edits-file",
+                    str(partial_scope_edits),
+                ]
+            )
+            == 0
+        )
+        assert "pushed: yes" in capsys.readouterr().out
+        merged_scope_data = yaml.safe_load(auto_path.read_text(encoding="utf-8"))
+        assert merged_scope_data["scope"]["globs"] == ["lib/**/*.py"]
+        assert merged_scope_data["scope"]["repos"] == auto_rule["scope"]["repos"]
+        assert merged_scope_data["scope"]["languages"] == auto_rule["scope"]["languages"]
+        assert merged_scope_data["scope"]["reviewers"] == auto_rule["scope"]["reviewers"]
+        assert merged_scope_data["scope"]["skills"] == auto_rule["scope"]["skills"]
+
         # Retire active rule with suppression-like reason via --reason-file succeeds
         reason_file = tmp_path / "reason.txt"
         reason_file.write_text("false-positive rate 60% in recent runs", encoding="utf-8")

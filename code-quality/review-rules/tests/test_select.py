@@ -915,6 +915,54 @@ class TestDegradeAndPersistence:
         assert out["run_id"] is None
         assert out["banner"].startswith("rules: unavailable (store:")
 
+        # Insecure store with --scratch also degrades cleanly to exit 0 with run_id None
+        rc_scratch = main(
+            [
+                "select",
+                "--skill",
+                "pr-review",
+                "--files-from",
+                str(files_list),
+                "--reviewer",
+                "Security",
+                "--repo",
+                "org/app",
+                "--scratch",
+                str(store_dir / "scratch" / "run1"),
+            ]
+        )
+        assert rc_scratch == 0
+        out_scratch = json.loads(capsys.readouterr().out)
+        assert out_scratch["status"] == "unavailable"
+        assert out_scratch["run_id"] is None
+        assert out_scratch["banner"].startswith("rules: unavailable (store:")
+
+    def test_scratch_missing_store_exits_2(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        store_dir = _set_env(monkeypatch, tmp_path)
+        files_list = tmp_path / "files.txt"
+        files_list.write_text("a.py\n", encoding="utf-8")
+
+        assert (
+            main(
+                [
+                    "select",
+                    "--skill",
+                    "pr-review",
+                    "--files-from",
+                    str(files_list),
+                    "--reviewer",
+                    "Security",
+                    "--repo",
+                    "org/app",
+                    "--scratch",
+                    str(store_dir / "scratch" / "run1"),
+                ]
+            )
+            == 2
+        )
+
     def test_invalid_cli_arguments_exit_2(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:

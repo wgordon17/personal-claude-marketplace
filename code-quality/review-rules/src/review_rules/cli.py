@@ -1,4 +1,4 @@
-"""CLI entry point for review-rules (init, doctor, scratch, lint)."""
+"""CLI entry point for review-rules subcommands."""
 
 from __future__ import annotations
 
