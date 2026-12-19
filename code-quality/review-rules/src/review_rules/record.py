@@ -311,20 +311,6 @@ def _inspect_committed_files(
     return results
 
 
-def _inspect_committed_file(
-    repo_path: Path,
-    head_sha: str,
-    rel_path: str,
-) -> tuple[str, str | None]:
-    """Safely inspect a committed blob at head_sha:rel_path."""
-    return _inspect_committed_files(repo_path, head_sha, [rel_path])[rel_path]
-
-
-def _read_committed_file(repo_path: Path, head_sha: str, rel_path: str) -> str | None:
-    status, text = _inspect_committed_file(repo_path, head_sha, rel_path)
-    return text if status == "ok" else None
-
-
 def _read_worktree_file(repo_path: Path, rel_path: str) -> str | None:
     """Read a working-tree file via dir_fd O_NOFOLLOW traversal from repo_path.resolve()."""
     validate_repo_relpath(rel_path, reject_dot_git=True)
@@ -377,22 +363,6 @@ def _read_worktree_file(repo_path: Path, rel_path: str) -> str | None:
         return None
     finally:
         os.close(leaf_fd)
-
-
-def _read_reviewed_file(
-    repo_path: Path | None,
-    *,
-    worktree_anchors: bool,
-    head_sha: str | None,
-    rel_path: str,
-) -> str | None:
-    if repo_path is None:
-        return None
-    if worktree_anchors:
-        return _read_worktree_file(repo_path, rel_path)
-    if head_sha is not None:
-        return _read_committed_file(repo_path, head_sha, rel_path)
-    return None
 
 
 def _anchor_in_file(stored_anchor: str, file_text: str) -> bool:
@@ -775,11 +745,10 @@ def record_findings(
             line = item["line"]
 
             if norm_path not in file_cache:
-                file_cache[norm_path] = _read_reviewed_file(
-                    repo_path,
-                    worktree_anchors=worktree_anchors,
-                    head_sha=head_sha,
-                    rel_path=norm_path,
+                file_cache[norm_path] = (
+                    _read_worktree_file(repo_path, norm_path)
+                    if repo_path is not None and worktree_anchors
+                    else None
                 )
             file_text = file_cache[norm_path]
 

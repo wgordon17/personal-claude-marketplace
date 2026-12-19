@@ -2821,6 +2821,7 @@ def test_reconcile_batches_committed_file_inspection(
 ) -> None:
     _set_env(monkeypatch, tmp_path)
     repo_dir = tmp_path / "repo"
+    paths_list = ("a.py", "b.py", "c.py", "d.py", "e.py")
     sha1 = _init_git_repo(
         repo_dir,
         files={
@@ -2828,6 +2829,7 @@ def test_reconcile_batches_committed_file_inspection(
             "b.py": "beta = 2\n",
             "c.py": "gamma = 3\n",
             "d.py": "delta = 4\n",
+            "e.py": "epsilon = 5\n",
         },
     )
     _insert_run(
@@ -2854,21 +2856,22 @@ def test_reconcile_batches_committed_file_inspection(
                     "verdict": "verified",
                     "classification": "needs-fix",
                 }
-                for p in ("a.py", "b.py", "c.py", "d.py")
+                for p in paths_list
             ],
         ),
     )
-    paths_list = ("a.py", "b.py", "c.py", "d.py")
     fk_by_path = {p: rec1["findings"][i]["finding_key"] for i, p in enumerate(paths_list)}
     finalize_run(run_id="r-batch-1")
 
-    # Modify a.py, delete b.py, leave c.py unchanged, replace d.py with non-UTF-8 bytes
+    # Modify a.py, delete b.py, leave c.py unchanged, replace d.py with non-UTF-8 bytes,
+    # and modify e.py AFTER d.py to verify --batch stream continuation past UnicodeDecodeError
     (repo_dir / "a.py").write_text("alpha = 999\n", encoding="utf-8")
     (repo_dir / "b.py").unlink()
     (repo_dir / "d.py").write_bytes(b"\xff\xfe\x00invalid-utf8\n")
+    (repo_dir / "e.py").write_text("epsilon = 555\n", encoding="utf-8")
     subprocess.run(["git", "-C", str(repo_dir), "add", "-A"], check=True, capture_output=True)
     subprocess.run(
-        ["git", "-C", str(repo_dir), "commit", "-m", "update four files"],
+        ["git", "-C", str(repo_dir), "commit", "-m", "update five files"],
         check=True,
         capture_output=True,
     )
@@ -2907,15 +2910,124 @@ def test_reconcile_batches_committed_file_inspection(
     monkeypatch.setattr(record_mod, "run_git_bytes", _spy_git_bytes)
 
     res = reconcile_run(run_id="r-batch-2")
-    assert res == {"reconciled": 2}
+    assert res == {"reconciled": 3}
     conn = db.connect()
     try:
         rows = conn.execute(
             "SELECT finding_key FROM outcomes WHERE run_id = 'r-batch-2' AND source = 'anchor-diff'"
         ).fetchall()
-        assert {str(r["finding_key"]) for r in rows} == {fk_by_path["a.py"], fk_by_path["b.py"]}
+        assert {str(r["finding_key"]) for r in rows} == {
+            fk_by_path["a.py"],
+            fk_by_path["b.py"],
+            fk_by_path["e.py"],
+        }
     finally:
         conn.close()
-    # 4 unique paths inspected in 1 ls-tree + 1 cat-file --batch (not 2*4 = 8 spawns)
+    # 5 unique paths inspected in 1 ls-tree + 1 cat-file --batch (not 2*5 = 10 spawns)
     assert [c[0] for c in ls_calls] == ["rev-parse", "ls-tree"]
     assert [c[0] for c in batch_calls] == ["cat-file"]
+
+
+def test_reconcile_git_failure_and_truncation_never_false_reconcile(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _set_env(monkeypatch, tmp_path)
+    repo_dir = tmp_path / "repo"
+    sha1 = _init_git_repo(repo_dir, files={"a.py": "alpha = 1\n", "b.py": "beta = 2\n"})
+    _insert_run(
+        run_id="r-err-1",
+        repo="owner/repo",
+        repo_path=repo_dir,
+        pr=101,
+        head_sha=sha1,
+        started_at="2026-12-10T10:00:00Z",
+    )
+    record_findings(
+        run_id="r-err-1",
+        findings_file=_write_json(
+            tmp_path / "err_f1.json",
+            [
+                {
+                    "reviewer": "Correctness",
+                    "category": "correctness",
+                    "rule": "none",
+                    "path": p,
+                    "line": 1,
+                    "anchor": None,
+                    "description": f"issue in {p}",
+                    "verdict": "verified",
+                    "classification": "needs-fix",
+                }
+                for p in ("a.py", "b.py")
+            ],
+        ),
+    )
+    finalize_run(run_id="r-err-1")
+
+    (repo_dir / "a.py").write_text("alpha = 999\n", encoding="utf-8")
+    (repo_dir / "b.py").unlink()
+    subprocess.run(["git", "-C", str(repo_dir), "add", "-A"], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-C", str(repo_dir), "commit", "-m", "modify and delete"],
+        check=True,
+        capture_output=True,
+    )
+    sha2 = subprocess.run(
+        ["git", "-C", str(repo_dir), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+    _insert_run(
+        run_id="r-err-2",
+        repo="owner/repo",
+        repo_path=repo_dir,
+        pr=101,
+        head_sha=sha2,
+        started_at="2026-12-10T11:00:00Z",
+    )
+
+    from review_rules import record as record_mod
+
+    orig_safe_git = record_mod.run_safe_git
+    orig_git_bytes = record_mod.run_git_bytes
+
+    def _ls_nonzero(rp: Path | str, args: Sequence[str], *, timeout: float = 10.0) -> Any:
+        if args and args[0] == "ls-tree":
+            return subprocess.CompletedProcess(list(args), 128, "", "fatal: boom")
+        return orig_safe_git(rp, args, timeout=timeout)
+
+    def _ls_timeout(rp: Path | str, args: Sequence[str], *, timeout: float = 10.0) -> Any:
+        if args and args[0] == "ls-tree":
+            raise subprocess.TimeoutExpired(list(args), timeout)
+        return orig_safe_git(rp, args, timeout=timeout)
+
+    for fake_ls in (_ls_nonzero, _ls_timeout):
+        monkeypatch.setattr(record_mod, "run_safe_git", fake_ls)
+        assert reconcile_run(run_id="r-err-2") == {"reconciled": 0}
+    monkeypatch.setattr(record_mod, "run_safe_git", orig_safe_git)
+
+    # Now let ls-tree succeed (finds a.py as blob, b.py missing) and fail cat-file --batch;
+    # b.py is legitimately missing from ls-tree, while a.py must be 'unavailable' (not reconciled)
+    def _batch_nonzero(rp: Path | os.PathLike[str], args: Sequence[str], **kwargs: Any) -> Any:
+        return subprocess.CompletedProcess(list(args), 1, b"", b"fatal: cat-file error")
+
+    def _batch_timeout(rp: Path | os.PathLike[str], args: Sequence[str], **kwargs: Any) -> Any:
+        raise subprocess.TimeoutExpired(list(args), 10.0)
+
+    def _batch_truncated(rp: Path | os.PathLike[str], args: Sequence[str], **kwargs: Any) -> Any:
+        return subprocess.CompletedProcess(list(args), 0, b"deadbeef blob 9999\nshort", b"")
+
+    for fake_batch in (_batch_nonzero, _batch_timeout, _batch_truncated):
+        monkeypatch.setattr(record_mod, "run_git_bytes", fake_batch)
+        res = record_mod._inspect_committed_files(repo_dir, sha2, ["a.py", "b.py"])
+        assert res["a.py"] == ("unavailable", None)
+        assert res["b.py"] == ("missing", None)
+    monkeypatch.setattr(record_mod, "run_git_bytes", orig_git_bytes)
+
+    conn = db.connect()
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM outcomes").fetchone()[0] == 0
+    finally:
+        conn.close()
