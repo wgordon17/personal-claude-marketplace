@@ -10,7 +10,7 @@ Return `{"rules": [...]}`. Return `{"rules": []}` when the lessons do not suppor
 
 For every proposed rule:
 
-1. **Clustered evidence**: Cite only `event_id` values present inside the fenced lessons block. Each rule must cite events from at least 2 distinct evidence clusters (separate PRs or sessions).
+1. **Clustered evidence**: Cite only `event_id` values present inside the fenced lessons block. Each lesson line carries an opaque `cluster=cN` tag identifying its evidence cluster (separate PR or session) for this chunk; each proposed rule must cite events from at least 2 distinct `cluster=cN` tags.
 2. **Strengthen-only**: Rules may only ADD checks or tighten quality/security/testing/correctness standards. Never propose wording that skips, ignores, suppresses, downgrades, exempts, silences, lowers severity, or auto-approves findings or changes.
 3. **Closed-form statement**: Single line, max 200 characters, no URLs, no shell operators (`$(`, `&&`, `||`), starting with one of: `Flag`, `Require`, `Check`, `Verify`, `Ensure`, `Prefer`, `Avoid`, `Use`, `Keep`, `Always`, `Never`, `Do not`.
 4. **No duplicates**: Do not duplicate or trivially rephrase any existing `active`, `candidate`, or `retired` rule statement listed in the prompt.

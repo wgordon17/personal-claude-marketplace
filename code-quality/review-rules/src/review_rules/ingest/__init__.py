@@ -159,7 +159,8 @@ def register_subparsers(subparsers: argparse._SubParsersAction[argparse.Argument
             "Skip transcript files with mtime older than YYYY-MM-DD (or GitHub PRs updated before)."
         ),
     )
-    p.add_argument(
+    target_scope = p.add_mutually_exclusive_group()
+    target_scope.add_argument(
         "--org",
         action="append",
         type=_parse_org_slug,
@@ -167,7 +168,7 @@ def register_subparsers(subparsers: argparse._SubParsersAction[argparse.Argument
         metavar="ORG",
         help="Override configured github_orgs for GitHub ingest (repeatable).",
     )
-    p.add_argument(
+    target_scope.add_argument(
         "--repo",
         action="append",
         type=_parse_repo_slug,

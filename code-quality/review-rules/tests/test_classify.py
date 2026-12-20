@@ -30,6 +30,7 @@ from anthropic.types.messages.message_batch_request_counts import MessageBatchRe
 from anthropic.types.shared import APIErrorObject, ErrorResponse
 
 from review_rules import classify, cli, db, ingest, lifecycle, record, rules
+from review_rules.ingest.common import ingest_event
 from tests.conftest import RulesRepo
 
 _FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures" / "classify"
@@ -1573,3 +1574,847 @@ class TestRefresh:
         assert "review-rules refresh" in text
         assert "--confirm label" in text
         assert "--confirm synthesize" in text
+
+
+def _api_connection_error(message: str = "upstream unreachable") -> anthropic.APIConnectionError:
+    req = httpx2.Request("POST", "https://api.example.invalid/v1/messages/batches")
+    return anthropic.APIConnectionError(message=message, request=req)
+
+
+def _synth_rule_payload(
+    statement: str,
+    evidence_ids: Sequence[str],
+    *,
+    category: str = "correctness",
+    rationale: str = "Synthetic rule rationale for coverage test.",
+    repos: Sequence[str] = ("example-org/alpha-app",),
+    globs: Sequence[str] = ("src/**/*.py",),
+    languages: Sequence[str] = ("python",),
+) -> dict[str, Any]:
+    return {
+        "statement": statement,
+        "rationale": rationale,
+        "do_not_apply_when": [],
+        "category": category,
+        "scope": {
+            "repos": list(repos),
+            "globs": list(globs),
+            "languages": list(languages),
+        },
+        "evidence_event_ids": list(evidence_ids),
+    }
+
+
+class TestCLIAndRunEntrypoints:
+    @pytest.mark.parametrize(
+        "subcmd",
+        [("classify", "label"), ("classify", "synthesize"), ("refresh",)],
+    )
+    @pytest.mark.parametrize("bad_val", ["abc", "0", "-1", "nan", "inf"])
+    def test_cli_invalid_max_cost_exits_2(
+        self,
+        subcmd: tuple[str, ...],
+        bad_val: str,
+    ) -> None:
+        with pytest.raises(SystemExit) as exc_info:
+            cli.main([*subcmd, "--max-cost", bad_val])
+        assert exc_info.value.code == 2
+
+    @pytest.mark.parametrize("stage", ["label", "synthesize"])
+    def test_cli_dry_run_yes_conflict_exits_2(self, stage: str) -> None:
+        with pytest.raises(SystemExit) as exc_info:
+            cli.main(["classify", stage, "--dry-run", "--yes"])
+        assert exc_info.value.code == 2
+
+    @pytest.mark.parametrize(
+        ("argv", "target_attr", "exc"),
+        [
+            (["classify", "label"], "run_label", classify.ClassifyError("label boom")),
+            (["classify", "label"], "run_label", _api_connection_error("label api fail")),
+            (["classify", "synthesize"], "run_synthesize", classify.ClassifyError("synth boom")),
+            (
+                ["classify", "synthesize"],
+                "run_synthesize",
+                _api_connection_error("synth api fail"),
+            ),
+            (["classify", "collect"], "collect_batches", classify.ClassifyError("collect boom")),
+            (
+                ["classify", "collect"],
+                "collect_batches",
+                _api_connection_error("collect api fail"),
+            ),
+            (["refresh"], "refresh", classify.ClassifyError("refresh boom")),
+            (["refresh"], "refresh", _api_connection_error("refresh api fail")),
+        ],
+    )
+    def test_cli_classify_and_refresh_error_paths_exit_1(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        rules_repo: RulesRepo,
+        capsys: pytest.CaptureFixture[str],
+        argv: list[str],
+        target_attr: str,
+        exc: Exception,
+    ) -> None:
+        _set_env(monkeypatch, tmp_path, rules_repo, config_text=_priced_config())
+
+        def _raise(*_args: Any, **_kwargs: Any) -> Any:
+            raise exc
+
+        monkeypatch.setattr(classify, target_attr, _raise)
+        capsys.readouterr()
+        assert cli.main(argv) == 1
+        assert "error:" in capsys.readouterr().err
+
+    def test_cli_collect_exit_code_reflects_uncommitted_error(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        rules_repo: RulesRepo,
+    ) -> None:
+        _set_env(monkeypatch, tmp_path, rules_repo, config_text=_priced_config())
+
+        monkeypatch.setattr(
+            classify,
+            "collect_batches",
+            lambda *_a, **_kw: classify.CollectSummary(uncommitted_error=True),
+        )
+        assert cli.main(["classify", "collect"]) == 1
+
+        monkeypatch.setattr(
+            classify,
+            "collect_batches",
+            lambda *_a, **_kw: classify.CollectSummary(uncommitted_error=False),
+        )
+        assert cli.main(["classify", "collect"]) == 0
+
+    def test_run_synthesize_yes_no_buckets_budget_and_submit(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        rules_repo: RulesRepo,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        store_dir = _set_env(monkeypatch, tmp_path, rules_repo, config_text=_priced_config())
+        now_dt = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+        fake_client = _FakeAnthropicClient()
+        fake_client.messages.batches.default_created_at = now_dt
+
+        # 1. No qualifying buckets -> exit 0, no API call
+        capsys.readouterr()
+        assert (
+            classify.run_synthesize(
+                yes=True, repo_path=rules_repo.path, client=fake_client, now_fn=lambda: now_dt
+            )
+            == 0
+        )
+        assert "no qualifying buckets to submit" in capsys.readouterr().out
+        assert fake_client.messages.batches.created_requests == []
+
+        # Seed two distinct clusters so Stage B qualifies
+        conn = db.connect()
+        try:
+            _insert_event(
+                conn, event_id="ev-srun000000000001", session_id="sr-a", ts="2026-12-18T10:00:00Z"
+            )
+            _insert_label(conn, event_id="ev-srun000000000001", labeled_at="2026-12-18T11:00:00Z")
+            _insert_event(
+                conn, event_id="ev-srun000000000002", session_id="sr-b", ts="2026-12-19T10:00:00Z"
+            )
+            _insert_label(conn, event_id="ev-srun000000000002", labeled_at="2026-12-19T11:00:00Z")
+        finally:
+            conn.close()
+
+        # 2. Budget exceeded -> raises ClassifyError without submitting
+        cfg_path = store_dir / "config.toml"
+        cfg_path.write_text(_priced_config(max_cost="0.001"), encoding="utf-8")
+        os.chmod(cfg_path, 0o600)
+        with pytest.raises(classify.ClassifyError, match="exceeds max_cost_usd"):
+            classify.run_synthesize(
+                yes=True, repo_path=rules_repo.path, client=fake_client, now_fn=lambda: now_dt
+            )
+        assert fake_client.messages.batches.created_requests == []
+
+        # 3. Valid max_cost override submits batch and records synthesize row
+        assert (
+            classify.run_synthesize(
+                yes=True,
+                max_cost=5.0,
+                repo_path=rules_repo.path,
+                client=fake_client,
+                now_fn=lambda: now_dt,
+            )
+            == 0
+        )
+        assert len(fake_client.messages.batches.created_requests) == 1
+        conn = db.connect()
+        try:
+            row = conn.execute(
+                "SELECT stage, status, prompt_version FROM classify_batches"
+            ).fetchone()
+            assert row is not None
+            assert row["stage"] == "synthesize"
+            assert row["status"] == "submitted"
+            assert row["prompt_version"] == classify.STAGE_B_PROMPT_VERSION
+        finally:
+            conn.close()
+
+
+class TestStageBCoverageAndGuards:
+    def test_stage_b_cap_ranking_and_zero_cap(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        rules_repo: RulesRepo,
+    ) -> None:
+        _set_env(monkeypatch, tmp_path, rules_repo, config_text=_priced_config(max_candidates=2))
+        now_dt = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+        conn = db.connect()
+        try:
+            # 3 clusters: c1 has 2 events, c2 has 1 event, c3 has 1 event
+            eids = [
+                ("ev-ca00000000000001", "cap-c1"),
+                ("ev-ca00000000000002", "cap-c1"),
+                ("ev-ca00000000000003", "cap-c2"),
+                ("ev-ca00000000000004", "cap-c3"),
+            ]
+            for eid, sid in eids:
+                _insert_event(conn, event_id=eid, session_id=sid)
+                _insert_label(conn, event_id=eid)
+
+            all_eids = [eid for eid, _sid in eids]
+            _insert_batch_and_requests(
+                conn,
+                batch_id="msgbatch_cap2",
+                stage="synthesize",
+                prompt_version=classify.STAGE_B_PROMPT_VERSION,
+                requests={"s-cap000000001": all_eids},
+            )
+            payload = {
+                "rules": [
+                    _synth_rule_payload(
+                        "Always guard low rank candidate rule",
+                        ["ev-ca00000000000001", "ev-ca00000000000003"],  # 2 clusters, 2 ev
+                    ),
+                    _synth_rule_payload(
+                        "Always guard top cluster rank rule",
+                        [
+                            "ev-ca00000000000001",
+                            "ev-ca00000000000003",
+                            "ev-ca00000000000004",
+                        ],  # 3 clusters, 3 ev
+                    ),
+                    _synth_rule_payload(
+                        "Always guard tiebreak evidence count rule",
+                        [
+                            "ev-ca00000000000001",
+                            "ev-ca00000000000002",
+                            "ev-ca00000000000003",
+                        ],  # 2 clusters, 3 ev
+                    ),
+                ]
+            }
+            fake_client = _FakeAnthropicClient()
+            fake_client.messages.batches.batches["msgbatch_cap2"] = _make_batch(
+                "msgbatch_cap2", processing_status="ended", created_at=now_dt
+            )
+            fake_client.messages.batches.results_map["msgbatch_cap2"] = [
+                _build_individual_response(
+                    "s-cap000000001", blocks=[{"type": "text", "payload": payload}]
+                )
+            ]
+
+            summary = classify.collect_batches(
+                conn,
+                config={"max_candidates_per_run": 2},
+                repo_path=rules_repo.path,
+                client=fake_client,
+                now_fn=lambda: now_dt,
+            )
+            assert summary.candidates_committed == 2
+            assert summary.proposals_dropped == 1
+            rule_files = sorted(p.stem for p in (rules_repo.path / "rules").glob("*.yaml"))
+            assert any("top-cluster-rank" in r for r in rule_files)
+            assert any("tiebreak-evidence-count" in r for r in rule_files)
+            assert not any("low-rank-candidate" in r for r in rule_files)
+
+            # cap=0 commits 0 and drops all proposals
+            _insert_batch_and_requests(
+                conn,
+                batch_id="msgbatch_cap0",
+                stage="synthesize",
+                prompt_version=classify.STAGE_B_PROMPT_VERSION,
+                requests={"s-cap000000002": all_eids},
+            )
+            fake_client.messages.batches.batches["msgbatch_cap0"] = _make_batch(
+                "msgbatch_cap0", processing_status="ended", created_at=now_dt
+            )
+            fake_client.messages.batches.results_map["msgbatch_cap0"] = [
+                _build_individual_response(
+                    "s-cap000000002",
+                    blocks=[
+                        {
+                            "type": "text",
+                            "payload": {
+                                "rules": [
+                                    _synth_rule_payload(
+                                        "Always drop when zero candidate cap set",
+                                        ["ev-ca00000000000001", "ev-ca00000000000003"],
+                                    )
+                                ]
+                            },
+                        }
+                    ],
+                )
+            ]
+            s_zero = classify.collect_batches(
+                conn,
+                config={"max_candidates_per_run": 0},
+                repo_path=rules_repo.path,
+                client=fake_client,
+                now_fn=lambda: now_dt,
+            )
+            assert s_zero.candidates_committed == 0
+            assert s_zero.proposals_dropped == 1
+        finally:
+            conn.close()
+
+    def test_stage_b_180_day_window_exclusion(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        rules_repo: RulesRepo,
+    ) -> None:
+        _set_env(monkeypatch, tmp_path, rules_repo, config_text=_priced_config())
+        now_dt = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+        too_old = (now_dt - timedelta(days=classify.STAGE_B_WINDOW_DAYS + 1)).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        )
+        just_inside = (now_dt - timedelta(days=classify.STAGE_B_WINDOW_DAYS - 1)).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        )
+        recent = (now_dt - timedelta(days=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        conn = db.connect()
+        try:
+            _insert_event(conn, event_id="ev-win0000000000001", session_id="w-old", ts=too_old)
+            _insert_label(conn, event_id="ev-win0000000000001", labeled_at=recent)
+            _insert_event(conn, event_id="ev-win0000000000002", session_id="w-new", ts=recent)
+            _insert_label(conn, event_id="ev-win0000000000002", labeled_at=recent)
+
+            plan_old = classify.prepare_synthesize_requests(
+                conn, repo_path=rules_repo.path, now_fn=lambda: now_dt
+            )
+            assert plan_old.requests == []
+
+            _insert_event(conn, event_id="ev-win0000000000003", session_id="w-in", ts=just_inside)
+            _insert_label(conn, event_id="ev-win0000000000003", labeled_at=recent)
+            plan_in = classify.prepare_synthesize_requests(
+                conn, repo_path=rules_repo.path, now_fn=lambda: now_dt
+            )
+            assert len(plan_in.requests) == 1
+            selected = set(plan_in.requests[0][1])
+            assert selected == {"ev-win0000000000002", "ev-win0000000000003"}
+        finally:
+            conn.close()
+
+    @pytest.mark.parametrize(
+        "bad_glob",
+        ["../escape.py", "src/../secret.py", "/abs/path.py", "src\\win.py", "C:file.py", "C:/a.py"],
+    )
+    def test_stage_b_rejects_invalid_scope_globs(self, bad_glob: str) -> None:
+        scope, err = classify._validate_stage_b_scope(
+            {"repos": ["example-org/alpha-app"], "globs": [bad_glob], "languages": ["python"]}
+        )
+        assert scope is None
+        assert err is not None
+
+    @pytest.mark.parametrize(
+        "bad_repo",
+        ["../bad", "-org/repo", "org/-repo", "not-a-slug", "org/repo extra", "org/repo/sub"],
+    )
+    def test_stage_b_rejects_invalid_scope_repos(self, bad_repo: str) -> None:
+        scope, err = classify._validate_stage_b_scope(
+            {"repos": [bad_repo], "globs": ["src/**/*.py"], "languages": ["python"]}
+        )
+        assert scope is None
+        assert err == "invalid scope.repos slug"
+
+    @pytest.mark.parametrize("glob_pat", ["**/***", "**/?*", "*/**", "**/*/**", "***"])
+    def test_stage_b_universal_glob_variants_rejected(self, glob_pat: str) -> None:
+        assert classify._is_universal_glob(glob_pat) is True
+        scope, err = classify._validate_stage_b_scope(
+            {"repos": ["*"], "globs": [glob_pat], "languages": []}
+        )
+        assert scope is None
+        assert err is not None and "universal wildcard scope" in err
+
+    def test_stage_b_non_universal_globs_allowed(self) -> None:
+        for pat in ("src/**/*.py", "**/*.py", "*.md"):
+            assert classify._is_universal_glob(pat) is False
+            scope, err = classify._validate_stage_b_scope(
+                {"repos": ["*"], "globs": [pat], "languages": []}
+            )
+            assert err is None
+            assert scope is not None
+
+    def test_stage_b_non_succeeded_requests_retry_and_all_failed_status(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        rules_repo: RulesRepo,
+    ) -> None:
+        _set_env(monkeypatch, tmp_path, rules_repo, config_text=_priced_config())
+        now_dt = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+        conn = db.connect()
+        try:
+            # Bucket 1 (alpha-app): succeeds (distinct languages prevent cross-repo bucketing)
+            _insert_event(
+                conn,
+                event_id="ev-rt00000000000001",
+                repo="example-org/alpha-app",
+                session_id="rt-a1",
+                ts="2026-12-10T10:00:00Z",
+            )
+            _insert_label(
+                conn,
+                event_id="ev-rt00000000000001",
+                languages=["python"],
+                labeled_at="2026-12-10T11:00:00Z",
+            )
+            _insert_event(
+                conn,
+                event_id="ev-rt00000000000002",
+                repo="example-org/alpha-app",
+                session_id="rt-a2",
+                ts="2026-12-10T10:01:00Z",
+            )
+            _insert_label(
+                conn,
+                event_id="ev-rt00000000000002",
+                languages=["python"],
+                labeled_at="2026-12-10T11:00:00Z",
+            )
+
+            # Bucket 2 (beta-svc): canceled; Bucket 3 (gamma-svc): errored; Bucket 4: expired
+            failed_buckets = [
+                ("beta-svc", "ev-rt00000000000011", "ev-rt00000000000012", "s-rt-cancel", "go"),
+                ("gamma-svc", "ev-rt00000000000021", "ev-rt00000000000022", "s-rt-errored", "rust"),
+                (
+                    "delta-svc",
+                    "ev-rt00000000000031",
+                    "ev-rt00000000000032",
+                    "s-rt-expired",
+                    "typescript",
+                ),
+            ]
+            for repo_name, e1, e2, _cid, lang in failed_buckets:
+                for eid, sid in ((e1, f"{repo_name}-1"), (e2, f"{repo_name}-2")):
+                    _insert_event(
+                        conn,
+                        event_id=eid,
+                        repo=f"example-org/{repo_name}",
+                        session_id=sid,
+                        ts="2026-12-10T10:00:00Z",
+                    )
+                    _insert_label(
+                        conn,
+                        event_id=eid,
+                        languages=[lang],
+                        labeled_at="2026-12-10T11:00:00Z",
+                    )
+
+            _insert_batch_and_requests(
+                conn,
+                batch_id="msgbatch_mixed",
+                stage="synthesize",
+                prompt_version=classify.STAGE_B_PROMPT_VERSION,
+                submitted_at="2026-12-11T12:00:00Z",
+                requests={
+                    "s-rt-ok": ["ev-rt00000000000001", "ev-rt00000000000002"],
+                    "s-rt-cancel": ["ev-rt00000000000011", "ev-rt00000000000012"],
+                    "s-rt-errored": ["ev-rt00000000000021", "ev-rt00000000000022"],
+                    "s-rt-expired": ["ev-rt00000000000031", "ev-rt00000000000032"],
+                },
+            )
+            fake_client = _FakeAnthropicClient()
+            fake_client.messages.batches.batches["msgbatch_mixed"] = _make_batch(
+                "msgbatch_mixed", processing_status="ended", created_at=now_dt
+            )
+            fake_client.messages.batches.results_map["msgbatch_mixed"] = [
+                _build_individual_response(
+                    "s-rt-ok", blocks=[{"type": "text", "payload": {"rules": []}}]
+                ),
+                _build_individual_response("s-rt-cancel", result_type="canceled"),
+                _build_individual_response("s-rt-errored", result_type="errored"),
+                _build_individual_response("s-rt-expired", result_type="expired"),
+            ]
+
+            s_mixed = classify.collect_batches(
+                conn, repo_path=rules_repo.path, client=fake_client, now_fn=lambda: now_dt
+            )
+            assert s_mixed.batches_collected == 1
+            assert s_mixed.batches_failed == 0
+            remaining_cids = {
+                r["custom_id"]
+                for r in conn.execute(
+                    "SELECT custom_id FROM classify_requests WHERE batch_id = 'msgbatch_mixed'"
+                ).fetchall()
+            }
+            assert remaining_cids == {"s-rt-ok"}
+
+            # Failed buckets remain eligible on next prepare; succeeded bucket is NOT re-queued
+            plan_retry = classify.prepare_synthesize_requests(
+                conn, repo_path=rules_repo.path, now_fn=lambda: now_dt
+            )
+            retry_eids = {eid for _req, eids in plan_retry.requests for eid in eids}
+            assert "ev-rt00000000000011" in retry_eids
+            assert "ev-rt00000000000021" in retry_eids
+            assert "ev-rt00000000000031" in retry_eids
+            assert "ev-rt00000000000001" not in retry_eids
+
+            # All-failed batch (0 succeeded, 0 committed) -> marked 'failed'
+            _insert_batch_and_requests(
+                conn,
+                batch_id="msgbatch_allfail",
+                stage="synthesize",
+                prompt_version=classify.STAGE_B_PROMPT_VERSION,
+                submitted_at="2026-12-12T12:00:00Z",
+                requests={
+                    "s-af-cancel": ["ev-rt00000000000011", "ev-rt00000000000012"],
+                    "s-af-err": ["ev-rt00000000000021", "ev-rt00000000000022"],
+                    "s-af-exp": ["ev-rt00000000000031", "ev-rt00000000000032"],
+                },
+            )
+            fake_client.messages.batches.batches["msgbatch_allfail"] = _make_batch(
+                "msgbatch_allfail", processing_status="ended", created_at=now_dt
+            )
+            fake_client.messages.batches.results_map["msgbatch_allfail"] = [
+                _build_individual_response("s-af-cancel", result_type="canceled"),
+                _build_individual_response("s-af-err", result_type="errored"),
+                _build_individual_response("s-af-exp", result_type="expired"),
+            ]
+            s_af = classify.collect_batches(
+                conn, repo_path=rules_repo.path, client=fake_client, now_fn=lambda: now_dt
+            )
+            assert s_af.batches_failed == 1
+            assert s_af.batches_collected == 0
+            st = conn.execute(
+                "SELECT status FROM classify_batches WHERE batch_id = 'msgbatch_allfail'"
+            ).fetchone()
+            assert st["status"] == "failed"
+        finally:
+            conn.close()
+
+    def test_stage_b_multichunk_round_robin_interleaving(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        rules_repo: RulesRepo,
+    ) -> None:
+        _set_env(monkeypatch, tmp_path, rules_repo, config_text=_priced_config())
+        now_dt = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+        conn = db.connect()
+        try:
+            # Cluster A has 160 lessons, Cluster B has 5 lessons -> total 165 > STAGE_B_CHUNK_SIZE
+            for i in range(160):
+                eid = f"ev-rra{i:013d}"
+                ts = (now_dt - timedelta(minutes=i)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                _insert_event(conn, event_id=eid, session_id="rr-cluster-a", ts=ts)
+                _insert_label(conn, event_id=eid, lesson=f"Lesson A {i}", labeled_at=ts)
+            for j in range(5):
+                eid = f"ev-rrb{j:013d}"
+                ts = (now_dt - timedelta(minutes=j)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                _insert_event(conn, event_id=eid, session_id="rr-cluster-b", ts=ts)
+                _insert_label(conn, event_id=eid, lesson=f"Lesson B {j}", labeled_at=ts)
+
+            plan = classify.prepare_synthesize_requests(
+                conn, repo_path=rules_repo.path, now_fn=lambda: now_dt
+            )
+            # Chunk 1 has 150 items interleaved (all 5 of B + 145 of A).
+            # Chunk 2 has 15 items all from cluster A -> dropped (<2 clusters).
+            assert len(plan.requests) == 1
+            chunk_eids = plan.requests[0][1]
+            assert len(chunk_eids) == classify.STAGE_B_CHUNK_SIZE
+            # First 10 items alternate between cluster A and cluster B
+            first_10 = chunk_eids[:10]
+            assert sum(1 for eid in first_10 if eid.startswith("ev-rrb")) == 5
+            assert sum(1 for eid in first_10 if eid.startswith("ev-rra")) == 5
+            # Tie-break on event_id descending places cluster B ahead of cluster A.
+            for idx in range(5):
+                assert first_10[idx * 2].startswith("ev-rrb")
+                assert first_10[idx * 2 + 1].startswith("ev-rra")
+        finally:
+            conn.close()
+
+    def test_stage_b_secret_and_schema_invalid_candidate_no_leak(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        rules_repo: RulesRepo,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        _set_env(monkeypatch, tmp_path, rules_repo, config_text=_priced_config())
+        api_secret = _synthetic_api_secret()
+        entropy_tok = _synthetic_high_entropy_token()
+        now_dt = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+        conn = db.connect()
+        try:
+            _insert_event(conn, event_id="ev-sec000000000001", session_id="sec-1")
+            _insert_label(conn, event_id="ev-sec000000000001")
+            _insert_event(conn, event_id="ev-sec000000000002", session_id="sec-2")
+            _insert_label(conn, event_id="ev-sec000000000002")
+            _insert_batch_and_requests(
+                conn,
+                batch_id="msgbatch_sec",
+                stage="synthesize",
+                prompt_version=classify.STAGE_B_PROMPT_VERSION,
+                requests={"s-sec000000001": ["ev-sec000000000001", "ev-sec000000000002"]},
+            )
+            eids = ["ev-sec000000000001", "ev-sec000000000002"]
+            payload = {
+                "rules": [
+                    # Fails both redaction and schema maxLength (>200 chars)
+                    _synth_rule_payload(
+                        f"Avoid embedding {api_secret} " + ("x" * 220),
+                        eids,
+                        rationale=f"Leaked {entropy_tok} " + ("y" * 220),
+                    ),
+                    # Fails scope.repos slug validation with secret
+                    _synth_rule_payload(
+                        "Always validate repository slug format cleanly",
+                        eids,
+                        repos=[f"example-org/{api_secret}"],
+                    ),
+                    # Fails scope.globs validation with high-entropy token
+                    _synth_rule_payload(
+                        "Always disallow traversal segments in globs",
+                        eids,
+                        globs=[f"../{entropy_tok}/file.py"],
+                    ),
+                ]
+            }
+            fake_client = _FakeAnthropicClient()
+            fake_client.messages.batches.batches["msgbatch_sec"] = _make_batch(
+                "msgbatch_sec", processing_status="ended", created_at=now_dt
+            )
+            fake_client.messages.batches.results_map["msgbatch_sec"] = [
+                _build_individual_response(
+                    "s-sec000000001", blocks=[{"type": "text", "payload": payload}]
+                )
+            ]
+            capsys.readouterr()
+            summary = classify.collect_batches(
+                conn, repo_path=rules_repo.path, client=fake_client, now_fn=lambda: now_dt
+            )
+            captured = capsys.readouterr()
+            combined = captured.out + "\n" + captured.err
+            assert summary.candidates_committed == 0
+            assert summary.proposals_dropped == 3
+            assert api_secret not in combined
+            assert entropy_tok not in combined
+        finally:
+            conn.close()
+
+    def test_evidence_kind_merged_claude_code_decision_and_cluster_tags(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        rules_repo: RulesRepo,
+    ) -> None:
+        _set_env(monkeypatch, tmp_path, rules_repo, config_text=_priced_config())
+        now_dt = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+        conn = db.connect()
+        try:
+            _insert_event(
+                conn,
+                event_id="ev-dec0000000000001",
+                source="claude_code",
+                kind="decision",
+                author_class="owner",
+                repo="example-org/alpha-app",
+                session_id="dec-sess-1",
+                ts="2026-12-18T10:00:00Z",
+            )
+            _insert_label(conn, event_id="ev-dec0000000000001", labeled_at="2026-12-18T11:00:00Z")
+            _insert_event(
+                conn,
+                event_id="ev-dec0000000000002",
+                source="claude_code",
+                kind="prompt",
+                author_class="owner",
+                repo="example-org/alpha-app",
+                session_id="dec-sess-2",
+                ts="2026-12-19T10:00:00Z",
+            )
+            _insert_label(conn, event_id="ev-dec0000000000002", labeled_at="2026-12-19T11:00:00Z")
+
+            plan = classify.prepare_synthesize_requests(
+                conn, repo_path=rules_repo.path, now_fn=lambda: now_dt
+            )
+            assert len(plan.requests) == 1
+            prompt_text = str(list(plan.requests[0][0]["params"]["messages"])[0]["content"])
+            assert "cluster=c1" in prompt_text
+            assert "cluster=c2" in prompt_text
+            assert "repo=example-org/alpha-app" in prompt_text
+
+            cid = plan.requests[0][0]["custom_id"]
+            eids = plan.requests[0][1]
+            _insert_batch_and_requests(
+                conn,
+                batch_id="msgbatch_dec",
+                stage="synthesize",
+                prompt_version=classify.STAGE_B_PROMPT_VERSION,
+                requests={cid: eids},
+            )
+            fake_client = _FakeAnthropicClient()
+            fake_client.messages.batches.batches["msgbatch_dec"] = _make_batch(
+                "msgbatch_dec", processing_status="ended", created_at=now_dt
+            )
+            fake_client.messages.batches.results_map["msgbatch_dec"] = [
+                _build_individual_response(
+                    cid,
+                    blocks=[
+                        {
+                            "type": "text",
+                            "payload": {
+                                "rules": [
+                                    _synth_rule_payload(
+                                        "Always record merged decision provenance kind",
+                                        ["ev-dec0000000000001", "ev-dec0000000000002"],
+                                    )
+                                ]
+                            },
+                        }
+                    ],
+                )
+            ]
+            summary = classify.collect_batches(
+                conn, repo_path=rules_repo.path, client=fake_client, now_fn=lambda: now_dt
+            )
+            assert summary.candidates_committed == 1
+            rule_path = next((rules_repo.path / "rules").glob("*.yaml"))
+            rule_data = yaml.safe_load(rule_path.read_text(encoding="utf-8"))
+            ev_by_id = {ev["event_id"]: ev for ev in rule_data["evidence"]}
+            assert ev_by_id["ev-dec0000000000001"]["kind"] == "decision"
+            assert ev_by_id["ev-dec0000000000002"]["kind"] == "user-correction"
+        finally:
+            conn.close()
+
+    def test_mixed_case_repos_normalize_to_single_bucket(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        rules_repo: RulesRepo,
+    ) -> None:
+        _set_env(monkeypatch, tmp_path, rules_repo, config_text=_priced_config())
+        now_dt = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+        conn = db.connect()
+        try:
+            _insert_event(
+                conn,
+                event_id="ev-mc00000000000001",
+                repo="Example-Org/App",
+                session_id="mc-1",
+                ts="2026-12-18T10:00:00Z",
+            )
+            _insert_event(
+                conn,
+                event_id="ev-mc00000000000002",
+                repo="example-org/app",
+                session_id="mc-2",
+                ts="2026-12-19T10:00:00Z",
+            )
+
+            # Stage A groups both into one request
+            plan_a = classify.prepare_label_requests(conn)
+            assert len(plan_a.requests) == 1
+            assert set(plan_a.requests[0][1]) == {"ev-mc00000000000001", "ev-mc00000000000002"}
+
+            # Stage B produces exactly one primary bucket, NO spurious cross-repo bucket
+            _insert_label(conn, event_id="ev-mc00000000000001", languages=["python"])
+            _insert_label(conn, event_id="ev-mc00000000000002", languages=["python"])
+            plan_b = classify.prepare_synthesize_requests(
+                conn, repo_path=rules_repo.path, now_fn=lambda: now_dt
+            )
+            assert plan_b.bucket_count == 1
+            assert len(plan_b.requests) == 1
+            prompt_text = str(list(plan_b.requests[0][0]["params"]["messages"])[0]["content"])
+            assert "bucket=example-org/app:python" in prompt_text
+            assert "bucket=_:python" not in prompt_text
+        finally:
+            conn.close()
+
+    def test_redecision_deletes_stale_event_labels(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        rules_repo: RulesRepo,
+    ) -> None:
+        _set_env(monkeypatch, tmp_path, rules_repo, config_text=_priced_config())
+        conn = db.connect()
+        try:
+            with db.transaction(conn):
+                outcome1 = ingest_event(
+                    conn,
+                    {
+                        "source": "dev_guard",
+                        "native_id": "dg-redec-1",
+                        "session_id": "sess-redec",
+                        "ts": "2026-12-10T10:00:00Z",
+                        "cwd": "/work/app",
+                        "repo": "example-org/alpha-app",
+                        "branch": None,
+                        "author_class": "owner",
+                        "kind": "decision",
+                        "text": "Defer",
+                        "thread_state": json.dumps({"file": "src/a.py", "category": "security"}),
+                    },
+                    allow_redecision=True,
+                )
+            assert outcome1 == "kept"
+            ev_row = conn.execute(
+                "SELECT event_id FROM events "
+                "WHERE source = 'dev_guard' AND native_id = 'dg-redec-1'"
+            ).fetchone()
+            assert ev_row is not None
+            eid = str(ev_row["event_id"])
+            _insert_label(conn, event_id=eid, label="noise", lesson="stale label")
+            assert (
+                conn.execute(
+                    "SELECT COUNT(*) AS n FROM event_labels WHERE event_id = ?", (eid,)
+                ).fetchone()["n"]
+                == 1
+            )
+
+            with db.transaction(conn):
+                outcome2 = ingest_event(
+                    conn,
+                    {
+                        "source": "dev_guard",
+                        "native_id": "dg-redec-1",
+                        "session_id": "sess-redec",
+                        "ts": "2026-12-11T10:00:00Z",
+                        "cwd": "/work/app",
+                        "repo": "example-org/alpha-app",
+                        "branch": None,
+                        "author_class": "owner",
+                        "kind": "decision",
+                        "text": "Fix",
+                        "thread_state": json.dumps({"file": "src/a.py", "category": "security"}),
+                    },
+                    allow_redecision=True,
+                )
+            assert outcome2 == "kept"
+            assert (
+                conn.execute(
+                    "SELECT COUNT(*) AS n FROM event_labels WHERE event_id = ?", (eid,)
+                ).fetchone()["n"]
+                == 0
+            )
+            plan = classify.prepare_label_requests(conn)
+            selected = {e for _req, eids in plan.requests for e in eids}
+            assert eid in selected
+        finally:
+            conn.close()

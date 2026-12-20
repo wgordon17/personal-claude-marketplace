@@ -410,11 +410,11 @@ def _run_gh(
         with contextlib.suppress(OSError):
             proc.stderr.close()
 
+    if error is not None:
+        return _GhResult(returncode=proc.returncode, stdout="", stderr="", error=error)
     stdout_text = b"".join(out_chunks).decode("utf-8", errors="replace")
     stderr_text = b"".join(err_chunks).decode("utf-8", errors="replace")
-    return _GhResult(
-        returncode=proc.returncode, stdout=stdout_text, stderr=stderr_text, error=error
-    )
+    return _GhResult(returncode=proc.returncode, stdout=stdout_text, stderr=stderr_text, error=None)
 
 
 def _is_graphql_rate_limited(payload: Any, stderr: str) -> bool:
@@ -461,8 +461,10 @@ def _compute_header_wait(
                     dt = dt.replace(tzinfo=UTC)
                 return _clamp_wait(dt.timestamp() - now_ts)
             except (TypeError, ValueError, OverflowError):
-                return None
-        return _clamp_wait(val) if math.isfinite(val) else None
+                pass
+        else:
+            if math.isfinite(val):
+                return _clamp_wait(val)
 
     reset_hdr = headers.get("x-ratelimit-reset")
     if isinstance(reset_hdr, str) and reset_hdr.strip():
@@ -474,8 +476,12 @@ def _compute_header_wait(
     return None
 
 
-def _fetch_graphql_rate_limit_wait(now_fn: Callable[[], datetime] | None) -> float:
-    res = _run_gh(["api", "rate_limit", "-q", ".resources.graphql.reset"], timeout=15.0)
+def _fetch_rate_limit_wait(
+    now_fn: Callable[[], datetime] | None,
+    *,
+    resource: str = "graphql",
+) -> float:
+    res = _run_gh(["api", "rate_limit", "-q", f".resources.{resource}.reset"], timeout=15.0)
     if res.error is not None or res.returncode != 0:
         return 0.0
     raw = res.stdout.strip()
@@ -496,12 +502,13 @@ def _wait_for_rate_limit(
     now_fn: Callable[[], datetime] | None,
     sleep_fn: Callable[[float], None],
     headers: Mapping[str, str] | None = None,
+    resource: str = "graphql",
 ) -> None:
     wait_secs: float | None = None
     if headers is not None:
         wait_secs = _compute_header_wait(headers, now_fn)
     if wait_secs is None:
-        wait_secs = _fetch_graphql_rate_limit_wait(now_fn)
+        wait_secs = _fetch_rate_limit_wait(now_fn, resource=resource)
     sleep_fn(wait_secs)
     stats.rate_limit_waits += 1
 
@@ -916,6 +923,7 @@ def _search_prs_for_target(
 
         if len(items) >= _SEARCH_LIMIT:
             stats.truncation_warnings += 1
+            had_error = True
             print(
                 f"[github] warning: gh search ({scope_flag} {scope_value} {role_flag}) "
                 f"returned {len(items)} results (possible truncation at limit {_SEARCH_LIMIT})",
@@ -1191,9 +1199,9 @@ def _resolve_anchor_gone_at_merge(
     anchor: str | None,
     file_fetch_cache: dict[tuple[str, str, str], tuple[str, str | None]],
     on_rate_limit: Callable[[dict[str, str]], bool],
-) -> bool | None:
+) -> tuple[bool | None, bool]:
     if not (merged and merge_commit and path and anchor):
-        return None
+        return None, False
     cache_key = (repo_slug.lower(), merge_commit, path)
     if cache_key not in file_fetch_cache:
         try:
@@ -1207,10 +1215,43 @@ def _resolve_anchor_gone_at_merge(
             file_fetch_cache[cache_key] = ("error", None)
     status, content = file_fetch_cache[cache_key]
     if status == "not_found":
-        return True
+        return True, False
     if status == "ok" and content is not None:
-        return not record.anchor_in_file(anchor, content)
-    return None
+        return not record.anchor_in_file(anchor, content), False
+    return None, True
+
+
+def _preserve_existing_anchor_state(
+    conn: sqlite3.Connection,
+    source: str,
+    native_id: str,
+    new_thread_state_json: str,
+) -> str:
+    row = conn.execute(
+        "SELECT thread_state FROM events WHERE source = ? AND native_id = ?",
+        (source, native_id),
+    ).fetchone()
+    if row is None:
+        row = conn.execute(
+            """
+            SELECT e.thread_state
+            FROM event_aliases ea
+            JOIN events e ON e.event_id = ea.event_id
+            WHERE ea.source = ? AND ea.native_id = ?
+            """,
+            (source, native_id),
+        ).fetchone()
+    if row is None or not isinstance(row["thread_state"], str):
+        return new_thread_state_json
+    try:
+        existing = json.loads(row["thread_state"])
+    except json.JSONDecodeError:
+        return new_thread_state_json
+    if isinstance(existing, dict) and isinstance(existing.get("anchor_gone_at_merge"), bool):
+        updated = json.loads(new_thread_state_json)
+        updated["anchor_gone_at_merge"] = existing["anchor_gone_at_merge"]
+        return json.dumps(updated, separators=(",", ":"))
+    return new_thread_state_json
 
 
 def _process_pr(
@@ -1218,11 +1259,11 @@ def _process_pr(
     pr_ref: _PrRef,
     *,
     me_lower: str,
-    file_fetch_cache: dict[tuple[str, str, str], tuple[str, str | None]],
     stats: GitHubIngestStats,
     now_fn: Callable[[], datetime] | None,
     sleep_fn: Callable[[float], None],
-) -> None:
+) -> bool:
+    file_fetch_cache: dict[tuple[str, str, str], tuple[str, str | None]] = {}
     pr, reviews, threads, thread_comments_by_id, pr_comments = _fetch_pr_bundle(
         pr_ref,
         stats=stats,
@@ -1251,11 +1292,18 @@ def _process_pr(
     )
 
     def _on_rest_rate_limit(headers: dict[str, str]) -> bool:
-        _wait_for_rate_limit(stats=stats, now_fn=now_fn, sleep_fn=sleep_fn, headers=headers)
+        _wait_for_rate_limit(
+            stats=stats,
+            now_fn=now_fn,
+            sleep_fn=sleep_fn,
+            headers=headers,
+            resource="core",
+        )
         return True
 
     # Perform all network anchor checks before opening the SQLite write transaction.
-    prepared_threads: list[tuple[list[dict[str, Any]], str]] = []
+    prepared_threads: list[tuple[list[dict[str, Any]], str, bool]] = []
+    had_anchor_error = False
     for thread in threads:
         stats.threads += 1
         tid = thread.get("id")
@@ -1280,7 +1328,7 @@ def _process_pr(
         )
         first_diff_hunk = comments[0].get("diffHunk") if comments else None
         anchor = _extract_diff_hunk_anchor(first_diff_hunk)
-        anchor_gone_at_merge = _resolve_anchor_gone_at_merge(
+        anchor_gone_at_merge, anchor_fetch_err = _resolve_anchor_gone_at_merge(
             repo_slug=pr_ref.repo_slug,
             merged=merged,
             merge_commit=merge_commit,
@@ -1289,6 +1337,8 @@ def _process_pr(
             file_fetch_cache=file_fetch_cache,
             on_rate_limit=_on_rest_rate_limit,
         )
+        if anchor_fetch_err:
+            had_anchor_error = True
         thread_state_obj = {
             "isResolved": is_resolved,
             "isOutdated": is_outdated,
@@ -1303,16 +1353,23 @@ def _process_pr(
             "mergeCommit": merge_commit,
             "anchor_gone_at_merge": anchor_gone_at_merge,
         }
-        prepared_threads.append((comments, json.dumps(thread_state_obj, separators=(",", ":"))))
+        prepared_threads.append(
+            (comments, json.dumps(thread_state_obj, separators=(",", ":")), anchor_fetch_err)
+        )
 
     with db.transaction(conn):
-        for comments, thread_state_json in prepared_threads:
+        for comments, thread_state_json, anchor_fetch_err in prepared_threads:
             for cmt in comments:
                 comment_id = cmt.get("id")
                 if not isinstance(comment_id, str) or not comment_id:
                     stats.comments_skipped += 1
                     continue
-                if upsert_thread_state(conn, "github", comment_id, thread_state_json):
+                effective_state = (
+                    _preserve_existing_anchor_state(conn, "github", comment_id, thread_state_json)
+                    if anchor_fetch_err
+                    else thread_state_json
+                )
+                if upsert_thread_state(conn, "github", comment_id, effective_state):
                     stats.comments_skipped += 1
                     continue
                 raw_body = cmt.get("body")
@@ -1407,6 +1464,7 @@ def _process_pr(
                 stats=stats,
             )
             _record_ingest_outcome(stats, outcome)
+    return had_anchor_error
 
 
 def _read_org_watermark(conn: sqlite3.Connection, org: str) -> str | None:
@@ -1465,6 +1523,7 @@ def ingest_github(
 
     me = _get_authenticated_login()
     if me is None:
+        stats.pr_errors += 1
         return stats
     me_lower = me.lower()
 
@@ -1473,10 +1532,11 @@ def ingest_github(
     pr_orgs: dict[str, set[str]] = {}
     org_can_advance: dict[str, bool] = {}
     org_had_error: dict[str, bool] = {}
+    org_existing_wm: dict[str, str | None] = {}
 
     if validated_repos:
         for repo_slug in validated_repos:
-            found, _had_err = _search_prs_for_target(
+            found, _ = _search_prs_for_target(
                 scope_flag="--repo",
                 scope_value=repo_slug,
                 since_date=validated_since,
@@ -1491,6 +1551,7 @@ def ingest_github(
                 org_can_advance[org] = False
             else:
                 org_since = _read_org_watermark(conn, org)
+                org_existing_wm[org] = org_since
                 org_can_advance[org] = True
             found, had_err = _search_prs_for_target(
                 scope_flag="--owner",
@@ -1503,18 +1564,19 @@ def ingest_github(
                 prs_by_url.setdefault(pr_ref.url, pr_ref)
                 pr_orgs.setdefault(pr_ref.url, set()).add(org)
 
-    file_fetch_cache: dict[tuple[str, str, str], tuple[str, str | None]] = {}
     for pr_url, pr_ref in prs_by_url.items():
         try:
-            _process_pr(
+            had_anchor_err = _process_pr(
                 conn,
                 pr_ref,
                 me_lower=me_lower,
-                file_fetch_cache=file_fetch_cache,
                 stats=stats,
                 now_fn=now_fn,
                 sleep_fn=sleep,
             )
+            if had_anchor_err:
+                for org in pr_orgs.get(pr_url, ()):
+                    org_had_error[org] = True
         except _PrFetchError as exc:
             stats.pr_errors += 1
             for org in pr_orgs.get(pr_url, ()):
@@ -1529,9 +1591,11 @@ def ingest_github(
     if to_advance:
         with db.transaction(conn):
             for org in to_advance:
+                prev_wm = org_existing_wm.get(org)
+                new_wm = max(prev_wm, run_started_date) if prev_wm is not None else run_started_date
                 conn.execute(
                     "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
-                    (f"github_watermark:{org}", run_started_date),
+                    (f"github_watermark:{org}", new_wm),
                 )
 
     return stats

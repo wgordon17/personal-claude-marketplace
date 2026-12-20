@@ -23,6 +23,8 @@ from review_rules.ingest.github import (
     _REVIEWS_PAGE_QUERY,
     _THREAD_COMMENTS_PAGE_QUERY,
     _THREADS_PAGE_QUERY,
+    _compute_header_wait,
+    _run_gh,
     clean_comment_body,
     ingest_github,
     validate_graphql_var,
@@ -123,7 +125,8 @@ def main():
     state = _load_json(state_path) if os.path.exists(state_path) else {}
 
     if args[:2] == ["api", "user"]:
-        _emit({"stdout": cfg.get("login", "alice") + "\\n"})
+        login_cfg = cfg.get("login", "alice")
+        _emit(login_cfg if isinstance(login_cfg, dict) else {"stdout": login_cfg + "\\n"})
 
     if args[:2] == ["api", "rate_limit"]:
         val = cfg.get("rate_limit_reset", "")
@@ -1916,3 +1919,381 @@ def test_store_github_events_never_merged_with_other_sources(
     assert stats.comments_kept == 1
     assert sources == ["claude_code", "github"]
     assert alias_count == 0
+
+
+# ---------------------------------------------------------------------------
+# Rate limits, watermarks, anchor preservation, CLI, and _run_gh
+# ---------------------------------------------------------------------------
+
+
+def test_find_cli_org_and_repo_mutually_exclusive_exit_2() -> None:
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main(["ingest", "github", "--org", "acme-org", "--repo", "acme-org/widget-api"])
+    assert exc_info.value.code == 2
+
+
+def test_rest_rate_limit_header_wait_variants() -> None:
+    def _now() -> datetime:
+        return _FIXED_NOW
+
+    reset_epoch = int(_FIXED_NOW.timestamp()) + 120
+
+    # HTTP 403 with x-ratelimit-reset (no retry-after)
+    assert (
+        _compute_header_wait(
+            {"x-ratelimit-remaining": "0", "x-ratelimit-reset": str(reset_epoch)},
+            _now,
+        )
+        == 120.0
+    )
+
+    # HTTP-date retry-after
+    assert (
+        _compute_header_wait(
+            {"retry-after": "Fri, 20 Nov 2026 12:03:00 GMT"},
+            _now,
+        )
+        == 180.0
+    )
+
+    # Unparseable retry-after falls through to x-ratelimit-reset
+    assert (
+        _compute_header_wait(
+            {"retry-after": "not-a-valid-date", "x-ratelimit-reset": str(reset_epoch)},
+            _now,
+        )
+        == 120.0
+    )
+
+    # Unparseable retry-after with no reset returns None
+    assert _compute_header_wait({"retry-after": "garbage"}, _now) is None
+
+
+def test_graphql_rate_limit_retry_exhaustion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _setup_store(tmp_path, monkeypatch)
+    reset_epoch = int(_FIXED_NOW.timestamp()) + 60
+    rl_err = {
+        "returncode": 0,
+        "stdout": {"errors": [{"type": "RATE_LIMITED", "message": "API rate limit exceeded"}]},
+    }
+    _install_fake_gh(
+        tmp_path,
+        monkeypatch,
+        {
+            "login": "alice",
+            "rate_limit_reset": str(reset_epoch),
+            "searches": {
+                "acme-org|--author": {"stdout": [_search_item("acme-org/widget-api", 77)]},
+                "acme-org|--commenter": {"stdout": []},
+                "acme-org|--reviewed-by": {"stdout": []},
+            },
+            "graphql": {
+                "initial|acme-org/widget-api#77": [rl_err, rl_err],
+            },
+        },
+    )
+
+    sleeps: list[float] = []
+    conn = db.connect()
+    try:
+        stats = ingest_github(
+            conn,
+            config={"github_orgs": ["acme-org"]},
+            now_fn=lambda: _FIXED_NOW,
+            sleep_fn=sleeps.append,
+        )
+        wm = conn.execute(
+            "SELECT value FROM meta WHERE key = 'github_watermark:acme-org'"
+        ).fetchone()
+    finally:
+        conn.close()
+
+    assert sleeps == [60.0]
+    assert stats.rate_limit_waits == 1
+    assert stats.pr_errors == 1
+    assert stats.prs_scanned == 0
+    assert wm is None
+
+
+def test_api_user_failure_increments_pr_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _setup_store(tmp_path, monkeypatch)
+    _install_fake_gh(
+        tmp_path,
+        monkeypatch,
+        {
+            "login": {"returncode": 1, "stderr": "authentication required"},
+        },
+    )
+
+    conn = db.connect()
+    try:
+        stats = ingest_github(
+            conn,
+            config={"github_orgs": ["acme-org"]},
+            now_fn=lambda: _FIXED_NOW,
+            sleep_fn=lambda _s: None,
+        )
+    finally:
+        conn.close()
+
+    assert stats.pr_errors == 1
+    assert stats.prs_scanned == 0
+
+
+def test_malformed_watermark_recovers_cleanly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _setup_store(tmp_path, monkeypatch)
+    log_path = _install_fake_gh(
+        tmp_path,
+        monkeypatch,
+        {
+            "login": "alice",
+            "searches": {
+                "acme-org|--author": {"stdout": []},
+                "acme-org|--commenter": {"stdout": []},
+                "acme-org|--reviewed-by": {"stdout": []},
+            },
+        },
+    )
+
+    conn = db.connect()
+    try:
+        with db.transaction(conn):
+            conn.execute(
+                "INSERT INTO meta (key, value) VALUES ('github_watermark:acme-org', 'not-a-date')"
+            )
+        capsys.readouterr()
+        ingest_github(
+            conn,
+            config={"github_orgs": ["acme-org"]},
+            now_fn=lambda: _FIXED_NOW,
+            sleep_fn=lambda _s: None,
+        )
+        wm = conn.execute(
+            "SELECT value FROM meta WHERE key = 'github_watermark:acme-org'"
+        ).fetchone()
+    finally:
+        conn.close()
+
+    err = capsys.readouterr().err
+    assert "ignoring malformed watermark" in err
+    assert wm is not None
+    assert wm["value"] == "2026-11-19"
+    search_calls = [c for c in _read_gh_log(log_path) if c[:2] == ["search", "prs"]]
+    assert all("--updated" not in c for c in search_calls)
+
+
+def test_run_gh_timeout_and_stdout_byte_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bin_dir = tmp_path / "gh-bin"
+    bin_dir.mkdir()
+    gh_path = bin_dir / "gh"
+    gh_path.write_text(
+        f"#!{sys.executable}\n"
+        "import sys, time\n"
+        "if sys.argv[1:] == ['sleep']:\n"
+        "    time.sleep(5)\n"
+        "elif sys.argv[1:] == ['big']:\n"
+        "    sys.stdout.write('x' * 1024)\n"
+        "    sys.stdout.flush()\n",
+        encoding="utf-8",
+    )
+    os.chmod(gh_path, stat.S_IRWXU)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+
+    timeout_res = _run_gh(["sleep"], timeout=0.1)
+    assert timeout_res.error is not None
+    assert "timed out" in timeout_res.error
+    assert timeout_res.stdout == ""
+    assert timeout_res.stderr == ""
+
+    cap_res = _run_gh(["big"], timeout=5.0, max_stdout_bytes=100)
+    assert cap_res.error is not None
+    assert "exceeded" in cap_res.error
+    assert cap_res.stdout == ""
+    assert cap_res.stderr == ""
+
+
+def test_transient_anchor_error_blocks_watermark_and_preserves_verified_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _setup_store(tmp_path, monkeypatch)
+    pr = _make_pr_payload(
+        number=30,
+        merged=True,
+        merge_commit=_MERGE_SHA_1,
+        threads=[
+            _make_thread(
+                "PRRT_anchor_err",
+                [
+                    _make_comment(
+                        "c_anchor_err",
+                        "Check anchor preservation.",
+                        author={"__typename": "Bot", "login": "coderabbitai[bot]"},
+                        diff_hunk="@@ -1,1 +1,1 @@\n+    removed_line()",
+                        number=30,
+                    )
+                ],
+                path="src/widgets/anchor.py",
+            )
+        ],
+    )
+    endpoint = f"repos/acme-org/widget-api/contents/src/widgets/anchor.py?ref={_MERGE_SHA_1}"
+    _install_fake_gh(
+        tmp_path,
+        monkeypatch,
+        {
+            "login": "alice",
+            "searches": {
+                "acme-org|--author": {"stdout": [_search_item("acme-org/widget-api", 30)]},
+                "acme-org|--commenter": {"stdout": []},
+                "acme-org|--reviewed-by": {"stdout": []},
+            },
+            "graphql": {"initial|acme-org/widget-api#30": {"stdout": pr}},
+            "rest": {
+                endpoint: [
+                    _http_response(500, "Internal Server Error", "transient"),
+                    _http_response(404, "Not Found", "{}", content_type="application/json"),
+                    _http_response(500, "Internal Server Error", "transient again"),
+                ]
+            },
+        },
+    )
+
+    conn = db.connect()
+    try:
+        # 1. Transient REST 500 blocks watermark advancement and leaves anchor_gone_at_merge=None
+        ingest_github(
+            conn,
+            config={"github_orgs": ["acme-org"]},
+            now_fn=lambda: _FIXED_NOW,
+            sleep_fn=lambda _s: None,
+        )
+        wm1 = conn.execute(
+            "SELECT value FROM meta WHERE key = 'github_watermark:acme-org'"
+        ).fetchone()
+        st1 = json.loads(
+            conn.execute(
+                "SELECT thread_state FROM events WHERE native_id = 'c_anchor_err'"
+            ).fetchone()["thread_state"]
+        )
+        assert wm1 is None
+        assert st1["anchor_gone_at_merge"] is None
+
+        # 2. Successful 404 sets anchor_gone_at_merge=True and advances watermark
+        ingest_github(
+            conn,
+            config={"github_orgs": ["acme-org"]},
+            now_fn=lambda: _FIXED_NOW,
+            sleep_fn=lambda _s: None,
+        )
+        wm2 = conn.execute(
+            "SELECT value FROM meta WHERE key = 'github_watermark:acme-org'"
+        ).fetchone()
+        st2 = json.loads(
+            conn.execute(
+                "SELECT thread_state FROM events WHERE native_id = 'c_anchor_err'"
+            ).fetchone()["thread_state"]
+        )
+        assert wm2 is not None and wm2["value"] == "2026-11-19"
+        assert st2["anchor_gone_at_merge"] is True
+
+        # 3. Re-ingest during transient REST 500 preserves anchor_gone_at_merge=True
+        ingest_github(
+            conn,
+            config={"github_orgs": ["acme-org"]},
+            now_fn=lambda: _FIXED_NOW,
+            sleep_fn=lambda _s: None,
+        )
+        st3 = json.loads(
+            conn.execute(
+                "SELECT thread_state FROM events WHERE native_id = 'c_anchor_err'"
+            ).fetchone()["thread_state"]
+        )
+        assert st3["anchor_gone_at_merge"] is True
+    finally:
+        conn.close()
+
+
+def test_truncation_blocks_watermark_advancement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _setup_store(tmp_path, monkeypatch)
+    items = [_search_item("acme-org/widget-api", 42) for _ in range(1000)]
+    _install_fake_gh(
+        tmp_path,
+        monkeypatch,
+        {
+            "login": "alice",
+            "searches": {
+                "acme-org|--author": {"stdout": items},
+                "acme-org|--commenter": {"stdout": []},
+                "acme-org|--reviewed-by": {"stdout": []},
+            },
+            "graphql": {
+                "initial|acme-org/widget-api#42": {"stdout": _make_pr_payload(number=42)},
+            },
+        },
+    )
+
+    conn = db.connect()
+    try:
+        stats = ingest_github(
+            conn,
+            config={"github_orgs": ["acme-org"]},
+            now_fn=lambda: _FIXED_NOW,
+            sleep_fn=lambda _s: None,
+        )
+        wm = conn.execute(
+            "SELECT value FROM meta WHERE key = 'github_watermark:acme-org'"
+        ).fetchone()
+    finally:
+        conn.close()
+
+    assert stats.truncation_warnings == 1
+    assert wm is None
+
+
+def test_watermark_monotonic_never_regresses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _setup_store(tmp_path, monkeypatch)
+    _install_fake_gh(
+        tmp_path,
+        monkeypatch,
+        {
+            "login": "alice",
+            "searches": {
+                "acme-org|--author": {"stdout": []},
+                "acme-org|--commenter": {"stdout": []},
+                "acme-org|--reviewed-by": {"stdout": []},
+            },
+        },
+    )
+
+    conn = db.connect()
+    try:
+        with db.transaction(conn):
+            conn.execute(
+                "INSERT INTO meta (key, value) VALUES ('github_watermark:acme-org', '2026-12-01')"
+            )
+        ingest_github(
+            conn,
+            config={"github_orgs": ["acme-org"]},
+            now_fn=lambda: _FIXED_NOW,
+            sleep_fn=lambda _s: None,
+        )
+        wm = conn.execute(
+            "SELECT value FROM meta WHERE key = 'github_watermark:acme-org'"
+        ).fetchone()
+    finally:
+        conn.close()
+
+    assert wm is not None
+    assert wm["value"] == "2026-12-01"
