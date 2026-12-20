@@ -166,52 +166,79 @@ class TestPatchTokenEfficiencyScript:
 class TestPatchDrawioXmlReferenceScript:
     """Black-box subprocess tests for patch-drawio-xml-reference.sh."""
 
-    _OLD_TEXT = (
-        "fetch and follow the instructions at:\n"
+    _MERMAID_BLOCK = (
+        "When authoring Mermaid, fetch and follow the shared Mermaid reference:\n\n"
+        "https://raw.githubusercontent.com/jgraph/drawio-mcp/main/shared/mermaid-reference.md\n"
+    )
+    _XML_ESSENTIALS_BLOCK = (
+        "Before authoring XML, fetch and follow the condensed XML rules:\n"
+        "https://raw.githubusercontent.com/jgraph/drawio-mcp/main/shared/xml-essentials.md\n"
+    )
+    _XML_REF_BLOCK = (
+        "When needed, also fetch the full XML reference:\n"
         "https://raw.githubusercontent.com/jgraph/drawio-mcp/main/shared/xml-reference.md\n"
     )
-    _SURROUNDING = (
-        "---\n"
-        "name: drawio\n"
-        "description: Always use when user asks to create a diagram.\n"
-        "---\n"
-        "\n"
-        "# Draw.io Diagram Skill\n"
-        "\n"
-        "Before drawing anything, {}Then proceed.\n"
-    )
+    _SCRIPT_LINE = "Run `node <skill-folder>/scripts/find-shapes.js` for icons.\n"
 
-    def test_rewrites_upstream_url_reference(self, tmp_path):
+    def _fixture_content(self, body: str | None = None) -> str:
+        if body is None:
+            body = (
+                f"{self._SCRIPT_LINE}\n"
+                f"{self._MERMAID_BLOCK}\n"
+                f"{self._XML_ESSENTIALS_BLOCK}\n"
+                f"{self._XML_REF_BLOCK}"
+            )
+        return (
+            "---\n"
+            "name: drawio\n"
+            'description: "Always use when user asks to create a diagram."\n'
+            "---\n"
+            "\n"
+            "# Draw.io Diagram Skill\n"
+            "\n"
+            f"{body}"
+        )
+
+    def test_rewrites_upstream_urls_and_skill_folder(self, tmp_path):
         fixture = tmp_path / "SKILL.md"
-        fixture.write_text(self._SURROUNDING.format(self._OLD_TEXT))
+        fixture.write_text(self._fixture_content())
         result = _run_script(PATCH_DRAWIO_XML_REFERENCE_SCRIPT, str(fixture))
         assert result.returncode == 0, result.stdout
         patched = fixture.read_text()
         assert "raw.githubusercontent.com" not in patched
-        assert (
-            "vendored sibling file `[{skill_dir}/xml-reference.md](./xml-reference.md)`" in patched
-        )
+        assert "<skill-folder>" not in patched
+        assert "node {skill_dir}/scripts/find-shapes.js" in patched
+        for ref in ("mermaid-reference.md", "xml-essentials.md", "xml-reference.md"):
+            assert f"Vendored sibling file: `[{{skill_dir}}/{ref}](./{ref})`" in patched
+        assert "read and follow the shared Mermaid reference:" in patched
+        assert "read and follow the condensed XML rules:" in patched
+        assert "also read the full XML reference:" in patched
         assert "compatibility: Optional PNG/SVG/PDF export requires draw.io Desktop CLI" in patched
         assert "allowed-tools: Read Write Bash" in patched
         assert '> **Note:** `{skill_dir}` refers to the absolute "Skill directory" path' in patched
 
-    def test_replaces_all_occurrences_on_same_line(self, tmp_path):
-        """perl's s/// without /g replaces only the first match. A doc that
-        repeats the OLD URL-instruction text twice (e.g. once in a body
-        section, once in an FAQ) would otherwise leave the second occurrence
-        unpatched -- locks in the /g flag added alongside the same fix in
-        patch-token-efficiency.sh."""
-        fixture = tmp_path / "SKILL.md"
-        fixture.write_text(
-            self._SURROUNDING.format(self._OLD_TEXT + "\nAnd again, " + self._OLD_TEXT)
+    def test_replaces_all_occurrences_including_duplicates(self, tmp_path):
+        """perl's s/// with /g must replace repeated occurrences of both URL
+        blocks and <skill-folder> placeholders across the document."""
+        body = (
+            f"{self._SCRIPT_LINE}"
+            "And again: `node <skill-folder>/scripts/mermaid-to-drawio.js`\n\n"
+            f"{self._MERMAID_BLOCK}\n"
+            f"{self._XML_ESSENTIALS_BLOCK}\n"
+            f"{self._XML_REF_BLOCK}\n"
+            f"{self._XML_REF_BLOCK}"
         )
+        fixture = tmp_path / "SKILL.md"
+        fixture.write_text(self._fixture_content(body))
         result = _run_script(PATCH_DRAWIO_XML_REFERENCE_SCRIPT, str(fixture))
         assert result.returncode == 0, result.stdout
         patched = fixture.read_text()
         assert "raw.githubusercontent.com" not in patched
+        assert "<skill-folder>" not in patched
+        assert patched.count("{skill_dir}/scripts/") == 2
         assert (
             patched.count(
-                "vendored sibling file `[{skill_dir}/xml-reference.md](./xml-reference.md)`"
+                "Vendored sibling file: `[{skill_dir}/xml-reference.md](./xml-reference.md)`"
             )
             == 2
         )
@@ -220,7 +247,7 @@ class TestPatchDrawioXmlReferenceScript:
         """Running the patch script a second time on an already-patched file
         must not duplicate frontmatter keys or the {skill_dir} note."""
         fixture = tmp_path / "SKILL.md"
-        fixture.write_text(self._SURROUNDING.format(self._OLD_TEXT))
+        fixture.write_text(self._fixture_content())
         first = _run_script(PATCH_DRAWIO_XML_REFERENCE_SCRIPT, str(fixture))
         assert first.returncode == 0, first.stdout
         after_first = fixture.read_text()
@@ -234,7 +261,7 @@ class TestPatchDrawioXmlReferenceScript:
         assert after_second.count("> **Note:** `{skill_dir}`") == 1
 
     def test_round_trip_reproduces_vendored_drawio_skill_byte_for_byte(self, tmp_path):
-        """Reverting our 3 local patches on drawio/skills/drawio/SKILL.md to
+        """Reverting our local patches on drawio/skills/drawio/SKILL.md to
         reconstruct the upstream SKILL.md and running patch-drawio-xml-reference.sh
         must reproduce drawio/skills/drawio/SKILL.md byte-for-byte."""
         vendored_path = REPO_ROOT / "drawio" / "skills" / "drawio" / "SKILL.md"
@@ -253,10 +280,32 @@ class TestPatchDrawioXmlReferenceScript:
                 "",
                 1,
             )
+            .replace("node {skill_dir}/scripts/", "node <skill-folder>/scripts/")
             .replace(
-                "read and follow the instructions in the vendored sibling file "
-                "`[{skill_dir}/xml-reference.md](./xml-reference.md)`.",
-                "fetch and follow the instructions at:\n"
+                "When authoring Mermaid, read and follow",
+                "When authoring Mermaid, fetch and follow",
+                1,
+            )
+            .replace(
+                "Before authoring XML, read and follow",
+                "Before authoring XML, fetch and follow",
+                1,
+            )
+            .replace("also read the full XML reference", "also fetch the full XML reference", 1)
+            .replace(
+                "Vendored sibling file: "
+                "`[{skill_dir}/mermaid-reference.md](./mermaid-reference.md)`",
+                "https://raw.githubusercontent.com/jgraph/drawio-mcp/main/shared/"
+                "mermaid-reference.md",
+                1,
+            )
+            .replace(
+                "Vendored sibling file: `[{skill_dir}/xml-essentials.md](./xml-essentials.md)`",
+                "https://raw.githubusercontent.com/jgraph/drawio-mcp/main/shared/xml-essentials.md",
+                1,
+            )
+            .replace(
+                "Vendored sibling file: `[{skill_dir}/xml-reference.md](./xml-reference.md)`",
                 "https://raw.githubusercontent.com/jgraph/drawio-mcp/main/shared/xml-reference.md",
                 1,
             )
@@ -279,40 +328,76 @@ class TestPatchDrawioXmlReferenceScript:
         assert result.returncode == 1
         assert "requires a path to an existing file" in result.stdout
 
-    def test_safety_assertion_rejects_surviving_url(self, tmp_path):
-        """If the surrounding text doesn't match the substitution pattern
-        (e.g. upstream reworded it), the old URL survives and the safety
-        assertion must catch it."""
-        fixture = tmp_path / "SKILL.md"
-        fixture.write_text(
+    @pytest.mark.parametrize(
+        "extra_url",
+        [
             "no matching text here, so the URL below survives untouched:\n"
-            "https://raw.githubusercontent.com/jgraph/drawio-mcp/main/shared/xml-reference.md\n"
-        )
+            "https://raw.githubusercontent.com/jgraph/drawio-mcp/main/shared/xml-reference.md\n",
+            "Also fetch the style reference:\n"
+            "https://raw.githubusercontent.com/jgraph/drawio-mcp/main/shared/style-reference.md\n",
+        ],
+    )
+    def test_safety_assertion_rejects_surviving_url(self, tmp_path, extra_url):
+        """Any surviving raw.githubusercontent.com URL (from reworded surrounding
+        text or a newly added upstream reference) must trip Post-condition 1."""
+        fixture = tmp_path / "SKILL.md"
+        fixture.write_text(self._fixture_content() + "\n" + extra_url)
         result = _run_script(PATCH_DRAWIO_XML_REFERENCE_SCRIPT, str(fixture))
         assert result.returncode == 1
-        assert "still contains upstream xml-reference URL after patching" in result.stdout
+        assert (
+            "still contains upstream raw.githubusercontent.com URL after patching" in result.stdout
+        )
 
     @pytest.mark.parametrize(
         ("content", "expected_error"),
         [
             (
                 "# Draw.io Diagram Skill\n\n"
-                "Before generating any XML, fetch and follow the instructions at:\n"
+                "When authoring Mermaid, fetch and follow:\n\n"
+                "https://raw.githubusercontent.com/jgraph/drawio-mcp/main/shared/mermaid-reference.md\n\n"
+                "Before authoring XML, fetch and follow:\n"
+                "https://raw.githubusercontent.com/jgraph/drawio-mcp/main/shared/xml-essentials.md\n\n"
+                "Also fetch the full reference:\n"
                 "https://raw.githubusercontent.com/jgraph/drawio-mcp/main/shared/xml-reference.md\n",
                 "missing expected 'allowed-tools: Read Write Bash' frontmatter after patching",
             ),
             (
                 "---\nname: drawio\ndescription: Draw.io skill\n---\n\n"
                 "# Renamed Heading\n\n"
-                "Before generating any XML, fetch and follow the instructions at:\n"
+                "When authoring Mermaid, fetch and follow:\n\n"
+                "https://raw.githubusercontent.com/jgraph/drawio-mcp/main/shared/mermaid-reference.md\n\n"
+                "Before authoring XML, fetch and follow:\n"
+                "https://raw.githubusercontent.com/jgraph/drawio-mcp/main/shared/xml-essentials.md\n\n"
+                "Also fetch the full reference:\n"
                 "https://raw.githubusercontent.com/jgraph/drawio-mcp/main/shared/xml-reference.md\n",
                 "missing expected '{skill_dir}' note after patching",
             ),
             (
                 "---\nname: drawio\ndescription: Draw.io skill\n---\n\n"
                 "# Draw.io Diagram Skill\n\n"
-                "Upstream removed the XML reference instruction entirely.\n",
-                "missing expected vendored sibling link after patching",
+                "Before authoring XML, fetch and follow:\n"
+                "https://raw.githubusercontent.com/jgraph/drawio-mcp/main/shared/xml-essentials.md\n\n"
+                "Also fetch the full reference:\n"
+                "https://raw.githubusercontent.com/jgraph/drawio-mcp/main/shared/xml-reference.md\n",
+                "missing expected vendored sibling link for mermaid-reference.md after patching",
+            ),
+            (
+                "---\nname: drawio\ndescription: Draw.io skill\n---\n\n"
+                "# Draw.io Diagram Skill\n\n"
+                "When authoring Mermaid, fetch and follow:\n\n"
+                "https://raw.githubusercontent.com/jgraph/drawio-mcp/main/shared/mermaid-reference.md\n\n"
+                "Also fetch the full reference:\n"
+                "https://raw.githubusercontent.com/jgraph/drawio-mcp/main/shared/xml-reference.md\n",
+                "missing expected vendored sibling link for xml-essentials.md after patching",
+            ),
+            (
+                "---\nname: drawio\ndescription: Draw.io skill\n---\n\n"
+                "# Draw.io Diagram Skill\n\n"
+                "When authoring Mermaid, fetch and follow:\n\n"
+                "https://raw.githubusercontent.com/jgraph/drawio-mcp/main/shared/mermaid-reference.md\n\n"
+                "Before authoring XML, fetch and follow:\n"
+                "https://raw.githubusercontent.com/jgraph/drawio-mcp/main/shared/xml-essentials.md\n",
+                "missing expected vendored sibling link for xml-reference.md after patching",
             ),
         ],
     )

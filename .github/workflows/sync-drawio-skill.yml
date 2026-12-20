@@ -23,51 +23,82 @@ jobs:
     steps:
       - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8  # v6
 
-      - name: Fetch upstream files
+      - name: Verify upstream repository owner
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          curl -sfL \
-            https://raw.githubusercontent.com/jgraph/drawio-mcp/main/skill-cli/drawio/SKILL.md \
-            -o "$RUNNER_TEMP/upstream-skill.md"
-          test -s "$RUNNER_TEMP/upstream-skill.md" || { echo "::error::SKILL.md fetch failed or empty"; exit 1; }
+          OWNER=$(gh api repos/jgraph/drawio-mcp --jq '.owner.login')
+          if [[ "$OWNER" != "jgraph" ]]; then
+            echo "::error::Upstream repo owner resolved to '$OWNER', expected 'jgraph' -- refusing to fetch"
+            exit 1
+          fi
 
-          curl -sfL \
-            https://raw.githubusercontent.com/jgraph/drawio-mcp/main/shared/xml-reference.md \
-            -o "$RUNNER_TEMP/upstream-xml-reference.md"
-          test -s "$RUNNER_TEMP/upstream-xml-reference.md" || { echo "::error::xml-reference.md fetch failed or empty"; exit 1; }
+      - name: Resolve upstream commit SHA
+        id: resolve
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          UPSTREAM_SHA=$(gh api repos/jgraph/drawio-mcp/commits/main --jq '.sha')
+          if ! [[ "$UPSTREAM_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Could not extract valid commit SHA from GitHub API"
+            exit 1
+          fi
+          echo "sha=$UPSTREAM_SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Fetch and validate upstream files
+        env:
+          UPSTREAM_SHA: ${{ steps.resolve.outputs.sha }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/upstream/scripts"
+
+          fetch_file() {
+            local src="$1"
+            local dst="$2"
+            curl -sfL \
+              "https://raw.githubusercontent.com/jgraph/drawio-mcp/${UPSTREAM_SHA}/${src}" \
+              -o "$dst"
+            test -s "$dst" || { echo "::error::${src} fetch failed or empty"; exit 1; }
+          }
+
+          fetch_file "plugins/claude-code/skills/drawio/SKILL.md" "$RUNNER_TEMP/upstream/SKILL.md"
+          fetch_file "plugins/claude-code/skills/drawio/scripts/find-shapes.js" "$RUNNER_TEMP/upstream/scripts/find-shapes.js"
+          fetch_file "plugins/claude-code/skills/drawio/scripts/mermaid-to-drawio.js" "$RUNNER_TEMP/upstream/scripts/mermaid-to-drawio.js"
+          fetch_file "shared/mermaid-reference.md" "$RUNNER_TEMP/upstream/mermaid-reference.md"
+          fetch_file "shared/xml-essentials.md" "$RUNNER_TEMP/upstream/xml-essentials.md"
+          fetch_file "shared/xml-reference.md" "$RUNNER_TEMP/upstream/xml-reference.md"
+
+          node --check "$RUNNER_TEMP/upstream/scripts/find-shapes.js"
+          node --check "$RUNNER_TEMP/upstream/scripts/mermaid-to-drawio.js"
+
+          .github/scripts/patch-drawio-xml-reference.sh "$RUNNER_TEMP/upstream/SKILL.md"
 
       - name: Check for changes
         id: diff
         run: |
-          .github/scripts/patch-drawio-xml-reference.sh "$RUNNER_TEMP/upstream-skill.md"
           changed=false
-          diff -q "$RUNNER_TEMP/upstream-skill.md" drawio/skills/drawio/SKILL.md > /dev/null 2>&1 || changed=true
-          diff -q "$RUNNER_TEMP/upstream-xml-reference.md" drawio/skills/drawio/xml-reference.md > /dev/null 2>&1 || changed=true
+          for rel in \
+            SKILL.md \
+            mermaid-reference.md \
+            xml-essentials.md \
+            xml-reference.md \
+            scripts/find-shapes.js \
+            scripts/mermaid-to-drawio.js; do
+            diff -q "$RUNNER_TEMP/upstream/${rel}" "drawio/skills/drawio/${rel}" > /dev/null 2>&1 || changed=true
+          done
           echo "changed=$changed" >> "$GITHUB_OUTPUT"
 
       - name: Update vendored files
         if: steps.diff.outputs.changed == 'true'
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          UPSTREAM_SHA: ${{ steps.resolve.outputs.sha }}
         run: |
-          UPSTREAM_SHA=$(curl -sf -H "Authorization: Bearer $GH_TOKEN" \
-            https://api.github.com/repos/jgraph/drawio-mcp/commits/main \
-            | jq -r '.sha')
-          if ! [[ "$UPSTREAM_SHA" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::Could not extract valid commit SHA from GitHub API"
-            exit 1
-          fi
-
-          curl -sfL \
-            "https://raw.githubusercontent.com/jgraph/drawio-mcp/${UPSTREAM_SHA}/skill-cli/drawio/SKILL.md" \
-            -o drawio/skills/drawio/SKILL.md
-          test -s drawio/skills/drawio/SKILL.md || { echo "::error::SHA-pinned SKILL.md fetch failed"; exit 1; }
-
-          curl -sfL \
-            "https://raw.githubusercontent.com/jgraph/drawio-mcp/${UPSTREAM_SHA}/shared/xml-reference.md" \
-            -o drawio/skills/drawio/xml-reference.md
-          test -s drawio/skills/drawio/xml-reference.md || { echo "::error::SHA-pinned xml-reference.md fetch failed"; exit 1; }
-
-          .github/scripts/patch-drawio-xml-reference.sh drawio/skills/drawio/SKILL.md
+          mkdir -p drawio/skills/drawio/scripts
+          cp "$RUNNER_TEMP/upstream/SKILL.md" drawio/skills/drawio/SKILL.md
+          cp "$RUNNER_TEMP/upstream/mermaid-reference.md" drawio/skills/drawio/mermaid-reference.md
+          cp "$RUNNER_TEMP/upstream/xml-essentials.md" drawio/skills/drawio/xml-essentials.md
+          cp "$RUNNER_TEMP/upstream/xml-reference.md" drawio/skills/drawio/xml-reference.md
+          cp "$RUNNER_TEMP/upstream/scripts/find-shapes.js" drawio/skills/drawio/scripts/find-shapes.js
+          cp "$RUNNER_TEMP/upstream/scripts/mermaid-to-drawio.js" drawio/skills/drawio/scripts/mermaid-to-drawio.js
 
           TODAY=$(date -u +%Y-%m-%d)
 
@@ -77,13 +108,17 @@ jobs:
           | Field | Value |
           |-------|-------|
           | **Source repo** | [jgraph/drawio-mcp](https://github.com/jgraph/drawio-mcp) |
-          | **Source paths** | \`skill-cli/drawio/SKILL.md\`, \`shared/xml-reference.md\` |
+          | **Source paths** | \`plugins/claude-code/skills/drawio/SKILL.md\`, \`plugins/claude-code/skills/drawio/scripts/find-shapes.js\`, \`plugins/claude-code/skills/drawio/scripts/mermaid-to-drawio.js\`, \`shared/mermaid-reference.md\`, \`shared/xml-essentials.md\`, \`shared/xml-reference.md\` |
           | **License** | Apache 2.0 |
           | **Vendored SHA** | \`${UPSTREAM_SHA}\` |
           | **Last synced** | \`${TODAY}\` |
 
           This file is updated automatically by the \`sync-drawio-skill\` GitHub Actions workflow.
           UPSTREAM_EOF
+
+      - name: Set up uv
+        if: steps.diff.outputs.changed == 'true'
+        uses: astral-sh/setup-uv@803947b9bd8e9f986429fa0c5a41c367cd732b41  # v7
 
       - name: Bump patch version
         if: steps.diff.outputs.changed == 'true'
@@ -100,8 +135,17 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git checkout -b "$BRANCH"
-          git add drawio/skills/drawio/SKILL.md drawio/skills/drawio/xml-reference.md \
-            drawio/UPSTREAM.md drawio/.claude-plugin/plugin.json drawio/plugin.json .claude-plugin/marketplace.json
+          git add \
+            drawio/skills/drawio/SKILL.md \
+            drawio/skills/drawio/mermaid-reference.md \
+            drawio/skills/drawio/xml-essentials.md \
+            drawio/skills/drawio/xml-reference.md \
+            drawio/skills/drawio/scripts/find-shapes.js \
+            drawio/skills/drawio/scripts/mermaid-to-drawio.js \
+            drawio/UPSTREAM.md \
+            drawio/.claude-plugin/plugin.json \
+            drawio/plugin.json \
+            .claude-plugin/marketplace.json
           git commit -m "chore(drawio): syncs upstream skill files to v${NEW_VERSION}"
           git push origin "$BRANCH"
 
@@ -112,20 +156,19 @@ jobs:
           - Auto-bumps drawio plugin version to ${NEW_VERSION}"
 
       - name: Open or update failure issue
-        # "Check for changes" and "Update vendored files" both run
-        # patch-drawio-xml-reference.sh with no continue-on-error, so a
-        # tripped safety assertion (upstream reworded the matched URL-
-        # instruction text) or an earlier fetch failure skips straight to
-        # here -- no PR gets created in either case, so there is no PR check
-        # to fail. This is the only durable, notification-triggering signal.
+        # Every step above runs sequentially with no continue-on-error, so any
+        # failure (owner check, SHA resolution, fetch failure, JS syntax check,
+        # or patch-drawio-xml-reference.sh safety assertion) skips straight to
+        # here -- no PR gets created in any of those cases, so there is no PR
+        # check to fail. This is the only durable, notification-triggering signal.
         if: failure()
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           RUN_URL="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
-          BODY="The weekly drawio skill sync workflow failed before it could open a PR -- no PR check exists to catch this. Likely causes: upstream reworded the xml-reference.md URL-instruction text that .github/scripts/patch-drawio-xml-reference.sh expects, or a SKILL.md/xml-reference.md fetch failed.
+          BODY="The weekly drawio skill sync workflow failed before it could open a PR -- no PR check exists to catch this. Likely causes: upstream moved or reworded the reference URL-instruction text that .github/scripts/patch-drawio-xml-reference.sh expects, or an upstream skill/reference/script fetch failed.
 
           Failed run: $RUN_URL
 
-          Compare the current upstream SKILL.md against the expected fetch-instructions text: https://github.com/jgraph/drawio-mcp/blob/main/skill-cli/drawio/SKILL.md"
+          Compare the current upstream SKILL.md against the expected fetch-instructions text: https://github.com/jgraph/drawio-mcp/blob/main/plugins/claude-code/skills/drawio/SKILL.md"
           .github/scripts/notify-sync-failure.sh "Drawio skill sync failed" "$BODY"
