@@ -2744,11 +2744,15 @@ class TestBusinessPanelDeliberationIntegrity:
             "turn_count",
         ):
             assert key in dr, f"DebateRound missing required key: {key}"
+        assert {r.strip() for r in dr["role"].split("|")} == {"advocate", "challenger"}
 
         sr = by_name["SynthesisResult"]
         positions = sr["contested_points"][0]["positions"]
         assert set(positions) == {"for", "against", "neutral", "conditional"}
         assert "debate_recommended" in sr["contested_points"][0]
+        assert {v.strip() for v in sa["recommendation"].split("|")} == set(
+            sr["recommendation_tally"]
+        )
 
     def test_role_enum_and_heading_parity_across_skill_and_prompts(self):
         skill_text = self.SKILL_MD.read_text(encoding="utf-8")
@@ -2804,6 +2808,8 @@ class TestBusinessPanelDeliberationIntegrity:
         assert "M >= 3" in skill_text
         assert "ceil(2 * M / 3)" in skill_text
         assert "`needs-more-info > defer > reject > approve`" in skill_text
+        assert "both** sides fail in Round 1" in skill_text
+        assert "exactly one** side fails in Round 1" in skill_text
         assert "both** succeed in Round 1 and **both** fail in Round 2" in skill_text
         assert "both** succeed in Round 1 and **one** side fails in Round 2" in skill_text
 
