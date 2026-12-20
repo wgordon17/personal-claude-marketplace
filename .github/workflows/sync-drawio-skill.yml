@@ -67,10 +67,7 @@ jobs:
               "https://raw.githubusercontent.com/jgraph/drawio-mcp/${UPSTREAM_SHA}/${src}" \
               -o "$dst"
             test -s "$dst" || { echo "::error::${src} fetch failed or empty" >&2; exit 1; }
-            if ! perl -CSD -ne 'exit 1 if /[\x{202A}-\x{202E}\x{2066}-\x{2069}\x{200B}-\x{200D}\x{FEFF}\x{E0000}-\x{E007F}]/' "$dst"; then
-              echo "::error::${src} contains Unicode bidi-control, zero-width, or tag characters -- refusing to sync" >&2
-              exit 1
-            fi
+            .github/scripts/check-drawio-sync.sh check-unicode "$dst"
             if [[ "$rel" == *.js ]]; then
               node --check "$dst"
             fi
@@ -88,11 +85,16 @@ jobs:
             [[ -z "$src" ]] && continue
             upstream="$RUNNER_TEMP/upstream/${rel}"
             local_file="drawio/skills/drawio/${rel}"
-            if [[ "$rel" == "scripts/find-shapes.js" && -f "$local_file" ]]; then
-              diff -q \
-                <(perl -pe 's|jgraph/drawio-mcp\@[0-9a-f]{40}/|jgraph/drawio-mcp\@PINNED_SHA/|g' "$upstream") \
-                <(perl -pe 's|jgraph/drawio-mcp\@[0-9a-f]{40}/|jgraph/drawio-mcp\@PINNED_SHA/|g' "$local_file") \
-                > /dev/null 2>&1 || changed=true
+            if [[ "$rel" == "scripts/find-shapes.js" ]]; then
+              set +e
+              .github/scripts/check-drawio-sync.sh diff-find-shapes "$upstream" "$local_file"
+              status=$?
+              set -e
+              if [[ "$status" -eq 1 ]]; then
+                changed=true
+              elif [[ "$status" -ne 0 ]]; then
+                exit "$status"
+              fi
             else
               diff -q "$upstream" "$local_file" > /dev/null 2>&1 || changed=true
             fi
@@ -104,15 +106,7 @@ jobs:
         run: |
           while IFS=: read -r src rel; do
             [[ -z "$src" ]] && continue
-            local_file="drawio/skills/drawio/${rel}"
-            [[ -f "$local_file" ]] || continue
-            OLD_SIZE=$(wc -c < "$local_file")
-            NEW_SIZE=$(wc -c < "$RUNNER_TEMP/upstream/${rel}")
-            LIMIT=$((OLD_SIZE * 2))
-            if (( OLD_SIZE > 0 && NEW_SIZE > LIMIT )); then
-              echo "::error::${rel} size (${NEW_SIZE} bytes) exceeds 2x current vendored size (${OLD_SIZE} bytes, limit ${LIMIT}) -- refusing to sync" >&2
-              exit 1
-            fi
+            .github/scripts/check-drawio-sync.sh check-size "drawio/skills/drawio/${rel}" "$RUNNER_TEMP/upstream/${rel}"
           done <<< "$VENDORED_FILES"
 
       - name: Update vendored files

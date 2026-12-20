@@ -7,6 +7,7 @@ test_stop_hook.py's TestInjectReferenceHook: each script takes a file path
 argument, mutates it in place, and exits 0/1.
 """
 
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -19,6 +20,7 @@ PATCH_DRAWIO_XML_REFERENCE_SCRIPT = (
     REPO_ROOT / ".github" / "scripts" / "patch-drawio-xml-reference.sh"
 )
 PATCH_DRAWIO_FIND_SHAPES_SCRIPT = REPO_ROOT / ".github" / "scripts" / "patch-drawio-find-shapes.sh"
+CHECK_DRAWIO_SYNC_SCRIPT = REPO_ROOT / ".github" / "scripts" / "check-drawio-sync.sh"
 
 
 def _run_script(script: Path, *args: str) -> subprocess.CompletedProcess:
@@ -312,12 +314,62 @@ class TestPatchDrawioXmlReferenceScript:
             )
         )
         assert upstream_simulated != vendored_text
+        assert upstream_simulated.count("node <skill-folder>/scripts/") >= 1
 
         fixture = tmp_path / "SKILL.md"
         fixture.write_text(upstream_simulated)
         result = _run_script(PATCH_DRAWIO_XML_REFERENCE_SCRIPT, str(fixture))
         assert result.returncode == 0, result.stderr
         assert fixture.read_text() == vendored_text
+
+    def test_partial_frontmatter_injects_only_missing_key(self, tmp_path):
+        """If compatibility: is already present without allowed-tools: (or vice
+        versa), only the missing key is injected without duplicating the existing one."""
+        with_compat_only = self._fixture_content().replace(
+            "\n---\n",
+            "\ncompatibility: Optional PNG/SVG/PDF export requires draw.io Desktop CLI\n---\n",
+            1,
+        )
+        fixture_a = tmp_path / "compat-only.md"
+        fixture_a.write_text(with_compat_only)
+        res_a = _run_script(PATCH_DRAWIO_XML_REFERENCE_SCRIPT, str(fixture_a))
+        assert res_a.returncode == 0, res_a.stderr
+        patched_a = fixture_a.read_text()
+        assert patched_a.count("compatibility:") == 1
+        assert patched_a.count("allowed-tools:") == 1
+
+        with_tools_only = self._fixture_content().replace(
+            "\n---\n",
+            "\nallowed-tools: Read Write Bash\n---\n",
+            1,
+        )
+        fixture_b = tmp_path / "tools-only.md"
+        fixture_b.write_text(with_tools_only)
+        res_b = _run_script(PATCH_DRAWIO_XML_REFERENCE_SCRIPT, str(fixture_b))
+        assert res_b.returncode == 0, res_b.stderr
+        patched_b = fixture_b.read_text()
+        assert patched_b.count("compatibility:") == 1
+        assert patched_b.count("allowed-tools:") == 1
+
+    def test_fetch_word_boundary_and_multiple_fetch_tokens(self, tmp_path):
+        """Only the last whole-word 'fetch' before the colon is rewritten;
+        'prefetch' and earlier 'fetch' occurrences on the same line stay intact."""
+        body = (
+            f"{self._SCRIPT_LINE}\n"
+            f"{self._MERMAID_BLOCK}\n"
+            f"{self._XML_ESSENTIALS_BLOCK}\n"
+            "Do not prefetch; either fetch locally or fetch the full XML reference:\n"
+            "https://raw.githubusercontent.com/jgraph/drawio-mcp/main/shared/xml-reference.md\n"
+        )
+        fixture = tmp_path / "SKILL.md"
+        fixture.write_text(self._fixture_content(body))
+        result = _run_script(PATCH_DRAWIO_XML_REFERENCE_SCRIPT, str(fixture))
+        assert result.returncode == 0, result.stderr
+        patched = fixture.read_text()
+        assert (
+            "Do not prefetch; either fetch locally or read the full XML reference:\n"
+            "Vendored sibling file: `[{skill_dir}/xml-reference.md](./xml-reference.md)`"
+        ) in patched
 
     def test_missing_argument_exits_1(self):
         result = _run_script(PATCH_DRAWIO_XML_REFERENCE_SCRIPT)
@@ -336,11 +388,14 @@ class TestPatchDrawioXmlReferenceScript:
             "https://raw.githubusercontent.com/jgraph/drawio-mcp/main/shared/xml-reference.md\n",
             "Also fetch the style reference:\n"
             "https://raw.githubusercontent.com/jgraph/drawio-mcp/main/shared/style-reference.md\n",
+            "Trailing space after colon fails closed — fetch reference: \n"
+            "https://raw.githubusercontent.com/jgraph/drawio-mcp/main/shared/xml-reference.md\n",
         ],
     )
     def test_safety_assertion_rejects_surviving_url(self, tmp_path, extra_url):
         """Any surviving raw.githubusercontent.com URL (from reworded surrounding
-        text or a newly added upstream reference) must trip Post-condition 1."""
+        text, trailing space after colon, or a newly added upstream reference)
+        must trip Post-condition 1."""
         fixture = tmp_path / "SKILL.md"
         fixture.write_text(self._fixture_content() + "\n" + extra_url)
         result = _run_script(PATCH_DRAWIO_XML_REFERENCE_SCRIPT, str(fixture))
@@ -359,7 +414,7 @@ class TestPatchDrawioXmlReferenceScript:
             (
                 lambda text: text.replace(
                     "\n---\n",
-                    "\nallowed-tools: Read Write Bash\n---\n",
+                    "\ncompatibility: Something unexpected\n---\n",
                     1,
                 ),
                 "missing expected 'compatibility:' frontmatter after patching",
@@ -404,14 +459,14 @@ class TestPatchDrawioFindShapesScript:
         'shape-search/search-index.json";\n'
     )
 
-    def test_pins_main_to_sha(self, tmp_path):
+    def test_pins_main_to_sha_including_duplicates(self, tmp_path):
         fixture = tmp_path / "find-shapes.js"
-        fixture.write_text(self._SAMPLE_JS)
+        fixture.write_text(self._SAMPLE_JS + self._SAMPLE_JS.replace("INDEX_URL", "BACKUP_URL"))
         result = _run_script(PATCH_DRAWIO_FIND_SHAPES_SCRIPT, str(fixture), self._SHA)
         assert result.returncode == 0, result.stderr
         patched = fixture.read_text()
         assert "@main" not in patched
-        assert f"jgraph/drawio-mcp@{self._SHA}/shape-search/search-index.json" in patched
+        assert patched.count(f"jgraph/drawio-mcp@{self._SHA}/shape-search/search-index.json") == 2
 
     def test_idempotent_and_repinning(self, tmp_path):
         fixture = tmp_path / "find-shapes.js"
@@ -431,10 +486,15 @@ class TestPatchDrawioFindShapesScript:
         )
 
     def test_round_trip_reproduces_vendored_find_shapes_byte_for_byte(self, tmp_path):
+        upstream_md = (REPO_ROOT / "drawio" / "UPSTREAM.md").read_text()
+        match = re.search(r"\*\*Vendored SHA\*\* \| `([0-9a-f]{40})`", upstream_md)
+        assert match is not None, "Could not parse Vendored SHA from drawio/UPSTREAM.md"
+        vendored_sha = match.group(1)
+
         vendored_path = REPO_ROOT / "drawio" / "skills" / "drawio" / "scripts" / "find-shapes.js"
         vendored_text = vendored_path.read_text()
         upstream_simulated = vendored_text.replace(
-            f"jgraph/drawio-mcp@{self._SHA}/",
+            f"jgraph/drawio-mcp@{vendored_sha}/",
             "jgraph/drawio-mcp@main/",
             1,
         )
@@ -442,27 +502,29 @@ class TestPatchDrawioFindShapesScript:
 
         fixture = tmp_path / "find-shapes.js"
         fixture.write_text(upstream_simulated)
-        result = _run_script(PATCH_DRAWIO_FIND_SHAPES_SCRIPT, str(fixture), self._SHA)
+        result = _run_script(PATCH_DRAWIO_FIND_SHAPES_SCRIPT, str(fixture), vendored_sha)
         assert result.returncode == 0, result.stderr
         assert fixture.read_text() == vendored_text
 
-    def test_rejects_bad_arguments(self, tmp_path):
+    @pytest.mark.parametrize(
+        ("args_fn", "expected_error"),
+        [
+            (lambda _f: (), "Usage: patch-drawio-find-shapes.sh"),
+            (lambda f: (str(f),), "Usage: patch-drawio-find-shapes.sh"),
+            (lambda f: (str(f), "a" * 40, "extra"), "Usage: patch-drawio-find-shapes.sh"),
+            (lambda f: (str(f.parent / "missing.js"), "a" * 40), "requires a path to an existing"),
+            (lambda f: (str(f), "not-a-sha"), "40-character lowercase hex commit SHA"),
+            (lambda f: (str(f), "a" * 39), "40-character lowercase hex commit SHA"),
+            (lambda f: (str(f), "a" * 41), "40-character lowercase hex commit SHA"),
+            (lambda f: (str(f), "A" * 40), "40-character lowercase hex commit SHA"),
+        ],
+    )
+    def test_rejects_bad_arguments(self, tmp_path, args_fn, expected_error):
         fixture = tmp_path / "find-shapes.js"
         fixture.write_text(self._SAMPLE_JS)
-
-        missing_args = _run_script(PATCH_DRAWIO_FIND_SHAPES_SCRIPT)
-        assert missing_args.returncode == 1
-        assert "Usage: patch-drawio-find-shapes.sh" in missing_args.stderr
-
-        missing_file = _run_script(
-            PATCH_DRAWIO_FIND_SHAPES_SCRIPT, str(tmp_path / "missing.js"), self._SHA
-        )
-        assert missing_file.returncode == 1
-        assert "requires a path to an existing file" in missing_file.stderr
-
-        bad_sha = _run_script(PATCH_DRAWIO_FIND_SHAPES_SCRIPT, str(fixture), "not-a-sha")
-        assert bad_sha.returncode == 1
-        assert "40-character lowercase hex commit SHA" in bad_sha.stderr
+        res = _run_script(PATCH_DRAWIO_FIND_SHAPES_SCRIPT, *args_fn(fixture))
+        assert res.returncode == 1
+        assert expected_error in res.stderr
 
     def test_rejects_surviving_main_or_missing_index_url(self, tmp_path):
         surviving = tmp_path / "surviving.js"
@@ -479,6 +541,93 @@ class TestPatchDrawioFindShapesScript:
         res2 = _run_script(PATCH_DRAWIO_FIND_SHAPES_SCRIPT, str(missing), self._SHA)
         assert res2.returncode == 1
         assert "missing expected SHA-pinned INDEX_URL" in res2.stderr
+
+
+class TestCheckDrawioSyncScript:
+    """Black-box subprocess tests for check-drawio-sync.sh."""
+
+    _SHA_A = "43cbb800b53778f4b60de21ae4d9d94e8c57be2c"
+    _SHA_B = "0123456789abcdef0123456789abcdef01234567"
+
+    def test_check_unicode_accepts_clean_utf8(self, tmp_path):
+        clean = tmp_path / "clean.md"
+        clean.write_text("Draw.io diagrams — arrows → boxes (20×40).\n", encoding="utf-8")
+        res = _run_script(CHECK_DRAWIO_SYNC_SCRIPT, "check-unicode", str(clean))
+        assert res.returncode == 0, res.stderr
+
+    @pytest.mark.parametrize(
+        "codepoint",
+        [0x061C, 0x200B, 0x200E, 0x200F, 0x202E, 0x2060, 0x2066, 0xFE0F, 0xFEFF, 0xE0001, 0xE0100],
+    )
+    def test_check_unicode_rejects_invisible_and_bidi_chars(self, tmp_path, codepoint):
+        tainted = tmp_path / "tainted.md"
+        tainted.write_text(f"safe text{chr(codepoint)}more text\n", encoding="utf-8")
+        res = _run_script(CHECK_DRAWIO_SYNC_SCRIPT, "check-unicode", str(tainted))
+        assert res.returncode == 1
+        assert "Unicode bidi-control, zero-width, variation-selector, or tag characters" in (
+            res.stderr
+        )
+
+    def test_check_size_boundaries(self, tmp_path):
+        local = tmp_path / "local.md"
+        new = tmp_path / "new.md"
+        new.write_bytes(b"x" * 200)
+
+        # Missing local file (initial vendor) passes
+        res_missing = _run_script(CHECK_DRAWIO_SYNC_SCRIPT, "check-size", str(local), str(new))
+        assert res_missing.returncode == 0, res_missing.stderr
+
+        # Exact 2x limit passes
+        local.write_bytes(b"x" * 100)
+        res_exact = _run_script(CHECK_DRAWIO_SYNC_SCRIPT, "check-size", str(local), str(new))
+        assert res_exact.returncode == 0, res_exact.stderr
+
+        # 2x + 1 fails
+        new.write_bytes(b"x" * 201)
+        res_over = _run_script(CHECK_DRAWIO_SYNC_SCRIPT, "check-size", str(local), str(new))
+        assert res_over.returncode == 1
+        assert "exceeds 2x current vendored size" in res_over.stderr
+
+    def test_diff_find_shapes_ignores_sha_only_change_and_detects_code_change(self, tmp_path):
+        tpl = (
+            'var INDEX_URL = "https://cdn.jsdelivr.net/gh/jgraph/drawio-mcp@{sha}/'
+            'shape-search/search-index.json";\n'
+        )
+        up = tmp_path / "upstream.js"
+        loc = tmp_path / "local.js"
+        up.write_text(tpl.format(sha=self._SHA_A))
+
+        # Missing local file -> changed (exit 1)
+        assert (
+            _run_script(CHECK_DRAWIO_SYNC_SCRIPT, "diff-find-shapes", str(up), str(loc)).returncode
+            == 1
+        )
+
+        # SHA-only difference -> unchanged (exit 0)
+        loc.write_text(tpl.format(sha=self._SHA_B))
+        res_sha_only = _run_script(CHECK_DRAWIO_SYNC_SCRIPT, "diff-find-shapes", str(up), str(loc))
+        assert res_sha_only.returncode == 0, res_sha_only.stderr
+
+        # Real code difference -> changed (exit 1)
+        up.write_text(tpl.format(sha=self._SHA_A) + "var LIMIT = 10;\n")
+        res_code_diff = _run_script(CHECK_DRAWIO_SYNC_SCRIPT, "diff-find-shapes", str(up), str(loc))
+        assert res_code_diff.returncode == 1
+
+        # SHA change on a different asset path must NOT be normalized away -> changed (exit 1)
+        other_tpl = (
+            'var OTHER_URL = "https://cdn.jsdelivr.net/gh/jgraph/drawio-mcp@{sha}/'
+            'other/asset.json";\n'
+        )
+        up.write_text(tpl.format(sha=self._SHA_A) + other_tpl.format(sha=self._SHA_A))
+        loc.write_text(tpl.format(sha=self._SHA_B) + other_tpl.format(sha=self._SHA_B))
+        res_other = _run_script(CHECK_DRAWIO_SYNC_SCRIPT, "diff-find-shapes", str(up), str(loc))
+        assert res_other.returncode == 1
+
+        # Missing upstream file -> usage error (exit 2)
+        res_err = _run_script(
+            CHECK_DRAWIO_SYNC_SCRIPT, "diff-find-shapes", str(tmp_path / "nope.js"), str(loc)
+        )
+        assert res_err.returncode == 2
 
 
 @pytest.mark.skipif(shutil.which("shellcheck") is None, reason="shellcheck not installed")

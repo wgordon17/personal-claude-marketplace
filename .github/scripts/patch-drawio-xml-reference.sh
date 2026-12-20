@@ -23,8 +23,9 @@ if [[ ! -f "$FILE" ]]; then
   exit 1
 fi
 
-# 1. Inject compatibility and allowed-tools into YAML frontmatter if allowed-tools is absent
-perl -0777 -i -pe 's|\A(---\n(?:(?!^allowed-tools:).)*?\n)(---\n)|$1compatibility: Optional PNG/SVG/PDF export requires draw.io Desktop CLI\nallowed-tools: Read Write Bash\n$2|ms' "$FILE"
+# 1. Inject compatibility and allowed-tools into YAML frontmatter independently if absent
+perl -0777 -i -pe 's|\A(---\n(?:(?!^compatibility:).)*?\n)(---\n)|$1compatibility: Optional PNG/SVG/PDF export requires draw.io Desktop CLI\n$2|ms' "$FILE"
+perl -0777 -i -pe 's|\A(---\n(?:(?!^allowed-tools:).)*?\n)(---\n)|$1allowed-tools: Read Write Bash\n$2|ms' "$FILE"
 
 # 2. Inject {skill_dir} note immediately after # Draw.io Diagram Skill if absent
 perl -0777 -i -pe 's|(# Draw\.io Diagram Skill\n\n)(?!> \*\*Note:\*\* `\{skill_dir\}`)|$1> **Note:** `{skill_dir}` refers to the absolute "Skill directory" path provided in your system instructions.\n\n|s' "$FILE"
