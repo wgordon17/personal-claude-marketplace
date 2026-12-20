@@ -37,39 +37,31 @@ RULE1_NEW_EOF
 )
 
 # --- Rule 2: head/tail keyhole examples -> Read tool with offset/limit ---
-# Matches only the tool-list clause (including its embedded upstream line
-# break, preserved literally). Same narrow-match rationale as Rule 1.
-PTE_R2_OLD=$(cat <<'RULE2_OLD_EOF'
-`| head -50`, `| tail -20`,
-`grep -m 20`, `wc -l` before contents, Read with offset/limit.
-RULE2_OLD_EOF
-)
+# Matches the tool-list clause with whitespace flexibility so upstream
+# line-wrap reflows don't break it, while still failing loudly if the tool
+# list itself changes.
 PTE_R2_NEW=$(cat <<'RULE2_NEW_EOF'
 Read tool with offset/limit, `grep -m 20`, or `wc -l` before contents.
 RULE2_NEW_EOF
 )
 
-# --- Rule 3: bare python3 -> uv run python3 ---
-# Matches only the backtick-quoted example. Same narrow-match rationale.
-PTE_R3_OLD=$(cat <<'RULE3_OLD_EOF'
-`python3 -c "import x, y, z"`
-RULE3_OLD_EOF
-)
-PTE_R3_NEW=$(cat <<'RULE3_NEW_EOF'
-`uv run python3 -c "import x, y, z"`
-RULE3_NEW_EOF
-)
+export PTE_R1_OLD PTE_R1_NEW PTE_R2_NEW
 
-export PTE_R1_OLD PTE_R1_NEW PTE_R2_OLD PTE_R2_NEW PTE_R3_OLD PTE_R3_NEW
-
-# Literal (\Q...\E) substitutions via ENV to sidestep shell-quoting pitfalls
-# with the backticks/apostrophes/em-dashes embedded in the rule text. /g
-# replaces every occurrence, not just the first -- the narrower a match
-# span, the more plausible it is to legitimately recur elsewhere in the
-# document (e.g. a generic illustrative example repeated verbatim).
+# Literal (\Q...\E) substitution for Rule 1 via ENV to sidestep shell-quoting
+# pitfalls with the backticks/apostrophes/em-dashes embedded in the rule text.
+# /g replaces every occurrence, not just the first.
 perl -0777 -i -pe 's/\Q$ENV{PTE_R1_OLD}\E/$ENV{PTE_R1_NEW}/gs' "$FILE"
-perl -0777 -i -pe 's/\Q$ENV{PTE_R2_OLD}\E/$ENV{PTE_R2_NEW}/gs' "$FILE"
-perl -0777 -i -pe 's/\Q$ENV{PTE_R3_OLD}\E/$ENV{PTE_R3_NEW}/gs' "$FILE"
+perl -0777 -i -pe 's/`\| head -50`,\s+`\| tail -20`,\s+`grep -m 20`,\s+`wc -l`\s+before\s+contents,\s+Read\s+with\s+offset\/limit\./$ENV{PTE_R2_NEW}/gs' "$FILE"
+
+# --- Rule 3: bare `python3 ...` / `python ...` code spans -> `uv run ...` ---
+# Parses inline single-line backtick code spans (skipping line 1 attribution
+# comment) and prefixes any span beginning with bare `python` or `python3`
+# followed by whitespace. Preserves whatever probe body upstream ships (so
+# upstream refinements to the inline Python probe don't break sync) and is
+# idempotent on already-prefixed `uv run python...` spans. Unquoted prose or
+# multi-command spans containing bare python/python3 are left untouched so
+# Safety Assertion #2 fails loudly for human review.
+perl -i -pe 's/`([^`\n]+)`/my $c = $1; $c =~ s{\A(python3?)(?=\s)}{uv run $1}; "`$c`"/ge if $. > 1' "$FILE"
 
 # --- Safety assertions (fail loudly rather than ship unpatched/mangled content) ---
 
@@ -84,12 +76,14 @@ if [[ -n "$BLOCKED_HITS" ]]; then
   exit 1
 fi
 
-# 2. python3-count parity: every 'python3' mention must be prefixed by
-#    'uv run '. If a bare python3 slipped through, the counts diverge.
-PYTHON3_COUNT=$(grep -c 'python3' "$FILE" || true)
-UV_PYTHON3_COUNT=$(grep -c 'uv run python3' "$FILE" || true)
-if [[ "$PYTHON3_COUNT" != "$UV_PYTHON3_COUNT" ]]; then
-  echo "::error::'python3' mention count ($PYTHON3_COUNT) does not match 'uv run python3' count ($UV_PYTHON3_COUNT) — a bare python3 reference may have slipped through unpatched" >&2
+# 2. python/python3 occurrence parity (outside line 1 attribution comment):
+#    every lowercase 'python' or 'python3' mention must be prefixed by
+#    'uv run '. Counting occurrences (not lines) catches a bare mention
+#    sharing a line with an already-patched one.
+PYTHON_COUNT=$(tail -n +2 "$FILE" | { grep -oE '\bpython3?\b' || true; } | wc -l | tr -d ' ')
+UV_PYTHON_COUNT=$(tail -n +2 "$FILE" | { grep -oE '\buv run python3?\b' || true; } | wc -l | tr -d ' ')
+if [[ "$PYTHON_COUNT" != "$UV_PYTHON_COUNT" ]]; then
+  echo "::error::'python'/'python3' mention count ($PYTHON_COUNT) does not match 'uv run python'/'uv run python3' count ($UV_PYTHON_COUNT) — a bare python/python3 reference may have slipped through unpatched" >&2
   exit 1
 fi
 

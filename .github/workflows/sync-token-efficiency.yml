@@ -106,6 +106,10 @@ jobs:
             exit 1
           fi
 
+      - name: Set up uv
+        if: steps.diff.outputs.changed == 'true'
+        uses: astral-sh/setup-uv@803947b9bd8e9f986429fa0c5a41c367cd732b41  # v7
+
       - name: Write vendored file and bump versions
         if: steps.diff.outputs.changed == 'true'
         env:
