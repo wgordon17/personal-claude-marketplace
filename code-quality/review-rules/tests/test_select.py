@@ -28,6 +28,7 @@ from review_rules.paths import (
     write_atomic_nofollow,
 )
 from review_rules.reviewers import (
+    FINDING_REVIEWER_OVERRIDES,
     REVIEWER_ALIASES,
     resolve_finding_reviewer,
     resolve_reviewer,
@@ -203,6 +204,26 @@ class TestReviewerAliasesAndSkillContracts:
                     assert f"code-quality:{native_name}" in skill_texts[skill]
                 else:
                     assert native_name in skill_texts[skill]
+
+        for (skill, native_name), prefix in FINDING_REVIEWER_OVERRIDES.items():
+            assert skill in REVIEWER_ALIASES, (
+                f"Unknown skill in FINDING_REVIEWER_OVERRIDES: {skill}"
+            )
+            assert native_name in REVIEWER_ALIASES[skill], (
+                f"Override ({skill!r}, {native_name!r}) missing from REVIEWER_ALIASES"
+            )
+            assert prefix and prefix == prefix.lower() and not any(ch.isspace() for ch in prefix), (
+                f"Invalid override prefix {prefix!r}"
+            )
+            assert resolve_finding_reviewer(skill, native_name) == prefix
+
+        pr_finding_prefixes = [
+            resolve_finding_reviewer("pr-review", native_name)
+            for native_name in REVIEWER_ALIASES["pr-review"]
+        ]
+        assert len(pr_finding_prefixes) == len(set(pr_finding_prefixes)), (
+            f"Duplicate pr-review finding-key prefixes: {pr_finding_prefixes}"
+        )
 
         assert resolve_reviewer("pr-review", "Convention Adherence") == ("code-quality",)
         assert (

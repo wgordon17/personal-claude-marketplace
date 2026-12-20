@@ -749,7 +749,8 @@ def test_record_convention_adherence_and_code_quality_distinct_keys(
     assert res2["findings"][0]["suppressed"] is True
     assert res2["findings"][1]["suppressed"] is False
 
-    # Convention Adherence can validly cite a loaded code-quality rule.
+    # Convention Adherence and Code Quality citing the same loaded code-quality rule at the
+    # same anchor both validate with invalid_citations == 0 and deduplicate to one finding_key.
     _insert_run(
         run_id="run-ca-cite",
         skill="pr-review",
@@ -762,27 +763,42 @@ def test_record_convention_adherence_and_code_quality_distinct_keys(
         tmp_path / "ca-cite.json",
         [
             {
+                "reviewer": "Code Quality",
+                "category": "Style & Conventions",
+                "rule": "r-cq-shared",
+                "path": "src/app.py",
+                "line": 1,
+                "anchor": None,
+                "description": "Code Quality matches shared rule",
+                "verdict": "verified",
+                "classification": "needs-fix",
+            },
+            {
                 "reviewer": "Convention Adherence",
                 "category": "Style & Conventions",
                 "rule": "r-cq-shared",
                 "path": "src/app.py",
                 "line": 1,
                 "anchor": None,
-                "description": "Matches shared code-quality rule",
+                "description": "Convention Adherence matches shared rule",
                 "verdict": "verified",
                 "classification": "needs-fix",
-            }
+            },
         ],
     )
     res_cite = record_findings(run_id="run-ca-cite", findings_file=cited_file)
     assert res_cite["invalid_citations"] == 0
+    assert len(res_cite["findings"]) == 2
+    assert res_cite["findings"][0]["finding_key"] == res_cite["findings"][1]["finding_key"]
+    assert [entry["duplicate"] for entry in res_cite["findings"]] == [False, True]
     conn = db.connect()
     try:
-        cited_row = conn.execute(
+        cited_rows = conn.execute(
             "SELECT rule_id, cited_rule FROM findings WHERE run_id = 'run-ca-cite'"
-        ).fetchone()
-        assert cited_row["rule_id"] == "r-cq-shared"
-        assert cited_row["cited_rule"] == "r-cq-shared"
+        ).fetchall()
+        assert len(cited_rows) == 1
+        assert cited_rows[0]["rule_id"] == "r-cq-shared"
+        assert cited_rows[0]["cited_rule"] == "r-cq-shared"
     finally:
         conn.close()
 

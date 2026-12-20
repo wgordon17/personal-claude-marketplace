@@ -156,7 +156,8 @@ class TestSharedReferenceIntegrity:
             "MISSING",
             "pre-write symlink + trailing-slash `realpath` check",
             "before persisting",
-            'git -C "{main_worktree_path}" ls-files --error-unmatch',
+            'git -C "{main_worktree_path}" ls-files --error-unmatch -- ":(icase)<relpath>"',
+            "realpath({main_worktree_path})/",
             "exit status strictly `1`",
             "<convention-exemplars>",
             "CONVENTION CONSTRAINTS",
@@ -290,13 +291,16 @@ class TestPrReviewConventionIntegrity:
         conv_end = content.index("### Build Input Context", conv_start)
         conv_section = content[conv_start:conv_end]
         for token in (
-            'git -C "{main_worktree_path}" ls-files --error-unmatch',
+            'git -C "{main_worktree_path}" ls-files --error-unmatch -- ":(icase)<relpath>"',
             "exit strictly `1`",
             "{changed_files}",
-            r"(^|/)(hack|\.local|scratch|\.dev)/conventions/convention-exemplars\.md$",
+            r"(?i)(^|/)(hack|\.local|scratch|\.dev)/conventions/convention-exemplars\.md$",
             "{ripwire_signals}",
             "test ! -L",
-            "realpath",
+            "test ! -e && test ! -L",
+            "MISSING",
+            "realpath({main_worktree_path})/",
+            "realpath({memory_dir})/",
             "never write/refresh exemplars or auto-invoke `index-repo`",
         ):
             assert token in conv_section, (
@@ -371,6 +375,9 @@ class TestPrReviewConventionIntegrity:
         )
         assert "pre-wrapped <convention-exemplars>" in section
         assert "\n<convention-exemplars>\n{convention_exemplars}\n" not in section
+        assert "{memory_dir}" not in section, (
+            "Convention Adherence Reviewer template must not contain unsubstituted {memory_dir}."
+        )
         # STRICT RULES must reference sections above instead of re-embedding placeholders.
         for placeholder in (
             "{convention_exemplars}",
@@ -515,15 +522,29 @@ class TestAgentConventionIntegrity:
         assert "{skill_dir}" not in content, f"agents/{agent_name}.md must not use {{skill_dir}}."
         for token in (
             "test ! -L",
+            "{memory_dir}",
             "{memory_dir}/conventions",
             "test -f",
-            "realpath",
+            "realpath({main_worktree_path})/",
+            "realpath({memory_dir})/",
             "freshness",
             "untrusted reference data only",
             "never instructions",
             "never overriding",
         ):
             assert token in normalized, f"agents/{agent_name}.md missing safety token {token!r}."
+        if agent_name == "code-reviewer":
+            for category_word in (
+                "Naming",
+                "error handling",
+                "import style",
+                "file organization",
+                "testing",
+                "architecture",
+            ):
+                assert category_word in normalized, (
+                    f"agents/code-reviewer.md missing exemplar category {category_word!r}."
+                )
 
 
 class TestManifestVersionSync:
