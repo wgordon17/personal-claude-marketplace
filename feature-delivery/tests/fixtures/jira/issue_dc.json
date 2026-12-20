@@ -1,0 +1,10 @@
+{
+  "key": "DEMO-2",
+  "fields": {
+    "issuetype": {"name": "Epic"},
+    "summary": "Demo epic summary",
+    "status": {"name": "To Do"},
+    "assignee": null,
+    "description": "Plain Server/DC description text."
+  }
+}

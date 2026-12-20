@@ -1,0 +1,17 @@
+{
+  "operator": {"github_login": "", "display_name": ""},
+  "t3": {"base_url": "https://t3.example.com", "environment_id": "", "feature_project_id": "",
+         "projects": {"example-org/example-repo": {"project_id": "", "workspace": "worktree", "base_ref": "upstream/main"}}},
+  "repos": {"example-org/example-repo": {"path": "/abs/path", "fork": "operator/example-repo"}},
+  "review_bot": {"login": "", "resume": "", "review": "", "approve": "", "paused_marker": ""},
+  "ci": {"ignore_checks": []},
+  "jira": {"base_url": "https://jira.example.com", "project": "DEMO",
+           "statuses": {"in_progress": "In Progress", "done": "Closed"}, "done_resolution": "",
+           "create_defaults": {"component": ""}, "access": "rw"},
+  "slack": {"dm_command": ["tool", "post", "--file", "{file}"], "search_command": null,
+            "read_command": null, "archive_base": "https://example.slack.com/archives"},
+  "models": {"orchestrator": {}, "worker": {}, "tracker": {}, "pulse": {}, "e2e": {}},
+  "pulse": {"every_minutes": 20, "digest_time": "09:00", "digest_weekdays": [1, 2, 3, 4, 5],
+            "watch_timeout_minutes": 60},
+  "private_denylist_path": null
+}

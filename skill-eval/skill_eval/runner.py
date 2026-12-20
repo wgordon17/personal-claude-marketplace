@@ -41,6 +41,7 @@ _PLUGIN_ALLOWLIST: frozenset[str] = frozenset(
         "drawio",
         "chai-bot",
         "standup",
+        "feature-delivery",
     }
 )
 

@@ -1,6 +1,6 @@
 # Personal Claude Marketplace
 
-Personal Claude Code and Agent Plugins v1 marketplace with 14 plugins: LSP servers, code quality agents and orchestration skills, development policy guards, git tools, GitHub MCP integration, Jira issue tracking, draw.io diagramming, Fetchaller web fetching, Red Hat Chai Bot integration, and daily standup digests.
+Personal Claude Code and Agent Plugins v1 marketplace with 15 plugins: LSP servers, code quality agents and orchestration skills, development policy guards, git tools, GitHub MCP integration, Jira issue tracking, draw.io diagramming, Fetchaller web fetching, Red Hat Chai Bot integration, daily standup digests, and multi-thread feature delivery.
 
 ## Dual-Harness Support (Claude Code + OMP + Agent Plugins v1)
 
@@ -15,7 +15,7 @@ github-mcp, and chai-bot cover their own single-hook bridges directly in their o
 
 New plugins that ship hooks are not required to ship an omp bridge; the four bridges above are maintained as-is.
 
-All 14 plugins also ship dual manifests: Claude Code manifests in `<plugin>/.claude-plugin/plugin.json` (plus `.claude-plugin/marketplace.json`) and [Agent Plugins v1](https://agent-plugins.org) manifests in `<plugin>/plugin.json` (plus `<plugin>/mcp.json` and `.agents/plugins/marketplace.json`).
+All 15 plugins also ship dual manifests: Claude Code manifests in `<plugin>/.claude-plugin/plugin.json` (plus `.claude-plugin/marketplace.json`) and [Agent Plugins v1](https://agent-plugins.org) manifests in `<plugin>/plugin.json` (plus `<plugin>/mcp.json` and `.agents/plugins/marketplace.json`).
 
 ## Plugins
 
@@ -141,6 +141,12 @@ Uses Atlassian Rovo MCP for all Jira operations. Defaults to OSAC scope (project
 |--------|-------------|------------|------|
 | standup | Daily standup digest from git, PRs, Jira, Slack, Google Workspace, and project memory, with config-driven collectors and a Slack-ready draft | 2 commands, 1 skill, 4 agents | [README](standup/README.md) |
 
+### Feature Delivery
+
+| Plugin | Description | Components | Docs |
+|--------|-------------|------------|------|
+| feature-delivery | Feature delivery across T3 Code threads: one orchestrator, single-cycle worker threads, a tracker thread and an end-to-end test thread, backed by a state and gate CLI | 1 skill, 1 CLI | [README](feature-delivery/README.md) |
+
 ### Development Guard
 
 | Plugin | Description | Components | Docs |
@@ -174,6 +180,7 @@ claude plugin install drawio@personal-claude-marketplace
 claude plugin install fetchaller-mcp@personal-claude-marketplace
 claude plugin install chai-bot@personal-claude-marketplace
 claude plugin install standup@personal-claude-marketplace
+claude plugin install feature-delivery@personal-claude-marketplace
 
 # Install LSP plugins (pick what you need)
 claude plugin install pyright-uvx@personal-claude-marketplace
@@ -187,7 +194,7 @@ claude plugin install rust-analyzer-rustup@personal-claude-marketplace
 
 ### For All Non-LSP Plugins
 
-- **uv**: `brew install uv` or `pip install uv` — Required by dev-guard and chai-bot (all hooks use `uv run`), code-quality (`review-rules` CLI via `uv run --frozen`, `test-runner`, `uv-python`), git-tools (hook installation), fetchaller-mcp (`uvx --from git+`), and standup (`standup-tool` CLI via `uv run`)
+- **uv**: `brew install uv` or `pip install uv` — Required by dev-guard and chai-bot (all hooks use `uv run`), code-quality (`review-rules` CLI via `uv run --frozen`, `test-runner`, `uv-python`), git-tools (hook installation), fetchaller-mcp (`uvx --from git+`), standup (`standup-tool` CLI via `uv run`), and feature-delivery (`uv run --script` for `featctl`)
 
 ### For GitHub MCP
 
@@ -269,13 +276,15 @@ Plugins in this marketplace have external tool requirements and optional MCP ser
 
 **code-quality** requires at least one **LSP plugin** — The `/lsp-navigation` skill depends on an installed LSP plugin (pyright-uvx, vtsls-npx, gopls-go, etc.) to function.
 
+**feature-delivery** requires the **code-quality** and **jira** plugins (hard dependencies) — worker threads invoke `/code-quality:incremental-planning`, `/code-quality:plan-review`, `/code-quality:swarm`, `/code-quality:pr-review`, and `/code-quality:quality-gate`, and feature/story tracking uses the `jira` plugin's Jira conventions and MCP tools alongside the `jira` CLI.
+
 **dev-guard** and **git-tools** are self-contained — no cross-plugin dependencies.
 
 ### External Tool Requirements
 
 | Tool | Required By | Purpose |
 |------|------------|---------|
-| [`uv`](https://docs.astral.sh/uv/) | **All Python/MCP plugins** | dev-guard and chai-bot hooks (`uv run`), code-quality (`review-rules` CLI via `uv run --frozen`, `test-runner`, `uv-python`), git-tools (hook installation), fetchaller-mcp (`uvx --from git+`), standup (`standup-tool` CLI via `uv run`) |
+| [`uv`](https://docs.astral.sh/uv/) | **All Python/MCP plugins** | dev-guard and chai-bot hooks (`uv run`), code-quality (`review-rules` CLI via `uv run --frozen`, `test-runner`, `uv-python`), git-tools (hook installation), fetchaller-mcp (`uvx --from git+`), standup (`standup-tool` CLI via `uv run`), feature-delivery (`uv run --script` for `featctl`) |
 | [`uv`](https://docs.astral.sh/uv/) | pyright-uvx | Runs Pyright via `uvx` |
 | [`gh`](https://cli.github.com/) | code-quality | PR metadata in `/pr-review`, auth checks in `review-rules doctor`, and merged-fix verification in `review-rules merge-check` |
 | [`git-branchless`](https://github.com/arxanas/git-branchless) | git-tools | `/git-history` skill, `/git-tools:review-commits` command |
@@ -286,6 +295,9 @@ Plugins in this marketplace have external tool requirements and optional MCP ser
 | [Node.js/npm](https://nodejs.org/) | vtsls-npx, vscode-html-css-npx | Runs LSP servers via `npx` |
 | [Go](https://go.dev/) | gopls-go | Runs gopls language server |
 | [Rust/rustup](https://rustup.rs/) | rust-analyzer-rustup | Runs rust-analyzer |
+| T3 Code | feature-delivery | Multi-thread orchestration, schedules, pending requests, and inline tracker rendering |
+| [`gh`](https://cli.github.com/) | feature-delivery | GitHub PR, check, review, and comment inspection and actions |
+| `jira` CLI | feature-delivery | Reading and transitioning Jira issues |
 
 ### MCP Server Integrations
 
@@ -332,6 +344,7 @@ Rows = plugins, columns = dependencies. **HARD** = breaks without it. **soft** =
 | **fetchaller-mcp** | -- | -- | -- | -- | -- | HARD | -- | -- | -- |
 | **chai-bot** | -- | -- | -- | -- | -- | HARD | -- | -- | -- |
 | **standup** | -- | -- | -- | -- | -- | HARD | -- | -- | soft |
+| **feature-delivery** | -- | -- | -- | -- | -- | HARD | -- | -- | -- |
 | **LSP plugins** | -- | -- | -- | -- | -- | HARD* | -- | -- | -- |
 
 *pyright-uvx requires uv/uvx; other LSP plugins require npm/npx, Go, or Rust toolchains.

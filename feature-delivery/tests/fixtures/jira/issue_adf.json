@@ -1,0 +1,27 @@
+{
+  "key": "DEMO-1",
+  "fields": {
+    "issuetype": {"name": "Feature"},
+    "summary": "Demo feature summary",
+    "status": {"name": "In Progress"},
+    "assignee": {"displayName": "Operator Example"},
+    "description": {
+      "type": "doc",
+      "version": 1,
+      "content": [
+        {
+          "type": "paragraph",
+          "content": [
+            {"type": "text", "text": "Acceptance criterion one."}
+          ]
+        },
+        {
+          "type": "paragraph",
+          "content": [
+            {"type": "text", "text": "Acceptance criterion two."}
+          ]
+        }
+      ]
+    }
+  }
+}

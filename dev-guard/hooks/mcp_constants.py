@@ -193,6 +193,26 @@ MCP_READ_ONLY: frozenset[str] = frozenset(
             "search_users",
         ],
     )
+    # t3-code: strictly audited read-only subset for T3 Code orchestrator MCP.
+    # Excluded deliberately:
+    # - `t3_pending_request`: supports `action="respond"`, which mutates
+    #   thread state / answers operator or agent requests.
+    # - `html_render`: mutates thread UI state (renders HTML into the thread).
+    # - `html_preview`: launches headless browser rendering (conservatively excluded).
+    # - All launch/send/update/organize/schedule/watch/link/create/delete/merge/
+    #   respond/cancel/handoff/queue/submit tools: mutate T3, GitHub, or task state.
+    + _qualify(
+        "t3-code",
+        [
+            "list_scheduled_tasks",
+            "orchestrator_capabilities",
+            "t3_environment_read",
+            "t3_project_list",
+            "t3_thread_list",
+            "t3_thread_read",
+            "t3_thread_wait",
+        ],
+    )
 )
 
 # Serena think_about_* prefix — server-qualified

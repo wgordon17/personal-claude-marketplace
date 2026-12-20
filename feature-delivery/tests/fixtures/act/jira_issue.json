@@ -1,0 +1,16 @@
+{
+  "key": "DEMO-12",
+  "fields": {
+    "summary": "Demo story",
+    "issuetype": {
+      "name": "Story"
+    },
+    "status": {
+      "name": "To Do"
+    },
+    "assignee": {
+      "displayName": "Operator Example"
+    },
+    "description": "Synthetic story description for action tests."
+  }
+}
