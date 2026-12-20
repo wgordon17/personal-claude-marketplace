@@ -546,7 +546,7 @@ class TestPluginVersionParity:
 
     def test_codex_marketplace_entries_match_claude_marketplace(self):
         """Both .claude-plugin/marketplace.json and .agents/plugins/marketplace.json must
-        register the exact same 15 plugins in order, with valid source, policy, and category."""
+        register the exact same 16 plugins in order, with valid source, policy, and category."""
         codex_marketplace_path = REPO_ROOT / ".agents" / "plugins" / "marketplace.json"
         assert codex_marketplace_path.exists(), f"Missing {codex_marketplace_path}"
 
@@ -558,7 +558,7 @@ class TestPluginVersionParity:
         )
         claude_names = [entry["name"] for entry in claude_marketplace["plugins"]]
         codex_names = [entry["name"] for entry in codex_marketplace["plugins"]]
-        assert len(claude_names) == 15, f"Expected 15 plugins, got {len(claude_names)}"
+        assert len(claude_names) == 16, f"Expected 16 plugins, got {len(claude_names)}"
         assert codex_names == claude_names, (
             f"Marketplace registration mismatch: claude={claude_names} vs codex={codex_names}"
         )
@@ -1318,7 +1318,7 @@ class TestSkillMigrationFidelity:
         resolve_skill_bundle = runner_mod.resolve_skill_bundle
 
         skill_files = sorted(REPO_ROOT.glob("*/skills/*/SKILL.md"))
-        assert len(skill_files) == 26, f"Expected 26 skills, found {len(skill_files)}"
+        assert len(skill_files) == 27, f"Expected 27 skills, found {len(skill_files)}"
 
         for skill_md in skill_files:
             line_count = len(skill_md.read_text().splitlines())
@@ -1399,6 +1399,8 @@ class TestSkillMigrationFidelity:
             matched = sum(1 for line in base_lines if line in head_set)
             total_base += len(base_lines)
             total_matched += matched
+            if not base_lines:
+                continue
             pct = 100.0 * matched / len(base_lines)
             assert pct >= 94.5, (
                 f"{sdir}: normalized line fidelity {pct:.2f}% ({matched}/{len(base_lines)}) "
@@ -1529,6 +1531,7 @@ class TestRenovateConfig:
             *sorted(REPO_ROOT.glob("chai-bot/hooks/*.py")),
             *sorted(REPO_ROOT.glob("git-tools/scripts/*.py")),
             *sorted(REPO_ROOT.glob("feature-delivery/scripts/*.py")),
+            *sorted(REPO_ROOT.glob("tech-radar/skills/radar/scripts/*.py")),
         ]
         assert hook_scripts, "Expected hook Python scripts in dev-guard/hooks or chai-bot/hooks"
 
@@ -1543,13 +1546,13 @@ class TestRenovateConfig:
         )
 
     def test_all_marketplace_plugins_in_post_upgrade_tasks_and_pypi_split_invariants(self):
-        """Both pypi and non-pypi plugin packageRules must cover all 15 marketplace plugins,
+        """Both pypi and non-pypi plugin packageRules must cover all 16 marketplace plugins,
         and pypi rule must run khepri-verify-pypi-source before skillsaw_custom_rules.py --fix
         without restricting fileFilters."""
         cfg = self._load_renovate_config()
         marketplace = json.loads(MARKETPLACE_JSON.read_text(encoding="utf-8"))
         expected_globs = {f"{entry['name']}/**" for entry in marketplace["plugins"]}
-        assert len(expected_globs) == 15
+        assert len(expected_globs) == 16
 
         package_rules = cfg.get("packageRules", [])
         pypi_rules = [
@@ -1895,7 +1898,6 @@ class TestRenovateConfig:
         assert self._pattern_matches("!other.json", "fetchaller-mcp/.mcp.json", is_path=True)
         assert self._pattern_matches("!/other/", "fetchaller-mcp/.mcp.json", is_path=True)
         assert self._pattern_matches("!!other.json", "fetchaller-mcp/.mcp.json", is_path=True)
-
         assert not self._rule_can_match_dep({"matchPackageNames": []}, **wafer_target)
         assert not self._rule_can_match_dep({"matchPackageNames": ["skillsaw"]}, **wafer_target)
         assert not self._rule_can_match_dep({"matchDatasources": ["!pypi"]}, **wafer_target)
@@ -1911,6 +1913,80 @@ class TestRenovateConfig:
         assert self._rule_can_match_dep(
             {"matchFileNames": ["!fetchaller-mcp/{.mcp.json,mcp.json}"]}, **wafer_target
         )
+
+    def test_fetchaller_rule_scoped_and_tech_radar_pep723_lock_refresh(self):
+        """fetchaller-mcp wafer-py rule must be scoped to fetchaller-mcp/** so it does not
+        collide with tech-radar/skills/radar/scripts/reddit_pull.py, and tech-radar PEP 723
+        scripts must have a postUpgradeTasks rule refreshing .py.lock files via uv lock."""
+        cfg = self._load_renovate_config()
+        package_rules = cfg.get("packageRules", [])
+
+        fetchaller_rules = [
+            r
+            for r in package_rules
+            if set(r.get("matchPackageNames", [])) == {"Averyy/fetchaller-mcp", "wafer-py"}
+        ]
+        assert len(fetchaller_rules) == 1
+        fetchaller_rule = fetchaller_rules[0]
+        assert fetchaller_rule.get("matchFileNames") == ["fetchaller-mcp/**"]
+        assert not self._rule_can_match_dep(
+            fetchaller_rule,
+            pkg="wafer-py",
+            rel_file="tech-radar/skills/radar/scripts/reddit_pull.py",
+            datasource="pypi",
+        )
+        assert self._rule_can_match_dep(
+            fetchaller_rule,
+            pkg="wafer-py",
+            rel_file="fetchaller-mcp/.mcp.json",
+            datasource="pypi",
+        )
+
+        pep723_lock_rules = [
+            r
+            for r in package_rules
+            if r.get("matchManagers") == ["pep723"]
+            and r.get("matchFileNames") == ["tech-radar/skills/radar/scripts/*.py"]
+        ]
+        assert len(pep723_lock_rules) == 1, (
+            "Expected 1 pep723 postUpgradeTasks rule for tech-radar/skills/radar/scripts/*.py"
+        )
+        post_tasks = pep723_lock_rules[0].get("postUpgradeTasks", {})
+        assert "fileFilters" not in post_tasks, (
+            "pep723 postUpgradeTasks must not set fileFilters (would drop *.py.lock or manifests)"
+        )
+        commands = post_tasks.get("commands", [])
+        khepri_idx = next(
+            (i for i, cmd in enumerate(commands) if "khepri-verify-pypi-source" in cmd), -1
+        )
+        excl_idx = next((i for i, cmd in enumerate(commands) if "exclude-newer" in cmd), -1)
+        lock_idx = next((i for i, cmd in enumerate(commands) if "uv lock --script" in cmd), -1)
+        sync_idx = next(
+            (i for i, cmd in enumerate(commands) if "skillsaw_custom_rules.py --fix" in cmd), -1
+        )
+        assert 0 <= khepri_idx < excl_idx < lock_idx < sync_idx, (
+            f"Expected ordered commands [khepri, exclude-newer, uv lock --script, skillsaw fix], "
+            f"got {commands}"
+        )
+        import shlex
+
+        for cmd in commands:
+            rendered = (
+                cmd.replace("{{{packageName}}}", "wafer-py")
+                .replace("{{{newVersion}}}", "0.7.14")
+                .replace("{{{packageFile}}}", "tech-radar/skills/radar/scripts/reddit_pull.py")
+            )
+            assert shlex.split(rendered), f"Empty shlex parse for {rendered!r}"
+            proc = subprocess.run(
+                ["/bin/sh", "-n", "-c", rendered],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert proc.returncode == 0, (
+                f"Shell syntax error in renovate postUpgradeTasks command: {rendered!r}\n"
+                f"stderr={proc.stderr}"
+            )
 
     def test_betterleaks_overlay_feeds_renovate_tracking_and_audit_guard(self):
         """renovate.json must track pinned leaktk/patterns and mongodb/kingfisher feeds

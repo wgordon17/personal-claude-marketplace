@@ -42,6 +42,7 @@ _PLUGIN_ALLOWLIST: frozenset[str] = frozenset(
         "chai-bot",
         "standup",
         "feature-delivery",
+        "tech-radar",
     }
 )
 
