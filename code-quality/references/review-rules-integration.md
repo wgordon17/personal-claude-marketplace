@@ -114,7 +114,7 @@ JSON array written before filtering so false positives are recorded too:
 
 ### `<scratch>/outcomes.txt`
 
-JSON array of resolved `AskUserQuestion` decisions:
+JSON array of resolved `AskUserQuestion` decisions (`source: "user-answer"`) or applied fixes (`source: "fix"`):
 
 ```json
 [
@@ -132,11 +132,26 @@ JSON array of resolved `AskUserQuestion` decisions:
 ]
 ```
 
-- `kind`: `"dismissed"` when `"Defer"` was selected; `"accepted"` for any non-Defer option.
-- `strength`: `"strong"` (`record_outcomes` downgrades automatically when `carried_over` is `true` or when `dp` matches an older `review-decisions.json` entry).
-- `ref`: selected option label verbatim.
-- `carried_over`: `true` if `dev-guard`'s `Decision persistence: auto-applying …` context line accompanied the `AskUserQuestion` result, else `false`.
-- `dp`: the four `▸dp:` fields verbatim (`"{file},{line},{Reviewer},{skill}"`).
+- `kind`: `"dismissed"` when `"Defer"` was selected; `"accepted"` for any non-Defer option or applied fix.
+- `strength`: `"strong"` for `user-answer` (`record_outcomes` downgrades automatically when `carried_over` is `true` or when `dp` matches an older `review-decisions.json` entry); `"weak"` for `source: "fix"` (upgraded to `"strong"` only by `merge-check` after the PR merges with the fix intact).
+- `ref`: selected option label verbatim for `user-answer`; `"working-tree@<head_sha>"` for `source: "fix"`. Resolve `head_sha=$(git rev-parse HEAD)` and validate against `^[0-9a-f]{7,64}$` before writing the literal `working-tree@<head_sha>` string via `Write` (never shell-interpolate).
+- `carried_over`: `true` if `dev-guard`'s `Decision persistence: auto-applying …` context line accompanied the `AskUserQuestion` result, else `false` (`user-answer` only).
+- `dp`: the four `▸dp:` fields verbatim (`"{file},{line},{Reviewer},{skill}"`, `user-answer` only).
+
+For `source: "fix"` entries (used by `/quality-gate` fixed items and `/fix` `findings_fixed` items having a `finding_key`):
+```json
+{
+  "finding_key": "{finding_key}",
+  "kind": "accepted",
+  "strength": "weak",
+  "source": "fix",
+  "ref": "working-tree@<head_sha>",
+  "run_id": "{run_id_or_source_run_id}",
+  "repo": "{repo}",
+  "branch": "{branch}"
+}
+```
+- `run_id` (for `source: "fix"`): `{run_id}` or `{source_run_id}` string, or JSON `null` if absent (never `""` or `"null"`).
 
 ---
 

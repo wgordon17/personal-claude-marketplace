@@ -46,6 +46,8 @@ _Repeat the `<finding-data>` block for each batched finding, incrementing the `i
 
 {plan_test_plan}
 
+{learned_rules_investigator}
+
 ---
 
 VERDICT GUIDANCE:
@@ -163,6 +165,7 @@ you could not confirm or deny the finding after investigation.
 | `{FIX_TARGET_TYPE}` | Derived from finding.source: `pr-review` → `"code"`, `plan-review` → `"plan"`, `bug-investigation` → `"bug"` |
 | `{VERIFIER_VERDICT}` | `finding.verifier_verdict` — `"needs_context"` if the upstream verifier could not confirm, otherwise `"none"` |
 | `{plan_test_plan}` | Test plan content from `{memory_dir}/test-plans/` for the current branch's plan file. Injected by the lead when the finding is triaged as UAT validation; omit the `## UAT Context` section entirely when `{plan_test_plan}` is empty |
+| `{learned_rules_investigator}` | Fenced learned-rules checklist block for Standard investigators (omit when empty) |
 
 ---
 

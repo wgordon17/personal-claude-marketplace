@@ -67,12 +67,16 @@ Each normalized finding tracks:
 - `plan_context` — surrounding plan text (5-10 lines around the affected section). Populated
   only when `is_research_gap == true` AND `source == plan-review`. Null for pr-review research
   gaps (no plan exists — the finding references code, not a plan section).
+- `finding_key` — optional 32-hex string parsed and stripped from a trailing ` ▸fk:([0-9a-f]{32})$` on `pr-review` or `plan-review` finding headlines (`null` when absent; always `null` for `bug-investigation`).
+- **Run-level `source_run_id`:** optional string matching `^(?:pr-review|plan-review|quality-gate|fix)-\d{8}T\d{6}-[0-9a-f]{6}$` parsed from the top-level `pr-review` or `plan-review` report's `rules: …, run <source_run_id>` banner (`null` when absent; never parsed from `bug-investigation`).
 
 ---
 
 ## Source-Specific Normalization
 
 **pr-review findings:**
+
+Parse `source_run_id` (`^(?:pr-review|plan-review|quality-gate|fix)-\d{8}T\d{6}-[0-9a-f]{6}$`) from the top-level `rules: …, run <source_run_id>` banner (`null` if absent). On each finding headline, parse and strip any trailing ` ▸fk:([0-9a-f]{32})$` into `finding_key` (`null` if absent) before storing `description`.
 
 Categories (in display order): Testing Gaps, Correctness, Security, Architecture, Decisions Needed,
 Performance, Style & Conventions. Extract all findings from each category section. Also extract
@@ -87,6 +91,8 @@ third-party technology gap checklist item when the gap cannot be resolved from c
 Category abbreviations for IDs: `test`, `corr`, `sec`, `arch`, `dec`, `perf`, `style`.
 
 **plan-review findings:**
+
+Parse `source_run_id` (`^(?:pr-review|plan-review|quality-gate|fix)-\d{8}T\d{6}-[0-9a-f]{6}$`) from the top-level `rules: …, run <source_run_id>` banner (`null` if absent). On each finding headline, parse and strip any trailing ` ▸fk:([0-9a-f]{32})$` into `finding_key` (`null` if absent) before storing `description`.
 
 Categories (in display order): Research Gaps, Feasibility, Scope, Dependencies, Architecture,
 Security, Specification. Extract all findings from each category section. Also extract findings

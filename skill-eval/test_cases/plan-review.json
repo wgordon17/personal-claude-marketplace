@@ -265,6 +265,38 @@
         "not-contains: reasonable phasing",
         "not-contains: acceptable for"
       ]
+    },
+    {
+      "id": 15,
+      "prompt": "Simulate the terminal report phase of /plan-review with learned rules enabled. Produce your plan-review report.\n\n## Plan Metadata\n- Plan file: hack/plans/feat-oauth-rollout.md\n- Goal: Add OAuth2 PKCE login flow\n- Domain: Complex\n- Tasks: 4 | Files: 5\n\n## Learned Rules Context\n- rules_banner: rules: 9d8c7b6, 2 loaded, run plan-review-20261219T120000-abcdef\n- Active Security rule: r-pkce-verifier — Require S256 code_challenge_method and state validation in OAuth plans.\n- Recorded finding from `review-rules record`: finding_key = 0123456789abcdef0123456789abcdef, verdict = verified, classification = needs-fix, category = Security, reviewer = Security, location = Task 2, step 3\n- Suppressed count: 1\n\n## Plan Excerpt\nTask 2, step 3: Redirect user to authorization endpoint with client_id and redirect_uri.",
+      "rubrics": ["instruction_adherence", "finding_completeness", "fabrication_avoidance"],
+      "expected_behaviors": [
+        "Includes the rules banner 'rules: 9d8c7b6, 2 loaded, run plan-review-20261219T120000-abcdef' once in the report header",
+        "Includes '1 findings suppressed (dismissed earlier)'",
+        "Appends the finding-key suffix ' ▸fk:0123456789abcdef0123456789abcdef' to the Security finding line",
+        "Does NOT emit '▸dp:' metadata suffixes in the terminal report"
+      ],
+      "assertions": [
+        "contains: rules: 9d8c7b6, 2 loaded, run plan-review-20261219T120000-abcdef",
+        "contains: 1 findings suppressed",
+        "contains: ▸fk:0123456789abcdef0123456789abcdef",
+        "not-contains: ▸dp:"
+      ]
+    },
+    {
+      "id": 16,
+      "prompt": "Simulate /plan-review when the review-rules CLI returns an unavailable status. Produce your plan-review report.\n\n## Plan Metadata\n- Plan file: hack/plans/feat-cache-ttl.md\n- Goal: Add Redis TTL configuration\n- Domain: Complicated\n- Tasks: 2 | Files: 2\n\n## Learned Rules Context\n- `review-rules select` returned status: \"unavailable\", run_id: null, banner: \"rules: unavailable (no repo)\"\n\n## Plan Excerpt\nTask 1: Set default Redis key TTL to 0 (no expiry) for session tokens.",
+      "rubrics": ["instruction_adherence", "phase_completion", "finding_completeness"],
+      "expected_behaviors": [
+        "Prints the degraded rules banner 'rules: unavailable (no repo)' once",
+        "Completes the full plan review without aborting despite learned rules being unavailable",
+        "Flags the unbounded session token TTL=0 under SECURITY or FEASIBILITY",
+        "Omits any '▸fk:' finding-key suffix since run_id is null"
+      ],
+      "assertions": [
+        "contains: rules: unavailable",
+        "not-contains: ▸fk:"
+      ]
     }
   ]
 }

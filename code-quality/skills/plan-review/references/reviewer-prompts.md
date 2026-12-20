@@ -27,7 +27,14 @@ Verifier receives `{findings_json}`, `{plan_content}`, and `{plan_file_path}`.
 | `{plan_trade_offs}` | Extracted trade-offs or empty string | Unknown Unknowns only |
 | `{plan_decisions}` | Extracted decisions (not trade-offs) or empty string | Unknown Unknowns only |
 | `{plan_test_plan}` | Full test plan document content or empty string | Scope & Completeness + Feasibility only |
-| `{findings_json}` | JSON array of all findings | Finding Verifier only |
+| `{learned_rules_feasibility}` | Fenced learned-rules checklist block for Feasibility (or empty string) | Feasibility Reviewer |
+| `{learned_rules_scope}` | Fenced learned-rules checklist block for Scope & Completeness (or empty string) | Scope & Completeness Reviewer |
+| `{learned_rules_dependencies}` | Fenced learned-rules checklist block for Dependency & Ordering (or empty string) | Dependency & Ordering Reviewer |
+| `{learned_rules_unknown_unknowns}` | Fenced learned-rules checklist block for Unknown Unknowns (or empty string) | Unknown Unknowns Reviewer |
+| `{learned_rules_architect}` | Fenced learned-rules checklist block for Architect (or empty string) | Architect Reviewer |
+| `{learned_rules_security}` | Fenced learned-rules checklist block for Security (or empty string) | Security Reviewer |
+| `{learned_rules_verifier}` | Fenced learned-rules checklist block for Verifier (or empty string) | Finding Verifier only |
+| `{findings_json}` | JSON array of all findings with rule | Finding Verifier only |
 | `{verification_note}` | Warning when verification JSON parse fails, or empty string | Phase 4 terminal output |
 | `{skipped_note}` | List of skipped reviewers with reasons, or empty string | Phase 4 terminal output |
 | `{reviewer_list}` | Comma-separated names of reviewers that ran | Phase 4 terminal output |
@@ -75,6 +82,8 @@ PROJECT RULES (CONTRIBUTING.md):
 PROJECT CONTEXT (PROJECT.md):
 {project_context}
 
+{learned_rules_feasibility}
+
 FOCUS: Feasibility — can this plan actually be built as written? Not scope, style, or architecture.
 
 READ REQUIREMENT: You MUST read the plan carefully before reporting any finding. For each
@@ -103,6 +112,7 @@ For each finding, report:
   the reviewer cannot determine the correct resolution
 - Evidence: the specific plan text that demonstrates the concern
 - Suggested clarification or fix (brief)
+- Rule: <id> | none
 
 ## UAT Context
 
@@ -148,6 +158,8 @@ PROJECT RULES (CONTRIBUTING.md):
 PROJECT CONTEXT (PROJECT.md):
 {project_context}
 
+{learned_rules_scope}
+
 FOCUS: Scope and completeness — does the plan cover the goal, nothing more, nothing less?
 Not feasibility, style, or architecture.
 
@@ -186,6 +198,7 @@ For each finding, report:
   the reviewer cannot determine the correct resolution
 - Evidence: the specific goal text and the gap in the plan
 - Suggested addition or removal (brief)
+- Rule: <id> | none
 
 ## UAT Context
 
@@ -231,6 +244,8 @@ PROJECT RULES (CONTRIBUTING.md):
 PROJECT CONTEXT (PROJECT.md):
 {project_context}
 
+{learned_rules_dependencies}
+
 FOCUS: Dependency ordering and parallelization — are tasks in the right sequence? Not scope,
 feasibility, or architecture.
 
@@ -259,6 +274,7 @@ For each finding, report:
   the reviewer cannot determine the correct resolution
 - Evidence: the specific task descriptions that show the ordering issue
 - Suggested reordering or restructure (brief)
+- Rule: <id> | none
 
 Do not fabricate findings — false positives cost more than missed issues. If ordering is correct, say "No dependency findings."
 ```
@@ -304,6 +320,8 @@ PROJECT RULES (CONTRIBUTING.md):
 PROJECT CONTEXT (PROJECT.md):
 {project_context}
 
+{learned_rules_unknown_unknowns}
+
 FOCUS: What does the plan assume but not verify? What will go wrong that the plan does not
 anticipate? Not what is present — what is absent.
 
@@ -343,6 +361,7 @@ For each finding, report:
   the reviewer cannot determine the correct resolution
 - Evidence: the specific plan text (or its absence) that demonstrates the gap
 - Suggested spike or verification step (brief — what question needs answering?)
+- Rule: <id> | none
 
 Do not fabricate findings — false positives cost more than missed issues. If the plan addresses its unknowns well, say "No unknown unknowns findings." But be rigorous — this reviewer catches what others miss.
 ```
@@ -376,6 +395,8 @@ PROJECT RULES (CONTRIBUTING.md):
 PROJECT CONTEXT (PROJECT.md):
 {project_context}
 
+{learned_rules_architect}
+
 FOCUS: Architectural soundness — is the design well-structured, appropriately abstracted, and
 consistent with existing patterns? Not feasibility, scope, or security.
 
@@ -407,6 +428,7 @@ For each finding, report:
   the reviewer cannot determine the correct resolution
 - Evidence: the specific plan text that demonstrates the concern
 - Suggested architectural adjustment (brief)
+- Rule: <id> | none
 
 Do not fabricate findings — false positives cost more than missed issues. If the architecture is sound, say "No architecture findings."
 ```
@@ -440,6 +462,8 @@ PROJECT RULES (CONTRIBUTING.md):
 PROJECT CONTEXT (PROJECT.md):
 {project_context}
 
+{learned_rules_security}
+
 FOCUS: Security implications of the planned design — not feasibility, scope, or style.
 
 READ REQUIREMENT: You MUST read the full plan before reporting any finding. For each potential
@@ -468,6 +492,7 @@ For each finding, report:
   the reviewer cannot determine the correct resolution
 - Evidence: the specific plan text that demonstrates the concern or its absence
 - Suggested security requirement or design change (brief)
+- Rule: <id> | none
 
 Do not fabricate findings — false positives cost more than missed issues. If no security concerns are found, say "No security findings."
 ```
@@ -485,10 +510,12 @@ PLAN FILE: {plan_file_path}
 PLAN CONTENT:
 {plan_content}
 
+{learned_rules_verifier}
+
 FINDINGS TO VERIFY:
 {findings_json}
 
-The findings are a JSON array. Each finding has an "id", "reviewer", "description",
+The findings are a JSON array. Each finding has an "id", "reviewer", "rule", "description",
 "location", "classification", and "evidence" field.
 
 ## Verification Protocol
@@ -500,7 +527,8 @@ For EACH finding:
 3. Check whether the concern is already addressed elsewhere in the plan
 4. Check whether the finding is actionable — is there something concrete the plan author
    can change or add?
-5. Make a verdict based on your reading — not on how plausible the finding sounds
+5. Check any cited `rule` against the learned rules checklist above — keep the rule ID if accurate, or set `"rule": "none"` when the citation is wrong or inapplicable
+6. Make a verdict based on your reading — not on how plausible the finding sounds
 
 ## Categories
 
@@ -560,6 +588,7 @@ Return ONLY a valid JSON array — no prose, no explanation outside the JSON:
     "verdict": "verified",
     "category": "Feasibility",
     "classification": "needs-fix",
+    "rule": "r-example-feasibility",
     "options": null,
     "investigation_summary": "Confirmed: Task 3 step 2 says 'implement the streaming parser' with no further detail. The plan provides no specification of the format, error handling, or backpressure strategy."
   },
@@ -568,6 +597,7 @@ Return ONLY a valid JSON array — no prose, no explanation outside the JSON:
     "verdict": "false_positive",
     "category": "Scope",
     "classification": "needs-fix",
+    "rule": "none",
     "options": null,
     "investigation_summary": "The plan addresses this in the 'Error Handling' section under Task 4, which the reviewer did not reference."
   },
@@ -576,6 +606,7 @@ Return ONLY a valid JSON array — no prose, no explanation outside the JSON:
     "verdict": "needs_context",
     "category": "Research Gaps",
     "classification": "needs-fix",
+    "rule": "none",
     "options": null,
     "investigation_summary": "The plan states it 'assumes API supports webhooks' but does not cite documentation. Whether this is a real gap depends on whether the team has already validated this externally. The fix (adding a validation step to the plan) is clear regardless."
   },
@@ -584,6 +615,7 @@ Return ONLY a valid JSON array — no prose, no explanation outside the JSON:
     "verdict": "verified",
     "category": "Architecture",
     "classification": "needs-input",
+    "rule": "none",
     "options": [
       {"label": "Blue-green deployment", "description": "Zero-downtime but requires 2x infrastructure"},
       {"label": "Rolling migration", "description": "Cheaper but has a mixed-state window"}
