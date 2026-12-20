@@ -682,6 +682,7 @@ def _apply_redecision_update(
                 """,
                 (ev.text, ev.text_sha256, ev.thread_state, ev.ts, target_id),
             )
+        conn.execute("DELETE FROM event_labels WHERE event_id = ?", (target_id,))
         if stats is not None:
             stats.kept += 1
         return "kept"

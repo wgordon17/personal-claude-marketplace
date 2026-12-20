@@ -5,12 +5,15 @@ from __future__ import annotations
 import contextlib
 import copy
 import errno
+import fcntl
 import json
 import os
 import re
 import stat
+import time
 import tomllib
 import uuid
+from collections.abc import Generator
 from pathlib import Path
 from typing import Any
 
@@ -131,6 +134,38 @@ def open_private_lock(lock_path: Path) -> int:
         os.close(fd)
         raise
     return fd
+
+
+@contextlib.contextmanager
+def acquire_private_lock(
+    lock_path: Path,
+    *,
+    label: str,
+    timeout: float = 30.0,
+    timeout_exc_cls: type[Exception] = TimeoutError,
+) -> Generator[None]:
+    """Acquire an exclusive flock on a private 0600 lockfile with bounded timeout."""
+    lock_fd = open_private_lock(lock_path)
+    locked = False
+    try:
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+                break
+            except BlockingIOError as exc:
+                if time.monotonic() >= deadline:
+                    raise timeout_exc_cls(
+                        f"Timed out waiting for {label} {lock_path} after {timeout}s"
+                    ) from exc
+                time.sleep(0.05)
+        yield
+    finally:
+        if locked:
+            with contextlib.suppress(OSError):
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        os.close(lock_fd)
 
 
 def read_regular_nofollow(

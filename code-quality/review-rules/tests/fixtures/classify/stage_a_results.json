@@ -1,0 +1,216 @@
+{
+  "entries": [
+    {
+      "custom_id": "a-000000000002",
+      "result_type": "succeeded",
+      "stop_reason": "end_turn",
+      "usage": {
+        "input_tokens": 120,
+        "output_tokens": 85
+      },
+      "blocks": [
+        {
+          "type": "thinking",
+          "thinking": "Analyzing each developer event carefully before emitting JSON labels.",
+          "signature": "sig-synthetic-0002"
+        },
+        {
+          "type": "text",
+          "payload": {
+            "labels": [
+              {
+                "event_id": "ev-0000000000000002",
+                "label": "preference",
+                "lesson": "Prefer explicit return type annotations on helper functions",
+                "languages": ["python"],
+                "paths": ["src/mod.py"],
+                "confidence": 0.85
+              },
+              {
+                "event_id": "ev-0000000000000003",
+                "label": "correction",
+                "lesson": "Validate request headers before parsing JSON body",
+                "languages": [],
+                "paths": [],
+                "confidence": 0.9
+              },
+              {
+                "event_id": "ev-0000000000000004",
+                "label": "correction",
+                "lesson": "Check error return value before using parsed output",
+                "languages": [],
+                "paths": [],
+                "confidence": 0.75
+              },
+              {
+                "event_id": "ev-9999999999999999",
+                "label": "correction",
+                "lesson": "Out of request event should be rejected",
+                "languages": ["python"],
+                "paths": [],
+                "confidence": 0.9
+              },
+              {
+                "event_id": "ev-0000000000000005",
+                "label": "bogus",
+                "lesson": "Invalid enum label should be rejected",
+                "languages": [],
+                "paths": [],
+                "confidence": 0.5
+              },
+              {
+                "event_id": "ev-0000000000000006",
+                "label": "correction",
+                "lesson": "This lesson intentionally exceeds the maximum allowed length of two hundred characters so that post-parse validation rejects and counts it rather than storing an oversized lesson string in the database right now.",
+                "languages": [],
+                "paths": [],
+                "confidence": 0.8
+              },
+              {
+                "event_id": "ev-0000000000000007",
+                "label": "correction",
+                "lesson": "Confidence above upper bound should be rejected",
+                "languages": [],
+                "paths": [],
+                "confidence": 1.5
+              },
+              {
+                "event_id": "ev-0000000000000008",
+                "label": "correction",
+                "lesson": "Boolean confidence should be rejected",
+                "languages": [],
+                "paths": [],
+                "confidence": true
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "custom_id": "a-000000000001",
+      "result_type": "succeeded",
+      "stop_reason": "end_turn",
+      "usage": {
+        "input_tokens": 90,
+        "output_tokens": 40
+      },
+      "blocks": [
+        {
+          "type": "text",
+          "payload": {
+            "labels": [
+              {
+                "event_id": "ev-0000000000000001",
+                "label": "correction",
+                "lesson": "Always check subprocess return codes before continuing",
+                "languages": ["python"],
+                "paths": ["src/app.py"],
+                "confidence": 0.92
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "custom_id": "a-000000000003",
+      "result_type": "succeeded",
+      "stop_reason": "refusal",
+      "usage": {
+        "input_tokens": 50,
+        "output_tokens": 10
+      },
+      "blocks": [
+        {
+          "type": "text",
+          "payload": {
+            "labels": [
+              {
+                "event_id": "ev-0000000000000010",
+                "label": "correction",
+                "lesson": "Must be rejected due to refusal stop reason",
+                "languages": [],
+                "paths": [],
+                "confidence": 0.9
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "custom_id": "a-000000000004",
+      "result_type": "succeeded",
+      "stop_reason": "max_tokens",
+      "usage": {
+        "input_tokens": 60,
+        "output_tokens": 4096
+      },
+      "blocks": [
+        {
+          "type": "text",
+          "payload": {
+            "labels": [
+              {
+                "event_id": "ev-0000000000000011",
+                "label": "correction",
+                "lesson": "Must be rejected due to max_tokens even with valid JSON",
+                "languages": [],
+                "paths": [],
+                "confidence": 0.9
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "custom_id": "a-000000000005",
+      "result_type": "succeeded",
+      "stop_reason": "end_turn",
+      "usage": {
+        "input_tokens": 40,
+        "output_tokens": 15
+      },
+      "blocks": [
+        {
+          "type": "thinking",
+          "thinking": "No text block emitted.",
+          "signature": "sig-synthetic-0005"
+        }
+      ]
+    },
+    {
+      "custom_id": "a-000000000006",
+      "result_type": "succeeded",
+      "stop_reason": "end_turn",
+      "usage": {
+        "input_tokens": 45,
+        "output_tokens": 25
+      },
+      "blocks": [
+        {
+          "type": "text",
+          "payload": {"labels": []}
+        },
+        {
+          "type": "text",
+          "payload": {"labels": []}
+        }
+      ]
+    },
+    {
+      "custom_id": "a-000000000007",
+      "result_type": "canceled"
+    },
+    {
+      "custom_id": "a-000000000008",
+      "result_type": "errored"
+    },
+    {
+      "custom_id": "a-000000000009",
+      "result_type": "expired"
+    }
+  ]
+}

@@ -1,0 +1,26 @@
+{
+  "data": {
+    "node": {
+      "comments": {
+        "pageInfo": {
+          "hasNextPage": false,
+          "endCursor": null
+        },
+        "nodes": [
+          {
+            "id": "PRRC_comment_001_p2",
+            "author": {
+              "__typename": "User",
+              "login": "bob-member"
+            },
+            "authorAssociation": "MEMBER",
+            "body": "Good catch, we should reject empty cache keys early.",
+            "createdAt": "2026-11-18T10:15:00Z",
+            "url": "https://github.com/acme-org/widget-api/pull/42#discussion_r1005",
+            "diffHunk": "@@ -10,4 +10,5 @@ def lookup(key):\n+    return cache.get(key)  # lookup entry"
+          }
+        ]
+      }
+    }
+  }
+}

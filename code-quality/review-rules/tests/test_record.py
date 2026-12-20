@@ -24,6 +24,7 @@ from review_rules.record import (
     RecordInputError,
     _select_pr_from_list,
     _upsert_merge_check,
+    anchor_in_file,
     compute_finding_key,
     fetch_file_at_ref,
     finalize_run,
@@ -1676,6 +1677,106 @@ def test_fetch_file_at_ref_validation_headers_and_caps(
     assert fetch_file_at_ref("owner/repo", "slow.py", sha, timeout=0.1) == ("error", None)
 
 
+def test_fetch_file_at_ref_on_rate_limit_paths(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    sha = "b" * 40
+    counter = tmp_path / "attempt.txt"
+
+    # 1. HTTP 429 retries once via on_rate_limit and succeeds on attempt 2
+    counter.write_text("0", encoding="utf-8")
+    _install_gh_shim(
+        monkeypatch,
+        tmp_path,
+        f"""\
+n=$(cat '{counter}')
+n=$((n + 1))
+printf '%s' "$n" > '{counter}'
+if [ "$n" -eq 1 ]; then
+    printf 'HTTP/1.1 429 Too Many Requests\\r\\nRetry-After: 5\\r\\n\\r\\nrate limited'
+else
+    printf 'HTTP/1.1 200 OK\\r\\nContent-Type: text/plain\\r\\n\\r\\nok body\\n'
+fi""",
+    )
+    seen_headers: list[dict[str, str]] = []
+
+    def _allow_retry(headers: dict[str, str]) -> bool:
+        seen_headers.append(headers)
+        return True
+
+    assert fetch_file_at_ref("owner/repo", "rl429.py", sha, on_rate_limit=_allow_retry) == (
+        "ok",
+        "ok body\n",
+    )
+    assert len(seen_headers) == 1
+    assert seen_headers[0]["retry-after"] == "5"
+
+    # 2. HTTP 403 with x-ratelimit-remaining: 0 and x-ratelimit-reset (no retry-after)
+    counter.write_text("0", encoding="utf-8")
+    _install_gh_shim(
+        monkeypatch,
+        tmp_path,
+        f"""\
+n=$(cat '{counter}')
+n=$((n + 1))
+printf '%s' "$n" > '{counter}'
+if [ "$n" -eq 1 ]; then
+    printf 'HTTP/1.1 403 Forbidden\\r\\nX-RateLimit-Remaining: 0\\r\\n'
+    printf 'X-RateLimit-Reset: 1999999999\\r\\n\\r\\nquota exhausted'
+else
+    printf 'HTTP/1.1 200 OK\\r\\nContent-Type: text/plain\\r\\n\\r\\nrecovered\\n'
+fi""",
+    )
+    seen_headers.clear()
+    assert fetch_file_at_ref("owner/repo", "rl403.py", sha, on_rate_limit=_allow_retry) == (
+        "ok",
+        "recovered\n",
+    )
+    assert len(seen_headers) == 1
+    assert seen_headers[0]["x-ratelimit-remaining"] == "0"
+    assert seen_headers[0]["x-ratelimit-reset"] == "1999999999"
+
+    # 3. on_rate_limit returning False does NOT retry
+    log_file = _install_gh_shim(
+        monkeypatch,
+        tmp_path,
+        "printf 'HTTP/1.1 429 Too Many Requests\\r\\nRetry-After: 10\\r\\n\\r\\nlimited'",
+    )
+    log_file.write_text("", encoding="utf-8")
+    deny_calls = 0
+
+    def _deny_retry(_headers: dict[str, str]) -> bool:
+        nonlocal deny_calls
+        deny_calls += 1
+        return False
+
+    assert fetch_file_at_ref("owner/repo", "deny.py", sha, on_rate_limit=_deny_retry) == (
+        "error",
+        None,
+    )
+    assert deny_calls == 1
+    assert len(log_file.read_text(encoding="utf-8").splitlines()) == 1
+
+    # 4. Retry exhaustion (both attempts return 429) -> ('error', None), callback called once
+    log_file.write_text("", encoding="utf-8")
+    seen_headers.clear()
+    assert fetch_file_at_ref("owner/repo", "exhaust.py", sha, on_rate_limit=_allow_retry) == (
+        "error",
+        None,
+    )
+    assert len(seen_headers) == 1
+    assert len(log_file.read_text(encoding="utf-8").splitlines()) == 2
+
+
+def test_anchor_in_file_whitespace_normalization() -> None:
+    content = "def run():\n    value\t  =   compute(  a,  b )\n    return value\n"
+    assert anchor_in_file("  value = compute( a, b )  ", content) is True
+    assert anchor_in_file("value = compute( a, b )", content) is True
+    assert anchor_in_file("value = compute(a, b)", content) is False
+    assert anchor_in_file("   \t  ", content) is False
+    assert anchor_in_file("", content) is False
+
+
 def test_merge_check_upgrades_errors_branches_pr_matching_and_pagination(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -3035,16 +3136,18 @@ def test_reconcile_git_failure_and_truncation_never_false_reconcile(
         text=True,
     ).stdout.strip()
 
-    def _batch_nonzero(rp: Path | os.PathLike[str], args: Sequence[str], **kwargs: Any) -> Any:
+    def _batch_nonzero(_rp: Path | os.PathLike[str], args: Sequence[str], **_kwargs: Any) -> Any:
         return subprocess.CompletedProcess(list(args), 1, b"", b"fatal: cat-file error")
 
-    def _batch_timeout(rp: Path | os.PathLike[str], args: Sequence[str], **kwargs: Any) -> Any:
+    def _batch_timeout(_rp: Path | os.PathLike[str], args: Sequence[str], **_kwargs: Any) -> Any:
         raise subprocess.TimeoutExpired(list(args), 10.0)
 
-    def _batch_truncated(rp: Path | os.PathLike[str], args: Sequence[str], **kwargs: Any) -> Any:
+    def _batch_truncated(_rp: Path | os.PathLike[str], args: Sequence[str], **_kwargs: Any) -> Any:
         return subprocess.CompletedProcess(list(args), 0, b"deadbeef blob 9999\nshort", b"")
 
-    def _batch_oid_missing(rp: Path | os.PathLike[str], args: Sequence[str], **kwargs: Any) -> Any:
+    def _batch_oid_missing(
+        _rp: Path | os.PathLike[str], args: Sequence[str], **_kwargs: Any
+    ) -> Any:
         return subprocess.CompletedProcess(list(args), 0, f"{a_oid} missing\n".encode("ascii"), b"")
 
     for fake_batch in (_batch_nonzero, _batch_timeout, _batch_truncated, _batch_oid_missing):

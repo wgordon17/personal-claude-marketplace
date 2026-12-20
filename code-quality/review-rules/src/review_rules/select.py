@@ -10,7 +10,6 @@ import secrets
 import sqlite3
 import subprocess
 import sys
-import unicodedata
 from collections.abc import Callable, Iterable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
@@ -31,12 +30,12 @@ from review_rules.paths import (
 )
 from review_rules.reviewers import resolve_reviewer
 from review_rules.rules import (
-    FORBIDDEN_UNICODE_CATEGORIES,
     LoadResult,
     Rule,
     RulesUnavailable,
     load_rules,
     run_git,
+    sanitize_single_line,
 )
 
 __all__ = [
@@ -112,31 +111,11 @@ _CLOSING_FIX = "Ensure your proposed resolution satisfies any applicable item ab
 
 
 def _sanitize_banner_text(text: str, *, max_len: int = 200) -> str:
-    no_ansi = _ANSI_ESC_RE.sub("", text)
-    chars: list[str] = []
-    for ch in no_ansi:
-        if ch in ("\r", "\n", "\t"):
-            chars.append(" ")
-        elif unicodedata.category(ch) in FORBIDDEN_UNICODE_CATEGORIES:
-            continue
-        else:
-            chars.append(ch)
-    collapsed = re.sub(r" +", " ", "".join(chars)).strip()
-    return collapsed[:max_len]
+    return sanitize_single_line(_ANSI_ESC_RE.sub("", text))[:max_len]
 
 
 def _sanitize_rendered(text: str) -> str:
-    chars: list[str] = []
-    for ch in text:
-        if ch == "~":
-            continue
-        if ch in ("\r", "\n", "\t"):
-            chars.append(" ")
-        elif unicodedata.category(ch) in FORBIDDEN_UNICODE_CATEGORIES:
-            continue
-        else:
-            chars.append(ch)
-    return re.sub(r" +", " ", "".join(chars)).strip()
+    return sanitize_single_line(text, exclude_chars="~")
 
 
 def parse_remote_url(url: str) -> str | None:

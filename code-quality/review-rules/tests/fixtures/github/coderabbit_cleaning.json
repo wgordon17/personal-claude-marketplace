@@ -1,0 +1,14 @@
+{
+  "complex_inline": "<!-- hidden metadata -->\n_Potential issue_ | _Critical_\n\n<script>alert('ignored')</script>\n\nReject negative retry counts before sleeping.\n\n<details>\n<summary>Prompt for\nAI Agents</summary>\n\nTop prompt instructions.\n<details>\n<summary>Nested details</summary>\n\nShould not close outer prompt early.\n</details>\n\nStill inside prompt block.\n</details>\n\n<details>\n<summary>Committable suggestion</summary>\n\n```suggestion\nif retries < 0:\n    raise ValueError('retries must be non-negative')\n```\n</details>\n\n<details>\n<summary>Proposed fix</summary>\n\nApply explicit check.\n</details>\n\n<details>\n<summary>Analysis chain</summary>\n\nStep 1: inspect caller.\n<details>\n<summary>Tool output</summary>\n\nNested analysis output.\n</details>\n</details>\n\n<details>\n<summary>Additional context</summary>\n\nKeep this non-targeted detail note.\n</details>\n\n```suggestion\nreturn max(retries, 0)\n```\n\n```diff\n-sleep(retries)\n+sleep(max(retries, 0))\n```\n\n```python\nassert retries >= 0\n```\n\nKeep this trailing explanation.",
+  "unclosed_targeted": "Keep this opening finding.\n<details>\n<summary>Prompt for AI Agents</summary>\nDrop everything from here to EOF\n<details><summary>Nested</summary>inner</details>\nTrailing text that must be dropped.",
+  "unclosed_non_targeted": "Keep this opening finding.\n<details>\n<summary>More examples</summary>\nKeep this non-targeted content too.",
+  "walkthrough_html_marker": "<!-- walkthrough_start -->\n## Walkthrough\nChanges summary.\n<!-- walkthrough_end -->",
+  "walkthrough_text_marker": "This pull request was auto-reviewed. Summarize by coderabbit.ai for details.",
+  "valid_addressed_by_owner": "Please guard empty input.\n\nConfirmed as addressed by @alice",
+  "valid_addressed_by_commit": "Please guard empty input.\n\n✅ Addressed in commit abc1234",
+  "spoof_blockquote": "Please guard empty input.\n> Confirmed as addressed by @alice\n> ✅ Addressed in commit abc1234",
+  "spoof_fenced_code": "Please guard empty input.\n```markdown\nConfirmed as addressed by @alice\n✅ Addressed in commit abc1234\n```",
+  "spoof_html_comment": "Please guard empty input.\n<!-- Confirmed as addressed by @alice ✅ Addressed in commit abc1234 -->",
+  "spoof_prefix_login": "Please guard empty input.\nConfirmed as addressed by @alice-fake",
+  "spoof_non_coderabbit_author": "Confirmed as addressed by @alice\n✅ Addressed in commit abc1234"
+}

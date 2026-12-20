@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import fcntl
 import functools
 import hashlib
 import json
@@ -25,9 +24,9 @@ import yaml
 
 from review_rules.paths import (
     StoreInsecure,
+    acquire_private_lock,
     get_repo_path,
     get_store_dir,
-    open_private_lock,
     read_regular_nofollow,
     verify_private_path,
     write_atomic_nofollow,
@@ -60,6 +59,7 @@ __all__ = [
     "read_rule_yaml",
     "run_git",
     "run_git_bytes",
+    "sanitize_single_line",
     "validate_rule",
     "verify_worktree_schema",
 ]
@@ -432,6 +432,23 @@ def iter_rule_strings(obj: Any, path: str = "") -> Iterator[tuple[str, str]]:
 
 
 FORBIDDEN_UNICODE_CATEGORIES: frozenset[str] = frozenset({"Cc", "Cf", "Co", "Cn", "Zl", "Zp"})
+_SINGLE_LINE_WS_RE = re.compile(r"\s+")
+
+
+def sanitize_single_line(text: str, *, exclude_chars: str = "") -> str:
+    """Collapse a string to one line, stripping forbidden Unicode categories and exclude_chars."""
+    excluded = frozenset(exclude_chars)
+    chars: list[str] = []
+    for ch in text:
+        if excluded and ch in excluded:
+            continue
+        if ch in ("\r", "\n", "\t"):
+            chars.append(" ")
+        elif unicodedata.category(ch) in FORBIDDEN_UNICODE_CATEGORIES:
+            continue
+        else:
+            chars.append(ch)
+    return _SINGLE_LINE_WS_RE.sub(" ", "".join(chars)).strip()
 
 
 def _first_forbidden_unicode(field_path: str, val: str, *, allow_tab: bool) -> str | None:
@@ -722,28 +739,13 @@ def acquire_rules_repo_lock(
     """Acquire an exclusive flock on <store_dir>/rules-repo.lock with timeout."""
     target_store = Path(store_dir) if store_dir is not None else get_store_dir()
     verify_private_path(target_store, is_dir=True)
-    lock_path = target_store / "rules-repo.lock"
-    lock_fd = open_private_lock(lock_path)
-    locked = False
-    try:
-        deadline = time.monotonic() + timeout
-        while True:
-            try:
-                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                locked = True
-                break
-            except BlockingIOError as exc:
-                if time.monotonic() >= deadline:
-                    raise TimeoutError(
-                        f"Timed out waiting for rules repo lock {lock_path} after {timeout}s"
-                    ) from exc
-                time.sleep(0.05)
+    with acquire_private_lock(
+        target_store / "rules-repo.lock",
+        label="rules repo lock",
+        timeout=timeout,
+        timeout_exc_cls=TimeoutError,
+    ):
         yield
-    finally:
-        if locked:
-            with contextlib.suppress(OSError):
-                fcntl.flock(lock_fd, fcntl.LOCK_UN)
-        os.close(lock_fd)
 
 
 def _run_fetch_origin_main(resolved_repo: Path) -> tuple[bool, str | None]:
