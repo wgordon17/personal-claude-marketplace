@@ -115,7 +115,7 @@ Agent(
 Organize synthesis internally using the `SynthesisResult` structure in `[{skill_dir}/references/communication-schema.md](./references/communication-schema.md)`.
 
 1. **JSON recovery & schema validation**
-   If an agent's response contains surrounding prose or markdown code fences, slice between the first `{` and last `}` and parse the result as JSON. Validate `"schema": "StakeholderAnalysis"`, required keys (`role`, `position`, `confidence`, `key_points`, `concerns`, `risks`, `recommendation`; empty arrays are valid for `concerns` and `risks`), and an exact `role` match against the spawned persona's short schema `role` enum (`CTO`, `PM`, `EM`, `CFO`, `Security`, or `Operations` — not the full `{ROLE}` display name). Fail closed on invalid JSON or schema mismatch — treat that output as failed, proceed with the remaining `M` valid analyses (aborting per Phase 1's quorum floor if `M < 3`), record the gap in Phase 4 Methodology, and never forward unparsed raw output downstream.
+   If an agent's response contains surrounding prose or markdown code fences, slice between the first `{` and last `}` and parse the result as JSON. Validate `"schema": "StakeholderAnalysis"`, required keys (`role`, `position`, `confidence`, `key_points`, `concerns`, `risks`, `recommendation`; empty arrays are valid for `concerns` and `risks`), an exact `role` match against the spawned persona's short schema `role` enum (`CTO`, `PM`, `EM`, `CFO`, `Security`, or `Operations` — not the full `{ROLE}` display name), valid enum values for `position` (`support | oppose | neutral | conditional`), `confidence` (`high | medium | low`), and `recommendation` (`approve | defer | reject | needs-more-info`), and a non-empty `key_points` array of `{point, evidence, impact}` objects (`impact` in `high | medium | low`). Fail closed on invalid JSON or schema mismatch — treat that output as failed, proceed with the remaining `M` valid analyses (aborting per Phase 1's quorum floor if `M < 3`), record the gap in Phase 4 Methodology, and never forward unparsed raw output downstream.
 
 2. **Consensus map**
    Identify points where at least `ceil(2 * M / 3)` of the `M` surviving valid stakeholders agree in both direction and supporting evidence (4/6, 4/5, 3/4, or 2/3).
@@ -171,8 +171,8 @@ Agent(
 ```
 
 **JSON recovery & error handling:** Apply Phase 2's JSON recovery rule validating `"schema": "DebateRound"`, required keys (`contested_point`, `role`, `round`, `argument`, `evidence`, `concessions`), exact expected `role` (`"advocate"` or `"challenger"` matching the spawned debate agent), exact `round` (`1` or `2`), non-empty `concessions` array, `null` `rebuttal` in Round 1, and a non-empty, non-whitespace string `rebuttal` in Round 2; fail closed on invalid output. Per point `k`:
-- If **both** sides fail in Round 1, skip Round 2 for point `k` and report `"unresolved — debate agent failure"`.
-- If **exactly one** side fails in Round 1, skip Round 2 for point `k` and report the surviving Round 1 argument as the sole perspective (noting the missing side).
+- If **both** sides fail in Round 1, skip Round 2 for point `k`, report `"unresolved — debate agent failure"`, and note the failed debate in Phase 4 Methodology.
+- If **exactly one** side fails in Round 1, skip Round 2 for point `k`, report the surviving Round 1 argument as the sole perspective (noting the missing side), and record the skipped Round 2 in Phase 4 Methodology.
 - If **both** succeed in Round 1 and **one** side fails in Round 2, retain the failed side's valid Round 1 argument alongside the surviving side's Round 1+2 outputs and note the missing Round 2 rebuttal in Phase 4 Methodology.
 - If **both** succeed in Round 1 and **both** fail in Round 2, retain both valid Round 1 opening arguments and note both missing Round 2 rebuttals in Phase 4 Methodology.
 Do not retry failed agents.
@@ -264,7 +264,7 @@ Present the deliberation report using the template below. Do not compute NPV or 
 - **3-Year ROI**: X%
 
 ## Recommendation
-**Panel recommendation: [APPROVE / DEFER / REJECT / NEEDS-MORE-INFO]** (N of M completed stakeholders, M of 6 panel roles concur)
+**Panel recommendation: [APPROVE / DEFER / REJECT / NEEDS-MORE-INFO]** (N of M completed stakeholders concur; M of 6 panel roles completed)
 > Decision rule: use the plurality of `recommendation` values. On ties, choose the more cautious option: `needs-more-info > defer > reject > approve`. When the recommendation is `NEEDS-MORE-INFO`, list the information gaps under Conditions for Success.
 
 ### Key Factors For
@@ -284,7 +284,7 @@ Present the deliberation report using the template below. Do not compute NPV or 
 
 ## Methodology
 - Panel: M of 6 panel roles completed (sonnet), independent analysis [note any unavailable roles]
-- Debates: N contested points debated (opus), 2 rounds each
+- Debates: [none (Phase 3 skipped) / N contested points debated (opus), up to 2 rounds each; note any skipped or failed rounds]
 - Deep research: [yes/no; topic if yes]
 - Financial estimates: agent-generated projections, not sourced from finance systems — validate independently before acting on cost figures
 ```
