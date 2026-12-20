@@ -737,3 +737,121 @@ def test_stream_incremental_jsonl_multichunk_crlf_and_early_stop(tmp_path: Path)
     assert emitted_s == 2
     assert seen_stop == [b"one", b"two"]
     assert off_s == len(b"one\ntwo\n")
+
+
+def test_unrelated_claude_code_answer_does_not_hijack_paired_dev_guard_decision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn = _open_store(tmp_path, monkeypatch)
+    try:
+        with db.transaction(conn):
+            # Pair dg-1 and cc-1 in sess-1
+            assert (
+                ingest_event(
+                    conn,
+                    {
+                        "source": "dev_guard",
+                        "native_id": "dg-1",
+                        "session_id": "dg:/repo",
+                        "ts": "2026-11-20T10:00:00Z",
+                        "repo": "org/repo",
+                        "kind": "decision",
+                        "text": "Use strict mode",
+                        "thread_state": '{"file":"a.py"}',
+                    },
+                    allow_redecision=True,
+                )
+                == "kept"
+            )
+            assert (
+                ingest_event(
+                    conn,
+                    {
+                        "source": "claude_code",
+                        "native_id": "cc-1",
+                        "session_id": "sess-1",
+                        "ts": "2026-11-20T10:00:05Z",
+                        "repo": "org/repo",
+                        "kind": "answer",
+                        "text": "Use strict mode",
+                    },
+                )
+                == "merged"
+            )
+            # 2 hours later in sess-2, another answer with the same custom text must NOT hijack E1
+            assert (
+                ingest_event(
+                    conn,
+                    {
+                        "source": "claude_code",
+                        "native_id": "cc-2",
+                        "session_id": "sess-2",
+                        "ts": "2026-11-20T12:00:00Z",
+                        "repo": "org/repo",
+                        "kind": "answer",
+                        "text": "Use strict mode",
+                    },
+                )
+                == "kept"
+            )
+            # And dg-2 pairs cleanly with cc-2 instead of staying orphaned
+            assert (
+                ingest_event(
+                    conn,
+                    {
+                        "source": "dev_guard",
+                        "native_id": "dg-2",
+                        "session_id": "dg:/repo",
+                        "ts": "2026-11-20T12:00:05Z",
+                        "repo": "org/repo",
+                        "kind": "decision",
+                        "text": "Use strict mode",
+                        "thread_state": '{"file":"b.py"}',
+                    },
+                    allow_redecision=True,
+                )
+                == "merged"
+            )
+
+        rows = conn.execute(
+            "SELECT native_id, session_id, kind, thread_state FROM events ORDER BY rowid"
+        ).fetchall()
+        assert len(rows) == 2
+        assert (rows[0]["native_id"], rows[0]["session_id"], rows[0]["thread_state"]) == (
+            "cc-1",
+            "sess-1",
+            '{"file":"a.py"}',
+        )
+        assert (rows[1]["native_id"], rows[1]["session_id"], rows[1]["thread_state"]) == (
+            "cc-2",
+            "sess-2",
+            '{"file":"b.py"}',
+        )
+    finally:
+        conn.close()
+
+
+def test_discover_depth2_jsonl_files_skips_unreadable_subdir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+
+    from review_rules.ingest.common import discover_depth2_jsonl_files
+
+    root = tmp_path / "projects"
+    good = root / "good"
+    gone = root / "vanished"
+    good.mkdir(parents=True)
+    gone.mkdir(parents=True)
+    (good / "a.jsonl").write_text("{}\n", encoding="utf-8")
+
+    real_scandir = os.scandir
+
+    def _flaky_scandir(path: object) -> object:
+        if str(path) == str(gone):
+            raise FileNotFoundError("removed concurrently")
+        return real_scandir(path)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(os, "scandir", _flaky_scandir)
+    found = discover_depth2_jsonl_files([root])
+    assert found == [good / "a.jsonl"]

@@ -548,3 +548,75 @@ def test_t3_stale_worktree_fallback_multi_pr_and_stderr_warnings(
         assert row["pr_url"] == "https://github.com/org/repo/pull/20"
     finally:
         conn.close()
+
+
+def test_t3_streaming_floor_ignores_subagent_and_non_user_streaming_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from review_rules.ingest.common import get_watermark
+
+    store_dir = tmp_path / "store"
+    monkeypatch.setenv("REVIEW_RULES_DB", str(store_dir / "review.db"))
+
+    t3_db = tmp_path / "statev2.sqlite"
+    src = _create_t3_db(t3_db)
+    try:
+        src.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES ('thr-main', NULL, ?)",
+            (json.dumps({"branch": "main"}),),
+        )
+        src.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES ('thr-sub', NULL, ?)",
+            (json.dumps({"lineage": {"relationshipToParent": "subagent"}}),),
+        )
+        # Stuck streaming=1 row on a subagent thread older than main turn
+        src.execute(
+            "INSERT INTO orchestration_v2_projection_messages VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                "m-sub-stuck",
+                "thr-sub",
+                "user",
+                1,
+                "2026-11-01T00:00:00Z",
+                json.dumps(
+                    {"text": "Subagent stuck", "createdBy": "user", "creationSource": "web"}
+                ),
+            ),
+        )
+        # Stuck streaming=1 row on main thread from server (non-human creationSource)
+        src.execute(
+            "INSERT INTO orchestration_v2_projection_messages VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                "m-srv-stuck",
+                "thr-main",
+                "user",
+                1,
+                "2026-11-02T00:00:00Z",
+                json.dumps(
+                    {"text": "Server stuck", "createdBy": "server", "creationSource": "server"}
+                ),
+            ),
+        )
+        # Normal completed human message later on main thread
+        src.execute(
+            "INSERT INTO orchestration_v2_projection_messages VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                "m-good",
+                "thr-main",
+                "user",
+                0,
+                "2026-11-20T10:00:00Z",
+                json.dumps({"text": "Real turn", "createdBy": "user", "creationSource": "web"}),
+            ),
+        )
+        src.commit()
+    finally:
+        src.close()
+
+    conn = db.connect()
+    try:
+        stats = ingest_t3(conn, config={}, roots=[t3_db])
+        assert stats.kept == 1
+        assert get_watermark(conn, str(t3_db)) == "2026-11-20T10:00:00Z"
+    finally:
+        conn.close()

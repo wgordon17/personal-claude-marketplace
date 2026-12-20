@@ -54,8 +54,13 @@ ORDER BY m.created_at, m.message_id
 
 _STREAMING_FLOOR_SQL = """
 SELECT MIN(m.created_at) AS min_ts
-FROM orchestration_v2_projection_messages m
-WHERE m.role = 'user' AND m.streaming = 1
+FROM orchestration_v2_projection_threads t
+CROSS JOIN orchestration_v2_projection_messages m
+  ON m.thread_id = t.thread_id AND m.created_at >= :watermark
+WHERE COALESCE(json_extract(t.payload_json, '$.lineage.relationshipToParent'), '') != 'subagent'
+  AND m.role = 'user' AND m.streaming = 1
+  AND json_extract(m.payload_json, '$.createdBy') = 'user'
+  AND json_extract(m.payload_json, '$.creationSource') IN ('web', 'mobile')
 """
 
 _THREAD_PRS_SQL = """
@@ -110,7 +115,7 @@ def _read_t3_snapshot(db_path: Path, watermark: str) -> _T3Snapshot | None:
             provider_rows = src_conn.execute(_PROVIDER_THREADS_SQL).fetchall()
             msg_rows = src_conn.execute(_MESSAGES_SQL, {"watermark": watermark}).fetchall()
             thread_pr_rows = src_conn.execute(_THREAD_PRS_SQL).fetchall()
-            floor_row = src_conn.execute(_STREAMING_FLOOR_SQL).fetchone()
+            floor_row = src_conn.execute(_STREAMING_FLOOR_SQL, {"watermark": watermark}).fetchone()
             min_streaming_ts = (
                 str(floor_row["min_ts"])
                 if floor_row is not None and floor_row["min_ts"] is not None

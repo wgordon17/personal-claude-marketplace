@@ -334,28 +334,36 @@ def discover_depth2_jsonl_files(
             continue
         if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
             continue
-        with os.scandir(root) as subdir_entries:
-            for subdir in sorted(subdir_entries, key=lambda e: e.name):
-                if subdir.is_symlink() or not subdir.is_dir(follow_symlinks=False):
-                    continue
-                if exclude_substring and exclude_substring in subdir.name:
-                    continue
+        try:
+            with os.scandir(root) as subdir_entries:
+                subdirs = sorted(subdir_entries, key=lambda e: e.name)
+        except OSError:
+            continue
+        for subdir in subdirs:
+            if subdir.is_symlink() or not subdir.is_dir(follow_symlinks=False):
+                continue
+            if exclude_substring and exclude_substring in subdir.name:
+                continue
+            try:
                 with os.scandir(subdir.path) as file_entries:
-                    for entry in sorted(file_entries, key=lambda e: e.name):
-                        if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
-                            continue
-                        if not entry.name.endswith(".jsonl"):
-                            continue
-                        if exclude_substring and exclude_substring in entry.name:
-                            continue
-                        if since_epoch is not None:
-                            try:
-                                fst = entry.stat(follow_symlinks=False)
-                            except OSError:
-                                continue
-                            if fst.st_mtime < since_epoch:
-                                continue
-                        files.append(Path(entry.path))
+                    entries = sorted(file_entries, key=lambda e: e.name)
+            except OSError:
+                continue
+            for entry in entries:
+                if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
+                    continue
+                if not entry.name.endswith(".jsonl"):
+                    continue
+                if exclude_substring and exclude_substring in entry.name:
+                    continue
+                if since_epoch is not None:
+                    try:
+                        fst = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if fst.st_mtime < since_epoch:
+                        continue
+                files.append(Path(entry.path))
     return files
 
 
@@ -394,10 +402,11 @@ def stream_incremental_jsonl_lines(
             chunk = os.read(fd, 65_536)
             if not chunk:
                 break
+            scan_from = len(carry)
             carry.extend(chunk)
             search_pos = 0
             while True:
-                nl = carry.find(b"\n", search_pos)
+                nl = carry.find(b"\n", scan_from)
                 if nl == -1:
                     break
                 raw_line = bytes(carry[search_pos:nl])
@@ -405,6 +414,7 @@ def stream_incremental_jsonl_lines(
                     raw_line = raw_line[:-1]
                 new_offset += nl - search_pos + 1
                 search_pos = nl + 1
+                scan_from = search_pos
                 emitted += 1
                 if on_line(raw_line) is False:
                     stop = True
@@ -487,7 +497,6 @@ def _find_merge_candidate(
     conn: sqlite3.Connection,
     *,
     source: str,
-    native_id: str,
     kind: str,
     session_id: str | None,
     repo: str | None,
@@ -548,22 +557,14 @@ def _find_merge_candidate(
             rows = conn.execute(
                 """
                 SELECT * FROM events
-                WHERE source IN ('dev_guard', 'claude_code')
+                WHERE source = 'dev_guard'
                   AND kind = 'decision'
                   AND text_sha256 = ?
-                  AND (
-                      source = 'dev_guard'
-                      OR EXISTS (
-                          SELECT 1 FROM event_aliases ea
-                          WHERE ea.event_id = events.event_id AND ea.source = 'dev_guard'
-                      )
-                  )
-                  AND NOT (source = 'claude_code' AND native_id = ?)
                   AND repo IS NOT NULL
                   AND LOWER(repo) = LOWER(?)
                 ORDER BY rowid ASC
                 """,
-                (text_sha256, native_id, repo),
+                (text_sha256, repo),
             ).fetchall()
         else:
             rows = conn.execute(
@@ -637,7 +638,7 @@ def _apply_redecision_update(
     stats: IngestStats | None,
 ) -> Literal["kept", "duplicate"]:
     target = conn.execute(
-        "SELECT event_id, ts FROM events WHERE event_id = ?",
+        "SELECT event_id, source, native_id, ts FROM events WHERE event_id = ?",
         (target_id,),
     ).fetchone()
     if target is None:
@@ -645,14 +646,42 @@ def _apply_redecision_update(
     inc_dt = parse_utc_timestamp(ev.ts)
     ex_dt = parse_utc_timestamp(target["ts"])
     if inc_dt is not None and (ex_dt is None or inc_dt > ex_dt):
-        conn.execute(
-            """
-            UPDATE events
-            SET text = ?, text_sha256 = ?, thread_state = ?, ts = ?
-            WHERE event_id = ?
-            """,
-            (ev.text, ev.text_sha256, ev.thread_state, ev.ts, target_id),
-        )
+        if str(target["source"]) != ev.source:
+            conn.execute(
+                "INSERT OR IGNORE INTO event_aliases (source, native_id, event_id) "
+                "VALUES (?, ?, ?)",
+                (str(target["source"]), str(target["native_id"]), target_id),
+            )
+            conn.execute(
+                "DELETE FROM event_aliases WHERE source = ? AND native_id = ?",
+                (ev.source, ev.native_id),
+            )
+            conn.execute(
+                """
+                UPDATE events
+                SET source = ?, native_id = ?, text = ?, text_sha256 = ?,
+                    thread_state = ?, ts = ?
+                WHERE event_id = ?
+                """,
+                (
+                    ev.source,
+                    ev.native_id,
+                    ev.text,
+                    ev.text_sha256,
+                    ev.thread_state,
+                    ev.ts,
+                    target_id,
+                ),
+            )
+        else:
+            conn.execute(
+                """
+                UPDATE events
+                SET text = ?, text_sha256 = ?, thread_state = ?, ts = ?
+                WHERE event_id = ?
+                """,
+                (ev.text, ev.text_sha256, ev.thread_state, ev.ts, target_id),
+            )
         if stats is not None:
             stats.kept += 1
         return "kept"
@@ -665,15 +694,14 @@ def _resolve_merged_kind_and_state(
     *,
     inc_prio: int,
     cand_prio: int,
-    is_redecision_cc: bool,
 ) -> tuple[str, Any]:
     cand_source = str(cand["source"])
     cand_kind = str(cand["kind"])
     cand_ts_state = cand["thread_state"]
-    if (
-        {ev.source, cand_source} == {"dev_guard", "claude_code"}
-        and {ev.kind, cand_kind} == {"decision", "answer"}
-    ) or is_redecision_cc:
+    if {ev.source, cand_source} == {"dev_guard", "claude_code"} and {ev.kind, cand_kind} == {
+        "decision",
+        "answer",
+    }:
         merged_state = (
             ev.thread_state
             if ev.source == "dev_guard" and ev.thread_state is not None
@@ -698,21 +726,14 @@ def _merge_into_candidate(
     merged_ac = _merge_author_class(
         ev.source, ev.author_class, cand_source, str(cand["author_class"])
     )
-    is_redecision_cc = (
-        ev.source == "claude_code"
-        and ev.kind == "answer"
-        and cand_source == "claude_code"
-        and str(cand["kind"]) == "decision"
-    )
     merged_kind, merged_ts_state = _resolve_merged_kind_and_state(
         ev,
         cand,
         inc_prio=inc_prio,
         cand_prio=cand_prio,
-        is_redecision_cc=is_redecision_cc,
     )
 
-    if inc_prio > cand_prio or is_redecision_cc:
+    if inc_prio > cand_prio:
         conn.execute(
             "INSERT OR IGNORE INTO event_aliases (source, native_id, event_id) VALUES (?, ?, ?)",
             (cand_source, cand_native_id, cand_id),
@@ -833,7 +854,6 @@ def ingest_event(
         cand = _find_merge_candidate(
             conn,
             source=ev.source,
-            native_id=ev.native_id,
             kind=ev.kind,
             session_id=ev.session_id,
             repo=ev.repo,

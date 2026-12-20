@@ -654,6 +654,7 @@ def test_redact_and_hash_form_matches_hash_form() -> None:
         "Simple   prompt\nwith   whitespace",
         f"Before {sys_open}injected{sys_close} after",
         "<pasted_content id='1'>hello\nworld</pasted_content id='1'>",
+        "Check this: <pasted_content><pasted_content>inner</pasted_content></pasted_content>",
         "Contact user@example.com for details",
     ):
         redacted, hform = redact_and_hash_form(sample)

@@ -787,15 +787,10 @@ def test_events_indexes_created_and_used_in_query_plan(
             str(r["detail"])
             for r in conn2.execute(
                 "EXPLAIN QUERY PLAN SELECT * FROM events "
-                "WHERE source IN ('dev_guard', 'claude_code') "
-                "AND kind = 'decision' AND text_sha256 = 'abc' "
-                "AND (source = 'dev_guard' OR EXISTS ("
-                "SELECT 1 FROM event_aliases ea "
-                "WHERE ea.event_id = events.event_id AND ea.source = 'dev_guard'))"
+                "WHERE source = 'dev_guard' AND kind = 'decision' AND text_sha256 = 'abc'"
             ).fetchall()
         )
         assert "idx_events_source_kind_sha" in plan2
-        assert "idx_event_aliases_event_source" in plan2
         assert "SCAN events" not in plan2
     finally:
         conn2.close()

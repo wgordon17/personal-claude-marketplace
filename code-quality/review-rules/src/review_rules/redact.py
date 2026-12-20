@@ -859,7 +859,6 @@ def redact_and_hash_form(text: str) -> tuple[Redacted, str]:
     res = redact_event(fenced)
     if res.action == "drop":
         return res, ""
-    stripped = strip_system_reminders(fenced)
-    if stripped == fenced and convert_pasted_content(stripped) == fenced:
+    if strip_system_reminders(text) == text:
         return res, normalize_hash_whitespace(res.text)
-    return res, hash_form(fenced)
+    return res, hash_form(text)
