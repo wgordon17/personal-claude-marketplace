@@ -1957,20 +1957,30 @@ class TestRenovateConfig:
         assert "fileFilters" not in post_tasks, (
             "pep723 postUpgradeTasks must not set fileFilters (would drop *.py.lock or manifests)"
         )
+        import shlex
+
         commands = post_tasks.get("commands", [])
         khepri_idx = next(
             (i for i, cmd in enumerate(commands) if "khepri-verify-pypi-source" in cmd), -1
         )
-        excl_idx = next((i for i, cmd in enumerate(commands) if "exclude-newer" in cmd), -1)
-        lock_idx = next((i for i, cmd in enumerate(commands) if "uv lock --script" in cmd), -1)
+        refresh_idx = next(
+            (
+                i
+                for i, cmd in enumerate(commands)
+                if "uv run --no-project python -I .github/scripts/refresh_pep723_lock.py" in cmd
+            ),
+            -1,
+        )
         sync_idx = next(
             (i for i, cmd in enumerate(commands) if "skillsaw_custom_rules.py --fix" in cmd), -1
         )
-        assert 0 <= khepri_idx < excl_idx < lock_idx < sync_idx, (
-            f"Expected ordered commands [khepri, exclude-newer, uv lock --script, skillsaw fix], "
+        assert 0 <= khepri_idx < refresh_idx < sync_idx, (
+            f"Expected ordered commands [khepri, refresh_pep723_lock.py, skillsaw fix], "
             f"got {commands}"
         )
-        import shlex
+        assert all("-c" not in shlex.split(cmd) for cmd in commands), (
+            f"postUpgradeTasks must not use inline python -c commands: {commands}"
+        )
 
         for cmd in commands:
             rendered = (

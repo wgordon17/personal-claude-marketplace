@@ -202,8 +202,7 @@
       "postUpgradeTasks": {
         "commands": [
           "khepri-verify-pypi-source '{{{packageName}}}' '{{{newVersion}}}'",
-          "uv run --no-project python -I -c \"import datetime, pathlib, re, sys; p = pathlib.Path(sys.argv[1]); now = datetime.datetime.now(datetime.UTC).strftime('%Y-%m-%dT%H:%M:%SZ'); not pathlib.Path('.khepri-supply-chain-blocked').exists() and p.write_text(re.sub(r'(exclude-newer\\s*=\\s*\\x22)[^\\x22]+(\\x22)', r'\\g<1>' + now + r'\\2', p.read_text(encoding='utf-8'), count=1), encoding='utf-8')\" '{{{packageFile}}}'",
-          "uv lock --script '{{{packageFile}}}'",
+          "uv run --no-project python -I .github/scripts/refresh_pep723_lock.py '{{{packageFile}}}'",
           "uv run --no-project python -I .github/scripts/skillsaw_custom_rules.py --fix"
         ],
         "executionMode": "update"
