@@ -6,7 +6,7 @@ description: |
   Spawns 6 parallel specialized reviewers (feasibility, scope, dependencies, unknown unknowns,
   architect, security), verifies findings by re-reading the plan, and prints a structured
   terminal report. Designed for cross-session use: write a plan in session A, review in session B.
-allowed-tools: Read Edit Bash Agent AskUserQuestion
+allowed-tools: Read Write Edit Bash Agent AskUserQuestion
 ---
 
 # Plan Review Skill
@@ -67,7 +67,7 @@ If no path was given:
 
 ### Read Plan File
 
-Read the selected plan file. Store as `{plan_content}` and `{plan_file_path}`.
+Read the selected plan file. Store as `{plan_content}` and `{plan_file_path}`. Bind `{rel_plan_file}` as the repo-relative POSIX path of `{plan_file_path}` when inside `{repo_root}`, normalized per `[{skill_dir}/../../references/review-rules-integration.md](../../references/review-rules-integration.md)` (convert `\` to `/`, strip `./`, map out-of-repo paths to `plan/<basename>`, replace commas with `_` so `▸dp:` never breaks, and map leading `-`/`.`/`..`/`.git`/empty to `"unknown"`).
 
 Extract from the plan content:
 - `{plan_goal}` — value of `**Goal:**` header or first H2 that describes the objective
@@ -105,6 +105,7 @@ Store as `{claude_md_rules}`, `{contributing_md_rules}`, and `{project_context}`
 Assemble these values — passed to reviewers in Phase 2:
 - `{plan_content}` = full plan file content
 - `{plan_file_path}` = absolute path to the plan file
+- `{rel_plan_file}` = normalized repo-relative POSIX path (or `plan/<basename>`)
 - `{plan_goal}` = extracted goal or empty string
 - `{plan_domain}` = extracted domain or `"Unknown"`
 - `{plan_tasks}` = task count integer
@@ -113,6 +114,8 @@ Assemble these values — passed to reviewers in Phase 2:
 - `{claude_md_rules}` = CLAUDE.md content or placeholder
 - `{contributing_md_rules}` = CONTRIBUTING.md content or placeholder
 - `{project_context}` = PROJECT.md content or placeholder
+- `{learned_rules_<reviewer>}` = per-reviewer learned checklist block (or `""`) from Phase 1
+- `{learned_rules_verifier}` = verifier learned checklist block (or `""`) from Phase 1
 
 Additional context for Unknown Unknowns reviewer:
 - `{plan_open_questions}` = extracted open questions or empty string
@@ -140,6 +143,10 @@ Default: all 6 reviewers run. Skip a reviewer only if its domain has zero applic
 | Security | skip if `{plan_files}` contains no paths referencing auth, security, crypto, secrets, permissions, or API endpoints (case-insensitive check on file path strings and plan content keywords) |
 
 Record which reviewers will run.
+
+### Load Learned Rules
+
+Follow `[{skill_dir}/../../references/review-rules-integration.md](../../references/review-rules-integration.md)`: probe `{rr_root}/pyproject.toml`, run `RR_CLI scratch` and verify its single-line output matches `^/.+/scratch/[0-9a-f]{32}$` (degrade to `{run_id}` = `null` if validation fails), strip plan-relative prefixes (e.g., `M/`) from `{plan_files}` resolved against the plan's repo root, `Write` them to `<scratch>/changed-files.txt`, and run `RR_CLI select --skill plan-review --repo-path "<plan_repo_root>" --scratch <scratch> --files-from <scratch>/changed-files.txt` (`--repo` omitted, no `--pr`/`--head-sha`) with `--reviewer <Name>` **only** for non-skipped native reviewers (`Feasibility`, `"Scope & Completeness"`, `"Dependency & Ordering"`, `"Unknown Unknowns"`, `Architect`, `Security`). Store `{run_id}`, `{rules_banner}`, `{learned_rules_<reviewer>}` (`""` for skipped), and `{learned_rules_verifier}`. Print `{rules_banner}` once.
 
 ---
 
@@ -188,7 +195,7 @@ Agent(
 ```
 
 Each plan-specific reviewer receives: `{plan_file_path}`, `{plan_content}`, `{plan_goal}`,
-`{plan_files}`, `{claude_md_rules}`, `{contributing_md_rules}`, `{project_context}`.
+`{plan_files}`, `{claude_md_rules}`, `{contributing_md_rules}`, `{project_context}`, and `{learned_rules_<reviewer>}`.
 
 The Unknown Unknowns Reviewer additionally receives: `{plan_open_questions}`, `{plan_trade_offs}`,
 `{plan_decisions}`.
@@ -232,7 +239,7 @@ unique ID using the prefix for its reviewer:
 | Security | `sec-` |
 
 Preserve: description, location reference (plan section or task number), classification, evidence,
-source reviewer.
+source reviewer, rule.
 
 ---
 
@@ -251,6 +258,7 @@ Build the findings JSON array:
   {
     "id": "feas-1",
     "reviewer": "Feasibility",
+    "rule": "r-... | none",
     "description": "...",
     "location": "Task 3, step 2",
     "classification": "needs-fix | needs-input",
@@ -269,11 +277,11 @@ Agent(
 ```
 
 The verifier receives: `{findings_json}` (the array above), `{plan_content}`,
-`{plan_file_path}`.
+`{plan_file_path}`, and `{learned_rules_verifier}`.
 
 The verifier **re-reads the plan** to check each finding against plan content. It returns a
 JSON array with a verdict for each finding:
-`[{finding_id, verdict, investigation_summary, category, classification, options}, ...]`
+`[{finding_id, verdict, investigation_summary, category, classification, rule, options}, ...]`
 
 Verdicts: `verified` (finding accurately references plan content), `false_positive` (finding
 misread or misrepresents the plan), `needs_context` (cannot confirm or deny — requires human
@@ -307,11 +315,13 @@ The verifier assigns each finding to a category based on its nature:
 | **Security** | Missing security considerations, auth gaps, sensitive data handling |
 | **Specification** | Ambiguous steps, missing detail, unclear success criteria |
 
+### Record Findings
+
+Skip when `{run_id}` is null (runs even when verification JSON parsing failed). Following `[{skill_dir}/../../references/review-rules-integration.md](../../references/review-rules-integration.md)`, build the JSON array (`{reviewer, category, rule, path: "{rel_plan_file}", line: null, anchor: null, description, verdict, classification}`), `Write` to `<scratch>/findings.txt`, run `RR_CLI record --run-id {run_id} --findings-file <scratch>/findings.txt`, and attach each returned `finding_key`.
+
 ### Filter
 
-Remove findings with verdict `false_positive`. Keep `verified` findings for the category
-sections. Keep `needs_context` and `unverified` findings for the Needs Context section only
-(they do NOT appear in category sections). Treat `unverified` as `needs_context` for display.
+Remove findings with verdict `false_positive` or `suppressed: true` (counting `{suppressed_count}`) before Phase 3.5 `AskUserQuestion`. Keep `verified` findings for the category sections. Keep `needs_context` and `unverified` findings for the Needs Context section only (they do NOT appear in category sections). Treat `unverified` as `needs_context` for display.
 
 ---
 
@@ -332,7 +342,7 @@ per AskUserQuestion call (the tool's question limit):
 ```
 AskUserQuestion(questions=[
   {
-    "question": "[{id}] [{Reviewer}] {description}\n\nLocation: {location}\nDecision needed: {input_needed}\n▸dp:file={plan_file},line=0,cat={Reviewer},skill=plan-review",
+    "question": "[{id}] [{Reviewer}] {description}\n\nLocation: {location}\nDecision needed: {input_needed}\n▸dp:file={rel_plan_file},line=0,cat={Reviewer},skill=plan-review",
     "header": "{id}",
     "options": [
       ... (map each element from the finding's `options` array to {label, description}),
@@ -356,6 +366,8 @@ For each `needs-input` finding:
 
 Every `needs-input` item gets a recorded user decision, not silent deferral.
 
+If `{run_id}` is non-null and at least one decision occurred, following `[{skill_dir}/../../references/review-rules-integration.md](../../references/review-rules-integration.md)`, build the resolved decisions JSON array (skipping any finding without a `finding_key`: `{finding_key, kind: "dismissed" for Defer else "accepted", strength: "strong", source: "user-answer", ref: option label, run_id: "{run_id}", carried_over: true if "Decision persistence: auto-applying …" accompanied AskUserQuestion else false, dp: "{rel_plan_file},0,{Reviewer},plan-review"}`); if non-empty, `Write` to `<scratch>/outcomes.txt` and run `RR_CLI outcome --outcomes-file <scratch>/outcomes.txt`.
+
 ---
 
 ## Phase 4 — Terminal Output
@@ -375,6 +387,10 @@ on the plan file. This is the only plan file modification plan-review makes.
 5. Increment `review-cycle` by 1: use Edit to replace `- review-cycle: {N}` with
    `- review-cycle: {N+1}`, where `{N}` is the actual integer read in step 3
 6. If no plan file or no `**Iterations:**` block found, skip silently
+
+### Finalize Learned Rules
+
+Skip when `{run_id}` is null (also runs on the no-findings path). After output and counter increment, run `RR_CLI finalize --run-id {run_id}`.
 
 ---
 

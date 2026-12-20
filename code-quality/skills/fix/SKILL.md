@@ -89,8 +89,8 @@ produces a flat list of normalized findings that all subsequent phases consume.
 
 Follow `[{skill_dir}/references/finding-normalization.md](./references/finding-normalization.md)` for:
 - **Test Plan Discovery:** Discover the branch's plan file in `{memory_dir}/plans/` (storing `{plan_file_path_pr}` for counter increment) and load any linked test plan within `{memory_dir}/test-plans/` into `{plan_test_plan}`.
-- **Common Finding Schema:** Normalize each finding (`id`, `source`, `classification: "needs-fix"`, `category`, `location`, `description`, `evidence`, `suggested_fix`, `is_research_gap`, `verifier_verdict`, `spike_question`, `plan_context`).
-- **Source-Specific Normalization:** Apply extraction rules for `pr-review`, `plan-review`, and `bug-investigation` (skipping `Deferred` items and mapping `Needs Context` items to `verifier_verdict: "needs_context"`).
+- **Common Finding Schema:** Normalize each finding (`id`, `source`, `classification: "needs-fix"`, `category`, `location`, `description`, `evidence`, `suggested_fix`, `is_research_gap`, `verifier_verdict`, `spike_question`, `plan_context`, `finding_key`) and run-level `source_run_id`.
+- **Source-Specific Normalization:** Apply extraction rules for `pr-review`, `plan-review`, and `bug-investigation` (skipping `Deferred` items, mapping `Needs Context` items to `verifier_verdict: "needs_context"`, and parsing/stripping ` ▸fk:<32-hex>` + `source_run_id` only for `pr-review`/`plan-review`).
 
 **Incremental workflow scoping:** When the Lead provides a `pr_boundary_files` list (during
 incremental swarm execution), the Fixer processes ONLY findings whose `file` field matches
@@ -145,6 +145,10 @@ exists.
 
 Present the `FIX TRIAGE — {source} — {target_description}` summary to the user before proceeding, grouping findings by assessment category and omitting empty sections per the template in `[{skill_dir}/references/verification-and-output.md](./references/verification-and-output.md)`.
 
+### Load Learned Rules
+
+Follow `[{skill_dir}/../../references/review-rules-integration.md](../../references/review-rules-integration.md)`: collect post-Step-1a in-scope repo-relative file paths (`pr-review` finding paths, repo-relative plan file path for `plan-review`, or `### Files Involved` paths with `:NN` stripped for `bug-investigation`; skip rules loading with `{run_id}` = `null` if empty). Probe `{rr_root}/pyproject.toml`, run `RR_CLI scratch` and validate `^/.+/scratch/[0-9a-f]{32}$`, `Write` the file paths to `<scratch>/changed-files.txt`, and run `RR_CLI select --skill fix --scratch <scratch> --files-from <scratch>/changed-files.txt --reviewer investigator` (`--repo` omitted). Store `{run_id}`, `{rules_banner}`, and `{learned_rules_investigator}`; print `{rules_banner}` once.
+
 ---
 
 ## Phase 2 — Parallel Investigation
@@ -176,7 +180,7 @@ Agent(
   mode="bypassPermissions",
   run_in_background=true,
   prompt=<standard investigator template from [references/investigator-prompt.md](references/investigator-prompt.md),
-          with one <finding-data> block per finding in the group>
+          with one <finding-data> block per finding in the group and {learned_rules_investigator} substituted (omit when empty)>
 )
 ```
 
@@ -354,3 +358,11 @@ After the Post-Fix Suggestion, increment the appropriate lifecycle counter on th
    - pr-review source: use Edit to replace `- pr-fix-cycle: {N}` with
      `- pr-fix-cycle: {N+1}`, where `{N}` is the actual integer read in step 4
 7. If no `**Iterations:**` block found, skip silently
+
+### Record Outcomes & Finalize
+
+When `{run_id}` is non-null (after Phase 4 verification):
+1. Resolve `head_sha=$(git rev-parse HEAD)` and validate against `^[0-9a-f]{7,64}$`.
+2. For each finding in `findings_fixed` that has a `finding_key` (`blocked` and `invalid` record nothing), build a weak `source: "fix"` entry per `[{skill_dir}/../../references/review-rules-integration.md](../../references/review-rules-integration.md)` (`{finding_key, kind: "accepted", strength: "weak", source: "fix", ref: "working-tree@{head_sha}", run_id: {source_run_id}, repo, branch}` — set `run_id` to JSON `null` if `{source_run_id}` is absent, never `""` or `"null"`).
+3. If non-empty, `Write` to `<scratch>/outcomes.txt` and run `RR_CLI outcome --outcomes-file <scratch>/outcomes.txt`.
+4. Run `RR_CLI finalize --run-id {run_id}`.

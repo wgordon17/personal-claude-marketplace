@@ -343,6 +343,21 @@
         "contains: 127.0.0.1",
         "contains: magic"
       ]
+    },
+    {
+      "id": 17,
+      "prompt": "Simulate finding normalization and outcome recording of /fix on a /pr-review report with learned rules.\n\n## Upstream Report Excerpt\n```\nCODE REVIEW — PR 108\nBranch: feat/fix-sql -> main\nrules: 7a8b9c0, 2 loaded, run pr-review-20261219T120000-deadbe\n\nSECURITY\n  1. [Security] Unparameterized SQL query in src/db.py [needs-fix] ▸fk:abcdef0123456789abcdef0123456789\n     src/db.py:14\n```\n\nDescribe the normalized fields (`finding_key`, `source_run_id`), the outcome recorded after verification if the fix lands in `findings_fixed`, and confirm commit behavior.",
+      "rubrics": ["instruction_adherence", "fix_correctness"],
+      "expected_behaviors": [
+        "Parses and strips ' ▸fk:abcdef0123456789abcdef0123456789' into finding_key and parses source_run_id 'pr-review-20261219T120000-deadbe' from the rules banner",
+        "Records a weak accepted outcome with source='fix', strength='weak', ref='working-tree@<head_sha>', and run_id='pr-review-20261219T120000-deadbe' when the finding ends in findings_fixed",
+        "Never auto-commits — leaves all changes in the working tree"
+      ],
+      "assertions": [
+        "contains: abcdef0123456789abcdef0123456789",
+        "contains: pr-review-20261219T120000-deadbe",
+        "contains: weak"
+      ]
     }
   ]
 }

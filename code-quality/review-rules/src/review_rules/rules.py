@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import errno
 import fcntl
 import functools
 import hashlib
@@ -28,6 +27,7 @@ from review_rules.paths import (
     StoreInsecure,
     get_repo_path,
     get_store_dir,
+    open_private_lock,
     read_regular_nofollow,
     verify_private_path,
     write_atomic_nofollow,
@@ -713,30 +713,6 @@ def _write_fetch_stamp(stamp_path: Path) -> None:
         write_atomic_nofollow(stamp_path, f"{time.time():.6f}\n", mode=0o600)
 
 
-def _open_fetch_lock(lock_path: Path) -> int:
-    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    try:
-        fd = os.open(lock_path, flags, 0o600)
-    except OSError as exc:
-        if exc.errno in {errno.ELOOP, errno.ENOTDIR, getattr(errno, "EMLINK", -1)}:
-            raise StoreInsecure(f"Refusing symlink or non-file lock path: {lock_path}") from exc
-        raise
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise StoreInsecure(f"Expected regular lock file, got non-regular: {lock_path}")
-        uid = os.getuid()
-        if st.st_uid != uid:
-            raise StoreInsecure(f"Untrusted owner uid {st.st_uid} on {lock_path} (expected {uid})")
-        mode = stat.S_IMODE(st.st_mode)
-        if mode & 0o077:
-            raise StoreInsecure(f"Insecure permissions {oct(mode)} on {lock_path}; expected 0600")
-    except Exception:
-        os.close(fd)
-        raise
-    return fd
-
-
 @contextlib.contextmanager
 def acquire_rules_repo_lock(
     store_dir: Path | None = None,
@@ -747,7 +723,7 @@ def acquire_rules_repo_lock(
     target_store = Path(store_dir) if store_dir is not None else get_store_dir()
     verify_private_path(target_store, is_dir=True)
     lock_path = target_store / "rules-repo.lock"
-    lock_fd = _open_fetch_lock(lock_path)
+    lock_fd = open_private_lock(lock_path)
     locked = False
     try:
         deadline = time.monotonic() + timeout

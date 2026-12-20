@@ -212,6 +212,12 @@ SCHEMA_V1_STATEMENTS: tuple[str, ...] = (
         "CREATE INDEX IF NOT EXISTS idx_outcomes_key_ts ON outcomes(finding_key, ts DESC) "
         "WHERE strength = 'strong' AND kind IN ('accepted', 'dismissed')"
     ),
+    "CREATE INDEX IF NOT EXISTS idx_events_session_source ON events(session_id, source)",
+    "CREATE INDEX IF NOT EXISTS idx_events_source_kind_sha ON events(source, kind, text_sha256)",
+    (
+        "CREATE INDEX IF NOT EXISTS idx_event_aliases_event_source "
+        "ON event_aliases(event_id, source)"
+    ),
     # Keep semantically in sync with db.counters(), which mirrors this view
     # with inline :rule_id predicate pushdown (SQLite cannot push predicates
     # past UNION/window CTEs in a view).
@@ -438,6 +444,30 @@ def connect(
                 if conn.in_transaction:
                     conn.execute("ROLLBACK")
                 raise
+
+        if (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'events'"
+            ).fetchone()
+            is not None
+        ):
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_events_session_source ON events(session_id, source)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_events_source_kind_sha "
+                "ON events(source, kind, text_sha256)"
+            )
+        if (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'event_aliases'"
+            ).fetchone()
+            is not None
+        ):
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_event_aliases_event_source "
+                "ON event_aliases(event_id, source)"
+            )
 
         _enforce_sidecar_0600(wal_path)
         _enforce_sidecar_0600(shm_path)

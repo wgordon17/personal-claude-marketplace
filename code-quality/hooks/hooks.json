@@ -1,0 +1,17 @@
+{
+  "description": "Capture typed prompts for review-feedback learning",
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "uv run --script ${CLAUDE_PLUGIN_ROOT}/hooks/capture-prompt.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

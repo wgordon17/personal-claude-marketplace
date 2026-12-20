@@ -1529,6 +1529,7 @@ class TestRenovateConfig:
         hook_scripts = [
             *sorted(REPO_ROOT.glob("dev-guard/hooks/*.py")),
             *sorted(REPO_ROOT.glob("chai-bot/hooks/*.py")),
+            *sorted(REPO_ROOT.glob("code-quality/hooks/*.py")),
             *sorted(REPO_ROOT.glob("git-tools/scripts/*.py")),
             *sorted(REPO_ROOT.glob("feature-delivery/scripts/*.py")),
             *sorted(REPO_ROOT.glob("tech-radar/skills/radar/scripts/*.py")),

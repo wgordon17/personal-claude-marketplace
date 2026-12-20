@@ -18,12 +18,14 @@ PLAN REVIEW — {plan_file_path}
 Goal: {plan_goal}
 Domain: {plan_domain}
 Tasks: {plan_tasks} | Files: {plan_files_count}
+{rules_banner}
+{suppressed_count} findings suppressed (dismissed earlier)
 
 Findings: {verified_count} verified, {needs_context_count} needs context
   (from {total_raw} raw findings — {false_positive_count} false positives removed)
 
 RESEARCH GAPS
-  1. [{Reviewer}] {description} [{classification}]
+  1. [{Reviewer}] {description} [{classification}] ▸fk:{finding_key}
      {location}
      Evidence: {evidence}
 
@@ -46,12 +48,12 @@ SPECIFICATION
   ...
 
 ─── Needs Context ({needs_context_count}) ───
-  1. [{Reviewer}] {description} [{classification}]
+  1. [{Reviewer}] {description} [{classification}] ▸fk:{finding_key}
      {location}
      Investigation: {investigation_summary}
 
 ─── Deferred ({deferred_count}) ───
-  1. [{Reviewer}] {description} [user-deferred]
+  1. [{Reviewer}] {description} [user-deferred] ▸fk:{finding_key}
      {location}
 
 {verification_note}
@@ -82,6 +84,8 @@ Findings confirmed by the user in Phase 3.5 are promoted to `needs-fix` and plac
 normal category sections — they appear alongside other verified findings with no special
 treatment. User-deferred findings appear in the "Deferred" section at the bottom.
 
+Omit ` ▸fk:{finding_key}` on any finding line when there is no `finding_key` (e.g., when rules recording was unavailable). Omit `{suppressed_count} findings suppressed (dismissed earlier)` when `{suppressed_count} == 0`.
+
 ### No Findings After Verification
 
 Use this path only when `verified_count == 0` AND `needs_context_count == 0` AND
@@ -95,6 +99,8 @@ PLAN REVIEW — {plan_file_path}
 Goal: {plan_goal}
 Domain: {plan_domain}
 Tasks: {plan_tasks} | Files: {plan_files_count}
+{rules_banner}
+{suppressed_count} findings suppressed (dismissed earlier)
 
 No verified issues found.
 Checked for: {checked_areas}

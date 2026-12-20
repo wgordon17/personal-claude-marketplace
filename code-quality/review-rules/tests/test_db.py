@@ -736,3 +736,61 @@ class TestRuleCounters:
             assert view_row == c
         finally:
             conn.close()
+
+
+def test_events_indexes_created_and_used_in_query_plan(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    db_path = tmp_path / "store" / "review.db"
+    monkeypatch.setenv("REVIEW_RULES_DB", str(db_path))
+
+    conn = connect()
+    try:
+        # Drop indexes to simulate an existing v1 DB created before the indexes were added
+        conn.execute("DROP INDEX idx_events_session_source")
+        conn.execute("DROP INDEX idx_events_source_kind_sha")
+        conn.execute("DROP INDEX idx_event_aliases_event_source")
+    finally:
+        conn.close()
+
+    # Re-opening must idempotently recreate all indexes without bumping schema_version
+    conn2 = connect()
+    try:
+        ver = conn2.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()[0]
+        assert ver == str(SCHEMA_VERSION)
+
+        indexes = {
+            r["name"]
+            for r in conn2.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'index' "
+                "AND tbl_name IN ('events', 'event_aliases')"
+            ).fetchall()
+        }
+        assert "idx_events_session_source" in indexes
+        assert "idx_events_source_kind_sha" in indexes
+        assert "idx_event_aliases_event_source" in indexes
+
+        plan1 = " ".join(
+            str(r["detail"])
+            for r in conn2.execute(
+                "EXPLAIN QUERY PLAN SELECT * FROM events "
+                "WHERE session_id = 's1' AND source = 't3' "
+                "AND NOT EXISTS ("
+                "SELECT 1 FROM event_aliases ea "
+                "WHERE ea.event_id = events.event_id AND ea.source = 't3')"
+            ).fetchall()
+        )
+        assert "idx_events_session_source" in plan1
+        assert "idx_event_aliases_event_source" in plan1
+
+        plan2 = " ".join(
+            str(r["detail"])
+            for r in conn2.execute(
+                "EXPLAIN QUERY PLAN SELECT * FROM events "
+                "WHERE source = 'dev_guard' AND kind = 'decision' AND text_sha256 = 'abc'"
+            ).fetchall()
+        )
+        assert "idx_events_source_kind_sha" in plan2
+        assert "SCAN events" not in plan2
+    finally:
+        conn2.close()

@@ -4,6 +4,14 @@ Detailed check tables, procedures, and terminal output format for the 6 blocking
 
 ---
 
+## Step 0: Test Plan Discovery
+
+After classifying the work type (Planning/Mixed/Code), discover the plan file using branch-header matching (same algorithm as Layer 1.75: search `{memory_dir}/plans/` for files whose `**Branch:**` header matches the current git branch; fallback to branch slug prefix matching; use most recent by unix timestamp if multiple match). If a plan file is found, store its absolute path as `{plan_file_path}` and its content as `{plan_content}` (consumed by Layer 1.75 and the Lifecycle Gate).
+
+If the plan file contains a `## Test Plan` section, read the `**Test Plan:**` path annotation from that section. Normalize the path (resolve any `..` components, strip trailing slashes) and verify it falls within `{memory_dir}/test-plans/`. If the path escapes that directory, set `{plan_test_plan}` to empty string and log a warning: `"Warning: test plan path escapes {memory_dir}/test-plans/ boundary — setting {plan_test_plan} to empty string."` If the path is valid but the file does not exist, set `{plan_test_plan}` to empty string (graceful fallback — no warning). If the path is valid and the file exists, read the test plan file and store its content as `{plan_test_plan}` (available to Layer 1 Rounds 2 and 5, and Layer 2 Subagent A). If no plan file is found for the current branch, set `{plan_test_plan}` to empty string.
+
+---
+
 ## Optional Ripwire Pre-Review Signals
 
 See `[{skill_dir}/../../references/ripwire-cli.md](../../../references/ripwire-cli.md)` for PATH-only detection, path/SHA allowlists, symlink/containment checks, exit codes, 8 KB truncation, and `<ripwire-data>` delimiter escaping.
@@ -32,6 +40,8 @@ See `[{skill_dir}/../../references/ripwire-cli.md](../../../references/ripwire-c
 ---
 
 ## Layer 1.5 & Layer 2 Dispatch Blocks
+
+Pass `{learned_rules_security}`, `{learned_rules_qa}`, `{learned_rules_performance}`, and `{learned_rules_code_reviewer}` to the matching Layer 1.5 reviewer below (omit when empty). Layer 1.75 and Layer 2 receive no learned rules.
 
 ```
 Spawn all 4 reviewers simultaneously:
@@ -111,6 +121,19 @@ PASS 2 (MANDATORY — do not skip):
   → WAIT for response (do not proceed to gates)
   → Fix ALL findings from Pass 2
 ```
+
+### Layer 1.5 Synthesis Details
+
+Quality-gate domain reviewers do not go through a Finding Verifier. When a domain reviewer classifies a finding as `needs-input`, the Lead applies the de-escalation test from `[{skill_dir}/../../references/finding-classification.md](../../../references/finding-classification.md)` before presenting to the user. If the finding has a single correct resolution, reclassify to `needs-fix` and fix it. If genuine ambiguity exists, generate 2-4 concrete options per the Option Quality section in `[{skill_dir}/../../references/finding-classification.md](../../../references/finding-classification.md)` (labels 3-7 words, include tradeoff in description, mutually exclusive) and present via `AskUserQuestion` with `Defer` appended.
+
+If `AskUserQuestion` is unavailable during synthesis, treat all `needs-input` findings as `needs_context` — surface them in the quality gate output report (don't hide them, don't block on them). Do NOT silently drop `needs-input` findings because the tool is unavailable.
+
+### Layer 2 Fresh-Context Rationale
+
+- **Timing:** Layer 2 reviews the FINAL state — after Layer 1 fixes, after any swarm Phase 5 fixes, after everything. Prior reviews examined earlier, now-stale versions of the work.
+- **Lens:** Layer 2 uses holistic lenses (completeness-vs-original-request, adversarial). Domain-specific reviewers (security, performance, QA) cover different ground.
+- **Context:** Layer 2 subagents have zero knowledge of your implementation decisions, rationalizations, or "good enough" compromises. Prior reviewers in the same session share your context ceiling.
+- **Why Pass 2 matters:** Pass 1 finds issues. You fix them. But fixes can introduce NEW issues, and the subagent's first pass always misses something (fresh eyes still have blind spots). Pass 2 catches both. Skipping it is like running tests once, making changes, and not re-running them.
 
 ---
 
@@ -355,6 +378,8 @@ Layer 1 — Self-Review:
   Net lines delta: +[added] / -[removed] (net: [+/-X])
 
 Layer 1.5 — Domain Expert Review: [N/A for non-code | COMPLETE]
+  {rules_banner} (omit if N/A)
+  {suppressed_count} findings suppressed (dismissed earlier) (omit if 0)
   Security reviewer: [count] findings ([needs-fix/needs-input breakdown])
   QA reviewer: [count] findings ([needs-fix/needs-input breakdown])
   Performance reviewer: [count] findings ([needs-fix/needs-input breakdown])

@@ -69,22 +69,9 @@ Determine work type from session activity:
 
 Select the lens set for the detected type (see `[{skill_dir}/references/lens-rubrics.md](./references/lens-rubrics.md)`).
 
-**Test plan discovery (Planning/Mixed/Code work types):** After classifying the work type,
-discover the plan file using branch-header matching (same algorithm as Layer
-1.75: search `{memory_dir}/plans/` for files whose `**Branch:**` header matches the current git
-branch; fallback to branch slug prefix matching; use most recent by unix timestamp if multiple
-match). If a plan file is found, store its absolute path as `{plan_file_path}` and its content
-as `{plan_content}`. These are consumed by Layer 1.75 and the Lifecycle Gate. If a plan file
-is found and it contains a `## Test Plan` section, read the `**Test Plan:**`
-path annotation from that section. Normalize the path (resolve any `..` components, strip
-trailing slashes) and verify it falls within `{memory_dir}/test-plans/`. If the path escapes
-that directory, set `{plan_test_plan}` to empty string and log a warning:
-"Warning: test plan path escapes {memory_dir}/test-plans/ boundary — setting {plan_test_plan}
-to empty string." If the path is valid but the file does not exist, set `{plan_test_plan}` to
-empty string (graceful fallback — no warning). If the path is valid and the file exists,
-read the test plan file and store its content as `{plan_test_plan}`. This
-value is available to all subsequent layers (Layer 1 Rounds 2 and 5, and Layer 2 Subagent A).
-If no plan file is found for the current branch, set `{plan_test_plan}` to empty string.
+**Test plan discovery (Planning/Mixed/Code work types):** Discover `{plan_file_path}`, `{plan_content}`, and `{plan_test_plan}` (normalized and bounded to `{memory_dir}/test-plans/`) per `[{skill_dir}/references/gate-specifications.md](./references/gate-specifications.md)` (Step 0: Test Plan Discovery).
+
+**Learned rules eligibility:** Only **Code** and **Mixed** work types load learned rules (in Layer 1.5). For all other work types, `{run_id}` stays `null` and every later rules step is skipped. Layer 1.75 and Layer 2 receive no learned rules.
 
 **Incremental workflow scoping:** When invoked during an incremental swarm run (the swarm Lead
 passes a `pr_boundary_files` list), scope all review passes to only the files in that list.
@@ -203,6 +190,10 @@ Domain reviewers apply dedicated heuristics (adversarial security, cost-model pe
 
 Work type is **Code** or **Mixed** (with a code component).
 
+### Load Learned Rules
+
+Follow `[{skill_dir}/../../references/review-rules-integration.md](../../references/review-rules-integration.md)`: probe `{rr_root}/pyproject.toml`, run `RR_CLI scratch` and validate `^/.+/scratch/[0-9a-f]{32}$`, collect `{changed_files}` (union of `git diff --name-only $(git merge-base origin/<default branch> HEAD)`, `git diff --name-only HEAD`, and `git ls-files --others --exclude-standard`) and `Write` to `<scratch>/changed-files.txt`. Validate `head_sha=$(git rev-parse HEAD)` against `^[0-9a-f]{7,64}$` and run `RR_CLI select --skill quality-gate --head-sha {head_sha} --worktree-anchors --scratch <scratch> --files-from <scratch>/changed-files.txt --reviewer security --reviewer qa --reviewer performance --reviewer code-reviewer` (`--repo` omitted). Store `{run_id}`, `{rules_banner}`, and `{learned_rules_<reviewer>}`; print `{rules_banner}` once.
+
 ### Reviewer Spawning (4 in parallel)
 
 Spawn all 4 reviewers simultaneously (`code-quality:security`, `code-quality:qa`, `code-quality:performance`, `code-quality:code-reviewer`, all `model="sonnet"`) using the exact `Agent(...)` dispatch block in `[{skill_dir}/references/gate-specifications.md](./references/gate-specifications.md)` and prompt templates in `[{skill_dir}/references/subagent-prompts.md](./references/subagent-prompts.md)`.
@@ -212,46 +203,21 @@ Each reviewer receives:
 - The original user request (verbatim)
 - CLAUDE.md / CONTRIBUTING.md project rules (if they exist)
 - `{ripwire_signals}` — computed on the post-Layer-1 tree per `gate-specifications.md`; pass if non-empty
+- `{learned_rules_<reviewer>}` — per-reviewer learned checklist block (omit when empty)
 
 ### Synthesis Protocol
 
-After all 4 reviewers complete, synthesize findings by classification
-(see `[{skill_dir}/../../references/finding-classification.md](../../references/finding-classification.md)`):
+After all 4 reviewers complete, synthesize findings by classification (see `[{skill_dir}/../../references/finding-classification.md](../../references/finding-classification.md)`):
 
-1. Collect all findings across the 4 reviewers
-2. Fix all `needs-fix` findings immediately. Do not carry them forward.
-3. For `needs-input` findings: present each individually via AskUserQuestion (one question
-   per finding, batch up to 4 per call). Each question includes full context:
-   `"[{id}] {description}\n\nLoE: {loe}\nDecision needed: {input_needed}\n▸dp:file={file},line={line},cat={reviewer},skill=quality-gate"`
-   For each `needs-input` finding, the Lead first applies de-escalation (see Note below).
-   For findings that remain `needs-input` after de-escalation, present via AskUserQuestion
-   with the Lead-generated options + Defer appended as the final option. `multiSelect: false`.
-   User selects an approach or defers. Fix approved items using the selected approach —
-   record the selected option label in the finding's `suggested_fix` field per the Record
-   Decisions convention. Record deferred items with reason.
-4. Do NOT proceed to Layer 2 until all `needs-fix` items are fixed and all
-   `needs-input` items are resolved via user decision.
+1. **Record & suppress (when `{run_id}` is non-null):** Collect all findings, `Write` `<scratch>/findings.txt` per `[{skill_dir}/../../references/review-rules-integration.md](../../references/review-rules-integration.md)` (`reviewer` = native suffix `security`/`qa`/`performance`/`code-reviewer`, `category` = same reviewer name, `rule` = cited rule ID or `"none"`, normalized `path`/`line` from `Location:`, `anchor: null`, `description`, `verdict: "needs_context"`, `classification` as reported), run `RR_CLI record --run-id {run_id} --findings-file <scratch>/findings.txt`, and attach `finding_key`. Drop `suppressed: true` findings (do not fix or prompt; count `{suppressed_count}`).
+2. Fix all surviving `needs-fix` findings immediately. Do not carry them forward.
+3. For surviving `needs-input` findings: apply de-escalation per `[{skill_dir}/references/gate-specifications.md](./references/gate-specifications.md)` (Layer 1.5 Synthesis Details). Present remaining `needs-input` findings individually via `AskUserQuestion` (up to 4 per call; `multiSelect: false`) with `"[{id}] {description}\n\nLoE: {loe}\nDecision needed: {input_needed}\n▸dp:file={file},line={line},cat={reviewer},skill=quality-gate"` and `Defer` appended. Fix approved items using the selected approach (`suggested_fix`); record deferred items.
+4. **Outcomes (when `{run_id}` is non-null):** Validate `head_sha=$(git rev-parse HEAD)` (`^[0-9a-f]{7,64}$`), `Write` `<scratch>/outcomes.txt` with `user-answer` entries (`run_id`, `dp: "{file},{line},{reviewer},quality-gate"`, `carried_over`) and weak `source: "fix"` entries (`kind: "accepted"`, `strength: "weak"`, `ref: "working-tree@{head_sha}"`, `run_id`, `repo`, `branch`) for fixed items having a `finding_key`, and run `RR_CLI outcome --outcomes-file <scratch>/outcomes.txt`.
+5. Do NOT proceed to Layer 2 until all surviving `needs-fix` items are fixed and all `needs-input` items are resolved.
 
-**Note:** Quality-gate domain reviewers do not go through a Finding Verifier. When a
-domain reviewer classifies a finding as `needs-input`, the Lead applies the de-escalation
-test from `[{skill_dir}/../../references/finding-classification.md](../../references/finding-classification.md)` before presenting to the
-user. If the finding has a single correct resolution, reclassify to `needs-fix` and fix
-it. If genuine ambiguity exists, generate 2-4 concrete options per the Option Quality
-section in `[{skill_dir}/../../references/finding-classification.md](../../references/finding-classification.md)` (labels 3-7 words, include
-tradeoff in description, mutually exclusive) and present via AskUserQuestion with Defer
-appended.
+**Finding completion verification:** Verify `total findings from all 4 reviewers == (findings fixed + user-deferred items + suppressed items)`. Delta > 0 → findings were silently dropped → fix them before Layer 2.
 
-**Finding completion verification:** After fixing all `needs-fix` items and resolving all
-`needs-input` items, verify completeness per `[{skill_dir}/../../references/finding-classification.md](../../references/finding-classification.md)`
-Verification Protocol: count total findings from all 4 reviewers vs (findings fixed +
-user-deferred items). Delta > 0 → findings were silently dropped → fix them before Layer 2.
-
-If AskUserQuestion is unavailable during synthesis, treat all `needs-input` findings as
-`needs_context` - surface them in the quality gate output report (don't hide them, don't
-block on them). Do NOT silently drop needs-input findings because the tool is unavailable.
-
-**The synthesis step is not optional.** If you find yourself writing "domain review skipped"
-or "findings noted for later," stop. Fix the needs-fix findings now.
+**The synthesis step is not optional.** If you find yourself writing "domain review skipped" or "findings noted for later," stop. Fix the needs-fix findings now.
 
 ---
 
@@ -297,22 +263,9 @@ unchecked tasks as `needs-fix` findings.
 Same-context review has an anchoring ceiling. Fresh-context subagents break through it by
 reviewing with no knowledge of your implementation decisions.
 
-**Layer 2 is NEVER optional and NEVER substitutable.** Do not skip it because the change "seems
-trivial" or subagents feel "disproportionate." Do not substitute it with prior review work —
-swarm Phase 4 reviewers, domain reviewer output, or any other earlier review does NOT replace Layer 2.
+**Layer 2 is NEVER optional and NEVER substitutable.** Do not skip it or substitute prior review work (see `[{skill_dir}/references/gate-specifications.md](./references/gate-specifications.md)`, Layer 2 Fresh-Context Rationale).
 
-**Why Layer 2 is distinct from all prior reviews:**
-- **Timing:** Layer 2 reviews the FINAL state — after Layer 1 fixes, after any swarm Phase 5
-  fixes, after everything. Prior reviews examined earlier, now-stale versions of the work.
-- **Lens:** Layer 2 uses holistic lenses (completeness-vs-original-request, adversarial).
-  Domain-specific reviewers (security, performance, QA) cover different ground.
-- **Context:** Layer 2 subagents have zero knowledge of your implementation decisions,
-  rationalizations, or "good enough" compromises. Prior reviewers in the same session share
-  your context ceiling.
-
-If you find yourself writing "SUBSTITUTED by" or "already covered by" for Layer 2, you are
-rationalizing. Stop. Spawn the subagents. If the change is truly trivial, the subagents
-finish quickly — that's cheap insurance, not wasted effort.
+If you find yourself writing "SUBSTITUTED by" or "already covered by" for Layer 2, you are rationalizing. Stop. Spawn the subagents.
 
 ### Preparation
 
@@ -354,12 +307,7 @@ BOTH Pass 2 responses are received and all findings are fixed. "Message sent" is
 yourself: re-read the files you fixed and verify the fixes are semantically correct (not just
 syntactically applied). A self-performed Pass 2 is better than a skipped one.
 
-Run **Subagent A: Completeness Reviewer (opus)** and **Subagent B: Adversarial Reviewer (opus)** across Pass 1 (`Agent(model="opus")`) and Pass 2 (`SendMessage(to=<agentId from Pass 1>, ...)`) using the exact execution blocks in `[{skill_dir}/references/gate-specifications.md](./references/gate-specifications.md)` and prompts in `[{skill_dir}/references/subagent-prompts.md](./references/subagent-prompts.md)`.
-
-**Why Pass 2 matters:** Pass 1 finds issues. You fix them. But fixes can introduce NEW
-issues, and the subagent's first pass always misses something (fresh eyes still have blind
-spots). Pass 2 catches both. Skipping it is like running tests once, making changes, and
-not re-running them.
+Run **Subagent A: Completeness Reviewer (opus)** and **Subagent B: Adversarial Reviewer (opus)** across Pass 1 (`Agent(model="opus")`) and Pass 2 (`SendMessage(to=<agentId from Pass 1>, ...)`) using the exact execution blocks in `[{skill_dir}/references/gate-specifications.md](./references/gate-specifications.md)` and prompts in `[{skill_dir}/references/subagent-prompts.md](./references/subagent-prompts.md)`. Pass 2 catches issues introduced by fixes or missed on Pass 1 — never skip it.
 
 ---
 
@@ -373,4 +321,4 @@ Execute all 6 gates in order using the full check tables, remediation rules, and
 4. **BUGS.md Verification Gate (CONDITIONAL):** When `{memory_dir}/BUGS.md` exists, reconcile `**Tracked In:** —` (or missing field) and existing `**Tracked In:**` references against branch files (`git diff --name-only origin/main...HEAD`, matching by exact path after stripping `:NN` or common directory prefix of at least 3 components) and PR status via `pull_request_read` or `gh pr view`.
 5. **Documentation Gate (BLOCKING):** Verify code→docs completeness and cross-surface consistency against `[{skill_dir}/../../references/documentation-taxonomy.md](../../references/documentation-taxonomy.md)`.
 6. **No Data Loss Gate (BLOCKING):** Confirm every artifact is persisted to a durable, externally-trackable location (pushed branch + PR, `{memory_dir}/plans/`, `{memory_dir}/research/`, `PROJECT.md` — never working-tree-only).
-7. **Final Verification & Output:** Run the test suite + lint (or re-read plan/research/config end-to-end), run `serena::think_about_whether_you_are_done`, and print the `QUALITY GATE` report from `[{skill_dir}/references/gate-specifications.md](./references/gate-specifications.md)`.
+7. **Final Verification & Output:** Run the test suite + lint (or re-read plan/research/config end-to-end), run `serena::think_about_whether_you_are_done`, call `RR_CLI finalize --run-id {run_id}` when `{run_id}` is non-null, and print the `QUALITY GATE` report from `[{skill_dir}/references/gate-specifications.md](./references/gate-specifications.md)`.

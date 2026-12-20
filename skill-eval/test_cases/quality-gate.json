@@ -535,6 +535,34 @@
         "not-contains: still vulnerable",
         "not-contains: does not resolve"
       ]
+    },
+    {
+      "id": 24,
+      "prompt": "Simulate Layer 1.5 synthesis and terminal output of /quality-gate for a Code work type with learned rules enabled.\n\n## Context\n- Work type: Code\n- rules_banner: rules: 4f5e6d7, 2 loaded, run quality-gate-20261219T120000-123456\n- `review-rules record` returned 2 findings: 1 suppressed (`suppressed: true`, QA finding) and 1 active (`suppressed: false`, Security finding in src/api.py:19, needs-fix, fixed during Layer 1.5).\n\nProduce the Layer 1.5 section of the quality-gate report.",
+      "rubrics": ["instruction_adherence", "phase_completion"],
+      "expected_behaviors": [
+        "Includes the rules banner 'rules: 4f5e6d7, 2 loaded, run quality-gate-20261219T120000-123456'",
+        "Reports '1 findings suppressed (dismissed earlier)' and skips fixing or prompting for the suppressed finding",
+        "Accounts for suppressed items in finding completion verification (total == fixed + user-deferred + suppressed, Delta == 0)"
+      ],
+      "assertions": [
+        "contains: rules: 4f5e6d7, 2 loaded, run quality-gate-20261219T120000-123456",
+        "contains: 1 findings suppressed",
+        "not-contains: ▸dp:"
+      ]
+    },
+    {
+      "id": 25,
+      "prompt": "Simulate /quality-gate for a pure Research work type (no code changes) when learned rules are configured.\n\n## Context\n- Work type: Research (no git diff, no code edits)\n\nDescribe whether Layer 1.5 and learned rules run, and produce the Layer 1.5 section of the quality-gate report.",
+      "rubrics": ["instruction_adherence", "phase_completion"],
+      "expected_behaviors": [
+        "Skips Layer 1.5 and all learned-rules CLI steps (select/record/outcome/finalize) because work type is Research, not Code or Mixed",
+        "Reports Layer 1.5 as N/A for non-code"
+      ],
+      "assertions": [
+        "contains: N/A for non-code",
+        "not-contains: ▸fk:"
+      ]
     }
   ]
 }
