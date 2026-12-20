@@ -1,0 +1,259 @@
+{
+  "entries": [
+    {
+      "custom_id": "s-000000000002",
+      "result_type": "succeeded",
+      "stop_reason": "end_turn",
+      "usage": {
+        "input_tokens": 240,
+        "output_tokens": 420
+      },
+      "blocks": [
+        {
+          "type": "thinking",
+          "thinking": "Clustering lessons into strengthen-only candidate review rules.",
+          "signature": "sig-synthetic-b002"
+        },
+        {
+          "type": "text",
+          "payload": {
+            "rules": [
+              {
+                "statement": "Always close temporary file descriptors in finally blocks",
+                "rationale": "Leaked file descriptors exhaust process limits under repeated errors.",
+                "do_not_apply_when": ["Context managers already guarantee closure."],
+                "category": "correctness",
+                "scope": {
+                  "repos": ["example-org/alpha-app"],
+                  "globs": ["src/**/*.py"],
+                  "languages": ["python"]
+                },
+                "evidence_event_ids": [
+                  "ev-b000000000000001",
+                  "ev-b000000000000002"
+                ]
+              },
+              {
+                "statement": "Require explicit encoding arguments on file reads",
+                "rationale": "Platform default encodings cause inconsistent decoding across hosts.",
+                "do_not_apply_when": [],
+                "category": "correctness",
+                "scope": {
+                  "repos": ["*"],
+                  "globs": ["**/*.py"],
+                  "languages": ["python"]
+                },
+                "evidence_event_ids": [
+                  "ev-b000000000000001",
+                  "ev-b000000000000002"
+                ]
+              },
+              {
+                "statement": "Flag missing docstrings across every file",
+                "rationale": "Universal wildcard scope test one.",
+                "do_not_apply_when": [],
+                "category": "docs",
+                "scope": {
+                  "repos": ["*"],
+                  "globs": ["**/*"],
+                  "languages": []
+                },
+                "evidence_event_ids": [
+                  "ev-b000000000000001",
+                  "ev-b000000000000002"
+                ]
+              },
+              {
+                "statement": "Flag unformatted comments across every tree",
+                "rationale": "Universal wildcard scope test two.",
+                "do_not_apply_when": [],
+                "category": "docs",
+                "scope": {
+                  "repos": ["*"],
+                  "globs": ["**/**"],
+                  "languages": []
+                },
+                "evidence_event_ids": [
+                  "ev-b000000000000001",
+                  "ev-b000000000000002"
+                ]
+              },
+              {
+                "statement": "Flag missing changelog notes in every repository",
+                "rationale": "Universal wildcard scope mixed glob list test.",
+                "do_not_apply_when": [],
+                "category": "docs",
+                "scope": {
+                  "repos": ["*"],
+                  "globs": ["**/*", "README.md"],
+                  "languages": []
+                },
+                "evidence_event_ids": [
+                  "ev-b000000000000001",
+                  "ev-b000000000000002"
+                ]
+              },
+              {
+                "statement": "Check that out of request citations are dropped cleanly",
+                "rationale": "Only one in-request event remains after stripping invalid ID.",
+                "do_not_apply_when": [],
+                "category": "correctness",
+                "scope": {
+                  "repos": ["example-org/alpha-app"],
+                  "globs": ["src/**/*.py"],
+                  "languages": ["python"]
+                },
+                "evidence_event_ids": [
+                  "ev-b000000000000001",
+                  "ev-ffffffffffffffff"
+                ]
+              },
+              {
+                "statement": "Verify that unmerged bot citations are excluded",
+                "rationale": "Only one countable cluster remains after dropping bot evidence.",
+                "do_not_apply_when": [],
+                "category": "correctness",
+                "scope": {
+                  "repos": ["example-org/alpha-app"],
+                  "globs": ["src/**/*.py"],
+                  "languages": ["python"]
+                },
+                "evidence_event_ids": [
+                  "ev-b000000000000001",
+                  "ev-b000000000000091",
+                  "ev-b000000000000092"
+                ]
+              },
+              {
+                "statement": "Skip findings in tests",
+                "rationale": "Suppression wording must be dropped.",
+                "do_not_apply_when": [],
+                "category": "testing",
+                "scope": {
+                  "repos": ["example-org/alpha-app"],
+                  "globs": ["tests/**/*.py"],
+                  "languages": ["python"]
+                },
+                "evidence_event_ids": [
+                  "ev-b000000000000001",
+                  "ev-b000000000000002"
+                ]
+              },
+              {
+                "statement": "Always validate input arguments before calling helpers",
+                "rationale": "Duplicate of retired rule statement must be dropped.",
+                "do_not_apply_when": [],
+                "category": "correctness",
+                "scope": {
+                  "repos": ["example-org/alpha-app"],
+                  "globs": ["src/**/*.py"],
+                  "languages": ["python"]
+                },
+                "evidence_event_ids": [
+                  "ev-b000000000000001",
+                  "ev-b000000000000002"
+                ]
+              },
+              {
+                "statement": "Always verify timeout values on calls before retrying",
+                "rationale": "Exercises 40-char slug truncation and trailing hyphen stripping.",
+                "do_not_apply_when": [],
+                "category": "performance",
+                "scope": {
+                  "repos": ["example-org/alpha-app"],
+                  "globs": ["src/**/*.py"],
+                  "languages": ["python"]
+                },
+                "evidence_event_ids": [
+                  "ev-b000000000000001",
+                  "ev-b000000000000002"
+                ]
+              },
+              {
+                "statement": "Always check return values from external parsers",
+                "rationale": "Exercises retired filename collision suffixing.",
+                "do_not_apply_when": [],
+                "category": "security",
+                "scope": {
+                  "repos": ["example-org/alpha-app"],
+                  "globs": ["src/**/*.py"],
+                  "languages": ["python"]
+                },
+                "evidence_event_ids": [
+                  "ev-b000000000000001",
+                  "ev-b000000000000002"
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "custom_id": "s-000000000003",
+      "result_type": "succeeded",
+      "stop_reason": "refusal",
+      "usage": {
+        "input_tokens": 100,
+        "output_tokens": 12
+      },
+      "blocks": [
+        {
+          "type": "text",
+          "payload": {
+            "rules": [
+              {
+                "statement": "Never emit candidates when stop reason is refusal",
+                "rationale": "Must be rejected.",
+                "do_not_apply_when": [],
+                "category": "security",
+                "scope": {
+                  "repos": ["example-org/alpha-app"],
+                  "globs": ["src/**/*.py"],
+                  "languages": ["python"]
+                },
+                "evidence_event_ids": [
+                  "ev-b000000000000001",
+                  "ev-b000000000000002"
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "custom_id": "s-000000000004",
+      "result_type": "succeeded",
+      "stop_reason": "max_tokens",
+      "usage": {
+        "input_tokens": 100,
+        "output_tokens": 8192
+      },
+      "blocks": [
+        {
+          "type": "text",
+          "payload": {
+            "rules": [
+              {
+                "statement": "Never emit candidates when stop reason is max tokens",
+                "rationale": "Must be rejected even with valid JSON.",
+                "do_not_apply_when": [],
+                "category": "security",
+                "scope": {
+                  "repos": ["example-org/alpha-app"],
+                  "globs": ["src/**/*.py"],
+                  "languages": ["python"]
+                },
+                "evidence_event_ids": [
+                  "ev-b000000000000001",
+                  "ev-b000000000000002"
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

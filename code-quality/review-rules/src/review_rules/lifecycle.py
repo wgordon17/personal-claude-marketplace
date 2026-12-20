@@ -14,7 +14,7 @@ import stat
 import subprocess
 import sys
 import unicodedata
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, timedelta
 from pathlib import Path
@@ -42,9 +42,11 @@ __all__ = [
     "PushFailedError",
     "approve_rule",
     "auto_activate_rules",
+    "classify_evidence_event",
     "commit_rule_changes",
     "edit_rule",
     "evaluate_auto_activate_candidate",
+    "event_cluster_key",
     "get_candidates",
     "get_recent_auto",
     "get_suggestions",
@@ -1354,7 +1356,64 @@ def _event_work_unit(row: MappingLike) -> str | None:
     return None
 
 
-MappingLike = sqlite3.Row | dict[str, Any]
+MappingLike = sqlite3.Row | Mapping[str, Any]
+
+
+def classify_evidence_event(
+    row: MappingLike,
+    *,
+    require_label: bool = True,
+) -> tuple[bool, bool]:
+    """Return (countable, is_strong) for an event row under the shared evidence contract."""
+    label = row["label"] if require_label else None
+    if require_label and label not in {"correction", "preference"}:
+        return False, False
+
+    kind = row["kind"]
+    author_class = row["author_class"]
+
+    raw_ts_state = row["thread_state"]
+    thread_state: dict[str, Any] = {}
+    if isinstance(raw_ts_state, str) and raw_ts_state:
+        try:
+            parsed = json.loads(raw_ts_state)
+            if isinstance(parsed, dict):
+                thread_state = parsed
+        except json.JSONDecodeError:
+            thread_state = {}
+    elif isinstance(raw_ts_state, dict):
+        thread_state = raw_ts_state
+
+    if kind in _COUNTABLE_CHAT_KINDS and author_class == "owner":
+        strong = (label == "correction") if require_label else False
+        return True, strong
+    if kind == "review_comment" and author_class in {"owner", "member"}:
+        strong = (
+            thread_state.get("resolved_by_class") == "human"
+            or thread_state.get("addressed_by_class") == "human"
+        )
+        return True, strong
+    if kind == "review_comment" and author_class == "coderabbit":
+        human_handled = (
+            thread_state.get("resolved_by_class") == "human"
+            or thread_state.get("addressed_by_class") == "human"
+        )
+        merged = thread_state.get("merged") is True
+        anchor_gone = thread_state.get("anchor_gone_at_merge") is True
+        if human_handled and merged and anchor_gone:
+            return True, True
+    return False, False
+
+
+def event_cluster_key(row: MappingLike) -> str | None:
+    """Return the cluster key for an event: pr_url if non-empty, else session_id, else None."""
+    pr_url = row["pr_url"]
+    if isinstance(pr_url, str) and pr_url:
+        return pr_url
+    session_id = row["session_id"]
+    if isinstance(session_id, str) and session_id:
+        return session_id
+    return None
 
 
 def evaluate_auto_activate_candidate(
@@ -1380,61 +1439,18 @@ def evaluate_auto_activate_candidate(
     strong_count = 0
 
     for row in event_rows:
-        label = row["label"]
-        if label not in {"correction", "preference"}:
-            continue
-
-        kind = row["kind"]
-        author_class = row["author_class"]
-
-        raw_ts_state = row["thread_state"]
-        thread_state: dict[str, Any] = {}
-        if isinstance(raw_ts_state, str) and raw_ts_state:
-            try:
-                parsed = json.loads(raw_ts_state)
-                if isinstance(parsed, dict):
-                    thread_state = parsed
-            except json.JSONDecodeError:
-                thread_state = {}
-        elif isinstance(raw_ts_state, dict):
-            thread_state = raw_ts_state
-
-        countable = False
-        strong = False
-
-        if kind in _COUNTABLE_CHAT_KINDS and author_class == "owner":
-            countable = True
-            strong = label == "correction"
-        elif kind == "review_comment" and author_class in {"owner", "member"}:
-            countable = True
-            strong = (
-                thread_state.get("resolved_by_class") == "human"
-                or thread_state.get("addressed_by_class") == "human"
-            )
-        elif kind == "review_comment" and author_class == "coderabbit":
-            human_handled = (
-                thread_state.get("resolved_by_class") == "human"
-                or thread_state.get("addressed_by_class") == "human"
-            )
-            merged = thread_state.get("merged") is True
-            anchor_gone = thread_state.get("anchor_gone_at_merge") is True
-            if human_handled and merged and anchor_gone:
-                countable = True
-                strong = True
-
+        countable, strong = classify_evidence_event(row, require_label=True)
         if not countable:
             continue
 
         if strong:
             strong_count += 1
 
-        pr_url = row["pr_url"]
-        session_id = row["session_id"]
-        if isinstance(pr_url, str) and pr_url:
-            clusters.add(pr_url)
-        elif isinstance(session_id, str) and session_id:
-            clusters.add(session_id)
+        cluster_key = event_cluster_key(row)
+        if cluster_key is not None:
+            clusters.add(cluster_key)
 
+        session_id = row["session_id"]
         if isinstance(session_id, str) and session_id:
             sessions.add(session_id)
 

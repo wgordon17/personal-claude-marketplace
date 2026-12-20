@@ -14,7 +14,7 @@ import time
 import uuid
 from pathlib import Path
 
-from review_rules import ingest, lifecycle, record, seed, select
+from review_rules import classify, ingest, lifecycle, record, seed, select
 from review_rules.db import SCHEMA_VERSION, connect
 from review_rules.paths import (
     CONFIG_DEFAULTS,
@@ -309,13 +309,20 @@ def _cmd_doctor() -> int:
 
     key_path = get_anthropic_key_path()
     try:
-        verify_private_path(key_path, is_dir=False)
+        st = verify_private_path(key_path, is_dir=False)
     except FileNotFoundError:
         warnings.append(f"[warn] anthropic_key: missing ({key_path})")
     except StoreInsecure as exc:
         warnings.append(f"[warn] anthropic_key: {exc}")
     else:
-        warnings.append(f"[ok]   anthropic_key: present, mode 0600 ({key_path})")
+        mode = stat.S_IMODE(st.st_mode)
+        if mode & 0o7177 != 0:
+            warnings.append(
+                f"[warn] anthropic_key: insecure mode {mode:04o} ({key_path}); "
+                "expected 0600 or 0400"
+            )
+        else:
+            warnings.append(f"[ok]   anthropic_key: present, mode {mode:04o} ({key_path})")
 
     try:
         gh_proc = subprocess.run(
@@ -456,6 +463,7 @@ def build_parser() -> argparse.ArgumentParser:
     lifecycle.register_subparsers(subparsers)
     seed.register_subparsers(subparsers)
     ingest.register_subparsers(subparsers)
+    classify.register_subparsers(subparsers)
     return parser
 
 
