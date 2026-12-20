@@ -49,7 +49,7 @@ from review_rules.select import (
     resolve_repo,
     select_rules,
 )
-from tests.conftest import RulesRepo
+from tests.conftest import GitRepoFactory, RulesRepo
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 _SCHEMA_PATH = (
@@ -299,7 +299,7 @@ class TestSharedHelpers:
         assert parsed["id"] == "r-sample"
 
     def test_run_git_ceiling_false_discovers_parent_repo(
-        self, tmp_path: Path, init_git_repo: Any
+        self, tmp_path: Path, init_git_repo: GitRepoFactory
     ) -> None:
         repo = tmp_path / "repo"
         init_git_repo(repo, remote_origin="git@github.com:org/demo.git")
@@ -746,7 +746,7 @@ class TestRender:
 
 class TestDegradeAndPersistence:
     def test_resolve_repo_prefers_upstream_across_ssh_and_https(
-        self, tmp_path: Path, init_git_repo: Any
+        self, tmp_path: Path, init_git_repo: GitRepoFactory
     ) -> None:
         r_fork = tmp_path / "fork"
         init_git_repo(
@@ -770,7 +770,7 @@ class TestDegradeAndPersistence:
         assert parse_remote_url("https://[broken/owner/repo") is None
 
     def test_resolve_repo_local_upstream_falls_back_to_origin(
-        self, tmp_path: Path, init_git_repo: Any
+        self, tmp_path: Path, init_git_repo: GitRepoFactory
     ) -> None:
         r_fallback = tmp_path / "local-upstream-fallback"
         init_git_repo(
@@ -828,7 +828,7 @@ class TestDegradeAndPersistence:
         monkeypatch: pytest.MonkeyPatch,
         tmp_path: Path,
         capsys: pytest.CaptureFixture[str],
-        init_git_repo: Any,
+        init_git_repo: GitRepoFactory,
     ) -> None:
         _set_env(monkeypatch, tmp_path)
         checkout = tmp_path / "checkout"
@@ -1021,7 +1021,7 @@ class TestDegradeAndPersistence:
         monkeypatch: pytest.MonkeyPatch,
         tmp_path: Path,
         rules_repo: RulesRepo,
-        init_git_repo: Any,
+        init_git_repo: GitRepoFactory,
     ) -> None:
         store_dir = _set_env(monkeypatch, tmp_path, rules_repo_path=rules_repo.path)
         ensure_store_dir(store_dir)
@@ -1186,7 +1186,7 @@ class TestDegradeAndPersistence:
         assert res_file["banner"].startswith("rules: unavailable (")
 
     def test_cli_subprocess_select_no_fetch_json(
-        self, tmp_path: Path, rules_repo: RulesRepo, init_git_repo: Any
+        self, tmp_path: Path, rules_repo: RulesRepo, init_git_repo: GitRepoFactory
     ) -> None:
         rules_repo.commit_file(
             "rules/r-helm-image-param.yaml",

@@ -12,11 +12,11 @@ import statistics
 import subprocess
 import time
 from pathlib import Path
-from typing import Any
 
 import pytest
 
 from review_rules.db import connect
+from tests.conftest import GitRepoFactory
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 HOOK_PATH = REPO_ROOT / "code-quality" / "hooks" / "capture-prompt.py"
@@ -88,7 +88,9 @@ def _warm_uv_script_cache(tmp_path_factory: pytest.TempPathFactory) -> None:
     assert res.stdout == b""
 
 
-def test_normal_prompt_in_git_checkout_and_slash_kind(tmp_path: Path, init_git_repo: Any) -> None:
+def test_normal_prompt_in_git_checkout_and_slash_kind(
+    tmp_path: Path, init_git_repo: GitRepoFactory
+) -> None:
     db_path = _init_db(tmp_path)
     repo_dir = tmp_path / "repo"
     init_git_repo(repo_dir, branch="feat/capture-test")
@@ -139,7 +141,9 @@ def test_normal_prompt_in_git_checkout_and_slash_kind(tmp_path: Path, init_git_r
     assert r2["text"] == "/pr-review 42"
 
 
-def test_detached_head_worktree_and_symlink_dot_git(tmp_path: Path, init_git_repo: Any) -> None:
+def test_detached_head_worktree_and_symlink_dot_git(
+    tmp_path: Path, init_git_repo: GitRepoFactory
+) -> None:
     db_path = _init_db(tmp_path)
 
     # Detached HEAD

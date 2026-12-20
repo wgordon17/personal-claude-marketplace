@@ -795,3 +795,36 @@ def test_decisions_non_git_allow_path_and_symlink_intermediate_dir(
         assert rows[0]["cwd"] == str(walk_root / "my-project")
     finally:
         conn.close()
+
+
+def test_cursor_composer_fallback_batches_over_500_keys(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn = _open_store(tmp_path, monkeypatch)
+    try:
+        cur_db = tmp_path / "state_505.vscdb"
+        c = sqlite3.connect(cur_db)
+        c.execute("CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value TEXT)")
+        base_ms = 1_763_632_800_000
+        for idx in range(505):
+            cid = f"c{idx:04d}"
+            c.execute(
+                "INSERT INTO cursorDiskKV VALUES (?, ?)",
+                (f"composerData:{cid}", json.dumps({"createdAt": base_ms + idx * 1000})),
+            )
+            c.execute(
+                "INSERT INTO cursorDiskKV VALUES (?, ?)",
+                (f"bubbleId:{cid}:b{idx}", json.dumps({"type": 1, "text": f"Prompt {idx}"})),
+            )
+        c.commit()
+        c.close()
+
+        stats = ingest_cursor(conn, config={}, roots=[cur_db])
+        assert stats.kept == 505
+        ts_504 = conn.execute("SELECT ts FROM events WHERE session_id = 'cursor:c0504'").fetchone()[
+            0
+        ]
+        assert ts_504 is not None
+        assert ts_504.endswith("Z")
+    finally:
+        conn.close()

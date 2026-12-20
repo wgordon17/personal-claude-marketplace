@@ -17,7 +17,6 @@ from review_rules.ingest.common import (
     IngestStats,
     RepoResolver,
     discover_depth2_jsonl_files,
-    get_file_state,
     ingest_event,
     iter_archive_paths,
     normalize_branch,
@@ -301,7 +300,11 @@ def ingest_claude_code(
             "SELECT size, mtime, byte_offset FROM ingest_files WHERE path = ?",
             (path_str,),
         ).fetchone()
-        start_offset, _ = get_file_state(conn, path_str)
+        start_offset = (
+            int(prev_row["byte_offset"])
+            if prev_row is not None and prev_row["byte_offset"] is not None
+            else 0
+        )
 
         pending: list[dict[str, Any]] = []
 

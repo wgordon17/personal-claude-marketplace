@@ -518,19 +518,18 @@ def _find_merge_candidate(
         matches: list[tuple[float, int, int, sqlite3.Row]] = []
         for idx, cand in enumerate(rows):
             cand_dt = parse_utc_timestamp(cand["ts"])
-            both_ts = incoming_dt is not None and cand_dt is not None
             if cand["text_sha256"] == text_sha256:
                 # Gate exact-hash cross-source merges by the 120s window when both timestamps
                 # exist so repeated identical prompts minutes apart do not falsely collapse.
-                if both_ts:
-                    delta = abs((incoming_dt - cand_dt).total_seconds())  # type: ignore[operator]
+                if incoming_dt is not None and cand_dt is not None:
+                    delta = abs((incoming_dt - cand_dt).total_seconds())
                     if delta > _MERGE_WINDOW_SECONDS:
                         continue
                 else:
                     delta = _MERGE_WINDOW_SECONDS + 1.0
                 matches.append((delta, 0, idx, cand))
-            elif both_ts:
-                delta = abs((incoming_dt - cand_dt).total_seconds())  # type: ignore[operator]
+            elif incoming_dt is not None and cand_dt is not None:
+                delta = abs((incoming_dt - cand_dt).total_seconds())
                 if (
                     delta <= _MERGE_WINDOW_SECONDS
                     and inc_prefix
@@ -548,26 +547,23 @@ def _find_merge_candidate(
         if source == "claude_code":
             rows = conn.execute(
                 """
-                SELECT * FROM (
-                    SELECT rowid AS _rid, * FROM events
-                    WHERE source = 'dev_guard'
-                      AND kind = 'decision'
-                      AND text_sha256 = ?
-                      AND repo IS NOT NULL
-                      AND LOWER(repo) = LOWER(?)
-                    UNION
-                    SELECT e.rowid AS _rid, e.* FROM event_aliases ea
-                    JOIN events e ON e.event_id = ea.event_id
-                    WHERE ea.source = 'dev_guard'
-                      AND e.kind = 'decision'
-                      AND e.text_sha256 = ?
-                      AND NOT (e.source = 'claude_code' AND e.native_id = ?)
-                      AND e.repo IS NOT NULL
-                      AND LOWER(e.repo) = LOWER(?)
-                )
-                ORDER BY _rid ASC
+                SELECT * FROM events
+                WHERE source IN ('dev_guard', 'claude_code')
+                  AND kind = 'decision'
+                  AND text_sha256 = ?
+                  AND (
+                      source = 'dev_guard'
+                      OR EXISTS (
+                          SELECT 1 FROM event_aliases ea
+                          WHERE ea.event_id = events.event_id AND ea.source = 'dev_guard'
+                      )
+                  )
+                  AND NOT (source = 'claude_code' AND native_id = ?)
+                  AND repo IS NOT NULL
+                  AND LOWER(repo) = LOWER(?)
+                ORDER BY rowid ASC
                 """,
-                (text_sha256, repo, text_sha256, native_id, repo),
+                (text_sha256, native_id, repo),
             ).fetchall()
         else:
             rows = conn.execute(

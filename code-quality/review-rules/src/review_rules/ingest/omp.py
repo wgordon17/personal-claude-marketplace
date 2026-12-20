@@ -15,7 +15,6 @@ from review_rules.ingest.common import (
     IngestStats,
     RepoResolver,
     discover_depth2_jsonl_files,
-    get_file_state,
     ingest_event,
     iter_archive_paths,
     set_file_state,
@@ -170,7 +169,16 @@ def _ingest_omp_file(
         "SELECT size, mtime, byte_offset, watermark FROM ingest_files WHERE path = ?",
         (path_str,),
     ).fetchone()
-    start_offset, prev_watermark = get_file_state(conn, path_str)
+    start_offset = (
+        int(prev_row["byte_offset"])
+        if prev_row is not None and prev_row["byte_offset"] is not None
+        else 0
+    )
+    prev_watermark = (
+        str(prev_row["watermark"])
+        if prev_row is not None and prev_row["watermark"] is not None
+        else None
+    )
     was_truncated = False
     if prev_watermark == "foreign_session_import":
         should_skip, was_truncated = _check_sticky_foreign_skip(file_path, start_offset)

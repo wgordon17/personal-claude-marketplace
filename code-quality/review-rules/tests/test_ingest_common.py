@@ -685,3 +685,55 @@ def test_common_cross_source_prefix_fuzzy_merge_window_and_missing_ts(
             assert rows[0]["native_id"] == "cc-pfx-1"
     finally:
         conn.close()
+
+
+def test_stream_incremental_jsonl_multichunk_crlf_and_early_stop(tmp_path: Path) -> None:
+    from review_rules.ingest.common import stream_incremental_jsonl_lines
+
+    # 1. Line exceeding 65,536-byte read chunk boundary + second line
+    big_path = tmp_path / "big.jsonl"
+    big_line = b"x" * 70_000
+    second_line = b"after-big"
+    big_path.write_bytes(big_line + b"\n" + second_line + b"\npartial")
+    collected_big: list[bytes] = []
+    emitted, off_big, size_big, _ = stream_incremental_jsonl_lines(
+        big_path, 0, lambda line: collected_big.append(line)
+    )
+    assert emitted == 2
+    assert collected_big == [big_line, second_line]
+    assert off_big == len(big_line) + 1 + len(second_line) + 1
+    assert size_big == off_big + len(b"partial")
+
+    # 2. CRLF endings strip trailing \r while advancing offset past \r\n
+    crlf_path = tmp_path / "crlf.jsonl"
+    crlf_path.write_bytes(b"line1\r\nline2\r\n")
+    collected_crlf: list[bytes] = []
+    emitted2, off_crlf, _, _ = stream_incremental_jsonl_lines(
+        crlf_path, 0, lambda line: collected_crlf.append(line)
+    )
+    assert emitted2 == 2
+    assert collected_crlf == [b"line1", b"line2"]
+    assert off_crlf == len(b"line1\r\nline2\r\n")
+    with crlf_path.open("ab") as fh:
+        fh.write(b"line3\r\n")
+    collected_crlf2: list[bytes] = []
+    emitted3, off_crlf2, _, _ = stream_incremental_jsonl_lines(
+        crlf_path, off_crlf, lambda line: collected_crlf2.append(line)
+    )
+    assert emitted3 == 1
+    assert collected_crlf2 == [b"line3"]
+    assert off_crlf2 == len(b"line1\r\nline2\r\nline3\r\n")
+
+    # 3. Early stop (on_line returning False) stops immediately with exact offset
+    stop_path = tmp_path / "stop.jsonl"
+    stop_path.write_bytes(b"one\ntwo\nthree\n")
+    seen_stop: list[bytes] = []
+
+    def _stop_on_second(line: bytes) -> bool:
+        seen_stop.append(line)
+        return len(seen_stop) < 2
+
+    emitted_s, off_s, _, _ = stream_incremental_jsonl_lines(stop_path, 0, _stop_on_second)
+    assert emitted_s == 2
+    assert seen_stop == [b"one", b"two"]
+    assert off_s == len(b"one\ntwo\n")
