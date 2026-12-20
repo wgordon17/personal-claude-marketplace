@@ -5,9 +5,11 @@ from __future__ import annotations
 import contextlib
 import os
 import sqlite3
+import sys
 import time
 from collections import defaultdict
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -90,6 +92,75 @@ def _safe_cwd(worktree_path: Any, workspace_root: Any) -> str | None:
     return ws or wt
 
 
+@dataclass(frozen=True)
+class _T3Snapshot:
+    provider_rows: list[sqlite3.Row]
+    msg_rows: list[sqlite3.Row]
+    thread_pr_rows: list[sqlite3.Row]
+    min_streaming_ts: str | None
+
+
+def _read_t3_snapshot(db_path: Path, watermark: str) -> _T3Snapshot | None:
+    """Read T3 projection tables in one read transaction with locked/busy retries."""
+    for attempt in range(1, 4):
+        src_conn: sqlite3.Connection | None = None
+        try:
+            src_conn = open_readonly_sqlite(db_path, immutable=False, retries=1)
+            src_conn.execute("BEGIN")
+            provider_rows = src_conn.execute(_PROVIDER_THREADS_SQL).fetchall()
+            msg_rows = src_conn.execute(_MESSAGES_SQL, {"watermark": watermark}).fetchall()
+            thread_pr_rows = src_conn.execute(_THREAD_PRS_SQL).fetchall()
+            floor_row = src_conn.execute(_STREAMING_FLOOR_SQL).fetchone()
+            min_streaming_ts = (
+                str(floor_row["min_ts"])
+                if floor_row is not None and floor_row["min_ts"] is not None
+                else None
+            )
+            return _T3Snapshot(
+                provider_rows=provider_rows,
+                msg_rows=msg_rows,
+                thread_pr_rows=thread_pr_rows,
+                min_streaming_ts=min_streaming_ts,
+            )
+        except sqlite3.OperationalError as exc:
+            msg = str(exc).lower()
+            if ("locked" in msg or "busy" in msg) and attempt < 3:
+                time.sleep(0.05 * attempt)
+                continue
+            print(f"[t3] skipping locked/unreadable {db_path}: {exc}", file=sys.stderr)
+            return None
+        except sqlite3.Error as exc:
+            print(f"[t3] skipping {db_path} due to query error: {exc}", file=sys.stderr)
+            return None
+        except (OSError, StoreInsecure):
+            return None
+        finally:
+            if src_conn is not None:
+                with contextlib.suppress(sqlite3.Error):
+                    if getattr(src_conn, "in_transaction", False):
+                        src_conn.execute("ROLLBACK")
+                src_conn.close()
+    return None
+
+
+def _backfill_thread_prs(
+    conn: sqlite3.Connection,
+    thread_pr_rows: Sequence[sqlite3.Row],
+    thread_to_sessions: dict[str, list[str]],
+) -> None:
+    for tpr in thread_pr_rows:
+        thread_id = str(tpr["thread_id"])
+        pr_url = tpr["pr_url"]
+        if not isinstance(pr_url, str) or not pr_url:
+            continue
+        candidate_sids = [f"t3:{thread_id}", *thread_to_sessions.get(thread_id, [])]
+        placeholders = ",".join("?" for _ in candidate_sids)
+        conn.execute(
+            f"UPDATE events SET pr_url = ? WHERE pr_url IS NULL AND session_id IN ({placeholders})",
+            (pr_url, *candidate_sids),
+        )
+
+
 def ingest_t3(
     conn: sqlite3.Connection,
     *,
@@ -104,62 +175,24 @@ def ingest_t3(
     repo_resolver = resolver or RepoResolver()
 
     for db_path in _resolve_t3_db_paths(roots):
-        read_ok = False
-        provider_rows: list[sqlite3.Row] = []
         watermark = get_watermark(conn, str(db_path)) or ""
-        msg_rows: list[sqlite3.Row] = []
-        thread_pr_rows: list[sqlite3.Row] = []
-        min_streaming_ts: str | None = None
-
-        for attempt in range(1, 4):
-            src_conn: sqlite3.Connection | None = None
-            try:
-                src_conn = open_readonly_sqlite(db_path, immutable=False, retries=1)
-                src_conn.execute("BEGIN")
-                provider_rows = src_conn.execute(_PROVIDER_THREADS_SQL).fetchall()
-                msg_rows = src_conn.execute(_MESSAGES_SQL, {"watermark": watermark}).fetchall()
-                thread_pr_rows = src_conn.execute(_THREAD_PRS_SQL).fetchall()
-                floor_row = src_conn.execute(_STREAMING_FLOOR_SQL).fetchone()
-                min_streaming_ts = (
-                    str(floor_row["min_ts"])
-                    if floor_row is not None and floor_row["min_ts"] is not None
-                    else None
-                )
-                read_ok = True
-                break
-            except sqlite3.OperationalError as exc:
-                msg = str(exc).lower()
-                if ("locked" in msg or "busy" in msg) and attempt < 3:
-                    time.sleep(0.05 * attempt)
-                    continue
-                print(f"[t3] skipping locked/unreadable {db_path}: {exc}")
-                break
-            except sqlite3.Error as exc:
-                print(f"[t3] skipping {db_path} due to query error: {exc}")
-                break
-            except (OSError, StoreInsecure):
-                break
-            finally:
-                if src_conn is not None:
-                    with contextlib.suppress(sqlite3.Error):
-                        if getattr(src_conn, "in_transaction", False):
-                            src_conn.execute("ROLLBACK")
-                    src_conn.close()
-
-        if not read_ok:
+        snapshot = _read_t3_snapshot(db_path, watermark)
+        if snapshot is None:
             continue
 
         stats.files += 1
         new_watermark = watermark
-
-        resolved_rows: list[tuple[sqlite3.Row, str | None, str | None]] = []
-        for mrow in msg_rows:
-            cwd = _safe_cwd(mrow["worktree_path"], mrow["workspace_root"])
-            repo = repo_resolver.resolve(cwd)
-            resolved_rows.append((mrow, cwd, repo))
+        resolved_rows = [
+            (
+                mrow,
+                cwd := _safe_cwd(mrow["worktree_path"], mrow["workspace_root"]),
+                repo_resolver.resolve(cwd),
+            )
+            for mrow in snapshot.msg_rows
+        ]
 
         with db.transaction(conn):
-            for prow in provider_rows:
+            for prow in snapshot.provider_rows:
                 conn.execute(
                     "INSERT OR IGNORE INTO t3_thread_sessions (thread_id, session_id) "
                     "VALUES (?, ?)",
@@ -177,7 +210,7 @@ def ingest_t3(
                 stats.maybe_report_progress()
                 created_at = str(mrow["created_at"])
                 if (
-                    min_streaming_ts is None or created_at < min_streaming_ts
+                    snapshot.min_streaming_ts is None or created_at < snapshot.min_streaming_ts
                 ) and created_at > new_watermark:
                     new_watermark = created_at
 
@@ -208,19 +241,7 @@ def ingest_t3(
                     stats=stats,
                 )
 
-            for tpr in thread_pr_rows:
-                thread_id = str(tpr["thread_id"])
-                pr_url = tpr["pr_url"]
-                if not isinstance(pr_url, str) or not pr_url:
-                    continue
-                candidate_sids = [f"t3:{thread_id}", *thread_to_sessions.get(thread_id, [])]
-                placeholders = ",".join("?" for _ in candidate_sids)
-                conn.execute(
-                    f"UPDATE events SET pr_url = ? "
-                    f"WHERE pr_url IS NULL AND session_id IN ({placeholders})",
-                    (pr_url, *candidate_sids),
-                )
-
+            _backfill_thread_prs(conn, snapshot.thread_pr_rows, thread_to_sessions)
             set_file_state(
                 conn,
                 path=str(db_path),

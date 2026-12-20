@@ -59,6 +59,37 @@ def _normalize_cursor_ts(raw_ts: Any, fallback_ms: int | float | None) -> str | 
     return None
 
 
+def _load_composer_created_at(
+    src_conn: sqlite3.Connection,
+    composer_ids: set[str],
+) -> dict[str, int | float]:
+    """Load createdAt timestamps only for composerData keys needed as bubble fallbacks."""
+    if not composer_ids:
+        return {}
+    out: dict[str, int | float] = {}
+    keys = [f"composerData:{cid}" for cid in sorted(composer_ids)]
+    for i in range(0, len(keys), 500):
+        batch = keys[i : i + 500]
+        placeholders = ",".join("?" for _ in batch)
+        for crow in src_conn.execute(
+            f"SELECT key, value FROM cursorDiskKV WHERE key IN ({placeholders})",
+            batch,
+        ):
+            key_str = str(crow["key"])
+            cid = key_str.split(":", 1)[1] if ":" in key_str else ""
+            if not cid:
+                continue
+            try:
+                cobj = json.loads(crow["value"])
+            except (TypeError, UnicodeDecodeError, json.JSONDecodeError):
+                continue
+            if isinstance(cobj, dict):
+                created = cobj.get("createdAt")
+                if isinstance(created, int | float) and not isinstance(created, bool):
+                    out[cid] = created
+    return out
+
+
 def ingest_cursor(
     conn: sqlite3.Connection,
     *,
@@ -77,41 +108,19 @@ def ingest_cursor(
         except (OSError, sqlite3.Error, StoreInsecure):
             continue
 
-        try:
-            composer_created_at: dict[str, int | float] = {}
-            for crow in src_conn.execute(
-                "SELECT key, value FROM cursorDiskKV WHERE key LIKE 'composerData:%'"
-            ).fetchall():
-                key_str = str(crow["key"])
-                cid = key_str.split(":", 1)[1] if ":" in key_str else ""
-                if not cid:
-                    continue
-                try:
-                    cobj = json.loads(crow["value"])
-                except (TypeError, UnicodeDecodeError, json.JSONDecodeError):
-                    continue
-                if isinstance(cobj, dict):
-                    created = cobj.get("createdAt")
-                    if isinstance(created, int | float) and not isinstance(created, bool):
-                        composer_created_at[cid] = created
+        parsed_bubbles: list[tuple[str, str, str, Any, str | None]] = []
+        needed_composers: set[str] = set()
+        raw_wm = get_watermark(conn, str(db_path))
+        last_rowid = int(raw_wm) if raw_wm and raw_wm.isdigit() else 0
+        max_rowid = last_rowid
 
-            raw_wm = get_watermark(conn, str(db_path))
-            last_rowid = int(raw_wm) if raw_wm and raw_wm.isdigit() else 0
-            bubble_rows = src_conn.execute(
+        try:
+            cursor = src_conn.execute(
                 "SELECT rowid, key, value FROM cursorDiskKV "
                 "WHERE rowid > ? AND key LIKE 'bubbleId:%' ORDER BY rowid",
                 (last_rowid,),
-            ).fetchall()
-        except sqlite3.Error:
-            continue
-        finally:
-            src_conn.close()
-
-        stats.files += 1
-        max_rowid = last_rowid
-
-        with db.transaction(conn):
-            for brow in bubble_rows:
+            )
+            for brow in cursor:
                 stats.read += 1
                 stats.maybe_report_progress()
                 rid = int(brow["rowid"])
@@ -123,9 +132,7 @@ def ingest_cursor(
                 except (TypeError, UnicodeDecodeError, json.JSONDecodeError):
                     stats.skipped_malformed += 1
                     continue
-                if not isinstance(obj, dict):
-                    continue
-                if obj.get("type") != 1:
+                if not isinstance(obj, dict) or obj.get("type") != 1:
                     continue
                 text = obj.get("text")
                 if not isinstance(text, str) or not text.strip():
@@ -136,11 +143,27 @@ def ingest_cursor(
                     continue
                 composer_id, bubble_id = parts[1], parts[2]
                 native_id = str(obj.get("bubbleId") or bubble_id)
-                ts = _normalize_cursor_ts(
-                    obj.get("createdAt"), composer_created_at.get(composer_id)
+                raw_ts = obj.get("createdAt")
+                direct_ts = _normalize_cursor_ts(raw_ts, None)
+                if direct_ts is None:
+                    needed_composers.add(composer_id)
+                parsed_bubbles.append((composer_id, native_id, text, raw_ts, direct_ts))
+
+            composer_created_at = _load_composer_created_at(src_conn, needed_composers)
+        except sqlite3.Error:
+            continue
+        finally:
+            src_conn.close()
+
+        stats.files += 1
+        with db.transaction(conn):
+            for composer_id, native_id, text, raw_ts, direct_ts in parsed_bubbles:
+                ts = (
+                    direct_ts
+                    if direct_ts is not None
+                    else _normalize_cursor_ts(raw_ts, composer_created_at.get(composer_id))
                 )
                 kind = "slash" if text.startswith("/") else "prompt"
-
                 ingest_event(
                     conn,
                     {

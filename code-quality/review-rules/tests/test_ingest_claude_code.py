@@ -323,3 +323,63 @@ def test_claude_code_jq_parity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
         assert py_tuples == jq_tuples
     finally:
         conn.close()
+
+
+def test_claude_code_incremental_rerun_append_truncation_and_since(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+
+    store_dir = tmp_path / "store"
+    monkeypatch.setenv("REVIEW_RULES_DB", str(store_dir / "review.db"))
+
+    projects_root = tmp_path / "projects"
+    proj_dir = projects_root / "repo-inc"
+    proj_dir.mkdir(parents=True)
+    jsonl_path = proj_dir / "sess-inc.jsonl"
+    old_path = proj_dir / "sess-old.jsonl"
+
+    def _turn(uid: str, text: str) -> str:
+        return json.dumps(
+            {
+                "type": "user",
+                "uuid": uid,
+                "sessionId": "s-inc",
+                "timestamp": "2026-11-20T10:00:00Z",
+                "message": {"role": "user", "content": text},
+            }
+        )
+
+    jsonl_path.write_text(_turn("u-1", "First turn") + "\n", encoding="utf-8")
+    old_path.write_text(_turn("u-old", "Old turn") + "\n", encoding="utf-8")
+    os.utime(old_path, (1577836800, 1577836800))  # 2020-01-01
+
+    conn = db.connect()
+    try:
+        # 1. --since skips old-mtime file and ingests recent file
+        st1 = ingest_claude_code(conn, config={}, roots=[projects_root], since="2026-01-01")
+        assert st1.files == 1
+        assert st1.kept == 1
+
+        # 2. Unchanged re-run hits fast-skip (zero lines read)
+        st2 = ingest_claude_code(conn, config={}, roots=[projects_root], since="2026-01-01")
+        assert st2.read == 0
+        assert st2.kept == 0
+
+        # 3. Appending a new line ingests only the appended turn
+        with jsonl_path.open("a", encoding="utf-8") as fh:
+            fh.write(_turn("u-2", "Second turn") + "\n")
+        st3 = ingest_claude_code(conn, config={}, roots=[projects_root], since="2026-01-01")
+        assert st3.read == 1
+        assert st3.kept == 1
+
+        # 4. Truncating/replacing the file resets byte_offset and ingests the new content
+        jsonl_path.write_text(_turn("u-3", "Reset") + "\n", encoding="utf-8")
+        st4 = ingest_claude_code(conn, config={}, roots=[projects_root], since="2026-01-01")
+        assert st4.read == 1
+        assert st4.kept == 1
+
+        ids = {r[0] for r in conn.execute("SELECT native_id FROM events").fetchall()}
+        assert ids == {"u-1", "u-2", "u-3"}
+    finally:
+        conn.close()

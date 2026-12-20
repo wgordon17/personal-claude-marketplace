@@ -602,3 +602,196 @@ def test_omp_header_skips_blank_malformed_and_supports_since(
         assert stats.kept == 0
     finally:
         conn.close()
+
+
+def test_omp_incremental_append_list_content_and_foreign_truncation_reset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn = _open_store(tmp_path, monkeypatch)
+    try:
+        omp_root = tmp_path / "omp_inc"
+        sdir = omp_root / "proj-x"
+        sdir.mkdir(parents=True)
+
+        # 1. Normal session file with list-form content + later incremental append
+        normal = sdir / "normal.jsonl"
+        normal.write_text(
+            "\n".join(
+                [
+                    json.dumps({"type": "session", "id": "omp-inc", "cwd": "/tmp/x"}),
+                    json.dumps(
+                        {
+                            "type": "message",
+                            "id": "m1",
+                            "timestamp": "2026-11-20T10:00:00Z",
+                            "message": {
+                                "role": "user",
+                                "attribution": "user",
+                                "content": [
+                                    {"type": "text", "text": "Part one"},
+                                    {"type": "image", "data": "ignored"},
+                                    {"type": "text", "text": "Part two"},
+                                ],
+                            },
+                        }
+                    ),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        st1 = ingest_omp(conn, config={}, roots=[omp_root])
+        assert st1.kept == 1
+
+        with normal.open("a", encoding="utf-8") as fh:
+            fh.write(
+                json.dumps(
+                    {
+                        "type": "message",
+                        "id": "m2",
+                        "timestamp": "2026-11-20T10:01:00Z",
+                        "message": {
+                            "role": "user",
+                            "attribution": "user",
+                            "content": "Appended turn",
+                        },
+                    }
+                )
+                + "\n"
+            )
+        st2 = ingest_omp(conn, config={}, roots=[omp_root])
+        assert st2.read == 1
+        assert st2.kept == 1
+
+        # 2. foreign_session_import file truncated/replaced clears sticky watermark
+        fpath = sdir / "foreign.jsonl"
+        fpath.write_text(
+            "\n".join(
+                [
+                    json.dumps({"type": "session", "id": "omp-f", "cwd": "/tmp/f"}),
+                    json.dumps(
+                        {
+                            "type": "custom_message",
+                            "id": "fi-1",
+                            "customType": "foreign_session_import",
+                            "padding": "X" * 200,
+                        }
+                    ),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        st_f1 = ingest_omp(conn, config={}, roots=[omp_root])
+        assert st_f1.kept == 0
+        wm_before = conn.execute(
+            "SELECT watermark FROM ingest_files WHERE path = ?", (str(fpath),)
+        ).fetchone()[0]
+        assert wm_before == "foreign_session_import"
+
+        # Truncate to a shorter non-foreign session -> must reset watermark and ingest turn
+        fpath.write_text(
+            "\n".join(
+                [
+                    json.dumps({"type": "session", "id": "omp-fresh", "cwd": "/tmp/f"}),
+                    json.dumps(
+                        {
+                            "type": "message",
+                            "id": "m-new",
+                            "timestamp": "2026-11-20T10:05:00Z",
+                            "message": {
+                                "role": "user",
+                                "attribution": "user",
+                                "content": "Fresh",
+                            },
+                        }
+                    ),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        st_f2 = ingest_omp(conn, config={}, roots=[omp_root])
+        assert st_f2.kept == 1
+        wm_after = conn.execute(
+            "SELECT watermark FROM ingest_files WHERE path = ?", (str(fpath),)
+        ).fetchone()[0]
+        assert wm_after is None
+
+        rows = {
+            r["native_id"]: r["text"]
+            for r in conn.execute("SELECT native_id, text FROM events").fetchall()
+        }
+        assert rows["omp-inc:m1"] == "Part one\nPart two"
+        assert rows["omp-inc:m2"] == "Appended turn"
+        assert rows["omp-fresh:m-new"] == "Fresh"
+    finally:
+        conn.close()
+
+
+def test_decisions_non_git_allow_path_and_symlink_intermediate_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn = _open_store(tmp_path, monkeypatch)
+    try:
+        walk_root = tmp_path / "plain_workspace"
+
+        # 1. Plain non-git directory (no .git ancestor anywhere inside tmp_path) is allowed
+        plain_hack = walk_root / "my-project" / "hack"
+        plain_hack.mkdir(parents=True)
+        (plain_hack / "review-decisions.json").write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "decisions": [
+                        {
+                            "fingerprint": "fp-nongit",
+                            "file": "a.py",
+                            "line": 1,
+                            "category": "QA",
+                            "skill": "pr-review",
+                            "decision": "Keep validation",
+                            "description_snippet": "Check bounds",
+                            "decided_at": "2026-11-20T10:00:00Z",
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        # 2. Symlinked intermediate directory (hack -> real_dir) must be skipped
+        real_dir = tmp_path / "external_real_hack"
+        real_dir.mkdir(parents=True)
+        (real_dir / "review-decisions.json").write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "decisions": [
+                        {
+                            "fingerprint": "fp-symdir",
+                            "file": "b.py",
+                            "line": 2,
+                            "category": "Security",
+                            "skill": "pr-review",
+                            "decision": "Must not ingest via symlinked dir",
+                            "description_snippet": "Symlink dir",
+                            "decided_at": "2026-11-20T10:01:00Z",
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        sym_proj = walk_root / "sym-project"
+        sym_proj.mkdir(parents=True)
+        os.symlink(real_dir, sym_proj / "hack")
+
+        stats = ingest_decisions(conn, config={}, roots=[walk_root])
+        assert stats.kept == 1
+        rows = conn.execute("SELECT text, cwd FROM events").fetchall()
+        assert len(rows) == 1
+        assert rows[0]["text"] == "Keep validation"
+        assert rows[0]["cwd"] == str(walk_root / "my-project")
+    finally:
+        conn.close()

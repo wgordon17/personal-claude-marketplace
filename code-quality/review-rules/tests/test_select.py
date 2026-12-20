@@ -164,28 +164,6 @@ def _rule_yaml(
     return yaml.safe_dump(payload, sort_keys=False)
 
 
-def _init_git_checkout(
-    path: Path, *, remote_origin: str | None = None, remote_upstream: str | None = None
-) -> None:
-    path.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["git", "init", "-b", "feat/demo", str(path)], check=True, capture_output=True)
-    subprocess.run(["git", "-C", str(path), "config", "user.email", "t@example.com"], check=True)
-    subprocess.run(["git", "-C", str(path), "config", "user.name", "Test"], check=True)
-    (path / "README.md").write_text("hi\n", encoding="utf-8")
-    subprocess.run(["git", "-C", str(path), "add", "README.md"], check=True)
-    subprocess.run(
-        ["git", "-C", str(path), "commit", "-m", "init"], check=True, capture_output=True
-    )
-    if remote_origin is not None:
-        subprocess.run(
-            ["git", "-C", str(path), "remote", "add", "origin", remote_origin], check=True
-        )
-    if remote_upstream is not None:
-        subprocess.run(
-            ["git", "-C", str(path), "remote", "add", "upstream", remote_upstream], check=True
-        )
-
-
 class TestReviewerAliasesAndSkillContracts:
     def test_reviewer_aliases_match_skill_docs_and_schema(self) -> None:
         schema = json.loads(_SCHEMA_PATH.read_text(encoding="utf-8"))
@@ -320,9 +298,11 @@ class TestSharedHelpers:
         parsed = read_rule_yaml(rule_file)
         assert parsed["id"] == "r-sample"
 
-    def test_run_git_ceiling_false_discovers_parent_repo(self, tmp_path: Path) -> None:
+    def test_run_git_ceiling_false_discovers_parent_repo(
+        self, tmp_path: Path, init_git_repo: Any
+    ) -> None:
         repo = tmp_path / "repo"
-        _init_git_checkout(repo, remote_origin="git@github.com:org/demo.git")
+        init_git_repo(repo, remote_origin="git@github.com:org/demo.git")
         subdir = repo / "a" / "b"
         subdir.mkdir(parents=True)
         assert run_git(subdir, ["rev-parse", "--show-toplevel"], ceiling=True).returncode != 0
@@ -765,9 +745,11 @@ class TestRender:
 
 
 class TestDegradeAndPersistence:
-    def test_resolve_repo_prefers_upstream_across_ssh_and_https(self, tmp_path: Path) -> None:
+    def test_resolve_repo_prefers_upstream_across_ssh_and_https(
+        self, tmp_path: Path, init_git_repo: Any
+    ) -> None:
         r_fork = tmp_path / "fork"
-        _init_git_checkout(
+        init_git_repo(
             r_fork,
             remote_origin="git@github.com:forkuser/my-repo.git",
             remote_upstream="https://user:secret-tok@github.com/osac-project/my-repo.git",
@@ -775,11 +757,11 @@ class TestDegradeAndPersistence:
         assert resolve_repo(r_fork) == "osac-project/my-repo"
 
         r_ssh_scheme = tmp_path / "ssh_scheme"
-        _init_git_checkout(r_ssh_scheme, remote_origin="ssh://git@github.com/org/proj.git")
+        init_git_repo(r_ssh_scheme, remote_origin="ssh://git@github.com/org/proj.git")
         assert resolve_repo(r_ssh_scheme) == "org/proj"
 
         r_local = tmp_path / "local"
-        _init_git_checkout(r_local, remote_origin=str(tmp_path / "bare.git"))
+        init_git_repo(r_local, remote_origin=str(tmp_path / "bare.git"))
         assert resolve_repo(r_local) is None
 
         assert parse_remote_url("git@github.com:owner/repo.git") == "owner/repo"
@@ -787,9 +769,11 @@ class TestDegradeAndPersistence:
         assert parse_remote_url("/local/path") is None
         assert parse_remote_url("https://[broken/owner/repo") is None
 
-    def test_resolve_repo_local_upstream_falls_back_to_origin(self, tmp_path: Path) -> None:
+    def test_resolve_repo_local_upstream_falls_back_to_origin(
+        self, tmp_path: Path, init_git_repo: Any
+    ) -> None:
         r_fallback = tmp_path / "local-upstream-fallback"
-        _init_git_checkout(
+        init_git_repo(
             r_fallback,
             remote_origin="git@github.com:org/real-repo.git",
             remote_upstream=str(tmp_path / "local-upstream.git"),
@@ -840,11 +824,15 @@ class TestDegradeAndPersistence:
             conn.close()
 
     def test_unreadable_files_from_and_missing_rules_repo_degrade_exit_0(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        init_git_repo: Any,
     ) -> None:
         _set_env(monkeypatch, tmp_path)
         checkout = tmp_path / "checkout"
-        _init_git_checkout(checkout, remote_origin="git@github.com:org/app.git")
+        init_git_repo(checkout, remote_origin="git@github.com:org/app.git")
 
         # Missing --files-from
         rc = main(
@@ -1029,7 +1017,11 @@ class TestDegradeAndPersistence:
         )
 
     def test_happy_path_writes_loaded_and_verifier_and_sanitizes_fetch_err(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, rules_repo: RulesRepo
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        rules_repo: RulesRepo,
+        init_git_repo: Any,
     ) -> None:
         store_dir = _set_env(monkeypatch, tmp_path, rules_repo_path=rules_repo.path)
         ensure_store_dir(store_dir)
@@ -1038,7 +1030,7 @@ class TestDegradeAndPersistence:
         os.chmod(scratch_dir, 0o700)
 
         checkout = tmp_path / "checkout"
-        _init_git_checkout(checkout, remote_origin="git@github.com:org/app.git")
+        init_git_repo(checkout, remote_origin="git@github.com:org/app.git")
         files_list = tmp_path / "files.txt"
         files_list.write_text("src/main.py\n", encoding="utf-8")
 
@@ -1194,7 +1186,7 @@ class TestDegradeAndPersistence:
         assert res_file["banner"].startswith("rules: unavailable (")
 
     def test_cli_subprocess_select_no_fetch_json(
-        self, tmp_path: Path, rules_repo: RulesRepo
+        self, tmp_path: Path, rules_repo: RulesRepo, init_git_repo: Any
     ) -> None:
         rules_repo.commit_file(
             "rules/r-helm-image-param.yaml",
@@ -1207,7 +1199,7 @@ class TestDegradeAndPersistence:
             ),
         )
         checkout = tmp_path / "app-checkout"
-        _init_git_checkout(checkout, remote_origin="git@github.com:org/app.git")
+        init_git_repo(checkout, remote_origin="git@github.com:org/app.git")
         files_list = tmp_path / "changed.txt"
         files_list.write_text("charts/demo/templates/deploy.yaml\n", encoding="utf-8")
 

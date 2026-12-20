@@ -8,7 +8,7 @@ import os
 import sqlite3
 import stat
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -16,7 +16,14 @@ from typing import Any, Literal
 
 from review_rules import select
 from review_rules.paths import StoreInsecure
-from review_rules.redact import CC_NOISE_RE, convert_pasted_content, hash_form, redact_event
+from review_rules.redact import (
+    CC_NOISE_RE,
+    convert_pasted_content,
+    hash_form,
+    normalize_hash_whitespace,
+    redact_and_hash_form,
+    strip_system_reminders,
+)
 
 __all__ = [
     "CC_NOISE_RE",
@@ -26,6 +33,7 @@ __all__ = [
     "SOURCE_PRIORITY",
     "IngestStats",
     "RepoResolver",
+    "discover_depth2_jsonl_files",
     "epoch_ms_to_utc_iso",
     "get_file_state",
     "get_watermark",
@@ -37,6 +45,7 @@ __all__ = [
     "read_incremental_jsonl_lines",
     "set_file_state",
     "since_to_epoch",
+    "stream_incremental_jsonl_lines",
     "upsert_thread_state",
     "utc_now_iso",
 ]
@@ -310,11 +319,56 @@ def set_file_state(
     )
 
 
-def read_incremental_jsonl_lines(
+def discover_depth2_jsonl_files(
+    roots: Sequence[Path],
+    *,
+    since_epoch: float | None = None,
+    exclude_substring: str | None = None,
+) -> list[Path]:
+    """Discover non-symlink depth-2 *.jsonl files under roots (skipping deeper subdirs)."""
+    files: list[Path] = []
+    for root in roots:
+        try:
+            st = os.lstat(root)
+        except OSError:
+            continue
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            continue
+        with os.scandir(root) as subdir_entries:
+            for subdir in sorted(subdir_entries, key=lambda e: e.name):
+                if subdir.is_symlink() or not subdir.is_dir(follow_symlinks=False):
+                    continue
+                if exclude_substring and exclude_substring in subdir.name:
+                    continue
+                with os.scandir(subdir.path) as file_entries:
+                    for entry in sorted(file_entries, key=lambda e: e.name):
+                        if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
+                            continue
+                        if not entry.name.endswith(".jsonl"):
+                            continue
+                        if exclude_substring and exclude_substring in entry.name:
+                            continue
+                        if since_epoch is not None:
+                            try:
+                                fst = entry.stat(follow_symlinks=False)
+                            except OSError:
+                                continue
+                            if fst.st_mtime < since_epoch:
+                                continue
+                        files.append(Path(entry.path))
+    return files
+
+
+def stream_incremental_jsonl_lines(
     path: Path,
     start_offset: int,
-) -> tuple[list[bytes], int, int, float]:
-    """Read complete newline-terminated lines from start_offset without following symlinks."""
+    on_line: Callable[[bytes], bool | None],
+) -> tuple[int, int, int, float]:
+    """Stream complete newline-terminated lines from start_offset without following symlinks.
+
+    Passes each complete line (without trailing LF/CRLF) to ``on_line``. If ``on_line``
+    returns ``False``, streaming stops early. Returns ``(lines_emitted, new_offset, size, mtime)``.
+    """
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(path, flags)
@@ -331,23 +385,57 @@ def read_incremental_jsonl_lines(
         offset = 0 if size < start_offset else max(0, start_offset)
         if offset > 0:
             os.lseek(fd, offset, os.SEEK_SET)
-        chunks: list[bytes] = []
-        while True:
+
+        emitted = 0
+        new_offset = offset
+        carry = bytearray()
+        stop = False
+        while not stop:
             chunk = os.read(fd, 65_536)
             if not chunk:
                 break
-            chunks.append(chunk)
-        buf = b"".join(chunks)
+            carry.extend(chunk)
+            search_pos = 0
+            while True:
+                nl = carry.find(b"\n", search_pos)
+                if nl == -1:
+                    break
+                raw_line = bytes(carry[search_pos:nl])
+                if raw_line.endswith(b"\r"):
+                    raw_line = raw_line[:-1]
+                new_offset += nl - search_pos + 1
+                search_pos = nl + 1
+                emitted += 1
+                if on_line(raw_line) is False:
+                    stop = True
+                    break
+            if search_pos > 0:
+                del carry[:search_pos]
+        return emitted, new_offset, size, mtime
     finally:
         os.close(fd)
 
-    last_nl = buf.rfind(b"\n")
-    if last_nl == -1:
-        return [], offset, size, mtime
 
-    complete = buf[: last_nl + 1]
-    new_offset = offset + last_nl + 1
-    return complete.splitlines(), new_offset, size, mtime
+def read_incremental_jsonl_lines(
+    path: Path,
+    start_offset: int,
+) -> tuple[list[bytes], int, int, float]:
+    """Read complete newline-terminated lines from start_offset without following symlinks."""
+    lines: list[bytes] = []
+
+    def _collect(line: bytes) -> None:
+        lines.append(line)
+
+    _, new_offset, size, mtime = stream_incremental_jsonl_lines(path, start_offset, _collect)
+    return lines, new_offset, size, mtime
+
+
+def _hash_form_stored_text(stored_text: str) -> str:
+    """Compute hash_form for already-redacted DB text without redundant redaction."""
+    stripped = strip_system_reminders(stored_text)
+    if stripped == stored_text and convert_pasted_content(stripped) == stored_text:
+        return normalize_hash_whitespace(stored_text)
+    return hash_form(stored_text)
 
 
 def _related_session_ids(conn: sqlite3.Connection, session_id: str | None) -> set[str]:
@@ -430,20 +518,23 @@ def _find_merge_candidate(
         matches: list[tuple[float, int, int, sqlite3.Row]] = []
         for idx, cand in enumerate(rows):
             cand_dt = parse_utc_timestamp(cand["ts"])
+            both_ts = incoming_dt is not None and cand_dt is not None
             if cand["text_sha256"] == text_sha256:
-                if incoming_dt is not None and cand_dt is not None:
-                    delta = abs((incoming_dt - cand_dt).total_seconds())
+                # Gate exact-hash cross-source merges by the 120s window when both timestamps
+                # exist so repeated identical prompts minutes apart do not falsely collapse.
+                if both_ts:
+                    delta = abs((incoming_dt - cand_dt).total_seconds())  # type: ignore[operator]
                     if delta > _MERGE_WINDOW_SECONDS:
                         continue
                 else:
                     delta = _MERGE_WINDOW_SECONDS + 1.0
                 matches.append((delta, 0, idx, cand))
-            elif incoming_dt is not None and cand_dt is not None:
-                delta = abs((incoming_dt - cand_dt).total_seconds())
+            elif both_ts:
+                delta = abs((incoming_dt - cand_dt).total_seconds())  # type: ignore[operator]
                 if (
                     delta <= _MERGE_WINDOW_SECONDS
                     and inc_prefix
-                    and hash_form(str(cand["text"]))[:_PREFIX_LEN] == inc_prefix
+                    and _hash_form_stored_text(str(cand["text"]))[:_PREFIX_LEN] == inc_prefix
                 ):
                     matches.append((delta, 1, idx, cand))
         if matches:
@@ -457,22 +548,26 @@ def _find_merge_candidate(
         if source == "claude_code":
             rows = conn.execute(
                 """
-                SELECT * FROM events
-                WHERE (
-                    source = 'dev_guard'
-                    OR EXISTS (
-                        SELECT 1 FROM event_aliases ea
-                        WHERE ea.event_id = events.event_id AND ea.source = 'dev_guard'
-                    )
+                SELECT * FROM (
+                    SELECT rowid AS _rid, * FROM events
+                    WHERE source = 'dev_guard'
+                      AND kind = 'decision'
+                      AND text_sha256 = ?
+                      AND repo IS NOT NULL
+                      AND LOWER(repo) = LOWER(?)
+                    UNION
+                    SELECT e.rowid AS _rid, e.* FROM event_aliases ea
+                    JOIN events e ON e.event_id = ea.event_id
+                    WHERE ea.source = 'dev_guard'
+                      AND e.kind = 'decision'
+                      AND e.text_sha256 = ?
+                      AND NOT (e.source = 'claude_code' AND e.native_id = ?)
+                      AND e.repo IS NOT NULL
+                      AND LOWER(e.repo) = LOWER(?)
                 )
-                  AND kind = 'decision'
-                  AND NOT (source = 'claude_code' AND native_id = ?)
-                  AND repo IS NOT NULL
-                  AND LOWER(repo) = LOWER(?)
-                  AND text_sha256 = ?
-                ORDER BY rowid ASC
+                ORDER BY _rid ASC
                 """,
-                (native_id, repo, text_sha256),
+                (text_sha256, repo, text_sha256, native_id, repo),
             ).fetchall()
         else:
             rows = conn.execute(
@@ -504,6 +599,222 @@ def _find_merge_candidate(
     return None
 
 
+@dataclass(frozen=True)
+class _NormalizedEvent:
+    event_id: str
+    source: str
+    native_id: str
+    session_id: str | None
+    ts: str | None
+    cwd: str | None
+    repo: str | None
+    branch: str | None
+    pr_url: str | None
+    author: str | None
+    author_class: str
+    kind: str
+    text: str
+    text_sha256: str
+    hform: str
+    thread_state: str | None
+    ingested_at: str
+
+
+def _lookup_existing_event_id(conn: sqlite3.Connection, source: str, native_id: str) -> str | None:
+    existing_ev = conn.execute(
+        "SELECT event_id FROM events WHERE source = ? AND native_id = ?",
+        (source, native_id),
+    ).fetchone()
+    if existing_ev is not None:
+        return str(existing_ev["event_id"])
+    alias_row = conn.execute(
+        "SELECT event_id FROM event_aliases WHERE source = ? AND native_id = ?",
+        (source, native_id),
+    ).fetchone()
+    return str(alias_row["event_id"]) if alias_row is not None else None
+
+
+def _apply_redecision_update(
+    conn: sqlite3.Connection,
+    target_id: str,
+    ev: _NormalizedEvent,
+    stats: IngestStats | None,
+) -> Literal["kept", "duplicate"]:
+    target = conn.execute(
+        "SELECT event_id, ts FROM events WHERE event_id = ?",
+        (target_id,),
+    ).fetchone()
+    if target is None:
+        return "duplicate"
+    inc_dt = parse_utc_timestamp(ev.ts)
+    ex_dt = parse_utc_timestamp(target["ts"])
+    if inc_dt is not None and (ex_dt is None or inc_dt > ex_dt):
+        conn.execute(
+            """
+            UPDATE events
+            SET text = ?, text_sha256 = ?, thread_state = ?, ts = ?
+            WHERE event_id = ?
+            """,
+            (ev.text, ev.text_sha256, ev.thread_state, ev.ts, target_id),
+        )
+        if stats is not None:
+            stats.kept += 1
+        return "kept"
+    return "duplicate"
+
+
+def _resolve_merged_kind_and_state(
+    ev: _NormalizedEvent,
+    cand: sqlite3.Row,
+    *,
+    inc_prio: int,
+    cand_prio: int,
+    is_redecision_cc: bool,
+) -> tuple[str, Any]:
+    cand_source = str(cand["source"])
+    cand_kind = str(cand["kind"])
+    cand_ts_state = cand["thread_state"]
+    if (
+        {ev.source, cand_source} == {"dev_guard", "claude_code"}
+        and {ev.kind, cand_kind} == {"decision", "answer"}
+    ) or is_redecision_cc:
+        merged_state = (
+            ev.thread_state
+            if ev.source == "dev_guard" and ev.thread_state is not None
+            else (cand_ts_state if cand_ts_state is not None else ev.thread_state)
+        )
+        return "decision", merged_state
+    if inc_prio > cand_prio:
+        return ev.kind, (ev.thread_state if ev.thread_state is not None else cand_ts_state)
+    return cand_kind, (cand_ts_state if cand_ts_state is not None else ev.thread_state)
+
+
+def _merge_into_candidate(
+    conn: sqlite3.Connection,
+    ev: _NormalizedEvent,
+    cand: sqlite3.Row,
+) -> None:
+    cand_id = str(cand["event_id"])
+    cand_source = str(cand["source"])
+    cand_native_id = str(cand["native_id"])
+    inc_prio = SOURCE_PRIORITY.get(ev.source, 0)
+    cand_prio = SOURCE_PRIORITY.get(cand_source, 0)
+    merged_ac = _merge_author_class(
+        ev.source, ev.author_class, cand_source, str(cand["author_class"])
+    )
+    is_redecision_cc = (
+        ev.source == "claude_code"
+        and ev.kind == "answer"
+        and cand_source == "claude_code"
+        and str(cand["kind"]) == "decision"
+    )
+    merged_kind, merged_ts_state = _resolve_merged_kind_and_state(
+        ev,
+        cand,
+        inc_prio=inc_prio,
+        cand_prio=cand_prio,
+        is_redecision_cc=is_redecision_cc,
+    )
+
+    if inc_prio > cand_prio or is_redecision_cc:
+        conn.execute(
+            "INSERT OR IGNORE INTO event_aliases (source, native_id, event_id) VALUES (?, ?, ?)",
+            (cand_source, cand_native_id, cand_id),
+        )
+        conn.execute(
+            """
+            UPDATE events
+            SET source = ?, native_id = ?, session_id = ?, kind = ?,
+                author_class = ?, ts = ?, text = ?, text_sha256 = ?,
+                pr_url = ?, branch = ?, repo = ?, cwd = ?, thread_state = ?
+            WHERE event_id = ?
+            """,
+            (
+                ev.source,
+                ev.native_id,
+                _pick_session_id(ev.session_id, cand["session_id"]),
+                merged_kind,
+                merged_ac,
+                ev.ts or cand["ts"],
+                ev.text,
+                ev.text_sha256,
+                ev.pr_url if ev.pr_url is not None else cand["pr_url"],
+                ev.branch if ev.branch is not None else cand["branch"],
+                ev.repo if ev.repo is not None else cand["repo"],
+                ev.cwd if ev.cwd is not None else cand["cwd"],
+                merged_ts_state,
+                cand_id,
+            ),
+        )
+        return
+
+    conn.execute(
+        """
+        UPDATE events
+        SET session_id = ?, kind = ?, author_class = ?, ts = ?,
+            pr_url = ?, branch = ?, repo = ?, cwd = ?, thread_state = ?
+        WHERE event_id = ?
+        """,
+        (
+            _pick_session_id(cand["session_id"], ev.session_id),
+            merged_kind,
+            merged_ac,
+            cand["ts"] or ev.ts,
+            cand["pr_url"] if cand["pr_url"] is not None else ev.pr_url,
+            cand["branch"] if cand["branch"] is not None else ev.branch,
+            cand["repo"] if cand["repo"] is not None else ev.repo,
+            cand["cwd"] if cand["cwd"] is not None else ev.cwd,
+            merged_ts_state,
+            cand_id,
+        ),
+    )
+    conn.execute(
+        "INSERT OR IGNORE INTO event_aliases (source, native_id, event_id) VALUES (?, ?, ?)",
+        (ev.source, ev.native_id, cand_id),
+    )
+
+
+def _normalize_incoming_event(
+    row: Mapping[str, Any],
+    stats: IngestStats | None,
+) -> _NormalizedEvent | None:
+    raw_text = row.get("text")
+    if not isinstance(raw_text, str) or not raw_text.strip():
+        return None
+    redacted, hform = redact_and_hash_form(raw_text)
+    if redacted.action == "drop":
+        if stats is not None:
+            stats.dropped_by_redaction += 1
+        return None
+    if not redacted.text.strip() or not hform:
+        return None
+
+    source = str(row["source"])
+    native_id = str(row["native_id"])
+    return _NormalizedEvent(
+        event_id=str(
+            row.get("event_id")
+            or ("ev-" + hashlib.sha256(f"{source}:{native_id}".encode()).hexdigest()[:16])
+        ),
+        source=source,
+        native_id=native_id,
+        session_id=str(row["session_id"]) if row.get("session_id") is not None else None,
+        ts=str(row["ts"]) if row.get("ts") is not None else None,
+        cwd=str(row["cwd"]) if row.get("cwd") is not None else None,
+        repo=str(row["repo"]) if row.get("repo") is not None else None,
+        branch=normalize_branch(row.get("branch")),
+        pr_url=str(row["pr_url"]) if row.get("pr_url") is not None else None,
+        author=str(row["author"]) if row.get("author") is not None else None,
+        author_class=str(row.get("author_class") or "owner"),
+        kind=str(row["kind"]),
+        text=redacted.text,
+        text_sha256=hashlib.sha256(hform.encode("utf-8")).hexdigest(),
+        hform=hform,
+        thread_state=str(row["thread_state"]) if row.get("thread_state") is not None else None,
+        ingested_at=str(row.get("ingested_at") or utc_now_iso()),
+    )
+
+
 def ingest_event(
     conn: sqlite3.Connection,
     row: Mapping[str, Any],
@@ -512,183 +823,30 @@ def ingest_event(
     stats: IngestStats | None = None,
 ) -> Literal["kept", "merged", "duplicate", "dropped"]:
     """Redact, deduplicate/merge across sources, and insert an event row."""
-    raw_text = row.get("text")
-    if not isinstance(raw_text, str) or not raw_text.strip():
+    ev = _normalize_incoming_event(row, stats)
+    if ev is None:
         return "dropped"
 
-    fenced = convert_pasted_content(raw_text)
-    redacted = redact_event(fenced)
-    if redacted.action == "drop":
-        if stats is not None:
-            stats.dropped_by_redaction += 1
-        return "dropped"
-
-    text = redacted.text
-    hform = hash_form(fenced)
-    if not text.strip() or not hform:
-        return "dropped"
-
-    source = str(row["source"])
-    native_id = str(row["native_id"])
-    text_sha256 = hashlib.sha256(hform.encode("utf-8")).hexdigest()
-    event_id = str(
-        row.get("event_id")
-        or ("ev-" + hashlib.sha256(f"{source}:{native_id}".encode()).hexdigest()[:16])
-    )
-    session_id = str(row["session_id"]) if row.get("session_id") is not None else None
-    ts = str(row["ts"]) if row.get("ts") is not None else None
-    cwd = str(row["cwd"]) if row.get("cwd") is not None else None
-    repo = str(row["repo"]) if row.get("repo") is not None else None
-    branch = normalize_branch(row.get("branch"))
-    pr_url = str(row["pr_url"]) if row.get("pr_url") is not None else None
-    author = str(row["author"]) if row.get("author") is not None else None
-    author_class = str(row.get("author_class") or "owner")
-    kind = str(row["kind"])
-    thread_state = str(row["thread_state"]) if row.get("thread_state") is not None else None
-    ingested_at = str(row.get("ingested_at") or utc_now_iso())
-
-    existing_ev = conn.execute(
-        "SELECT event_id FROM events WHERE source = ? AND native_id = ?",
-        (source, native_id),
-    ).fetchone()
-    existing_target_id: str | None = str(existing_ev["event_id"]) if existing_ev else None
-    if existing_target_id is None:
-        alias_row = conn.execute(
-            "SELECT event_id FROM event_aliases WHERE source = ? AND native_id = ?",
-            (source, native_id),
-        ).fetchone()
-        if alias_row is not None:
-            existing_target_id = str(alias_row["event_id"])
-
+    existing_target_id = _lookup_existing_event_id(conn, ev.source, ev.native_id)
     if existing_target_id is not None:
         if not allow_redecision:
             return "duplicate"
-        target = conn.execute(
-            "SELECT event_id, ts FROM events WHERE event_id = ?",
-            (existing_target_id,),
-        ).fetchone()
-        if target is None:
-            return "duplicate"
-        inc_dt = parse_utc_timestamp(ts)
-        ex_dt = parse_utc_timestamp(target["ts"])
-        if inc_dt is not None and (ex_dt is None or inc_dt > ex_dt):
-            conn.execute(
-                """
-                UPDATE events
-                SET text = ?, text_sha256 = ?, thread_state = ?, ts = ?
-                WHERE event_id = ?
-                """,
-                (text, text_sha256, thread_state, ts, existing_target_id),
-            )
-            if stats is not None:
-                stats.kept += 1
-            return "kept"
-        return "duplicate"
+        return _apply_redecision_update(conn, existing_target_id, ev, stats)
 
-    if source in MERGEABLE_SESSION_SOURCES or source == "dev_guard":
+    if ev.source in MERGEABLE_SESSION_SOURCES or ev.source == "dev_guard":
         cand = _find_merge_candidate(
             conn,
-            source=source,
-            native_id=native_id,
-            kind=kind,
-            session_id=session_id,
-            repo=repo,
-            ts=ts,
-            hform=hform,
-            text_sha256=text_sha256,
+            source=ev.source,
+            native_id=ev.native_id,
+            kind=ev.kind,
+            session_id=ev.session_id,
+            repo=ev.repo,
+            ts=ev.ts,
+            hform=ev.hform,
+            text_sha256=ev.text_sha256,
         )
         if cand is not None:
-            cand_id = str(cand["event_id"])
-            cand_source = str(cand["source"])
-            cand_native_id = str(cand["native_id"])
-            cand_kind = str(cand["kind"])
-            cand_ac = str(cand["author_class"])
-            cand_ts_state = cand["thread_state"]
-
-            inc_prio = SOURCE_PRIORITY.get(source, 0)
-            cand_prio = SOURCE_PRIORITY.get(cand_source, 0)
-            merged_ac = _merge_author_class(source, author_class, cand_source, cand_ac)
-
-            is_redecision_cc = (
-                source == "claude_code"
-                and kind == "answer"
-                and cand_source == "claude_code"
-                and cand_kind == "decision"
-            )
-            if (
-                {source, cand_source} == {"dev_guard", "claude_code"}
-                and {kind, cand_kind} == {"decision", "answer"}
-            ) or is_redecision_cc:
-                merged_kind = "decision"
-                if source == "dev_guard":
-                    merged_ts_state = thread_state if thread_state is not None else cand_ts_state
-                else:
-                    merged_ts_state = cand_ts_state if cand_ts_state is not None else thread_state
-            elif inc_prio > cand_prio:
-                merged_kind = kind
-                merged_ts_state = thread_state if thread_state is not None else cand_ts_state
-            else:
-                merged_kind = cand_kind
-                merged_ts_state = cand_ts_state if cand_ts_state is not None else thread_state
-
-            if inc_prio > cand_prio or is_redecision_cc:
-                conn.execute(
-                    "INSERT OR IGNORE INTO event_aliases (source, native_id, event_id) "
-                    "VALUES (?, ?, ?)",
-                    (cand_source, cand_native_id, cand_id),
-                )
-                conn.execute(
-                    """
-                    UPDATE events
-                    SET source = ?, native_id = ?, session_id = ?, kind = ?,
-                        author_class = ?, ts = ?, text = ?, text_sha256 = ?,
-                        pr_url = ?, branch = ?, repo = ?, cwd = ?, thread_state = ?
-                    WHERE event_id = ?
-                    """,
-                    (
-                        source,
-                        native_id,
-                        _pick_session_id(session_id, cand["session_id"]),
-                        merged_kind,
-                        merged_ac,
-                        ts or cand["ts"],
-                        text,
-                        text_sha256,
-                        pr_url if pr_url is not None else cand["pr_url"],
-                        branch if branch is not None else cand["branch"],
-                        repo if repo is not None else cand["repo"],
-                        cwd if cwd is not None else cand["cwd"],
-                        merged_ts_state,
-                        cand_id,
-                    ),
-                )
-            else:
-                conn.execute(
-                    """
-                    UPDATE events
-                    SET session_id = ?, kind = ?, author_class = ?, ts = ?,
-                        pr_url = ?, branch = ?, repo = ?, cwd = ?, thread_state = ?
-                    WHERE event_id = ?
-                    """,
-                    (
-                        _pick_session_id(cand["session_id"], session_id),
-                        merged_kind,
-                        merged_ac,
-                        cand["ts"] or ts,
-                        cand["pr_url"] if cand["pr_url"] is not None else pr_url,
-                        cand["branch"] if cand["branch"] is not None else branch,
-                        cand["repo"] if cand["repo"] is not None else repo,
-                        cand["cwd"] if cand["cwd"] is not None else cwd,
-                        merged_ts_state,
-                        cand_id,
-                    ),
-                )
-                conn.execute(
-                    "INSERT OR IGNORE INTO event_aliases (source, native_id, event_id) "
-                    "VALUES (?, ?, ?)",
-                    (source, native_id, cand_id),
-                )
-
+            _merge_into_candidate(conn, ev, cand)
             if stats is not None:
                 stats.merged += 1
             return "merged"
@@ -701,22 +859,22 @@ def ingest_event(
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
-            event_id,
-            source,
-            native_id,
-            session_id,
-            ts,
-            cwd,
-            repo,
-            branch,
-            pr_url,
-            author,
-            author_class,
-            kind,
-            text,
-            text_sha256,
-            thread_state,
-            ingested_at,
+            ev.event_id,
+            ev.source,
+            ev.native_id,
+            ev.session_id,
+            ev.ts,
+            ev.cwd,
+            ev.repo,
+            ev.branch,
+            ev.pr_url,
+            ev.author,
+            ev.author_class,
+            ev.kind,
+            ev.text,
+            ev.text_sha256,
+            ev.thread_state,
+            ev.ingested_at,
         ),
     )
     if cur.rowcount > 0:

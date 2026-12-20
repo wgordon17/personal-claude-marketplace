@@ -12,6 +12,7 @@ import statistics
 import subprocess
 import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -75,37 +76,6 @@ def _fetch_events(db_path: Path) -> list[sqlite3.Row]:
         conn.close()
 
 
-def _init_git_repo(repo_dir: Path, branch: str = "feat/demo") -> None:
-    repo_dir.mkdir(parents=True, exist_ok=True)
-    subprocess.run(
-        ["git", "init", "-b", branch, str(repo_dir)],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    subprocess.run(
-        ["git", "-C", str(repo_dir), "config", "user.email", "test@example.com"],
-        check=True,
-        capture_output=True,
-    )
-    subprocess.run(
-        ["git", "-C", str(repo_dir), "config", "user.name", "Test User"],
-        check=True,
-        capture_output=True,
-    )
-    (repo_dir / "README.md").write_text("hi\n", encoding="utf-8")
-    subprocess.run(
-        ["git", "-C", str(repo_dir), "add", "README.md"],
-        check=True,
-        capture_output=True,
-    )
-    subprocess.run(
-        ["git", "-C", str(repo_dir), "commit", "-m", "init"],
-        check=True,
-        capture_output=True,
-    )
-
-
 @pytest.fixture(scope="session", autouse=True)
 def _warm_uv_script_cache(tmp_path_factory: pytest.TempPathFactory) -> None:
     tmp_dir = tmp_path_factory.mktemp("hook_warmup")
@@ -118,10 +88,10 @@ def _warm_uv_script_cache(tmp_path_factory: pytest.TempPathFactory) -> None:
     assert res.stdout == b""
 
 
-def test_normal_prompt_in_git_checkout_and_slash_kind(tmp_path: Path) -> None:
+def test_normal_prompt_in_git_checkout_and_slash_kind(tmp_path: Path, init_git_repo: Any) -> None:
     db_path = _init_db(tmp_path)
     repo_dir = tmp_path / "repo"
-    _init_git_repo(repo_dir, branch="feat/capture-test")
+    init_git_repo(repo_dir, branch="feat/capture-test")
 
     res = _run_hook(
         json.dumps(
@@ -169,12 +139,12 @@ def test_normal_prompt_in_git_checkout_and_slash_kind(tmp_path: Path) -> None:
     assert r2["text"] == "/pr-review 42"
 
 
-def test_detached_head_worktree_and_symlink_dot_git(tmp_path: Path) -> None:
+def test_detached_head_worktree_and_symlink_dot_git(tmp_path: Path, init_git_repo: Any) -> None:
     db_path = _init_db(tmp_path)
 
     # Detached HEAD
     detached_repo = tmp_path / "detached"
-    _init_git_repo(detached_repo, branch="main")
+    init_git_repo(detached_repo, branch="main")
     subprocess.run(
         ["git", "-C", str(detached_repo), "checkout", "--detach"],
         check=True,
@@ -480,13 +450,72 @@ def test_redact_load_relative_to_file_and_capture_opt_out(tmp_path: Path) -> Non
     assert res_pair.returncode == 0 and res_pair.stdout == b""
     assert len(_fetch_events(db_path)) == 1
 
-    # REVIEW_RULES_CAPTURE=0 is a no-op
+    # REVIEW_RULES_CAPTURE=0 is a no-op (must write neither DB row nor spool entry)
     res_off = _run_hook(
         json.dumps({"session_id": "s-rel", "prompt_id": "r2", "prompt": "Disabled"}),
         db_path=db_path,
         extra_env={"REVIEW_RULES_CAPTURE": "0"},
     )
     assert res_off.returncode == 0 and res_off.stdout == b""
+    assert len(_fetch_events(db_path)) == 1
+    assert not (db_path.parent / "spool.jsonl").exists()
+
+
+def test_missing_db_spools_0600_insecure_spool_lock_and_redaction_drop(tmp_path: Path) -> None:
+    # 1. Missing DB inside valid 0700 store dir spools to 0600 spool.jsonl
+    store_missing = tmp_path / "missing_db_store"
+    store_missing.mkdir(mode=0o700)
+    os.chmod(store_missing, 0o700)
+    missing_db = store_missing / "review.db"
+    res = _run_hook(
+        json.dumps({"session_id": "s-miss", "prompt_id": "m1", "prompt": "Spool without DB"}),
+        db_path=missing_db,
+    )
+    assert res.returncode == 0 and res.stdout == b""
+    spool = store_missing / "spool.jsonl"
+    assert spool.is_file()
+    assert stat.S_IMODE(os.lstat(spool).st_mode) == 0o600
+    lines = [json.loads(line) for line in spool.read_text(encoding="utf-8").splitlines() if line]
+    assert len(lines) == 1
+    assert lines[0]["native_id"] == "s-miss:m1"
+    assert lines[0]["text"] == "Spool without DB"
+
+    # 2. Insecure spool.lock (0644 and symlink) refuses to write spool.jsonl
+    for mode_kind in ("world_readable", "symlink"):
+        bad_dir = tmp_path / f"bad_lock_{mode_kind}"
+        bad_dir.mkdir(mode=0o700)
+        os.chmod(bad_dir, 0o700)
+        lock_file = bad_dir / "spool.lock"
+        if mode_kind == "world_readable":
+            lock_file.write_text("", encoding="utf-8")
+            os.chmod(lock_file, 0o644)
+        else:
+            target = tmp_path / f"lock_target_{mode_kind}"
+            target.write_text("", encoding="utf-8")
+            os.symlink(target, lock_file)
+        res_bad = _run_hook(
+            json.dumps({"session_id": "s-bad", "prompt_id": "b1", "prompt": "Should not spool"}),
+            db_path=bad_dir / "review.db",
+        )
+        assert res_bad.returncode == 0 and res_bad.stdout == b""
+        assert not (bad_dir / "spool.jsonl").exists()
+
+    # 3. Redaction action=='drop' (high-entropy unknown token) inserts zero rows
+    db_drop = _init_db(tmp_path / "case_drop")
+    high_entropy = "".join(
+        [
+            "aB3$kL9!mN2@pQ7#",
+            "rS5%tU8^vW1&xY4*",
+            "zA6(cD0)eF9_gH2+",
+        ]
+    )
+    res_drop = _run_hook(
+        json.dumps({"session_id": "s-drop", "prompt_id": "d1", "prompt": f"use {high_entropy}"}),
+        db_path=db_drop,
+    )
+    assert res_drop.returncode == 0 and res_drop.stdout == b""
+    assert _fetch_events(db_drop) == []
+    assert not (db_drop.parent / "spool.jsonl").exists()
 
 
 def test_origin_kind_none_treated_as_human_and_alias_disjointness(tmp_path: Path) -> None:

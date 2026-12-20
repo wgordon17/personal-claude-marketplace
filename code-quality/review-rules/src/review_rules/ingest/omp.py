@@ -14,12 +14,13 @@ from review_rules import db
 from review_rules.ingest.common import (
     IngestStats,
     RepoResolver,
+    discover_depth2_jsonl_files,
     get_file_state,
     ingest_event,
     iter_archive_paths,
-    read_incremental_jsonl_lines,
     set_file_state,
     since_to_epoch,
+    stream_incremental_jsonl_lines,
 )
 from review_rules.paths import StoreInsecure
 
@@ -36,34 +37,7 @@ def _discover_omp_files(
             Path.home() / ".omp" / "agent" / "sessions",
             *iter_archive_paths(config, (), "omp/agent/sessions"),
         ]
-
-    files: list[Path] = []
-    for root in roots:
-        try:
-            st = os.lstat(root)
-        except OSError:
-            continue
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-            continue
-        with os.scandir(root) as session_dirs:
-            for sdir in sorted(session_dirs, key=lambda e: e.name):
-                if sdir.is_symlink() or not sdir.is_dir(follow_symlinks=False):
-                    continue
-                with os.scandir(sdir.path) as entries:
-                    for entry in sorted(entries, key=lambda e: e.name):
-                        if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
-                            continue
-                        if not entry.name.endswith(".jsonl"):
-                            continue
-                        if since_epoch is not None:
-                            try:
-                                fst = entry.stat(follow_symlinks=False)
-                            except OSError:
-                                continue
-                            if fst.st_mtime < since_epoch:
-                                continue
-                        files.append(Path(entry.path))
-    return files
+    return discover_depth2_jsonl_files(roots, since_epoch=since_epoch)
 
 
 def _read_session_header(path: Path) -> tuple[str | None, str | None]:
@@ -117,6 +91,174 @@ def _extract_message_text(content: Any) -> str:
     return ""
 
 
+def _extract_omp_event(
+    rec: dict[str, Any],
+    *,
+    session_id: str,
+    cwd: str | None,
+) -> dict[str, Any] | None:
+    rec_id = rec.get("id")
+    if not isinstance(rec_id, str) or not rec_id:
+        return None
+    ts = rec.get("timestamp")
+    rec_type = rec.get("type")
+
+    if rec_type == "message":
+        msg = rec.get("message")
+        if (
+            not isinstance(msg, dict)
+            or msg.get("role") != "user"
+            or msg.get("attribution") != "user"
+        ):
+            return None
+        text = _extract_message_text(msg.get("content"))
+        if not text.strip():
+            return None
+        kind = "prompt"
+    elif rec_type == "custom_message" and rec.get("customType") == "skill-prompt":
+        details = rec.get("details")
+        if not isinstance(details, dict):
+            return None
+        name = details.get("name")
+        if not isinstance(name, str) or not name.strip():
+            return None
+        args = details.get("args", "")
+        arg_str = args.strip() if isinstance(args, str) else ""
+        text = f"/{name.strip().lstrip('/')} {arg_str}".strip()
+        kind = "slash"
+    else:
+        return None
+
+    return {
+        "source": "omp",
+        "native_id": f"{session_id}:{rec_id}",
+        "session_id": session_id,
+        "ts": ts,
+        "cwd": cwd,
+        "branch": None,
+        "author_class": "owner",
+        "kind": kind,
+        "text": text,
+    }
+
+
+def _check_sticky_foreign_skip(file_path: Path, start_offset: int) -> tuple[bool, bool]:
+    """Check whether a foreign_session_import file can be skipped or was truncated.
+
+    Returns ``(should_skip, was_truncated)``.
+    """
+    try:
+        st = os.lstat(file_path)
+    except OSError:
+        return True, False
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return True, False
+    if int(st.st_size) >= start_offset:
+        return True, False
+    return False, True
+
+
+def _ingest_omp_file(
+    conn: sqlite3.Connection,
+    file_path: Path,
+    *,
+    repo_resolver: RepoResolver,
+    stats: IngestStats,
+) -> None:
+    path_str = str(file_path)
+    prev_row = conn.execute(
+        "SELECT size, mtime, byte_offset, watermark FROM ingest_files WHERE path = ?",
+        (path_str,),
+    ).fetchone()
+    start_offset, prev_watermark = get_file_state(conn, path_str)
+    was_truncated = False
+    if prev_watermark == "foreign_session_import":
+        should_skip, was_truncated = _check_sticky_foreign_skip(file_path, start_offset)
+        if should_skip:
+            return
+        start_offset = 0
+
+    session_id: str | None = None
+    cwd: str | None = None
+    if start_offset > 0:
+        session_id, cwd = _read_session_header(file_path)
+
+    state: dict[str, Any] = {"session_id": session_id, "cwd": cwd, "foreign": False}
+    pending: list[dict[str, Any]] = []
+
+    def _handle_line(raw_line: bytes) -> bool:
+        if not raw_line.strip():
+            return True
+        stats.read += 1
+        stats.maybe_report_progress()
+        try:
+            rec = json.loads(raw_line.decode("utf-8", errors="strict"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            stats.skipped_malformed += 1
+            return True
+        if not isinstance(rec, dict):
+            stats.skipped_malformed += 1
+            return True
+        if rec.get("customType") == "foreign_session_import":
+            state["foreign"] = True
+            return False
+        if rec.get("type") == "session":
+            sid = rec.get("id")
+            raw_cwd = rec.get("cwd")
+            if isinstance(sid, str) and sid:
+                state["session_id"] = sid
+            if isinstance(raw_cwd, str) and raw_cwd:
+                state["cwd"] = raw_cwd
+            return True
+        cur_sid = state["session_id"]
+        if cur_sid:
+            ev = _extract_omp_event(rec, session_id=cur_sid, cwd=state["cwd"])
+            if ev is not None:
+                pending.append(ev)
+        return True
+
+    try:
+        lines_emitted, new_offset, size, mtime = stream_incremental_jsonl_lines(
+            file_path, start_offset, _handle_line
+        )
+    except (OSError, StoreInsecure):
+        return
+
+    stats.files += 1
+    foreign_import = bool(state["foreign"])
+    if (
+        lines_emitted == 0
+        and not foreign_import
+        and not was_truncated
+        and prev_row is not None
+        and prev_row["byte_offset"] == new_offset
+        and prev_row["size"] == size
+        and prev_row["mtime"] == mtime
+    ):
+        return
+
+    if not foreign_import and pending:
+        repo = repo_resolver.resolve(state["cwd"])
+        for row in pending:
+            row["repo"] = repo
+
+    truncated = was_truncated or (size < start_offset)
+    with db.transaction(conn):
+        if not foreign_import:
+            for row in pending:
+                ingest_event(conn, row, stats=stats)
+        set_file_state(
+            conn,
+            path=path_str,
+            source="omp",
+            size=size,
+            mtime=mtime,
+            byte_offset=size if foreign_import else new_offset,
+            watermark="foreign_session_import" if foreign_import else None,
+            reset=truncated,
+        )
+
+
 def ingest_omp(
     conn: sqlite3.Connection,
     *,
@@ -131,142 +273,6 @@ def ingest_omp(
     since_epoch = since_to_epoch(since)
 
     for file_path in _discover_omp_files(config, roots, since_epoch):
-        path_str = str(file_path)
-        prev_row = conn.execute(
-            "SELECT size, mtime, byte_offset, watermark FROM ingest_files WHERE path = ?",
-            (path_str,),
-        ).fetchone()
-        start_offset, prev_watermark = get_file_state(conn, path_str)
-        if prev_watermark == "foreign_session_import":
-            try:
-                st = os.lstat(file_path)
-            except OSError:
-                continue
-            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-                continue
-            if int(st.st_size) >= start_offset:
-                continue
-            start_offset = 0
-        try:
-            raw_lines, new_offset, size, mtime = read_incremental_jsonl_lines(
-                file_path, start_offset
-            )
-        except (OSError, StoreInsecure):
-            continue
-
-        stats.files += 1
-        session_id: str | None = None
-        cwd: str | None = None
-        if start_offset > 0:
-            session_id, cwd = _read_session_header(file_path)
-
-        foreign_import = False
-        pending: list[dict[str, Any]] = []
-
-        for raw_line in raw_lines:
-            if not raw_line.strip():
-                continue
-            stats.read += 1
-            stats.maybe_report_progress()
-            try:
-                rec = json.loads(raw_line.decode("utf-8", errors="strict"))
-            except (UnicodeDecodeError, json.JSONDecodeError):
-                stats.skipped_malformed += 1
-                continue
-            if not isinstance(rec, dict):
-                stats.skipped_malformed += 1
-                continue
-
-            if rec.get("customType") == "foreign_session_import":
-                foreign_import = True
-                break
-
-            rec_type = rec.get("type")
-            if rec_type == "session":
-                sid = rec.get("id")
-                raw_cwd = rec.get("cwd")
-                session_id = str(sid) if isinstance(sid, str) and sid else session_id
-                cwd = str(raw_cwd) if isinstance(raw_cwd, str) and raw_cwd else cwd
-                continue
-
-            rec_id = rec.get("id")
-            if not isinstance(rec_id, str) or not rec_id or not session_id:
-                continue
-
-            ts = rec.get("timestamp")
-            if rec_type == "message":
-                msg = rec.get("message")
-                if (
-                    isinstance(msg, dict)
-                    and msg.get("role") == "user"
-                    and msg.get("attribution") == "user"
-                ):
-                    text = _extract_message_text(msg.get("content"))
-                    if text.strip():
-                        pending.append(
-                            {
-                                "source": "omp",
-                                "native_id": f"{session_id}:{rec_id}",
-                                "session_id": session_id,
-                                "ts": ts,
-                                "cwd": cwd,
-                                "branch": None,
-                                "author_class": "owner",
-                                "kind": "prompt",
-                                "text": text,
-                            }
-                        )
-            elif rec_type == "custom_message" and rec.get("customType") == "skill-prompt":
-                details = rec.get("details")
-                if isinstance(details, dict):
-                    name = details.get("name")
-                    args = details.get("args", "")
-                    if isinstance(name, str) and name.strip():
-                        arg_str = args.strip() if isinstance(args, str) else ""
-                        text = f"/{name.strip().lstrip('/')} {arg_str}".strip()
-                        pending.append(
-                            {
-                                "source": "omp",
-                                "native_id": f"{session_id}:{rec_id}",
-                                "session_id": session_id,
-                                "ts": ts,
-                                "cwd": cwd,
-                                "branch": None,
-                                "author_class": "owner",
-                                "kind": "slash",
-                                "text": text,
-                            }
-                        )
-
-        if (
-            not raw_lines
-            and not foreign_import
-            and prev_row is not None
-            and prev_row["byte_offset"] == new_offset
-            and prev_row["size"] == size
-            and prev_row["mtime"] == mtime
-        ):
-            continue
-
-        if not foreign_import and pending:
-            repo = repo_resolver.resolve(cwd)
-            for row in pending:
-                row["repo"] = repo
-
-        truncated = size < start_offset
-        with db.transaction(conn):
-            if not foreign_import:
-                for row in pending:
-                    ingest_event(conn, row, stats=stats)
-            set_file_state(
-                conn,
-                path=path_str,
-                source="omp",
-                size=size,
-                mtime=mtime,
-                byte_offset=new_offset,
-                watermark="foreign_session_import" if foreign_import else None,
-                reset=truncated,
-            )
+        _ingest_omp_file(conn, file_path, repo_resolver=repo_resolver, stats=stats)
 
     return stats

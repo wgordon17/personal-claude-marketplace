@@ -7,7 +7,6 @@ import json
 import os
 import re
 import sqlite3
-import stat
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -17,13 +16,14 @@ from review_rules.ingest.common import (
     CC_NOISE_RE,
     IngestStats,
     RepoResolver,
+    discover_depth2_jsonl_files,
     get_file_state,
     ingest_event,
     iter_archive_paths,
     normalize_branch,
-    read_incremental_jsonl_lines,
     set_file_state,
     since_to_epoch,
+    stream_incremental_jsonl_lines,
 )
 from review_rules.paths import StoreInsecure
 from review_rules.redact import strip_system_reminders
@@ -63,36 +63,9 @@ def _discover_jsonl_files(
             Path.home() / ".claude" / "projects",
             *iter_archive_paths(config, (), "claude/projects"),
         ]
-
-    files: list[Path] = []
-    for root in roots:
-        try:
-            st = os.lstat(root)
-        except OSError:
-            continue
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-            continue
-        with os.scandir(root) as proj_entries:
-            for proj in sorted(proj_entries, key=lambda e: e.name):
-                if proj.is_symlink() or not proj.is_dir(follow_symlinks=False):
-                    continue
-                if "t3code-claude-title" in proj.name:
-                    continue
-                with os.scandir(proj.path) as file_entries:
-                    for f in sorted(file_entries, key=lambda e: e.name):
-                        if f.is_symlink() or not f.is_file(follow_symlinks=False):
-                            continue
-                        if not f.name.endswith(".jsonl") or "t3code-claude-title" in f.name:
-                            continue
-                        if since_epoch is not None:
-                            try:
-                                fst = f.stat(follow_symlinks=False)
-                            except OSError:
-                                continue
-                            if fst.st_mtime < since_epoch:
-                                continue
-                        files.append(Path(f.path))
-    return files
+    return discover_depth2_jsonl_files(
+        roots, since_epoch=since_epoch, exclude_substring="t3code-claude-title"
+    )
 
 
 def _extract_body(message: Any) -> str | None:
@@ -113,102 +86,117 @@ def _extract_body(message: Any) -> str | None:
     return None
 
 
-def _extract_events_from_record(rec: dict[str, Any]) -> list[dict[str, Any]]:
-    rec_type = rec.get("type")
-    uuid = rec.get("uuid")
-    session_id = rec.get("sessionId")
-    ts = rec.get("timestamp")
-    cwd = rec.get("cwd")
-    branch = normalize_branch(rec.get("gitBranch"))
+def _extract_attachment_events(
+    rec: dict[str, Any],
+    *,
+    uuid: Any,
+    session_id: Any,
+    ts: Any,
+    cwd: Any,
+    branch: str | None,
+) -> list[dict[str, Any]]:
+    att = rec.get("attachment")
+    if not isinstance(att, dict):
+        return []
+    origin = att.get("origin")
+    prompt = att.get("prompt")
+    if (
+        att.get("type") == "queued_command"
+        and isinstance(origin, dict)
+        and origin.get("kind") == "human"
+        and isinstance(prompt, str)
+        and _NON_WS_RE.search(prompt)
+        and isinstance(uuid, str)
+        and uuid
+    ):
+        return [
+            {
+                "source": "claude_code",
+                "native_id": uuid,
+                "session_id": session_id,
+                "ts": ts,
+                "cwd": cwd,
+                "branch": branch,
+                "author_class": "owner",
+                "kind": "queued",
+                "text": prompt,
+            }
+        ]
+    return []
 
-    if rec_type == "attachment":
-        att = rec.get("attachment")
-        if not isinstance(att, dict):
-            return []
-        origin = att.get("origin")
-        prompt = att.get("prompt")
-        if (
-            att.get("type") == "queued_command"
-            and isinstance(origin, dict)
-            and origin.get("kind") == "human"
-            and isinstance(prompt, str)
-            and _NON_WS_RE.search(prompt)
-            and isinstance(uuid, str)
-            and uuid
-        ):
-            return [
+
+def _extract_tool_result_events(
+    tur: Any,
+    *,
+    uuid: str,
+    session_id: Any,
+    ts: Any,
+    cwd: Any,
+    branch: str | None,
+) -> list[dict[str, Any]]:
+    if not isinstance(tur, dict):
+        return []
+    questions = tur.get("questions")
+    answers = tur.get("answers")
+    if not isinstance(questions, list) or not isinstance(answers, dict):
+        return []
+    out: list[dict[str, Any]] = []
+    for q_text, ans_val in answers.items():
+        if not isinstance(q_text, str) or not isinstance(ans_val, str) or not ans_val.strip():
+            continue
+        q_obj: dict[str, Any] | None = None
+        q_key: str | None = None
+        for idx, q_item in enumerate(questions):
+            if isinstance(q_item, dict) and q_item.get("question") == q_text:
+                q_obj = q_item
+                q_key = str(idx)
+                break
+        if q_key is None:
+            q_key = hashlib.sha256(q_text.encode("utf-8")).hexdigest()[:8]
+
+        labels: set[str] = set()
+        if q_obj is not None and isinstance(q_obj.get("options"), list):
+            for opt in q_obj["options"]:
+                if isinstance(opt, dict) and isinstance(opt.get("label"), str):
+                    labels.add(opt["label"])
+
+        if q_obj is not None and q_obj.get("multiSelect"):
+            kept_parts = [
+                part.strip()
+                for part in ans_val.split(", ")
+                if part.strip() and part.strip() not in labels
+            ]
+            kept_text = ", ".join(kept_parts)
+        else:
+            stripped_ans = ans_val.strip()
+            kept_text = "" if stripped_ans in labels else stripped_ans
+
+        if kept_text:
+            out.append(
                 {
                     "source": "claude_code",
-                    "native_id": uuid,
+                    "native_id": f"{uuid}:{q_key}",
                     "session_id": session_id,
                     "ts": ts,
                     "cwd": cwd,
                     "branch": branch,
                     "author_class": "owner",
-                    "kind": "queued",
-                    "text": prompt,
+                    "kind": "answer",
+                    "text": kept_text,
                 }
-            ]
-        return []
+            )
+    return out
 
-    if rec_type != "user" or not isinstance(uuid, str) or not uuid:
-        return []
 
-    if "toolUseResult" in rec:
-        tur = rec.get("toolUseResult")
-        if not isinstance(tur, dict):
-            return []
-        questions = tur.get("questions")
-        answers = tur.get("answers")
-        if not isinstance(questions, list) or not isinstance(answers, dict):
-            return []
-        out: list[dict[str, Any]] = []
-        for q_text, ans_val in answers.items():
-            if not isinstance(q_text, str) or not isinstance(ans_val, str) or not ans_val.strip():
-                continue
-            q_obj: dict[str, Any] | None = None
-            q_key: str | None = None
-            for idx, q_item in enumerate(questions):
-                if isinstance(q_item, dict) and q_item.get("question") == q_text:
-                    q_obj = q_item
-                    q_key = str(idx)
-                    break
-            if q_key is None:
-                q_key = hashlib.sha256(q_text.encode("utf-8")).hexdigest()[:8]
-
-            labels: set[str] = set()
-            if q_obj is not None and isinstance(q_obj.get("options"), list):
-                for opt in q_obj["options"]:
-                    if isinstance(opt, dict) and isinstance(opt.get("label"), str):
-                        labels.add(opt["label"])
-
-            if q_obj is not None and q_obj.get("multiSelect"):
-                kept_parts = [
-                    part.strip()
-                    for part in ans_val.split(", ")
-                    if part.strip() and part.strip() not in labels
-                ]
-                kept_text = ", ".join(kept_parts)
-            else:
-                stripped_ans = ans_val.strip()
-                kept_text = "" if stripped_ans in labels else stripped_ans
-
-            if kept_text:
-                out.append(
-                    {
-                        "source": "claude_code",
-                        "native_id": f"{uuid}:{q_key}",
-                        "session_id": session_id,
-                        "ts": ts,
-                        "cwd": cwd,
-                        "branch": branch,
-                        "author_class": "owner",
-                        "kind": "answer",
-                        "text": kept_text,
-                    }
-                )
-        return out
-
+def _extract_user_prompt_events(
+    rec: dict[str, Any],
+    *,
+    uuid: str,
+    session_id: Any,
+    ts: Any,
+    cwd: Any,
+    branch: str | None,
+) -> list[dict[str, Any]]:
     if rec.get("isMeta") or rec.get("isCompactSummary") or rec.get("isSidechain"):
         return []
     if (rec.get("turnOrigin") or "-") in _EXCLUDED_TURN_ORIGINS:
@@ -262,6 +250,37 @@ def _extract_events_from_record(rec: dict[str, Any]) -> list[dict[str, Any]]:
     ]
 
 
+def _extract_events_from_record(rec: dict[str, Any]) -> list[dict[str, Any]]:
+    rec_type = rec.get("type")
+    uuid = rec.get("uuid")
+    session_id = rec.get("sessionId")
+    ts = rec.get("timestamp")
+    cwd = rec.get("cwd")
+    branch = normalize_branch(rec.get("gitBranch"))
+
+    if rec_type == "attachment":
+        return _extract_attachment_events(
+            rec, uuid=uuid, session_id=session_id, ts=ts, cwd=cwd, branch=branch
+        )
+
+    if rec_type != "user" or not isinstance(uuid, str) or not uuid:
+        return []
+
+    if "toolUseResult" in rec:
+        return _extract_tool_result_events(
+            rec.get("toolUseResult"),
+            uuid=uuid,
+            session_id=session_id,
+            ts=ts,
+            cwd=cwd,
+            branch=branch,
+        )
+
+    return _extract_user_prompt_events(
+        rec, uuid=uuid, session_id=session_id, ts=ts, cwd=cwd, branch=branch
+    )
+
+
 def ingest_claude_code(
     conn: sqlite3.Connection,
     *,
@@ -283,32 +302,34 @@ def ingest_claude_code(
             (path_str,),
         ).fetchone()
         start_offset, _ = get_file_state(conn, path_str)
-        try:
-            raw_lines, new_offset, size, mtime = read_incremental_jsonl_lines(
-                file_path, start_offset
-            )
-        except (OSError, StoreInsecure):
-            continue
 
-        stats.files += 1
         pending: list[dict[str, Any]] = []
-        for raw_line in raw_lines:
+
+        def _handle_line(raw_line: bytes, _pending: list[dict[str, Any]] = pending) -> None:
             if not raw_line.strip():
-                continue
+                return
             stats.read += 1
             stats.maybe_report_progress()
             try:
                 rec = json.loads(raw_line.decode("utf-8", errors="strict"))
             except (UnicodeDecodeError, json.JSONDecodeError):
                 stats.skipped_malformed += 1
-                continue
+                return
             if not isinstance(rec, dict):
                 stats.skipped_malformed += 1
-                continue
-            pending.extend(_extract_events_from_record(rec))
+                return
+            _pending.extend(_extract_events_from_record(rec))
 
+        try:
+            lines_emitted, new_offset, size, mtime = stream_incremental_jsonl_lines(
+                file_path, start_offset, _handle_line
+            )
+        except (OSError, StoreInsecure):
+            continue
+
+        stats.files += 1
         if (
-            not raw_lines
+            lines_emitted == 0
             and prev_row is not None
             and prev_row["byte_offset"] == new_offset
             and prev_row["size"] == size

@@ -478,3 +478,73 @@ def test_t3_same_timestamp_tie_and_streaming_floor(
         assert native_ids == {"m-t1", "m-t1-tie", "m-t2-stream", "m-t3"}
     finally:
         conn.close()
+
+
+def test_t3_stale_worktree_fallback_multi_pr_and_stderr_warnings(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    store_dir = tmp_path / "store"
+    monkeypatch.setenv("REVIEW_RULES_DB", str(store_dir / "review.db"))
+
+    workspace_root = tmp_path / "workspace"
+    workspace_root.mkdir()
+    stale_worktree = tmp_path / "deleted-worktree"  # intentionally absent
+
+    t3_db = tmp_path / "statev2.sqlite"
+    src = _create_t3_db(t3_db)
+    try:
+        src.execute("INSERT INTO projection_projects VALUES ('p1', ?)", (str(workspace_root),))
+        src.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES ('thr-m', 'p1', ?)",
+            (
+                json.dumps(
+                    {
+                        "branch": "feat/multi-pr",
+                        "worktreePath": str(stale_worktree),
+                        "pullRequests": [
+                            {"url": "https://github.com/org/repo/pull/10"},
+                            {"url": "https://github.com/org/repo/pull/20"},
+                        ],
+                    }
+                ),
+            ),
+        )
+        src.execute(
+            "INSERT INTO orchestration_v2_projection_messages VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                "m-multi",
+                "thr-m",
+                "user",
+                0,
+                "2026-11-20T10:00:00Z",
+                json.dumps(
+                    {"text": "Check latest PR", "createdBy": "user", "creationSource": "web"}
+                ),
+            ),
+        )
+        src.commit()
+    finally:
+        src.close()
+
+    # Corrupt/schema-missing DB to verify query-error warning prints to stderr, not stdout
+    broken_db = tmp_path / "broken.sqlite"
+    bconn = sqlite3.connect(broken_db)
+    bconn.execute("CREATE TABLE unrelated (id INTEGER)")
+    bconn.commit()
+    bconn.close()
+
+    conn = db.connect()
+    try:
+        stats = ingest_t3(conn, config={}, roots=[t3_db, broken_db])
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert "[t3] skipping" in captured.err
+        assert stats.files == 1
+        assert stats.kept == 1
+        row = conn.execute("SELECT cwd, pr_url FROM events WHERE native_id = 'm-multi'").fetchone()
+        assert row["cwd"] == str(workspace_root)
+        assert row["pr_url"] == "https://github.com/org/repo/pull/20"
+    finally:
+        conn.close()

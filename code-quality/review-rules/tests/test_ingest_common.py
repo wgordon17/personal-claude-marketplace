@@ -629,3 +629,59 @@ def test_dev_guard_redecision_then_new_claude_code_answer_merges(
         assert ("claude_code", "cc-ans-1") in aliases
     finally:
         conn.close()
+
+
+@pytest.mark.parametrize(
+    ("cc_ts", "expected_status", "expected_count"),
+    [
+        ("2026-11-20T10:01:30Z", "merged", 1),  # delta = 90s <= 120s
+        ("2026-11-20T10:03:00Z", "kept", 2),  # delta = 180s > 120s
+        (None, "kept", 2),  # missing timestamp disables prefix fuzzy merge
+    ],
+)
+def test_common_cross_source_prefix_fuzzy_merge_window_and_missing_ts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cc_ts: str | None,
+    expected_status: str,
+    expected_count: int,
+) -> None:
+    conn = _open_store(tmp_path, monkeypatch)
+    try:
+        prefix = "A" * 85
+        with db.transaction(conn):
+            assert (
+                ingest_event(
+                    conn,
+                    {
+                        "source": "hook",
+                        "native_id": "s-pfx:1",
+                        "session_id": "s-pfx",
+                        "ts": "2026-11-20T10:00:00Z",
+                        "kind": "prompt",
+                        "text": f"{prefix} hook-truncated-tail",
+                    },
+                )
+                == "kept"
+            )
+            assert (
+                ingest_event(
+                    conn,
+                    {
+                        "source": "claude_code",
+                        "native_id": "cc-pfx-1",
+                        "session_id": "s-pfx",
+                        "ts": cc_ts,
+                        "kind": "prompt",
+                        "text": f"{prefix} transcript-different-tail",
+                    },
+                )
+                == expected_status
+            )
+        rows = conn.execute("SELECT source, native_id FROM events").fetchall()
+        assert len(rows) == expected_count
+        if expected_status == "merged":
+            assert rows[0]["source"] == "claude_code"
+            assert rows[0]["native_id"] == "cc-pfx-1"
+    finally:
+        conn.close()

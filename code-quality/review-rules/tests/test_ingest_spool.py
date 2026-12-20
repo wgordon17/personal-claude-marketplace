@@ -241,3 +241,75 @@ def test_spool_lock_and_drain_lock_created_0600_and_rejects_symlinks(
             ingest_spool(conn, config={})
     finally:
         conn.close()
+
+
+def test_spool_refuses_insecure_draining_and_spool_lock_and_rejects_invalid_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Insecure (0644 and symlink) spool.jsonl.draining raises StoreInsecure
+    for mode_kind in ("world_readable", "symlink"):
+        sub = tmp_path / f"draining_{mode_kind}"
+        _db_path, spool_path = _setup_store(sub, monkeypatch)
+        draining = spool_path.with_name("spool.jsonl.draining")
+        if mode_kind == "world_readable":
+            draining.write_text("{}\n", encoding="utf-8")
+            os.chmod(draining, 0o644)
+        else:
+            target = sub / "target_draining"
+            target.write_text("{}\n", encoding="utf-8")
+            os.symlink(target, draining)
+        conn = db.connect()
+        try:
+            with pytest.raises(StoreInsecure):
+                ingest_spool(conn, config={})
+        finally:
+            conn.close()
+
+    # 2. Symlinked spool.lock raises StoreInsecure
+    sub_lock = tmp_path / "spool_lock_sym"
+    _db_path2, spool_path2 = _setup_store(sub_lock, monkeypatch)
+    spool_path2.write_text("{}\n", encoding="utf-8")
+    os.chmod(spool_path2, 0o600)
+    target_lock = sub_lock / "target_spool_lock"
+    target_lock.write_text("", encoding="utf-8")
+    os.symlink(target_lock, spool_path2.with_name("spool.lock"))
+    conn2 = db.connect()
+    try:
+        with pytest.raises(StoreInsecure):
+            ingest_spool(conn2, config={})
+    finally:
+        conn2.close()
+
+    # 3. Invalid row fields in spool.jsonl are counted as malformed and skipped
+    sub_rows = tmp_path / "invalid_rows"
+    _db_path3, spool_path3 = _setup_store(sub_rows, monkeypatch)
+    base_row = {
+        "source": "hook",
+        "native_id": "s1:p1",
+        "session_id": "s1",
+        "ts": "2026-11-20T10:00:00Z",
+        "author_class": "owner",
+        "kind": "prompt",
+        "text": "Valid text",
+    }
+    bad_rows: list[object] = [
+        ["not-a-dict"],
+        {**base_row, "author_class": "member"},
+        {**base_row, "kind": "bash"},
+        {**base_row, "native_id": "   "},
+        {**base_row, "session_id": ""},
+        {**base_row, "ts": 12345},
+        {**base_row, "text": ""},
+    ]
+    spool_path3.write_text(
+        "\n".join(json.dumps(r) for r in [*bad_rows, base_row]) + "\n",
+        encoding="utf-8",
+    )
+    os.chmod(spool_path3, 0o600)
+    conn3 = db.connect()
+    try:
+        stats = ingest_spool(conn3, config={})
+        assert stats.skipped_malformed == len(bad_rows)
+        assert stats.kept == 1
+    finally:
+        conn3.close()

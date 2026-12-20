@@ -838,6 +838,11 @@ def convert_pasted_content(text: str) -> str:
     return "".join(parts)
 
 
+def normalize_hash_whitespace(text: str) -> str:
+    """Collapse whitespace runs and strip for deduplication hashing."""
+    return _WS_RUN_RE.sub(" ", text).strip()
+
+
 def hash_form(text: str) -> str:
     """Normalize text for cross-source deduplication; returns '' if dropped by redaction."""
     stripped = strip_system_reminders(text)
@@ -845,4 +850,16 @@ def hash_form(text: str) -> str:
     res = redact_event(stripped)
     if res.action == "drop":
         return ""
-    return _WS_RUN_RE.sub(" ", res.text).strip()
+    return normalize_hash_whitespace(res.text)
+
+
+def redact_and_hash_form(text: str) -> tuple[Redacted, str]:
+    """Convert pasted blocks, redact once, and compute hash_form without double-redacting."""
+    fenced = convert_pasted_content(text)
+    res = redact_event(fenced)
+    if res.action == "drop":
+        return res, ""
+    stripped = strip_system_reminders(fenced)
+    if stripped == fenced and convert_pasted_content(stripped) == fenced:
+        return res, normalize_hash_whitespace(res.text)
+    return res, hash_form(fenced)

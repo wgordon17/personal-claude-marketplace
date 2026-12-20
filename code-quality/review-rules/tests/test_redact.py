@@ -599,3 +599,63 @@ class TestStandaloneAndHygiene:
                     )
         assert scanned > 0
         assert os.path.isfile(_REDACT_PATH)
+
+
+@pytest.mark.parametrize(
+    "sample",
+    [
+        "<local-command-stdout>ok</local-command-stdout>",
+        "  <bash-stdout>output</bash-stdout>",
+        "<" + "task-notification>done</" + "task-notification>",
+        "<" + "agent-message from='x'>hi",
+        "<conversation_context>ctx",
+        "[Request interrupted by user]",
+        "[Image #1]",
+        "This session is being continued from a previous conversation",
+        "Another Claude session sent a message",
+        "Generate a title that summarizes this thread",
+        "Update on pull request #42",
+        "Continue where you left off.",
+        "Usage reset at midnight",
+        "Context handoff summary",
+        "Check for new, useful updates",
+        "You write concise git commit messages",
+    ],
+)
+def test_cc_noise_re_matches_all_16_prefixes(sample: str) -> None:
+    from review_rules.redact import CC_NOISE_RE
+
+    assert CC_NOISE_RE.match(sample) is not None
+    assert CC_NOISE_RE.match(f"   \t\n{sample}") is not None
+
+
+@pytest.mark.parametrize(
+    "benign",
+    [
+        "Please fix the Generate a title that function in utils.py",
+        "Why did [Request interrupted happen during tests?",
+        "Add a Context handoff note to the README",
+        "Can you check the Update on pull request flow?",
+        "Please skip Check for new, useful updates during tests",
+    ],
+)
+def test_cc_noise_re_does_not_match_mid_sentence_prompts(benign: str) -> None:
+    from review_rules.redact import CC_NOISE_RE
+
+    assert CC_NOISE_RE.match(benign) is None
+
+
+def test_redact_and_hash_form_matches_hash_form() -> None:
+    from review_rules.redact import hash_form, redact_and_hash_form
+
+    sys_open = "<" + "system-reminder>"
+    sys_close = "</" + "system-reminder>"
+    for sample in (
+        "Simple   prompt\nwith   whitespace",
+        f"Before {sys_open}injected{sys_close} after",
+        "<pasted_content id='1'>hello\nworld</pasted_content id='1'>",
+        "Contact user@example.com for details",
+    ):
+        redacted, hform = redact_and_hash_form(sample)
+        assert redacted.action != "drop"
+        assert hform == hash_form(sample)

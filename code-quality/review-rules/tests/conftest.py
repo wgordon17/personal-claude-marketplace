@@ -8,8 +8,21 @@ import subprocess
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Protocol
 
 import pytest
+
+
+class GitRepoFactory(Protocol):
+    def __call__(
+        self,
+        repo_dir: Path,
+        *,
+        branch: str = "feat/demo",
+        remote_origin: str | None = None,
+        remote_upstream: str | None = None,
+    ) -> None: ...
+
 
 _VENDORED_SCHEMA = (
     Path(__file__).resolve().parent.parent / "src" / "review_rules" / "schema" / "rule.schema.json"
@@ -126,3 +139,58 @@ def rules_repo(tmp_path: Path) -> RulesRepo:
     helper.git("commit", "-m", "init schema")
     helper.git("push", "-u", "origin", "main")
     return helper
+
+
+@pytest.fixture
+def init_git_repo() -> GitRepoFactory:
+    """Factory fixture that creates an initialized git checkout with optional remotes."""
+
+    def _create(
+        repo_dir: Path,
+        *,
+        branch: str = "feat/demo",
+        remote_origin: str | None = None,
+        remote_upstream: str | None = None,
+    ) -> None:
+        repo_dir.mkdir(parents=True, exist_ok=True)
+        subprocess.run(
+            ["git", "init", "-b", branch, str(repo_dir)],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        subprocess.run(
+            ["git", "-C", str(repo_dir), "config", "user.email", "test@example.com"],
+            check=True,
+            capture_output=True,
+        )
+        subprocess.run(
+            ["git", "-C", str(repo_dir), "config", "user.name", "Test User"],
+            check=True,
+            capture_output=True,
+        )
+        (repo_dir / "README.md").write_text("hi\n", encoding="utf-8")
+        subprocess.run(
+            ["git", "-C", str(repo_dir), "add", "README.md"],
+            check=True,
+            capture_output=True,
+        )
+        subprocess.run(
+            ["git", "-C", str(repo_dir), "commit", "-m", "init"],
+            check=True,
+            capture_output=True,
+        )
+        if remote_origin is not None:
+            subprocess.run(
+                ["git", "-C", str(repo_dir), "remote", "add", "origin", remote_origin],
+                check=True,
+                capture_output=True,
+            )
+        if remote_upstream is not None:
+            subprocess.run(
+                ["git", "-C", str(repo_dir), "remote", "add", "upstream", remote_upstream],
+                check=True,
+                capture_output=True,
+            )
+
+    return _create

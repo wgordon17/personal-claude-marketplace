@@ -291,9 +291,7 @@ def _run() -> None:
         or prompt_source == "system"
     )
 
-    fenced = redact_mod.convert_pasted_content(prompt)
-    redacted = redact_mod.redact_event(fenced)
-    hform = redact_mod.hash_form(fenced)
+    redacted, hform = redact_mod.redact_and_hash_form(prompt)
     if redacted.action == "drop" or not redacted.text.strip() or not hform:
         return
 

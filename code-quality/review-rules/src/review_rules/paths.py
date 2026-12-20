@@ -113,6 +113,26 @@ def verify_private_path(path: Path, *, is_dir: bool = False) -> os.stat_result:
     return st
 
 
+def open_private_lock(lock_path: Path) -> int:
+    """Open or create a 0600 regular lockfile without following symlinks and verify ownership."""
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(lock_path, flags, 0o600)
+    except OSError as exc:
+        if exc.errno in {errno.ELOOP, errno.ENOTDIR, getattr(errno, "EMLINK", -1)}:
+            raise StoreInsecure(f"Refusing symlink or non-file lock path: {lock_path}") from exc
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise StoreInsecure(f"Expected regular lock file, got non-regular: {lock_path}")
+        _check_stat_private(st, lock_path, is_dir=False)
+    except Exception:
+        os.close(fd)
+        raise
+    return fd
+
+
 def read_regular_nofollow(
     path: Path, *, max_bytes: int | None = None, require_private: bool = False
 ) -> bytes:
