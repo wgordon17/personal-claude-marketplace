@@ -265,6 +265,36 @@ _PASTED_OPEN_HEAD_RE = re.compile(r"<pasted_content(?=[\s>])", re.IGNORECASE)
 _PASTED_CLOSE_HEAD_RE = re.compile(r"</pasted_content(?=[\s>])", re.IGNORECASE)
 _WS_RUN_RE = re.compile(r"\s+")
 
+CC_NOISE_RE = re.compile(
+    r"^\s*(?:"
+    + "<"
+    + r"local-command-"
+    + "|"
+    + "<"
+    + r"bash-std"
+    + "|"
+    + "<"
+    + r"task-notification>"
+    + "|"
+    + "<"
+    + r"agent-message"
+    + "|"
+    + "<"
+    + r"conversation_context>"
+    + r"|\[Request interrupted"
+    + r"|\[Image"
+    + r"|This session is being continued"
+    + r"|Another Claude session sent"
+    + r"|Generate a title that"
+    + r"|Update on pull request"
+    + r"|Continue where you left off\."
+    + r"|Usage reset"
+    + r"|Context handoff"
+    + r"|Check for new, useful updates"
+    + r"|You write concise git commit messages"
+    + r")"
+)
+
 
 def reset_known_secrets_cache() -> None:
     """Clear the cached known-secrets tuple and compiled pattern (for unit tests)."""
@@ -762,7 +792,7 @@ def redact_event(text: str) -> Redacted:
     return Redacted(text=text, action=action, dropped_reason=None)
 
 
-def _strip_system_reminders(text: str) -> str:
+def strip_system_reminders(text: str) -> str:
     parts: list[str] = []
     pos = 0
     open_len = len(_SYS_REMINDER_OPEN)
@@ -781,7 +811,7 @@ def _strip_system_reminders(text: str) -> str:
     return "".join(parts)
 
 
-def _convert_pasted_content(text: str) -> str:
+def convert_pasted_content(text: str) -> str:
     parts: list[str] = []
     pos = 0
     while True:
@@ -810,8 +840,8 @@ def _convert_pasted_content(text: str) -> str:
 
 def hash_form(text: str) -> str:
     """Normalize text for cross-source deduplication; returns '' if dropped by redaction."""
-    stripped = _strip_system_reminders(text)
-    stripped = _convert_pasted_content(stripped)
+    stripped = strip_system_reminders(text)
+    stripped = convert_pasted_content(stripped)
     res = redact_event(stripped)
     if res.action == "drop":
         return ""
