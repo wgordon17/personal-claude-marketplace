@@ -42,6 +42,7 @@ Detect the project memory directory using the convention in
 `[{skill_dir}/../../references/project-memory-reference.md](../../references/project-memory-reference.md)` (Directory Detection section).
 
 - **If found:** Plan directory is `{memory_dir}/plans/`
+  - **Convention context:** Light tier per `[{skill_dir}/../../references/codebase-audit-prerequisite.md](../../references/codebase-audit-prerequisite.md)`. If `{memory_dir}/conventions/convention-exemplars.md` exists and passes safety/freshness checks, read it; otherwise fall back per the reference (never loaded if Phase 0 skips/aborts).
 - **If none found:** **Skip Phase 0** — proceed to Phase 1. Stateful roadmap management
   requires a project-local memory directory. `~/.t3/hack/plans/` is shared across all projects
   without a repo-local memory directory and globbing it would surface cross-project roadmaps,

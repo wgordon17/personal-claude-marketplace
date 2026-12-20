@@ -110,6 +110,8 @@ BUGS.md is ready (N existing entries, next ID: BUG-NNN). Report bugs as you find
 I'll spawn background investigation agents for each one.
 ```
 
+- **Convention context** — If `{memory_dir}/conventions/convention-exemplars.md` exists and passes safety/freshness checks per `[{skill_dir}/../../references/codebase-audit-prerequisite.md](../../references/codebase-audit-prerequisite.md)`, read it; otherwise execute Standard tier extraction per the reference.
+
 ## Phase 2: Bug Reporting Loop
 
 **Do not investigate.** When a bug is reported, assign an ID and spawn a background agent

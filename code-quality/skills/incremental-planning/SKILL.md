@@ -104,26 +104,14 @@ specific questions — not generic ones.
 
 ### Actions
 
-- Launch an **Explore agent** (`Agent` with `subagent_type: "general-purpose"`) for relevant codebase areas
-- Read `PROJECT.md` from the memory directory (detect using `[{skill_dir}/../../references/project-memory-reference.md](../../references/project-memory-reference.md)` Directory Detection section) for past architectural decisions
-- Read `LESSONS.md` (if exists, structured per `[{skill_dir}/references/lessons-template.md](./references/lessons-template.md)`) from the memory directory for relevant past lessons. Silently incorporate applicable
-  lessons — especially Architecture and Planning categories — into your approach without
-  announcing each one. Do not quote lessons verbatim in chat.
-- Check `{memory_dir}/BUGS.md` (if it exists) for open bug entries whose `### Files Involved`
-  paths overlap with the areas being planned. Note any overlaps — these inform Phase 4
-  (section 2.5. BUGS.md Cross-Reference).
-- Search **claude-mem** MCP for relevant past work, decisions, and learnings
-- Use **Serena** MCP `get_symbols_overview` for component-level understanding (if applicable)
-- Use **sequential-thinking** MCP to reason about scope boundaries
-- **Discover documentation surfaces** — Use the detection patterns in
-  `[{skill_dir}/../../references/documentation-taxonomy.md](../../references/documentation-taxonomy.md)` (Documentation Surfaces section) to
-  find all surfaces in the project. Note which exist and what they document. This inventory
-  feeds Phase 4 and Phase 5.
-- **Evaluate external research need** — If the task description or user request names a
-  third-party library, framework, or service not already present in the codebase, invoke
-  `/deep-research` (via the `Skill` tool) in External mode before proceeding to Phase 2. If the
-  task involves evaluating how the current codebase uses an existing third-party component, invoke
-  `/deep-research` (via the `Skill` tool) in Bridged mode. Feed the research findings into Phase 2 questions as informed context.
+- Launch an **Explore agent** (`Agent`, `subagent_type: "general-purpose"`) for relevant areas
+- Read `{memory_dir}/PROJECT.md` (`[{skill_dir}/../../references/project-memory-reference.md](../../references/project-memory-reference.md)`) for past decisions
+- Read `{memory_dir}/LESSONS.md` (if exists, per `[{skill_dir}/references/lessons-template.md](./references/lessons-template.md)`); silently incorporate relevant lessons (especially Architecture/Planning) without quoting verbatim in chat
+- Check `{memory_dir}/BUGS.md` (if it exists) for open entries with overlapping `### Files Involved` paths (feeds Phase 4 section 2.5)
+- Search **claude-mem** MCP for past work/decisions; use **Serena** MCP `get_symbols_overview` and **sequential-thinking** MCP for scope as applicable
+- **Documentation surfaces:** inventory surfaces per `[{skill_dir}/../../references/documentation-taxonomy.md](../../references/documentation-taxonomy.md)` (feeds Phases 4–5)
+- **External research:** if naming a third-party library/framework/service absent from the codebase, invoke `/deep-research` (`Skill`) in External mode before Phase 2; if evaluating an existing third-party component, use Bridged mode. Feed findings into Phase 2 questions.
+- **Convention context** — If `{memory_dir}/conventions/convention-exemplars.md` exists and passes safety/freshness checks per `[{skill_dir}/../../references/codebase-audit-prerequisite.md](../../references/codebase-audit-prerequisite.md)`, read it; otherwise execute Standard tier extraction per the reference.
 
 ### Chat Output
 
