@@ -1123,16 +1123,17 @@ class TestTokenEfficiencyDocSafety:
             f"in token-efficiency.md: {hits}"
         )
 
-    def test_python3_mentions_are_all_uv_run_prefixed(self):
-        """Every 'python3' mention must be prefixed by 'uv run ' -- a bare
-        python3 reference slipping through would fail this parity check."""
-        content = TOKEN_EFFICIENCY_DOC.read_text()
-        python3_count = len(re.findall(r"python3", content))
-        uv_python3_count = len(re.findall(r"uv run python3", content))
-        assert python3_count == uv_python3_count, (
-            f"'python3' mention count ({python3_count}) does not match "
-            f"'uv run python3' count ({uv_python3_count}) in token-efficiency.md "
-            "-- a bare python3 reference may have slipped through unpatched"
+    def test_python_mentions_outside_line1_are_uv_run_prefixed(self):
+        """Every lowercase 'python' or 'python3' mention outside line 1 must
+        be prefixed by 'uv run ' -- a bare reference slipping through fails
+        this occurrence parity check."""
+        body = "\n".join(TOKEN_EFFICIENCY_DOC.read_text().splitlines()[1:])
+        python_count = len(re.findall(r"\bpython3?\b", body))
+        uv_python_count = len(re.findall(r"\buv run python3?\b", body))
+        assert python_count == uv_python_count, (
+            f"'python'/'python3' mention count ({python_count}) does not match "
+            f"'uv run python'/'uv run python3' count ({uv_python_count}) in token-efficiency.md "
+            "-- a bare python/python3 reference may have slipped through unpatched"
         )
 
     def test_read_tool_replacement_text_present(self):

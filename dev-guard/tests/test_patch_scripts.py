@@ -102,26 +102,87 @@ class TestPatchTokenEfficiencyScript:
         assert "batch several tool calls into a single message instead" in patched
 
     def test_substitution_replaces_all_occurrences_on_same_line(self, tmp_path):
-        """perl's s/// without /g replaces only the first match per
-        invocation. A second same-line occurrence of a narrow OLD pattern
-        would otherwise survive unpatched -- and assertion 2's grep -c
-        count (line-based, not occurrence-based) wouldn't catch a bare
-        mention sharing a line with an already-patched one, since both
-        counts would still read 1. Narrower matches make legitimate
-        recurrence (e.g. a generic example reused verbatim) more plausible
-        than the old broad paragraph-wide spans ever were."""
+        """Both /g and occurrence-based parity checking ensure multiple inline
+        backtick python3 examples on the same line are all patched."""
         fixture = tmp_path / "injected-instruction.md"
         fixture.write_text(
             self._ATTRIBUTION_LINE + "`| head -50`, `| tail -20`,\n"
             "`grep -m 20`, `wc -l` before contents, Read with offset/limit.\n"
-            'Example A: `python3 -c "import x, y, z"`.\n'
-            'Example B: `python3 -c "import x, y, z"`.\n'
+            'Example A: `python3 -c "import x, y, z"` and Example B: `python3 -c "import a, b"`.\n'
         )
         result = _run_script(PATCH_TOKEN_EFFICIENCY_SCRIPT, str(fixture))
         assert result.returncode == 0, result.stderr
         patched = fixture.read_text()
         assert patched.count("`uv run python3 -c") == 2
         assert "`python3 -c" not in patched
+
+    def test_patches_upstream_importlib_rule3_format(self, tmp_path):
+        """Current upstream Rule 3 uses importlib.util.find_spec inside
+        `python3 -c "..."`; Rule 3 must prefix it with `uv run ` while
+        preserving the upstream probe body verbatim."""
+        fixture = tmp_path / "injected-instruction.md"
+        fixture.write_text(
+            self._ATTRIBUTION_LINE + "\n"
+            "chain probes with `;` and label the sections\n"
+            "(`echo == layout ==; ls -la; echo == deps ==; head -30 requirements.txt`),\n"
+            "or issue several tool calls in one message.\n"
+            "\n"
+            "A command that only inspects ends with a limiter: `| head -50`, `| tail -20`,\n"
+            "`grep -m 20`, `wc -l` before contents, Read with offset/limit.\n"
+            "\n"
+            "Before running code with several dependencies, check them all in one probe\n"
+            "and install everything missing in one command — never one traceback at a\n"
+            "time. A plain `import x, y, z` stops at the first missing module, so check\n"
+            "each one:\n"
+            '`python3 -c "import importlib.util as u; '
+            "[print(m) for m in ['x','y','z'] if not u.find_spec(m)]\"`\n"
+            "and `command -v tool1 tool2` for binaries.\n"
+        )
+        result = _run_script(PATCH_TOKEN_EFFICIENCY_SCRIPT, str(fixture))
+        assert result.returncode == 0, result.stderr
+        patched = fixture.read_text()
+        assert (
+            '`uv run python3 -c "import importlib.util as u; '
+            "[print(m) for m in ['x','y','z'] if not u.find_spec(m)]\"`"
+        ) in patched
+        assert "ls -la; wc -l requirements.txt" in patched
+        assert "Read tool with offset/limit" in patched
+
+    def test_patches_arbitrary_python_inline_code_spans_and_is_idempotent(self, tmp_path):
+        """Rule 3 prefixes both `python3 ...` and `python ...` inline code spans
+        and does not double-prefix when run twice."""
+        fixture = tmp_path / "injected-instruction.md"
+        fixture.write_text(
+            self._ATTRIBUTION_LINE + "`| head -50`, `| tail -20`, `grep -m 20`, "
+            "`wc -l` before contents, Read with offset/limit.\n"
+            "Run `python3 -m unittest` or `python -c 'print(1)'`.\n"
+        )
+        first = _run_script(PATCH_TOKEN_EFFICIENCY_SCRIPT, str(fixture))
+        assert first.returncode == 0, first.stderr
+        after_first = fixture.read_text()
+        assert "`uv run python3 -m unittest`" in after_first
+        assert "`uv run python -c 'print(1)'`" in after_first
+        assert "Read tool with offset/limit" in after_first
+
+        second = _run_script(PATCH_TOKEN_EFFICIENCY_SCRIPT, str(fixture))
+        assert second.returncode == 0, second.stderr
+        assert fixture.read_text() == after_first
+
+    def test_rule3_preserves_backticked_python_on_attribution_line(self, tmp_path):
+        """Rule 3 skips line 1 (`if $. > 1`) so backticked python/python3
+        examples in the attribution comment are left verbatim."""
+        attr_line = '<!-- attribution naming `python3 -c "x"` and `python -c "y"` -->\n'
+        fixture = tmp_path / "injected-instruction.md"
+        fixture.write_text(
+            attr_line + "`| head -50`, `| tail -20`,\n"
+            "`grep -m 20`, `wc -l` before contents, Read with offset/limit.\n"
+            '`python3 -c "import x"`\n'
+        )
+        result = _run_script(PATCH_TOKEN_EFFICIENCY_SCRIPT, str(fixture))
+        assert result.returncode == 0, result.stderr
+        lines = fixture.read_text().splitlines(keepends=True)
+        assert lines[0] == attr_line
+        assert '`uv run python3 -c "import x"`' in "".join(lines[1:])
 
     def test_missing_argument_exits_1(self):
         result = _run_script(PATCH_TOKEN_EFFICIENCY_SCRIPT)
@@ -143,14 +204,42 @@ class TestPatchTokenEfficiencyScript:
         assert result.returncode == 1
         assert "blocked-tool mention(s) found outside line 1" in result.stderr
 
-    def test_safety_assertion_rejects_bare_python3(self, tmp_path):
-        """A bare python3 mention not prefixed by 'uv run ' must fail the
-        python3-count parity check."""
+    @pytest.mark.parametrize(
+        "snippet",
+        [
+            pytest.param('run python3 -c "import x" directly\n', id="unquoted-python3"),
+            pytest.param('run python -c "import x" directly\n', id="unquoted-python"),
+            pytest.param(
+                '`uv run python3 -c "import x"` and bare python3 -c "import y"\n',
+                id="same-line-mixed",
+            ),
+            pytest.param('See `foo` python3 -c "import x" `bar`.\n', id="prose-between-backticks"),
+            pytest.param(
+                'Run `cd app && python3 -c "import x"` or `ls; python -c "print(1)"`.\n',
+                id="multi-command-span",
+            ),
+            pytest.param(
+                'Run `python3 -c "a" && python3 -c "b"`.\n',
+                id="compound-span-starting-with-python3",
+            ),
+            pytest.param(
+                "Check that `python3` is installed.\n",
+                id="bare-python3-no-trailing-ws",
+            ),
+        ],
+    )
+    def test_safety_assertion_rejects_bare_python(self, tmp_path, snippet):
+        """Any unprefixed python/python3 outside line 1 (unquoted prose,
+        same-line mixed mentions, prose between backtick spans, or compound
+        multi-command backtick spans) must fail Safety Assertion #2."""
         fixture = tmp_path / "injected-instruction.md"
-        fixture.write_text(self._ATTRIBUTION_LINE + 'run python3 -c "import x" directly\n')
+        fixture.write_text(
+            self._ATTRIBUTION_LINE + "`| head -50`, `| tail -20`,\n"
+            "`grep -m 20`, `wc -l` before contents, Read with offset/limit.\n" + snippet
+        )
         result = _run_script(PATCH_TOKEN_EFFICIENCY_SCRIPT, str(fixture))
         assert result.returncode == 1
-        assert "'python3' mention count" in result.stderr
+        assert "'python'/'python3' mention count" in result.stderr
 
     def test_safety_assertion_rejects_missing_read_tool_text(self, tmp_path):
         """If Rule 2's OLD text isn't present in the fixture, the
