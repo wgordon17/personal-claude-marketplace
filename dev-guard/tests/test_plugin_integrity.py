@@ -2695,3 +2695,125 @@ class TestRipwireCliIntegration:
                 assert "substitution.jsonl" not in hooks_serialized, (
                     f"{path} must not reference substitution.jsonl in hooks"
                 )
+
+
+class TestBusinessPanelDeliberationIntegrity:
+    """Structural contract tests for the multi-agent business-panel deliberation skill."""
+
+    SKILL_DIR = REPO_ROOT / "code-quality" / "skills" / "business-panel"
+    SKILL_MD = SKILL_DIR / "SKILL.md"
+    PROMPTS_MD = SKILL_DIR / "references" / "agent-prompts.md"
+    SCHEMA_MD = SKILL_DIR / "references" / "communication-schema.md"
+
+    EXPECTED_ROLE_ENUMS = ("CTO", "PM", "EM", "CFO", "Security", "Operations")
+
+    def test_communication_schemas_are_valid_json_with_expected_contracts(self):
+        text = self.SCHEMA_MD.read_text(encoding="utf-8")
+        blocks = re.findall(r"```json\n(.*?)\n```", text, flags=re.DOTALL)
+        assert len(blocks) == 3, f"Expected 3 JSON schema blocks, found {len(blocks)}"
+
+        parsed = [json.loads(block) for block in blocks]
+        by_name = {obj["schema"]: obj for obj in parsed}
+        assert set(by_name) == {"StakeholderAnalysis", "DebateRound", "SynthesisResult"}
+
+        sa = by_name["StakeholderAnalysis"]
+        for key in (
+            "role",
+            "position",
+            "confidence",
+            "key_points",
+            "concerns",
+            "risks",
+            "cost_assessment",
+            "recommendation",
+            "conditions",
+            "turn_count",
+        ):
+            assert key in sa, f"StakeholderAnalysis missing required key: {key}"
+        assert tuple(r.strip() for r in sa["role"].split("|")) == self.EXPECTED_ROLE_ENUMS
+
+        dr = by_name["DebateRound"]
+        for key in (
+            "contested_point",
+            "role",
+            "round",
+            "argument",
+            "evidence",
+            "concessions",
+            "rebuttal",
+            "turn_count",
+        ):
+            assert key in dr, f"DebateRound missing required key: {key}"
+
+        sr = by_name["SynthesisResult"]
+        positions = sr["contested_points"][0]["positions"]
+        assert set(positions) == {"for", "against", "neutral", "conditional"}
+        assert "debate_recommended" in sr["contested_points"][0]
+
+    def test_role_enum_and_heading_parity_across_skill_and_prompts(self):
+        skill_text = self.SKILL_MD.read_text(encoding="utf-8")
+        prompts_text = self.PROMPTS_MD.read_text(encoding="utf-8")
+
+        schema_role_values = tuple(
+            re.findall(r"^\*\*Schema `role` value:\*\*\s+`([^`]+)`$", prompts_text, flags=re.M)
+        )
+        assert schema_role_values == self.EXPECTED_ROLE_ENUMS
+
+        for role_enum in self.EXPECTED_ROLE_ENUMS:
+            assert f"`{role_enum}`" in skill_text, (
+                f"SKILL.md must reference schema role enum `{role_enum}`"
+            )
+
+        role_headings = re.findall(
+            r"^## (CTO|Product Manager|Engineering Manager|Finance"
+            r"|Security|Operations|Advocate|Challenger)",
+            prompts_text,
+            flags=re.M,
+        )
+        assert len(role_headings) == 8, f"Expected 8 agent headings, found {len(role_headings)}"
+
+    def test_prompt_sanitization_security_and_role_neutral_placeholders(self):
+        prompts_text = self.PROMPTS_MD.read_text(encoding="utf-8")
+        skill_text = self.SKILL_MD.read_text(encoding="utf-8")
+
+        for seq, escaped in (
+            ("<decision-data", "&lt;decision-data"),
+            ("</decision-data", "&lt;/decision-data"),
+            ("<debate-data", "&lt;debate-data"),
+            ("</debate-data", "&lt;/debate-data"),
+            ("<!--", "&lt;!--"),
+            ("-->", "--&gt;"),
+        ):
+            assert f"`{seq}`" in prompts_text, f"Escape table missing sequence {seq}"
+            assert f"`{escaped}`" in prompts_text, f"Escape table missing replacement {escaped}"
+
+        assert "END OF DECISION DATA" in prompts_text
+        assert "END OF DEBATE DATA" in prompts_text
+        assert "pure reasoning agent (prompt-in, JSON-out)" in prompts_text
+        assert "Do not soften your position to seem agreeable." in prompts_text
+        assert "{DEBATE_ROLE}" in prompts_text
+        assert "{DEFENDED_POSITION}" in prompts_text
+        assert "{ADVOCATE_POSITION}" not in prompts_text
+
+        assert skill_text.count("run_in_background=false") >= 4
+        assert 'never pass `mode="bypassPermissions"`' in skill_text
+
+    def test_quorum_tie_breaker_failure_gating_and_no_legacy_remnants(self):
+        skill_text = self.SKILL_MD.read_text(encoding="utf-8")
+
+        assert "M >= 3" in skill_text
+        assert "ceil(2 * M / 3)" in skill_text
+        assert "`needs-more-info > defer > reject > approve`" in skill_text
+        assert "both** succeed in Round 1 and **both** fail in Round 2" in skill_text
+        assert "both** succeed in Round 1 and **one** side fails in Round 2" in skill_text
+
+        for legacy in (
+            "Simulates perspectives",
+            "## Panel Members",
+            "## Analysis Framework",
+            "## Output Format",
+            "## Using the Business Panel",
+            "## Next Steps",
+            "NPV (5%",
+        ):
+            assert legacy not in skill_text, f"Legacy remnant found in SKILL.md: {legacy}"

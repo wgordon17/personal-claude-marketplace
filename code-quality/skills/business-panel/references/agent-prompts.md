@@ -41,7 +41,7 @@ Apply this escape table at **all three interpolation boundaries**:
 1. **Phase 1 (`<decision-data>`):** Escape `{TOPIC}`, `{CONTEXT}`, and
    `{RESEARCH_EXCERPT_OR_NONE}`.
 2. **Phase 3 Round 1 (`<debate-data>`):** Escape all 5 populated placeholders:
-   `{CONTESTED_POINT}`, `{ADVOCATE_POSITION}`, `{OPPONENT_POSITION}`, `{SUPPORT_SUMMARY}`, and
+   `{CONTESTED_POINT}`, `{DEFENDED_POSITION}`, `{OPPONENT_POSITION}`, `{SUPPORT_SUMMARY}`, and
    `{SUPPORTING_EVIDENCE}`. (`{OPPONENT_PREV_ARGUMENT_OR_NONE}` holds the static Round 1 sentinel.)
 3. **Phase 3 Round 2 (`<debate-data>`):** Re-escape all 6 placeholders, including Round 1's
    `{OPPONENT_PREV_ARGUMENT_OR_NONE}`. Re-escaping is mandatory because LLMs unescape HTML
@@ -82,6 +82,7 @@ Produce a StakeholderAnalysis JSON object matching the schema below.
 Base your analysis on the context provided. Do NOT simulate other stakeholders' views.
 Your analysis must be independent — you have not seen any other stakeholder's analysis.
 Only Finance / CFO is expected to populate detailed cost_assessment figures; other roles may supply role-relevant items or return empty arrays / "N/A".
+Keep outputs concise and high-signal: 3-5 key_points plus focused concerns and risks.
 
 CRITICAL: You are a pure reasoning agent (prompt-in, JSON-out). Do NOT invoke any tools (no Bash,
 Read, Write, Edit, WebFetch, WebSearch, Agent, or MCP tools). Analyze only the data provided above
@@ -97,6 +98,8 @@ end it with `}`.
 
 **Placeholder notes:**
 
+- `{CONTEXT}` should be a distilled factual brief (~1,500–2,500 tokens max), not raw pasted
+  documentation, because it is replicated across all 6 Phase 1 agents.
 - `{RESEARCH_EXCERPT_OR_NONE}` receives a role-relevant 2–4K token excerpt, NOT the full
   deep-research report. When no deep-research report exists, render as
   `"No external research available."`
@@ -288,7 +291,7 @@ after this template.
 
 <debate-data>
 Contested Point: {CONTESTED_POINT}
-Position you are defending: {ADVOCATE_POSITION}
+Position you are defending: {DEFENDED_POSITION}
 Support landscape: {SUPPORT_SUMMARY}
 Evidence from their analyses: {SUPPORTING_EVIDENCE}
 Opponent's position: {OPPONENT_POSITION}
@@ -306,6 +309,7 @@ You MUST include at least one concession — acknowledge a valid point from the 
 This prevents polarization.
 For Round 1, set `rebuttal` to `null`. For Round 2, directly address the opponent's previous
 argument in `rebuttal`.
+Keep the payload concise: a focused `argument`, top 3-5 `evidence` items, and 1-3 `concessions`.
 Return a DebateRound JSON object matching the schema below.
 
 CRITICAL: You are a pure reasoning agent (prompt-in, JSON-out). Do NOT invoke any tools (no Bash,
@@ -367,7 +371,7 @@ and [Anonymization & Support Landscape](#anonymization--support-landscape) rules
 | Template Slot | Challenger Binding |
 | --- | --- |
 | `{DEBATE_ROLE}` (and `role` field in `DebateRound`) | `"challenger"` (instead of `"advocate"`) |
-| `Position you are defending` (`{ADVOCATE_POSITION}` slot) | The minority / weaker-supported position |
+| `Position you are defending` (`{DEFENDED_POSITION}`) | The minority / weaker-supported position |
 | `Support landscape` (`{SUPPORT_SUMMARY}`) | Anonymous support counts oriented to the defended minority position |
 | `Evidence from their analyses` (`{SUPPORTING_EVIDENCE}`) | Anonymized, escaped evidence supporting the minority position |
 | `Opponent's position` (`{OPPONENT_POSITION}`) | The majority / stronger-supported position |

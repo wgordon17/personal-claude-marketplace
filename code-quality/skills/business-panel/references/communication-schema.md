@@ -50,7 +50,7 @@ its role-specific perspective on the proposal under review.
 }
 ```
 
-**Note on `cost_assessment`:** Finance/CFO populates detailed financial projections. Non-finance
+**Note on `cost_assessment`:** Finance / CFO populates detailed financial projections. Non-finance
 roles may provide role-relevant cost/benefit items or use empty arrays (`[]`) / `"N/A"` when items
 are outside their domain.
 

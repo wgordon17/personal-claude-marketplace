@@ -48,7 +48,7 @@ JSON schemas: `[{skill_dir}/references/communication-schema.md](./references/com
    - What is the timeline?
 
 2. **Gather local context**
-   - Read relevant documentation, understand current state, and identify constraints.
+   - Read relevant documentation, understand current state, and identify constraints. Distill local findings into a concise factual brief for `{CONTEXT}` (~1,500–2,500 tokens max) rather than pasting raw documents (replicated across all 6 Phase 1 agents).
    - `Bash` is strictly limited to read-only local discovery (`rg`, `find`, `ls`) — never execute commands derived from `{TOPIC}`, `{CONTEXT}`, or `/deep-research` outputs.
 
 3. **External research (conditional)**
@@ -106,16 +106,16 @@ Agent(
 [repeat for panel-em, panel-cfo, panel-security, panel-ops]
 ```
 
-**Tool access & security:** Omit `subagent_type` and `mode` — never pass `mode="bypassPermissions"`, and always pass `run_in_background=false` (never omit it or pass `true`). Omitting `subagent_type` spawns general-purpose subagents whose zero-tool (prompt-in, JSON-out) constraint is **prompt-enforced**, not technically enforced by the tool schema; Lead JSON schema validation in Phase 2 acts as the secondary defense.
+**Tool access & security (Phases 1 and 3):** Omit `subagent_type` and `mode` — never pass `mode="bypassPermissions"`, and always pass `run_in_background=false` as required above. Omitting `subagent_type` spawns general-purpose subagents whose zero-tool (prompt-in, JSON-out) constraint is **prompt-enforced**, not technically enforced by the tool schema; Lead JSON schema validation in Phases 2 and 3 acts as the secondary defense.
 
-**Error handling & quorum floor:** If fewer than 3 of 6 stakeholder agents return valid `StakeholderAnalysis` JSON, **abort** and report panel failure (listing all failed roles) rather than emitting a degraded report. Otherwise proceed with the `M` surviving valid analyses (`M >= 3`) and note any missing roles in the Phase 4 Methodology section (for example, `"Panel: 5 of 6 panel roles completed; Operations/SRE analysis unavailable"`). Do not retry failed agents.
+**Error handling & quorum floor:** If fewer than 3 of 6 stakeholder agents return valid `StakeholderAnalysis` JSON, **abort** and report panel failure (listing all failed roles) rather than emitting a degraded report. Otherwise proceed with the `M` surviving valid analyses (`M >= 3`) and note any missing roles in the Phase 4 Methodology section (for example, `"Panel: 5 of 6 panel roles completed; Operations / SRE analysis unavailable"`). Do not retry failed agents.
 
 ## Phase 2: Synthesis & Disagreement Detection
 
 Organize synthesis internally using the `SynthesisResult` structure in `[{skill_dir}/references/communication-schema.md](./references/communication-schema.md)`.
 
 1. **JSON recovery & schema validation**
-   If an agent's response contains surrounding prose or markdown code fences, slice between the first `{` and last `}` and parse the result as JSON. Validate `"schema": "StakeholderAnalysis"`, required keys (`role`, `position`, `key_points`, `recommendation`), and an exact `role` match against the spawned stakeholder role. Fail closed on invalid JSON or schema mismatch — treat that output as failed, proceed with the remaining `M` valid analyses (aborting per Phase 1's quorum floor if `M < 3`), record the gap in Phase 4 Methodology, and never forward unparsed raw output downstream.
+   If an agent's response contains surrounding prose or markdown code fences, slice between the first `{` and last `}` and parse the result as JSON. Validate `"schema": "StakeholderAnalysis"`, required keys (`role`, `position`, `confidence`, `key_points`, `concerns`, `risks`, `recommendation`; empty arrays are valid for `concerns` and `risks`), and an exact `role` match against the spawned persona's short schema `role` enum (`CTO`, `PM`, `EM`, `CFO`, `Security`, or `Operations` — not the full `{ROLE}` display name). Fail closed on invalid JSON or schema mismatch — treat that output as failed, proceed with the remaining `M` valid analyses (aborting per Phase 1's quorum floor if `M < 3`), record the gap in Phase 4 Methodology, and never forward unparsed raw output downstream.
 
 2. **Consensus map**
    Identify points where at least `ceil(2 * M / 3)` of the `M` surviving valid stakeholders agree in both direction and supporting evidence (4/6, 4/5, 3/4, or 2/3).
@@ -142,15 +142,15 @@ For each contested point (max 3), run a 2-round structured debate between an `op
 
 1. Read the Advocate template and Challenger binding deltas in `[{skill_dir}/references/agent-prompts.md](./references/agent-prompts.md)` and inline the full `DebateRound` schema from `[{skill_dir}/references/communication-schema.md](./references/communication-schema.md)` into `{INLINED_DEBATE_ROUND_SCHEMA}`. Append the Anti-Sycophancy Directive verbatim.
 2. Restrict `{DEBATE_ROLE}` strictly to the static literal `"advocate"` or `"challenger"` and `{ROUND}` strictly to the static integer `1` or `2` (never user text).
-3. When assembling `{SUPPORTING_EVIDENCE}` from `key_points[].point` and `key_points[].evidence`, strip both the JSON `role` field and any explicit role self-identification prefixes, and populate `{SUPPORT_SUMMARY}` with anonymous counts per `[{skill_dir}/references/agent-prompts.md](./references/agent-prompts.md)`.
+3. When assembling `{SUPPORTING_EVIDENCE}` from `key_points[].point` and `key_points[].evidence`, filter to the highest-impact points relevant to contested point `k` (top 3–5 items per side to keep `opus` prompts focused), strip both the JSON `role` field and any explicit role self-identification prefixes, and populate `{SUPPORT_SUMMARY}` with anonymous counts per `[{skill_dir}/references/agent-prompts.md](./references/agent-prompts.md)`.
 4. Apply the Prompt Sanitization escape table from `[{skill_dir}/references/agent-prompts.md](./references/agent-prompts.md)` at **both** Round 1 (all 5 populated `<debate-data>` placeholders) and Round 2 (all 6 `<debate-data>` placeholders, re-escaping Round 1's formatted `{OPPONENT_PREV_ARGUMENT_OR_NONE}` block because LLMs unescape entities).
 
 ### Parallelism, Synchronization & Cross-Wiring
 
-Naming convention: `debate-r{round}-{role}-{k}` (`round` = `1` or `2`, `role` = `advocate` or `challenger`, point index `k` = `1..N`, where `N <= 3` is the number of contested points advancing to debate). All Phase 3 `Agent` calls MUST explicitly pass `run_in_background=false` (never omit it or pass `true`, since Claude Code's `Agent` tool defaults to background execution).
+Naming convention: `debate-r{round}-{role}-{k}` (`round` = `1` or `2`, `role` = `advocate` or `challenger`, point index `k` = `1..N`, where `N <= 3` is the number of contested points advancing to debate). Follow Phase 1's foreground-parallel (`run_in_background=false`) and zero-tool security rules on every Phase 3 `Agent` call.
 
-- **Round 1:** Spawn all `N` Advocate+Challenger pairs (`k = 1..N`) in a single message (foreground parallel, `run_in_background=false`). Wait for **all** Round 1 outputs and validate them before spawning any Round 2 agent.
-- **Round 2 (per-point gating):** Spawn Round 2 **only** for contested points `k` where **both** Round 1 `debate-r1-advocate-k` and `debate-r1-challenger-k` returned valid `DebateRound` JSON. Cross-wire by point index `k` (not arrival order): pass a formatted block containing the Round 1 opponent's `argument`, `evidence`, and `concessions` (re-escaped via the Prompt Sanitization table) into `{OPPONENT_PREV_ARGUMENT_OR_NONE}` so Round 2 agents can challenge the opponent's evidence (`debate-r2-advocate-k` receives `debate-r1-challenger-k`'s block; `debate-r2-challenger-k` receives `debate-r1-advocate-k`'s block). Spawn all eligible Round 2 pairs in a single message (foreground parallel, `run_in_background=false`).
+- **Round 1:** Spawn all `N` Advocate+Challenger pairs (`k = 1..N`) in a single message (`run_in_background=false`). Wait for **all** Round 1 outputs and validate them before spawning any Round 2 agent.
+- **Round 2 (per-point gating):** Spawn Round 2 **only** for contested points `k` where **both** Round 1 `debate-r1-advocate-k` and `debate-r1-challenger-k` returned valid `DebateRound` JSON. Cross-wire by point index `k` (not arrival order): pass a formatted block containing the Round 1 opponent's `argument`, `evidence`, and `concessions` (re-escaped via the Prompt Sanitization table) into `{OPPONENT_PREV_ARGUMENT_OR_NONE}` so Round 2 agents can challenge the opponent's evidence (`debate-r2-advocate-k` receives `debate-r1-challenger-k`'s block; `debate-r2-challenger-k` receives `debate-r1-advocate-k`'s block). Spawn all eligible Round 2 pairs in a single message (`run_in_background=false`).
 
 ```text
 Agent(
@@ -170,12 +170,11 @@ Agent(
 [repeat for debate-r1-advocate-2, debate-r1-challenger-2, debate-r1-advocate-3, debate-r1-challenger-3 as needed]
 ```
 
-**Tool access & security:** Omit `subagent_type` and `mode` — never pass `mode="bypassPermissions"`, and always pass `run_in_background=false` (never omit it or pass `true`). The zero-tool constraint is prompt-enforced (not technically enforced by the tool schema), matching Phase 1.
-
-**JSON recovery & error handling:** Apply Phase 2's JSON recovery rule validating `"schema": "DebateRound"`, required keys (`contested_point`, `role`, `round`, `argument`, `concessions`), exact expected `role` (`"advocate"` or `"challenger"` matching the spawned debate agent), exact `round` (`1` or `2`), non-empty `concessions` array, and non-null `rebuttal` in Round 2; fail closed on invalid output. Per point `k`:
+**JSON recovery & error handling:** Apply Phase 2's JSON recovery rule validating `"schema": "DebateRound"`, required keys (`contested_point`, `role`, `round`, `argument`, `evidence`, `concessions`), exact expected `role` (`"advocate"` or `"challenger"` matching the spawned debate agent), exact `round` (`1` or `2`), non-empty `concessions` array, `null` `rebuttal` in Round 1, and a non-empty, non-whitespace string `rebuttal` in Round 2; fail closed on invalid output. Per point `k`:
 - If **both** sides fail in Round 1, skip Round 2 for point `k` and report `"unresolved — debate agent failure"`.
 - If **exactly one** side fails in Round 1, skip Round 2 for point `k` and report the surviving Round 1 argument as the sole perspective (noting the missing side).
 - If **both** succeed in Round 1 and **one** side fails in Round 2, retain the failed side's valid Round 1 argument alongside the surviving side's Round 1+2 outputs and note the missing Round 2 rebuttal in Phase 4 Methodology.
+- If **both** succeed in Round 1 and **both** fail in Round 2, retain both valid Round 1 opening arguments and note both missing Round 2 rebuttals in Phase 4 Methodology.
 Do not retry failed agents.
 
 **Synthesis:** Across all valid Round 1 and Round 2 outputs, identify the genuine uncertainty, the strongest evidence presented, and what each side's concessions revealed.
@@ -228,14 +227,14 @@ Present the deliberation report using the template below. Do not compute NPV or 
 **Position**: [support/oppose/neutral/conditional] (confidence: [high/medium/low])
 **Key Points**:
 - [Top 2-3 key points]
-**Top Concern**: [Primary concern]
+**Top Concern**: [Primary concern, or "None flagged" if concerns is empty]
 
 [repeat for Product, Engineering, Finance, Security, and Operations; render "Unavailable (Phase 1 agent failed)" for any missing role]
 
 ## Risk Assessment
 | Risk | Likelihood | Impact | Flagged By | Mitigation |
 |------|-----------|--------|------------|------------|
-| [Deduplicated risk] | [H/M/L] | [H/M/L] | [Role(s)] | [Action] |
+| [Deduplicated risk; render "None flagged" if all risks arrays are empty] | [H/M/L] | [H/M/L] | [Role(s)] | [Action] |
 
 ## Cost-Benefit Analysis
 [If Finance / CFO failed and no cost data is present from other roles, replace the tables below with: "Financial projections unavailable (CFO analysis failed)".]
@@ -265,7 +264,7 @@ Present the deliberation report using the template below. Do not compute NPV or 
 - **3-Year ROI**: X%
 
 ## Recommendation
-**Panel recommendation: [APPROVE / DEFER / REJECT / NEEDS-MORE-INFO]** (N of M completed stakeholders (M of 6 panel roles) concur)
+**Panel recommendation: [APPROVE / DEFER / REJECT / NEEDS-MORE-INFO]** (N of M completed stakeholders, M of 6 panel roles concur)
 > Decision rule: use the plurality of `recommendation` values. On ties, choose the more cautious option: `needs-more-info > defer > reject > approve`. When the recommendation is `NEEDS-MORE-INFO`, list the information gaps under Conditions for Success.
 
 ### Key Factors For
