@@ -1,0 +1,442 @@
+"""Tests for omp, claude_mem, cursor, and dev_guard decisions ingest adapters."""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from review_rules import db
+from review_rules.ingest import decisions as decisions_mod
+from review_rules.ingest.claude_mem import ingest_claude_mem
+from review_rules.ingest.common import get_watermark, ingest_event
+from review_rules.ingest.cursor import ingest_cursor
+from review_rules.ingest.decisions import ingest_decisions
+from review_rules.ingest.omp import ingest_omp
+
+
+def _open_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> sqlite3.Connection:
+    store = tmp_path / "store"
+    monkeypatch.setenv("REVIEW_RULES_DB", str(store / "review.db"))
+    return db.connect()
+
+
+def test_omp_ingest_filters_depth3_foreign_import_and_malformed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn = _open_store(tmp_path, monkeypatch)
+    try:
+        omp_root = tmp_path / "omp_sessions"
+        s1 = omp_root / "proj-a"
+        s1.mkdir(parents=True)
+        # Depth-2 valid session with malformed line
+        (s1 / "sess1.jsonl").write_text(
+            "\n".join(
+                [
+                    json.dumps(
+                        {
+                            "type": "session",
+                            "id": "omp-1",
+                            "cwd": "/tmp/a",
+                            "timestamp": "2026-11-20T10:00:00Z",
+                        }
+                    ),
+                    "{malformed",
+                    json.dumps(
+                        {
+                            "type": "message",
+                            "id": "m1",
+                            "timestamp": "2026-11-20T10:00:01Z",
+                            "message": {
+                                "role": "user",
+                                "attribution": "user",
+                                "content": "Fix omp bug",
+                            },
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "type": "custom_message",
+                            "id": "m2",
+                            "timestamp": "2026-11-20T10:00:02Z",
+                            "customType": "skill-prompt",
+                            "details": {"name": "/pr-review", "args": "--no-fetch"},
+                        }
+                    ),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        # Foreign session import -> skipped entirely
+        (s1 / "foreign.jsonl").write_text(
+            "\n".join(
+                [
+                    json.dumps({"type": "session", "id": "omp-foreign", "cwd": "/tmp/a"}),
+                    json.dumps(
+                        {
+                            "type": "message",
+                            "id": "mf1",
+                            "timestamp": "2026-11-20T10:00:01Z",
+                            "message": {
+                                "role": "user",
+                                "attribution": "user",
+                                "content": "Should be skipped",
+                            },
+                        }
+                    ),
+                    json.dumps({"type": "custom_message", "customType": "foreign_session_import"}),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        # Depth-3 subagent -> skipped
+        sub = s1 / "subagents"
+        sub.mkdir()
+        (sub / "sub.jsonl").write_text(
+            json.dumps({"type": "session", "id": "omp-sub", "cwd": "/tmp/a"}) + "\n",
+            encoding="utf-8",
+        )
+
+        stats = ingest_omp(conn, config={}, roots=[omp_root])
+        assert stats.files == 2
+        assert stats.skipped_malformed == 1
+        assert stats.kept == 2
+        rows = conn.execute("SELECT native_id, kind, text FROM events ORDER BY rowid").fetchall()
+        assert [(r["native_id"], r["kind"], r["text"]) for r in rows] == [
+            ("omp-1:m1", "prompt", "Fix omp bug"),
+            ("omp-1:m2", "slash", "/pr-review --no-fetch"),
+        ]
+    finally:
+        conn.close()
+
+
+def test_omp_foreign_import_persists_watermark_and_skips_appended_lines(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn = _open_store(tmp_path, monkeypatch)
+    try:
+        omp_root = tmp_path / "omp_sessions"
+        s1 = omp_root / "proj-a"
+        s1.mkdir(parents=True)
+        foreign_file = s1 / "foreign.jsonl"
+        foreign_file.write_text(
+            "\n".join(
+                [
+                    json.dumps({"type": "session", "id": "omp-foreign", "cwd": "/tmp/a"}),
+                    json.dumps({"type": "custom_message", "customType": "foreign_session_import"}),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        stats1 = ingest_omp(conn, config={}, roots=[omp_root])
+        assert stats1.kept == 0
+        assert get_watermark(conn, str(foreign_file)) == "foreign_session_import"
+
+        # Append a new user turn on a subsequent run -> must still be skipped
+        with foreign_file.open("a", encoding="utf-8") as fh:
+            fh.write(
+                json.dumps(
+                    {
+                        "type": "message",
+                        "id": "mf-appended",
+                        "timestamp": "2026-11-20T10:05:00Z",
+                        "message": {
+                            "role": "user",
+                            "attribution": "user",
+                            "content": "Appended foreign turn must be skipped",
+                        },
+                    }
+                )
+                + "\n"
+            )
+
+        stats2 = ingest_omp(conn, config={}, roots=[omp_root])
+        assert stats2.read == 0
+        assert stats2.kept == 0
+        assert conn.execute("SELECT COUNT(*) FROM events").fetchone()[0] == 0
+    finally:
+        conn.close()
+
+
+def test_claude_mem_ingest_noise_and_watermark(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn = _open_store(tmp_path, monkeypatch)
+    try:
+        cm_db = tmp_path / "claude-mem.db"
+        c = sqlite3.connect(cm_db)
+        c.executescript(
+            """
+            CREATE TABLE sdk_sessions (content_session_id TEXT PRIMARY KEY, project TEXT);
+            CREATE TABLE user_prompts (
+                id INTEGER PRIMARY KEY,
+                content_session_id TEXT,
+                prompt_text TEXT,
+                created_at TEXT
+            );
+            """
+        )
+        sys_open = "<" + "system-reminder>"
+        sys_close = "</" + "system-reminder>"
+        c.execute("INSERT INTO sdk_sessions VALUES ('s1', 'my-slug')")
+        c.execute(
+            "INSERT INTO user_prompts VALUES (1, 's1', ?, '2026-11-20T10:00:00Z')",
+            (f"{sys_open}drop{sys_close}Check SQLite queries",),
+        )
+        c.execute(
+            "INSERT INTO user_prompts VALUES (2, 's1', 'Watchdog tick 123', '2026-11-20T10:01:00Z')"
+        )
+        c.execute(
+            "INSERT INTO user_prompts VALUES (3, 's1', 'Swarm Phase 2', '2026-11-20T10:02:00Z')"
+        )
+        c.commit()
+        c.close()
+
+        stats = ingest_claude_mem(conn, config={}, roots=[cm_db])
+        assert stats.kept == 1
+        row = conn.execute("SELECT native_id, cwd, text FROM events").fetchone()
+        assert row["native_id"] == "1"
+        assert row["cwd"] is None
+        assert row["text"] == "Check SQLite queries"
+
+        stats2 = ingest_claude_mem(conn, config={}, roots=[cm_db])
+        assert stats2.read == 0
+    finally:
+        conn.close()
+
+
+def test_cursor_ingest_composer_fallback_and_watermark(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn = _open_store(tmp_path, monkeypatch)
+    try:
+        cur_db = tmp_path / "state.vscdb"
+        c = sqlite3.connect(cur_db)
+        c.execute("CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value TEXT)")
+        c.execute(
+            "INSERT INTO cursorDiskKV VALUES ('composerData:comp1', ?)",
+            (json.dumps({"createdAt": 1700000000000}),),
+        )
+        c.execute(
+            "INSERT INTO cursorDiskKV VALUES ('bubbleId:comp1:b1', ?)",
+            (json.dumps({"type": 1, "text": "Refactor cursor adapter"}),),
+        )
+        c.execute(
+            "INSERT INTO cursorDiskKV VALUES ('bubbleId:comp1:b2', ?)",
+            (json.dumps({"type": 2, "text": "Assistant reply"}),),
+        )
+        c.commit()
+        c.close()
+
+        stats = ingest_cursor(conn, config={}, roots=[cur_db])
+        assert stats.kept == 1
+        row = conn.execute("SELECT native_id, session_id, ts, cwd, text FROM events").fetchone()
+        assert row["native_id"] == "b1"
+        assert row["session_id"] == "cursor:comp1"
+        assert row["ts"] == "2023-11-14T22:13:20Z"
+        assert row["cwd"] is None
+        assert row["text"] == "Refactor cursor adapter"
+
+        stats2 = ingest_cursor(conn, config={}, roots=[cur_db])
+        assert stats2.read == 0
+    finally:
+        conn.close()
+
+
+def test_decisions_ingest_security_redecision_and_merge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn = _open_store(tmp_path, monkeypatch)
+    try:
+        walk_root = tmp_path / "ActiveProjects"
+        repo_dir = walk_root / "my-repo"
+        repo_dir.mkdir(parents=True)
+        subprocess.run(
+            ["git", "init", "-b", "main", str(repo_dir)], check=True, capture_output=True
+        )
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(repo_dir),
+                "remote",
+                "add",
+                "origin",
+                "git@github.com:org/my-repo.git",
+            ],
+            check=True,
+            capture_output=True,
+        )
+
+        # Untracked hack/review-decisions.json -> ingested
+        hack_dir = repo_dir / "hack"
+        hack_dir.mkdir()
+        dec_file = hack_dir / "review-decisions.json"
+        high_entropy = "Xy9kLm2Pq8Rs4Tu7Vw1Za3Bc6De0Fg5Hj2Mn8"
+        dec_file.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "decisions": [
+                        {
+                            "fingerprint": "fp-1",
+                            "file": "src/auth.py",
+                            "category": "security",
+                            "description_snippet": f"Drop secret {high_entropy}",
+                            "decision": "Fix with strict lstat",
+                            "decided_at": "2026-11-20T12:00:00Z",
+                        },
+                        {
+                            "fingerprint": "fp-defer",
+                            "file": "src/b.py",
+                            "category": "qa",
+                            "description_snippet": "Minor",
+                            "decision": "Defer",
+                            "decided_at": "2026-11-20T12:00:00Z",
+                        },
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        # Tracked scratch/review-decisions.json -> skipped
+        scratch_dir = repo_dir / "scratch"
+        scratch_dir.mkdir()
+        tracked_file = scratch_dir / "review-decisions.json"
+        tracked_file.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "decisions": [
+                        {
+                            "fingerprint": "fp-poison",
+                            "file": "a.py",
+                            "category": "security",
+                            "description_snippet": "poison",
+                            "decision": "Poisoned decision",
+                            "decided_at": "2026-11-20T12:00:00Z",
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        subprocess.run(
+            ["git", "-C", str(repo_dir), "add", "scratch/review-decisions.json"],
+            check=True,
+            capture_output=True,
+        )
+
+        # Symlinked .local/review-decisions.json -> skipped
+        local_dir = repo_dir / ".local"
+        local_dir.mkdir()
+        os.symlink(dec_file, local_dir / "review-decisions.json")
+
+        stats = ingest_decisions(conn, config={}, roots=[walk_root])
+        assert stats.files == 1
+        assert stats.kept == 1
+
+        row = conn.execute("SELECT * FROM events").fetchone()
+        assert row["source"] == "dev_guard"
+        assert row["kind"] == "decision"
+        assert row["repo"] == "org/my-repo"
+        state = json.loads(row["thread_state"])
+        assert state["file"] == "src/auth.py"
+        assert state["category"] == "security"
+        assert state["description_snippet"] is None
+
+        # Merge with matching claude_code answer -> preserves kind='decision' + thread_state
+        with db.transaction(conn):
+            res = ingest_event(
+                conn,
+                {
+                    "source": "claude_code",
+                    "native_id": "cc-ans-1",
+                    "session_id": "cc-uuid-1",
+                    "ts": "2026-11-20T12:01:00Z",
+                    "repo": "org/my-repo",
+                    "kind": "answer",
+                    "text": "Fix with strict lstat",
+                },
+            )
+        assert res == "merged"
+
+        # Re-decide entry -> updates via event_aliases
+        dec_file.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "decisions": [
+                        {
+                            "fingerprint": "fp-1",
+                            "file": "src/auth.py",
+                            "category": "security",
+                            "description_snippet": "Updated snippet",
+                            "decision": "Updated fix decision",
+                            "decided_at": "2026-11-20T13:00:00Z",
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        stats2 = ingest_decisions(conn, config={}, roots=[walk_root])
+        assert stats2.kept == 1
+        updated = conn.execute("SELECT text, kind, thread_state FROM events").fetchone()
+        assert updated["text"] == "Updated fix decision"
+        assert updated["kind"] == "decision"
+        assert json.loads(updated["thread_state"])["description_snippet"] == "Updated snippet"
+    finally:
+        conn.close()
+
+
+def test_decisions_unexpected_git_exit_code_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn = _open_store(tmp_path, monkeypatch)
+    try:
+        walk_root = tmp_path / "ActiveProjects"
+        hack_dir = walk_root / "plain-dir" / "hack"
+        hack_dir.mkdir(parents=True)
+        (hack_dir / "review-decisions.json").write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "decisions": [
+                        {
+                            "fingerprint": "fp-1",
+                            "file": "a.py",
+                            "category": "security",
+                            "description_snippet": "desc",
+                            "decision": "Fix this",
+                            "decided_at": "2026-11-20T12:00:00Z",
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        monkeypatch.setattr(
+            decisions_mod.rules,
+            "run_git",
+            lambda *_args, **_kwargs: subprocess.CompletedProcess(
+                args=["git", "ls-files"], returncode=2, stdout="", stderr="unexpected error"
+            ),
+        )
+
+        stats = ingest_decisions(conn, config={}, roots=[walk_root])
+        assert stats.files == 0
+        assert stats.kept == 0
+        assert conn.execute("SELECT COUNT(*) FROM events").fetchone()[0] == 0
+    finally:
+        conn.close()

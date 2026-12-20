@@ -50,7 +50,7 @@ Personal Claude Code plugin marketplace with 16 plugins. Master registry: `.clau
 
 - **LSP plugins (5):** `pyright-uvx`, `vtsls-npx`, `gopls-go`, `vscode-html-css-npx`, `rust-analyzer-rustup`
 - **dev-guard/** — Tool selection guard, commit validation, subagent completion verification
-- **code-quality/** — Agents (architect, security, QA, performance, test-runner, code-reviewer, code-simplifier), skills (21), commands (6), and orchestration
+- **code-quality/** — Agents (8: architect, security, QA, performance, test-runner, code-reviewer, code-simplifier, plan-adherence), skills (21), commands (6), 1 hook (`capture-prompt.py`), `review-rules` CLI, and orchestration
 - **git-tools/** — Git history, hooks, commit review, contributing guide; SessionStart git instructions
 - **github-mcp/** — GitHub MCP server (HTTP, api.githubcopilot.com); full toolsets for PRs, issues, actions, code security
 - **jira/** — Jira integration via Atlassian Rovo MCP server; OSAC defaults (project=OSAC); skill (`/jira:jira`) and spawnable agent (`jira:jira-agent`)

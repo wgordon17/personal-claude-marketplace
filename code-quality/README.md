@@ -56,6 +56,12 @@ in the environment or `settings.json`.
 | `/code-quality:rules-review` | Review, approve, edit, or retire learned review rules |
 | `/code-quality:rules-stats` | Show effectiveness counters, overdue reviews, and retirement suggestions for learned review rules |
 
+## Hooks (1)
+
+| Hook | Event | Script | Purpose |
+|------|-------|--------|---------|
+| Prompt capture | `UserPromptSubmit` | `hooks/capture-prompt.py` | Best-effort, stdlib-only live prompt capture (`timeout: 5s`, silent exit `0`); redacts via `review_rules.redact` (fail-closed), writes to `review.db` or `spool.jsonl` (`0600`). Set `REVIEW_RULES_CAPTURE=0` to opt out. |
+
 ## `review-rules` CLI
 
 The isolated Python package in `code-quality/review-rules/` provides the `review-rules` CLI for managing the local private store, selecting/recording learned review rules from the pinned `origin/main` commit of the private rules repository, and managing the rule lifecycle:
@@ -91,13 +97,16 @@ UV_PROJECT_ENVIRONMENT="${REVIEW_RULES_VENV:-$HOME/.cache/review-rules/venv}" \
 | `seed list` | Walk a root directory (`os.walk(..., followlinks=False)` up to `--max-depth`), parse `LESSONS.md` entries, and emit redacted `seed-<16hex>` inventory |
 | `seed manual` | Compute a redacted `seed-<16hex>` entry for a specific `--source` and `--line` (`--text` avoids requiring gitignored files on disk) |
 | `seed commit` | Validate candidate rules from `--from-file` (plus optional `--message-file`), reject local paths/secrets/existing IDs, and commit/push via `lifecycle.commit_rule_changes` (`--dry-run` supported) |
+| `ingest <source>` | Ingest typed feedback and decisions from local agent history (`claude-code`, `t3`, `claude-mem`, `omp`, `cursor`, `decisions`, `spool`, or `all`), supporting `--root PATH` (repeatable) and `--since YYYY-MM-DD` |
 
-**`/pr-review` learned-rules integration:**
+**Learned-rules skill integrations (`/pr-review`, `/plan-review`, `/quality-gate`, `/fix`):**
 
 - **Banner & graceful degradation:** Runs `select` into a `0700` scratch directory and prints `{rules_banner}` (`rules: <sha>, N loaded, run <run_id>` or `rules: unavailable (...)`), falling back without blocking the review if `review-rules` or `REVIEW_RULES_REPO` is unavailable.
-- **Merge-base project rules:** Reads `CLAUDE.md` and `CONTRIBUTING.md` exclusively from `{merge_base}` via `git cat-file -p` rather than from the untrusted PR head worktree.
-- **Suppression & `▸fk:` suffix:** Records findings before filtering (`record`), drops `suppressed: true` findings prior to `AskUserQuestion`, appends ` ▸fk:{finding_key}` to finding lines in the report, records `AskUserQuestion` answers (`outcome`), reconciles disappeared anchors (`reconcile`), and removes the scratch dir (`finalize`).
+- **Merge-base project rules (`/pr-review`):** Reads `CLAUDE.md` and `CONTRIBUTING.md` exclusively from `{merge_base}` via `git cat-file -p` rather than from the untrusted PR head worktree.
+- **Suppression & `▸fk:` suffix (`/pr-review`, `/plan-review`, `/quality-gate`):** Records findings before filtering (`record`), drops `suppressed: true` findings prior to fixing or `AskUserQuestion`, appends ` ▸fk:{finding_key}` to `/pr-review` and `/plan-review` finding lines, records `AskUserQuestion` answers (`outcome`), reconciles disappeared anchors (`reconcile` in `/pr-review`), and removes the scratch dir (`finalize`). `/quality-gate` passes `--worktree-anchors` during Layer 1.5 and records weak `source=fix` outcomes for fixed items.
+- **Downstream fix tracking (`/fix`):** Parses ` ▸fk:{finding_key}` and `source_run_id` from upstream `/pr-review` or `/plan-review` output, runs `select --skill fix --reviewer investigator` for Standard investigators (never Spike), records weak `source=fix` outcomes for fixed items with a `finding_key`, and runs `finalize`.
 - **`.txt` scratch payloads:** Changed-file lists, findings, outcomes, edits, and reasons are written with `.txt` extensions via `Write` (rather than `.json`/`.yaml` or shell interpolation) so `dev-guard`'s comment-narration guard does not block JSON payloads containing `#` or `https://`.
+- **Configuration & opt-out:** Set `REVIEW_RULES_CAPTURE=0` in the environment to disable live `UserPromptSubmit` prompt capture (`hooks/capture-prompt.py`). Configure `archive_roots = [...]` in `~/.local/share/review-rules/config.toml` to include local archive directories for `ingest claude-code`, `ingest omp`, `ingest claude-mem`, and `ingest cursor`.
 - **Known `finding_key` determinism limits:** `finding_key` is a 32-hex SHA-256 prefix over normalized `(repo, path, cls, anchor_part, occurrence)` where `cls` is the cited rule ID (or `reviewer:category`) and `anchor_part` is the verified source line (falling back to `desc_sha256` when `line` is `null` or unavailable). Editing the anchored line, changing the cited rule or verifier category, or rewording a description under the fallback path produces a new `finding_key`.
 
 **Store security & permissions:**
