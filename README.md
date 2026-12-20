@@ -33,7 +33,7 @@ All 16 plugins also ship dual manifests: Claude Code manifests in `<plugin>/.cla
 
 | Plugin | Description | Components | Docs |
 |--------|-------------|------------|------|
-| code-quality | Code quality agents, development utilities, and orchestration skills | 8 agents, 21 skills, 6 commands, 1 hook | [README](code-quality/README.md) |
+| code-quality | Code quality agents, development utilities, learned review rules (CLI, `UserPromptSubmit` hook, local & GitHub ingest, batch classifier), and orchestration skills | 8 agents, 21 skills, 7 commands, 1 hook | [README](code-quality/README.md) |
 
 **Prerequisite for `/swarm` and `/unfuck`:** these skills spawn multiple named teammates that
 communicate via `SendMessage`, which requires `CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1` to be set
@@ -79,6 +79,7 @@ in the environment or `settings.json`.
 - `/code-quality:lsp-status` - Check LSP server status
 - `/code-quality:rules-review` - Review, approve, edit, or retire learned review rules
 - `/code-quality:rules-stats` - Show effectiveness counters, overdue reviews, and retirement suggestions for learned review rules
+- `/code-quality:rules-refresh` - Ingest feedback, run `merge-check`, collect classification batches, and propose candidate rules
 
 **Hooks:**
 - **UserPromptSubmit: Prompt Capture** - Best-effort, stdlib-only live prompt capture (`capture-prompt.py`) for learned review rules (`REVIEW_RULES_CAPTURE=0` to opt out)
@@ -304,7 +305,7 @@ Plugins in this marketplace have external tool requirements and optional MCP ser
 |------|------------|---------|
 | [`uv`](https://docs.astral.sh/uv/) | **All Python/MCP plugins** | dev-guard and chai-bot hooks (`uv run`), code-quality (`capture-prompt.py` hook via `uv run --script`, `review-rules` CLI via `uv run --frozen`, `test-runner`, `uv-python`), git-tools (hook installation), fetchaller-mcp (`uvx --from git+`), standup (`standup-tool` CLI via `uv run`), feature-delivery (`uv run --script` for `featctl`), tech-radar (`uv run --script --locked --isolated`) |
 | [`uv`](https://docs.astral.sh/uv/) | pyright-uvx | Runs Pyright via `uvx` |
-| [`gh`](https://cli.github.com/) | code-quality | PR metadata in `/pr-review`, auth checks in `review-rules doctor`, and merged-fix verification in `review-rules merge-check` |
+| [`gh`](https://cli.github.com/) | code-quality | PR metadata in `/pr-review`, auth checks in `review-rules doctor`, merged-fix verification in `review-rules merge-check`, and PR review thread ingest in `review-rules ingest github` |
 | [`gh`](https://cli.github.com/) | tech-radar | Read-only GitHub REST/GraphQL queries (`procs.gh`) for releases, advisories, repo metadata, and discovery |
 | [`git-branchless`](https://github.com/arxanas/git-branchless) | git-tools | `/git-history` skill, `/git-tools:review-commits` command |
 | [`betterleaks`](https://github.com/betterleaks/betterleaks) | git-tools | Global `prepare-commit-msg` secret scanner hook and rule-overlay compiler |
