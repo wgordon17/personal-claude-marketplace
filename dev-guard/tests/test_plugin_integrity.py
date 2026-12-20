@@ -1585,7 +1585,7 @@ class TestRenovateConfig:
         pypi_tasks = pypi_rule["postUpgradeTasks"]
         assert pypi_tasks.get("commands") == [
             "khepri-verify-pypi-source '{{{packageName}}}' '{{{newVersion}}}'",
-            "uv run --no-project python -I .github/scripts/skillsaw_custom_rules.py --fix",
+            "khepri-run-verified-script .github/scripts/skillsaw_custom_rules.py --fix",
         ], f"Unexpected pypi postUpgradeTasks.commands: {pypi_tasks.get('commands')}"
         assert "fileFilters" not in pypi_tasks, (
             "pypi postUpgradeTasks must NOT set fileFilters so .khepri-supply-chain-blocked "
@@ -1595,7 +1595,7 @@ class TestRenovateConfig:
 
         non_pypi_tasks = non_pypi_rule["postUpgradeTasks"]
         assert non_pypi_tasks.get("commands") == [
-            "uv run --no-project python -I .github/scripts/skillsaw_custom_rules.py --fix"
+            "khepri-run-verified-script .github/scripts/skillsaw_custom_rules.py --fix"
         ]
         assert set(non_pypi_tasks.get("fileFilters", [])) == {
             "*/.claude-plugin/plugin.json",
@@ -1960,23 +1960,13 @@ class TestRenovateConfig:
         import shlex
 
         commands = post_tasks.get("commands", [])
-        khepri_idx = next(
-            (i for i, cmd in enumerate(commands) if "khepri-verify-pypi-source" in cmd), -1
-        )
-        refresh_idx = next(
-            (
-                i
-                for i, cmd in enumerate(commands)
-                if "uv run --no-project python -I .github/scripts/refresh_pep723_lock.py" in cmd
-            ),
-            -1,
-        )
-        sync_idx = next(
-            (i for i, cmd in enumerate(commands) if "skillsaw_custom_rules.py --fix" in cmd), -1
-        )
-        assert 0 <= khepri_idx < refresh_idx < sync_idx, (
-            f"Expected ordered commands [khepri, refresh_pep723_lock.py, skillsaw fix], "
-            f"got {commands}"
+        expected_commands = [
+            "khepri-verify-pypi-source '{{{packageName}}}' '{{{newVersion}}}'",
+            "khepri-run-verified-script .github/scripts/refresh_pep723_lock.py '{{{packageFile}}}'",
+            "khepri-run-verified-script .github/scripts/skillsaw_custom_rules.py --fix",
+        ]
+        assert commands == expected_commands, (
+            f"Unexpected pep723 postUpgradeTasks.commands: {commands}"
         )
         assert all("-c" not in shlex.split(cmd) for cmd in commands), (
             f"postUpgradeTasks must not use inline python -c commands: {commands}"
