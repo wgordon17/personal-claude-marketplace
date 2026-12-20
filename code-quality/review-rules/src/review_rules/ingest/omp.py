@@ -19,6 +19,7 @@ from review_rules.ingest.common import (
     iter_archive_paths,
     read_incremental_jsonl_lines,
     set_file_state,
+    since_to_epoch,
 )
 from review_rules.paths import StoreInsecure
 
@@ -26,6 +27,7 @@ from review_rules.paths import StoreInsecure
 def _discover_omp_files(
     config: dict[str, Any],
     cli_roots: Sequence[Path],
+    since_epoch: float | None = None,
 ) -> list[Path]:
     if cli_roots:
         roots = [Path(os.path.abspath(os.path.expanduser(str(r)))) for r in cli_roots]
@@ -51,8 +53,16 @@ def _discover_omp_files(
                     for entry in sorted(entries, key=lambda e: e.name):
                         if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
                             continue
-                        if entry.name.endswith(".jsonl"):
-                            files.append(Path(entry.path))
+                        if not entry.name.endswith(".jsonl"):
+                            continue
+                        if since_epoch is not None:
+                            try:
+                                fst = entry.stat(follow_symlinks=False)
+                            except OSError:
+                                continue
+                            if fst.st_mtime < since_epoch:
+                                continue
+                        files.append(Path(entry.path))
     return files
 
 
@@ -68,23 +78,25 @@ def _read_session_header(path: Path) -> tuple[str | None, str | None]:
             return None, None
         buf = bytearray()
         while len(buf) < 65_536:
-            chunk = os.read(fd, 8_192)
+            chunk = os.read(fd, min(8_192, 65_536 - len(buf)))
             if not chunk:
                 break
-            nl = chunk.find(b"\n")
-            if nl != -1:
-                buf.extend(chunk[:nl])
-                break
             buf.extend(chunk)
-        rec = json.loads(bytes(buf).decode("utf-8", errors="strict"))
-        if isinstance(rec, dict) and rec.get("type") == "session":
-            sid = rec.get("id")
-            cwd = rec.get("cwd")
-            return (
-                str(sid) if isinstance(sid, str) and sid else None,
-                str(cwd) if isinstance(cwd, str) and cwd else None,
-            )
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        for raw_line in bytes(buf).splitlines():
+            if not raw_line.strip():
+                continue
+            try:
+                rec = json.loads(raw_line.decode("utf-8", errors="strict"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                continue
+            if isinstance(rec, dict) and rec.get("type") == "session":
+                sid = rec.get("id")
+                cwd = rec.get("cwd")
+                return (
+                    str(sid) if isinstance(sid, str) and sid else None,
+                    str(cwd) if isinstance(cwd, str) and cwd else None,
+                )
+    except OSError:
         return None, None
     finally:
         os.close(fd)
@@ -114,12 +126,16 @@ def ingest_omp(
     resolver: RepoResolver | None = None,
 ) -> IngestStats:
     """Ingest omp depth-2 session JSONL files incrementally."""
-    _ = since
     stats = IngestStats(source="omp")
     repo_resolver = resolver or RepoResolver()
+    since_epoch = since_to_epoch(since)
 
-    for file_path in _discover_omp_files(config, roots):
+    for file_path in _discover_omp_files(config, roots, since_epoch):
         path_str = str(file_path)
+        prev_row = conn.execute(
+            "SELECT size, mtime, byte_offset, watermark FROM ingest_files WHERE path = ?",
+            (path_str,),
+        ).fetchone()
         start_offset, prev_watermark = get_file_state(conn, path_str)
         if prev_watermark == "foreign_session_import":
             try:
@@ -222,11 +238,25 @@ def ingest_omp(
                             }
                         )
 
+        if (
+            not raw_lines
+            and not foreign_import
+            and prev_row is not None
+            and prev_row["byte_offset"] == new_offset
+            and prev_row["size"] == size
+            and prev_row["mtime"] == mtime
+        ):
+            continue
+
+        if not foreign_import and pending:
+            repo = repo_resolver.resolve(cwd)
+            for row in pending:
+                row["repo"] = repo
+
+        truncated = size < start_offset
         with db.transaction(conn):
             if not foreign_import:
-                repo = repo_resolver.resolve(cwd)
                 for row in pending:
-                    row["repo"] = repo
                     ingest_event(conn, row, stats=stats)
             set_file_state(
                 conn,
@@ -236,6 +266,7 @@ def ingest_omp(
                 mtime=mtime,
                 byte_offset=new_offset,
                 watermark="foreign_session_import" if foreign_import else None,
+                reset=truncated,
             )
 
     return stats

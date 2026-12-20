@@ -24,6 +24,7 @@ from review_rules.redact import redact_event
 _MEMORY_DIRS = frozenset({"hack", ".local", "scratch", ".dev"})
 _PRUNE_DIRS = frozenset({".git", ".venv", "node_modules"})
 _MAX_DEPTH = 6
+_MAX_GIT_HOPS = 64
 _MAX_DECISIONS_BYTES = 1_048_576
 
 
@@ -54,9 +55,9 @@ def _verify_no_symlink_segments(walk_root: Path, target: Path) -> bool:
     return not stat.S_ISLNK(st.st_mode) and stat.S_ISREG(st.st_mode)
 
 
-def _has_git_ancestor(start_dir: Path, walk_root: Path) -> bool:
+def _has_git_ancestor(start_dir: Path) -> bool:
     cur = start_dir
-    while True:
+    for _ in range(_MAX_GIT_HOPS):
         try:
             os.lstat(cur / ".git")
             return True
@@ -64,21 +65,20 @@ def _has_git_ancestor(start_dir: Path, walk_root: Path) -> bool:
             pass
         except OSError:
             return True
-        if cur == walk_root:
-            break
         parent = cur.parent
         if parent == cur:
-            break
+            return False
         cur = parent
-    return False
+    return True
 
 
-def _is_safe_untracked(file_dir: Path, walk_root: Path) -> bool:
+def _is_safe_untracked(file_dir: Path) -> bool:
     try:
         proc = rules.run_git(
             file_dir,
             ["ls-files", "--error-unmatch", "--", "review-decisions.json"],
             ceiling=False,
+            env_overrides={"LC_ALL": "C"},
         )
     except (subprocess.TimeoutExpired, OSError, UnicodeDecodeError):
         return False
@@ -87,7 +87,7 @@ def _is_safe_untracked(file_dir: Path, walk_root: Path) -> bool:
     if proc.returncode == 1:
         return True
     if proc.returncode == 128:
-        return not _has_git_ancestor(file_dir, walk_root)
+        return "not a git repository" in proc.stderr.lower() and not _has_git_ancestor(file_dir)
     return False
 
 
@@ -170,7 +170,7 @@ def ingest_decisions(
 
     for walk_root, file_path in _discover_decision_files(roots):
         file_dir = file_path.parent
-        if not _is_safe_untracked(file_dir, walk_root):
+        if not _is_safe_untracked(file_dir):
             continue
         try:
             payload = read_json_nofollow(

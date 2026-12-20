@@ -109,12 +109,14 @@ def ingest_claude_mem(
                     continue
 
                 kind = "slash" if cleaned.startswith("/") else "prompt"
+                session_id = row["content_session_id"]
+                native_id = f"{session_id}:{row_id}" if session_id else str(row_id)
                 ingest_event(
                     conn,
                     {
                         "source": "claude_mem",
-                        "native_id": str(row_id),
-                        "session_id": row["content_session_id"],
+                        "native_id": native_id,
+                        "session_id": session_id,
                         "ts": row["created_at"],
                         "cwd": None,
                         "repo": None,

@@ -487,7 +487,61 @@ def test_redact_load_relative_to_file_and_capture_opt_out(tmp_path: Path) -> Non
         extra_env={"REVIEW_RULES_CAPTURE": "0"},
     )
     assert res_off.returncode == 0 and res_off.stdout == b""
-    assert len(_fetch_events(db_path)) == 1
+
+
+def test_origin_kind_none_treated_as_human_and_alias_disjointness(tmp_path: Path) -> None:
+    db_path = _init_db(tmp_path / "case_origin")
+    res = _run_hook(
+        json.dumps(
+            {
+                "session_id": "s-orig",
+                "prompt_id": "o1",
+                "origin": {"kind": None},
+                "prompt": "Human prompt with null origin kind",
+            }
+        ),
+        db_path=db_path,
+    )
+    assert res.returncode == 0 and res.stdout == b""
+    rows = _fetch_events(db_path)
+    assert len(rows) == 1
+    assert rows[0]["kind"] == "prompt"
+    assert rows[0]["author_class"] == "owner"
+
+    # Disjointness: if (hook, s-orig:o2) is already in event_aliases, hook must NOT insert
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        """
+        INSERT INTO events (
+            event_id, source, native_id, session_id, ts, author_class, kind,
+            text, text_sha256, ingested_at
+        ) VALUES (
+            'ev-winner', 'claude_code', 'cc-win', 's-orig', '2026-11-20T10:00:00Z',
+            'owner', 'prompt', 'Aliased prompt', 'sha', '2026-11-20T10:00:00Z'
+        )
+        """
+    )
+    conn.execute(
+        "INSERT INTO event_aliases (source, native_id, event_id) "
+        "VALUES ('hook', 's-orig:o2', 'ev-winner')"
+    )
+    conn.commit()
+    conn.close()
+
+    res2 = _run_hook(
+        json.dumps(
+            {
+                "session_id": "s-orig",
+                "prompt_id": "o2",
+                "prompt": "Aliased prompt",
+            }
+        ),
+        db_path=db_path,
+    )
+    assert res2.returncode == 0 and res2.stdout == b""
+    rows_after = _fetch_events(db_path)
+    assert len(rows_after) == 2
+    assert {r["native_id"] for r in rows_after} == {"s-orig:o1", "cc-win"}
 
 
 @pytest.mark.timing

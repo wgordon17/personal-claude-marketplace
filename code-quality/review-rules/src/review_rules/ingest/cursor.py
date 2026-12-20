@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import sqlite3
 from collections.abc import Sequence
@@ -23,25 +24,38 @@ from review_rules.ingest.common import (
 from review_rules.paths import StoreInsecure
 
 
-def _resolve_cursor_dbs(config: dict[str, Any], cli_roots: Sequence[Path]) -> list[Path]:
+def _resolve_cursor_dbs(
+    config: dict[str, Any], cli_roots: Sequence[Path]
+) -> list[tuple[Path, bool]]:
     if cli_roots:
-        out: list[Path] = []
+        out: list[tuple[Path, bool]] = []
         for root in cli_roots:
             abs_root = Path(os.path.abspath(os.path.expanduser(str(root))))
             candidate = abs_root / "state.vscdb" if abs_root.is_dir() else abs_root
             if candidate.exists():
-                out.append(candidate)
+                out.append((candidate, False))
         return out
-    return iter_archive_paths(config, (), "cursor/state.vscdb")
+    return [(p, True) for p in iter_archive_paths(config, (), "cursor/state.vscdb")]
+
+
+def _safe_epoch_ms_to_iso(ms: int | float) -> str | None:
+    if math.isnan(ms) or math.isinf(ms):
+        return None
+    try:
+        return epoch_ms_to_utc_iso(ms)
+    except (ValueError, OverflowError, OSError):
+        return None
 
 
 def _normalize_cursor_ts(raw_ts: Any, fallback_ms: int | float | None) -> str | None:
     if isinstance(raw_ts, int | float) and not isinstance(raw_ts, bool):
-        return epoch_ms_to_utc_iso(raw_ts)
+        iso = _safe_epoch_ms_to_iso(raw_ts)
+        if iso is not None:
+            return iso
     if isinstance(raw_ts, str) and raw_ts.strip():
         return raw_ts.strip()
     if isinstance(fallback_ms, int | float) and not isinstance(fallback_ms, bool):
-        return epoch_ms_to_utc_iso(fallback_ms)
+        return _safe_epoch_ms_to_iso(fallback_ms)
     return None
 
 
@@ -57,9 +71,9 @@ def ingest_cursor(
     _ = since, resolver
     stats = IngestStats(source="cursor")
 
-    for db_path in _resolve_cursor_dbs(config, roots):
+    for db_path, immutable in _resolve_cursor_dbs(config, roots):
         try:
-            src_conn = open_readonly_sqlite(db_path, immutable=True, retries=1)
+            src_conn = open_readonly_sqlite(db_path, immutable=immutable, retries=1)
         except (OSError, sqlite3.Error, StoreInsecure):
             continue
 
@@ -74,7 +88,7 @@ def ingest_cursor(
                     continue
                 try:
                     cobj = json.loads(crow["value"])
-                except (TypeError, json.JSONDecodeError):
+                except (TypeError, UnicodeDecodeError, json.JSONDecodeError):
                     continue
                 if isinstance(cobj, dict):
                     created = cobj.get("createdAt")
@@ -106,7 +120,7 @@ def ingest_cursor(
 
                 try:
                     obj = json.loads(brow["value"])
-                except (TypeError, json.JSONDecodeError):
+                except (TypeError, UnicodeDecodeError, json.JSONDecodeError):
                     stats.skipped_malformed += 1
                     continue
                 if not isinstance(obj, dict):

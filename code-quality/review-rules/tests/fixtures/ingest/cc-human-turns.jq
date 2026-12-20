@@ -4,7 +4,7 @@ def body:
   if (.message.content|type)=="string" then .message.content
   else ([.message.content[]?|select(.type=="text")|.text]|join("\n")) end;
 def trim: gsub("^\\s+|\\s+$"; "");
-def noise: test("^\\s*(<local-command-|<bash-std|" + o("task-notification")
+def noise: test("^\\s*(<" + "local-command-|<" + "bash-std|" + o("task-notification")
   + "|<" + "agent-message|" + o("conversation_context")
   + "|\\[Request interrupted|\\[Image|This session is being continued"
   + "|Another Claude session sent|Generate a title that|Update on pull request"

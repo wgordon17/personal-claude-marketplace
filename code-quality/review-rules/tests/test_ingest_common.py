@@ -363,3 +363,269 @@ def test_common_upsert_thread_state(tmp_path: Path, monkeypatch: pytest.MonkeyPa
         assert conn.execute("SELECT thread_state FROM events").fetchone()[0] == "resolved"
     finally:
         conn.close()
+
+
+def test_merge_excludes_existing_alias_and_picks_closest_in_time_and_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn = _open_store(tmp_path, monkeypatch)
+    try:
+        with db.transaction(conn):
+            # Two claude_code events with same text at T=10:00:00 and T=10:01:00
+            assert (
+                ingest_event(
+                    conn,
+                    {
+                        "source": "claude_code",
+                        "native_id": "cc-1",
+                        "session_id": "s1",
+                        "ts": "2026-11-20T10:00:00Z",
+                        "kind": "prompt",
+                        "text": "Repeated prompt",
+                    },
+                )
+                == "kept"
+            )
+            assert (
+                ingest_event(
+                    conn,
+                    {
+                        "source": "claude_code",
+                        "native_id": "cc-2",
+                        "session_id": "s1",
+                        "ts": "2026-11-20T10:01:00Z",
+                        "kind": "prompt",
+                        "text": "Repeated prompt",
+                    },
+                )
+                == "kept"
+            )
+            # Incoming hook event at 10:00:55 -> closest to cc-2 (5s vs 55s)
+            assert (
+                ingest_event(
+                    conn,
+                    {
+                        "source": "hook",
+                        "native_id": "hk-near-2",
+                        "session_id": "s1",
+                        "ts": "2026-11-20T10:00:55Z",
+                        "kind": "prompt",
+                        "text": "Repeated prompt",
+                    },
+                )
+                == "merged"
+            )
+            # Second hook event at 10:00:58 -> cc-2 already has a 'hook' alias, so merges into cc-1
+            assert (
+                ingest_event(
+                    conn,
+                    {
+                        "source": "hook",
+                        "native_id": "hk-near-1",
+                        "session_id": "s1",
+                        "ts": "2026-11-20T10:00:58Z",
+                        "kind": "prompt",
+                        "text": "Repeated prompt",
+                    },
+                )
+                == "merged"
+            )
+            # Third hook event > 120s away from both -> NOT merged, kept as separate event
+            assert (
+                ingest_event(
+                    conn,
+                    {
+                        "source": "hook",
+                        "native_id": "hk-far",
+                        "session_id": "s1",
+                        "ts": "2026-11-20T10:10:00Z",
+                        "kind": "prompt",
+                        "text": "Repeated prompt",
+                    },
+                )
+                == "kept"
+            )
+
+        aliases = {
+            r["native_id"]: r["event_id"]
+            for r in conn.execute("SELECT native_id, event_id FROM event_aliases").fetchall()
+        }
+        cc1_id = conn.execute("SELECT event_id FROM events WHERE native_id = 'cc-1'").fetchone()[0]
+        cc2_id = conn.execute("SELECT event_id FROM events WHERE native_id = 'cc-2'").fetchone()[0]
+        assert aliases["hk-near-2"] == cc2_id
+        assert aliases["hk-near-1"] == cc1_id
+    finally:
+        conn.close()
+
+
+def test_ingest_event_converts_pasted_content_and_preserves_ts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn = _open_store(tmp_path, monkeypatch)
+    try:
+        big_paste = "\n".join(f"log line {i}" for i in range(300))
+        raw = (
+            f"Check this log:\n<pasted_content id='1'>\n{big_paste}\n</pasted_content>\n"
+            "Why did it fail?"
+        )
+        with db.transaction(conn):
+            assert (
+                ingest_event(
+                    conn,
+                    {
+                        "source": "claude_code",
+                        "native_id": "cc-paste",
+                        "session_id": "s-paste",
+                        "ts": None,
+                        "kind": "prompt",
+                        "text": raw,
+                    },
+                )
+                == "kept"
+            )
+            # Lower-priority hook with ts fills missing ts on winner
+            assert (
+                ingest_event(
+                    conn,
+                    {
+                        "source": "hook",
+                        "native_id": "hk-paste",
+                        "session_id": "s-paste",
+                        "ts": "2026-11-20T10:00:00Z",
+                        "kind": "prompt",
+                        "text": raw,
+                    },
+                )
+                == "merged"
+            )
+        row = conn.execute("SELECT text, ts FROM events").fetchone()
+        assert "[PASTE: 280 more lines truncated]" in row["text"]
+        assert row["ts"] == "2026-11-20T10:00:00Z"
+    finally:
+        conn.close()
+
+
+def test_set_file_state_monotonic_and_reset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from review_rules.ingest.common import get_file_state, set_file_state
+
+    conn = _open_store(tmp_path, monkeypatch)
+    try:
+        with db.transaction(conn):
+            set_file_state(
+                conn,
+                path="/tmp/f.jsonl",
+                source="omp",
+                byte_offset=500,
+                watermark="foreign_session_import",
+            )
+            # Normal call with smaller offset & None watermark must NOT regress or wipe
+            set_file_state(
+                conn,
+                path="/tmp/f.jsonl",
+                source="omp",
+                byte_offset=100,
+                watermark=None,
+            )
+        assert get_file_state(conn, "/tmp/f.jsonl") == (500, "foreign_session_import")
+
+        with db.transaction(conn):
+            set_file_state(
+                conn,
+                path="/tmp/f.jsonl",
+                source="omp",
+                byte_offset=42,
+                watermark=None,
+                reset=True,
+            )
+        assert get_file_state(conn, "/tmp/f.jsonl") == (42, None)
+    finally:
+        conn.close()
+
+
+def test_dev_guard_redecision_then_new_claude_code_answer_merges(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn = _open_store(tmp_path, monkeypatch)
+    try:
+        with db.transaction(conn):
+            assert (
+                ingest_event(
+                    conn,
+                    {
+                        "source": "dev_guard",
+                        "native_id": "dg-1",
+                        "session_id": "dg:/repo",
+                        "ts": "2026-11-20T10:00:00Z",
+                        "repo": "org/repo",
+                        "kind": "decision",
+                        "text": "Fix first",
+                        "thread_state": '{"file":"a.py"}',
+                    },
+                    allow_redecision=True,
+                )
+                == "kept"
+            )
+            assert (
+                ingest_event(
+                    conn,
+                    {
+                        "source": "claude_code",
+                        "native_id": "cc-ans-1",
+                        "session_id": "cc-s1",
+                        "ts": "2026-11-20T10:01:00Z",
+                        "repo": "org/repo",
+                        "kind": "answer",
+                        "text": "Fix first",
+                    },
+                )
+                == "merged"
+            )
+            # Re-decide via dev_guard with new text
+            assert (
+                ingest_event(
+                    conn,
+                    {
+                        "source": "dev_guard",
+                        "native_id": "dg-1",
+                        "session_id": "dg:/repo",
+                        "ts": "2026-11-20T10:05:00Z",
+                        "repo": "org/repo",
+                        "kind": "decision",
+                        "text": "Fix second",
+                        "thread_state": '{"file":"b.py"}',
+                    },
+                    allow_redecision=True,
+                )
+                == "kept"
+            )
+            # New claude_code answer matching updated decision text must merge cleanly
+            assert (
+                ingest_event(
+                    conn,
+                    {
+                        "source": "claude_code",
+                        "native_id": "cc-ans-2",
+                        "session_id": "cc-s2",
+                        "ts": "2026-11-20T10:06:00Z",
+                        "repo": "org/repo",
+                        "kind": "answer",
+                        "text": "Fix second",
+                    },
+                )
+                == "merged"
+            )
+
+        ev = conn.execute("SELECT native_id, kind, thread_state FROM events").fetchone()
+        assert ev["native_id"] == "cc-ans-2"
+        assert ev["kind"] == "decision"
+        assert ev["thread_state"] == '{"file":"b.py"}'
+        aliases = {
+            (r["source"], r["native_id"])
+            for r in conn.execute("SELECT source, native_id FROM event_aliases").fetchall()
+        }
+        assert ("dev_guard", "dg-1") in aliases
+        assert ("claude_code", "cc-ans-1") in aliases
+    finally:
+        conn.close()

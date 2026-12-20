@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import re
 from collections.abc import Callable, Sequence
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -70,6 +72,21 @@ def run_ingest(
     return results
 
 
+_SINCE_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _parse_since_date(value: str) -> str:
+    if _SINCE_DATE_RE.fullmatch(value) is None:
+        raise argparse.ArgumentTypeError(f"Invalid --since date {value!r}; expected YYYY-MM-DD")
+    try:
+        date.fromisoformat(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f"Invalid --since date {value!r}; expected YYYY-MM-DD"
+        ) from exc
+    return value
+
+
 def _cmd_ingest(args: argparse.Namespace) -> int:
     run_ingest(
         args.target,
@@ -100,6 +117,7 @@ def register_subparsers(subparsers: argparse._SubParsersAction[argparse.Argument
     )
     p.add_argument(
         "--since",
+        type=_parse_since_date,
         default=None,
         metavar="YYYY-MM-DD",
         help="Skip transcript files with mtime older than YYYY-MM-DD.",

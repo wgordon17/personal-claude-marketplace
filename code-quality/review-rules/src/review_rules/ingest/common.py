@@ -16,7 +16,7 @@ from typing import Any, Literal
 
 from review_rules import select
 from review_rules.paths import StoreInsecure
-from review_rules.redact import CC_NOISE_RE, hash_form, redact_event
+from review_rules.redact import CC_NOISE_RE, convert_pasted_content, hash_form, redact_event
 
 __all__ = [
     "CC_NOISE_RE",
@@ -36,6 +36,7 @@ __all__ = [
     "parse_utc_timestamp",
     "read_incremental_jsonl_lines",
     "set_file_state",
+    "since_to_epoch",
     "upsert_thread_state",
     "utc_now_iso",
 ]
@@ -110,6 +111,14 @@ def parse_utc_timestamp(ts: str | None) -> datetime | None:
 def epoch_ms_to_utc_iso(ms: int | float) -> str:
     """Convert epoch milliseconds to a UTC ISO-8601 string."""
     return datetime.fromtimestamp(ms / 1000.0, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def since_to_epoch(since: str | None) -> float | None:
+    """Convert a YYYY-MM-DD date string to a UTC epoch timestamp, or None."""
+    if not since:
+        return None
+    dt = datetime.strptime(since, "%Y-%m-%d").replace(tzinfo=UTC)
+    return dt.timestamp()
 
 
 def normalize_branch(raw: object) -> str | None:
@@ -227,15 +236,77 @@ def set_file_state(
     mtime: float | None = None,
     byte_offset: int | None = None,
     watermark: str | None = None,
+    reset: bool = False,
 ) -> None:
-    """Upsert incremental ingest state for a file or database."""
+    """Upsert incremental ingest state for a file or database.
+
+    When reset=False, advances byte_offset and watermark monotonically and preserves
+    a sticky 'foreign_session_import' watermark. When reset=True (e.g. file truncation),
+    replaces byte_offset and watermark with the new values.
+    """
+    now = utc_now_iso()
+    if reset:
+        conn.execute(
+            """
+            INSERT INTO ingest_files (
+                path, source, size, mtime, byte_offset, watermark, ingested_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(path) DO UPDATE SET
+                source = excluded.source,
+                size = excluded.size,
+                mtime = excluded.mtime,
+                byte_offset = excluded.byte_offset,
+                watermark = excluded.watermark,
+                ingested_at = excluded.ingested_at
+            """,
+            (path, source, size, mtime, byte_offset, watermark, now),
+        )
+        return
+
+    existing = conn.execute(
+        "SELECT size, mtime, byte_offset, watermark FROM ingest_files WHERE path = ?",
+        (path,),
+    ).fetchone()
+    if existing is None:
+        conn.execute(
+            """
+            INSERT INTO ingest_files (
+                path, source, size, mtime, byte_offset, watermark, ingested_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (path, source, size, mtime, byte_offset, watermark, now),
+        )
+        return
+
+    prev_offset = existing["byte_offset"]
+    if byte_offset is None:
+        new_offset = prev_offset
+    elif prev_offset is None:
+        new_offset = byte_offset
+    else:
+        new_offset = max(int(prev_offset), byte_offset)
+
+    prev_wm = str(existing["watermark"]) if existing["watermark"] is not None else None
+    if prev_wm == "foreign_session_import" or watermark == "foreign_session_import":
+        new_wm: str | None = "foreign_session_import"
+    elif watermark is None:
+        new_wm = prev_wm
+    elif prev_wm is None:
+        new_wm = watermark
+    elif prev_wm.isdigit() and watermark.isdigit():
+        new_wm = str(max(int(prev_wm), int(watermark)))
+    else:
+        new_wm = max(prev_wm, watermark)
+
+    new_size = size if size is not None else existing["size"]
+    new_mtime = mtime if mtime is not None else existing["mtime"]
     conn.execute(
         """
-        INSERT OR REPLACE INTO ingest_files (
-            path, source, size, mtime, byte_offset, watermark, ingested_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        UPDATE ingest_files
+        SET source = ?, size = ?, mtime = ?, byte_offset = ?, watermark = ?, ingested_at = ?
+        WHERE path = ?
         """,
-        (path, source, size, mtime, byte_offset, watermark, utc_now_iso()),
+        (source, new_size, new_mtime, new_offset, new_wm, now, path),
     )
 
 
@@ -328,6 +399,7 @@ def _find_merge_candidate(
     conn: sqlite3.Connection,
     *,
     source: str,
+    native_id: str,
     kind: str,
     session_id: str | None,
     repo: str | None,
@@ -346,42 +418,79 @@ def _find_merge_candidate(
             WHERE source IN ('claude_code', 't3', 'claude_mem', 'hook')
               AND source != ?
               AND session_id IN ({placeholders})
+              AND NOT EXISTS (
+                  SELECT 1 FROM event_aliases ea
+                  WHERE ea.event_id = events.event_id AND ea.source = ?
+              )
             ORDER BY rowid ASC
             """,
-            (source, *related),
+            (source, *related, source),
         ).fetchall()
         inc_prefix = hform[:_PREFIX_LEN]
-        for cand in rows:
+        matches: list[tuple[float, int, int, sqlite3.Row]] = []
+        for idx, cand in enumerate(rows):
+            cand_dt = parse_utc_timestamp(cand["ts"])
             if cand["text_sha256"] == text_sha256:
-                return cand
-            if incoming_dt is not None:
-                cand_dt = parse_utc_timestamp(cand["ts"])
+                if incoming_dt is not None and cand_dt is not None:
+                    delta = abs((incoming_dt - cand_dt).total_seconds())
+                    if delta > _MERGE_WINDOW_SECONDS:
+                        continue
+                else:
+                    delta = _MERGE_WINDOW_SECONDS + 1.0
+                matches.append((delta, 0, idx, cand))
+            elif incoming_dt is not None and cand_dt is not None:
+                delta = abs((incoming_dt - cand_dt).total_seconds())
                 if (
-                    cand_dt is not None
-                    and abs((incoming_dt - cand_dt).total_seconds()) <= _MERGE_WINDOW_SECONDS
+                    delta <= _MERGE_WINDOW_SECONDS
                     and inc_prefix
                     and hash_form(str(cand["text"]))[:_PREFIX_LEN] == inc_prefix
                 ):
-                    return cand
+                    matches.append((delta, 1, idx, cand))
+        if matches:
+            matches.sort(key=lambda item: (item[0], item[1], item[2]))
+            return matches[0][3]
 
     if repo and (
         (source == "dev_guard" and kind == "decision")
         or (source == "claude_code" and kind == "answer")
     ):
-        partner_source = "claude_code" if source == "dev_guard" else "dev_guard"
-        partner_kind = "answer" if source == "dev_guard" else "decision"
-        rows = conn.execute(
-            """
-            SELECT * FROM events
-            WHERE source = ?
-              AND kind = ?
-              AND repo IS NOT NULL
-              AND LOWER(repo) = LOWER(?)
-              AND text_sha256 = ?
-            ORDER BY rowid ASC
-            """,
-            (partner_source, partner_kind, repo, text_sha256),
-        ).fetchall()
+        if source == "claude_code":
+            rows = conn.execute(
+                """
+                SELECT * FROM events
+                WHERE (
+                    source = 'dev_guard'
+                    OR EXISTS (
+                        SELECT 1 FROM event_aliases ea
+                        WHERE ea.event_id = events.event_id AND ea.source = 'dev_guard'
+                    )
+                )
+                  AND kind = 'decision'
+                  AND NOT (source = 'claude_code' AND native_id = ?)
+                  AND repo IS NOT NULL
+                  AND LOWER(repo) = LOWER(?)
+                  AND text_sha256 = ?
+                ORDER BY rowid ASC
+                """,
+                (native_id, repo, text_sha256),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT * FROM events
+                WHERE source = 'claude_code'
+                  AND kind = 'answer'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM event_aliases ea
+                      WHERE ea.event_id = events.event_id AND ea.source = 'dev_guard'
+                  )
+                  AND repo IS NOT NULL
+                  AND LOWER(repo) = LOWER(?)
+                  AND text_sha256 = ?
+                ORDER BY rowid ASC
+                """,
+                (repo, text_sha256),
+            ).fetchall()
         for cand in rows:
             if incoming_dt is None:
                 continue
@@ -407,14 +516,15 @@ def ingest_event(
     if not isinstance(raw_text, str) or not raw_text.strip():
         return "dropped"
 
-    redacted = redact_event(raw_text)
+    fenced = convert_pasted_content(raw_text)
+    redacted = redact_event(fenced)
     if redacted.action == "drop":
         if stats is not None:
             stats.dropped_by_redaction += 1
         return "dropped"
 
     text = redacted.text
-    hform = hash_form(raw_text)
+    hform = hash_form(fenced)
     if not text.strip() or not hform:
         return "dropped"
 
@@ -479,6 +589,7 @@ def ingest_event(
         cand = _find_merge_candidate(
             conn,
             source=source,
+            native_id=native_id,
             kind=kind,
             session_id=session_id,
             repo=repo,
@@ -498,10 +609,16 @@ def ingest_event(
             cand_prio = SOURCE_PRIORITY.get(cand_source, 0)
             merged_ac = _merge_author_class(source, author_class, cand_source, cand_ac)
 
-            if {source, cand_source} == {"dev_guard", "claude_code"} and {kind, cand_kind} == {
-                "decision",
-                "answer",
-            }:
+            is_redecision_cc = (
+                source == "claude_code"
+                and kind == "answer"
+                and cand_source == "claude_code"
+                and cand_kind == "decision"
+            )
+            if (
+                {source, cand_source} == {"dev_guard", "claude_code"}
+                and {kind, cand_kind} == {"decision", "answer"}
+            ) or is_redecision_cc:
                 merged_kind = "decision"
                 if source == "dev_guard":
                     merged_ts_state = thread_state if thread_state is not None else cand_ts_state
@@ -514,7 +631,7 @@ def ingest_event(
                 merged_kind = cand_kind
                 merged_ts_state = cand_ts_state if cand_ts_state is not None else thread_state
 
-            if inc_prio > cand_prio:
+            if inc_prio > cand_prio or is_redecision_cc:
                 conn.execute(
                     "INSERT OR IGNORE INTO event_aliases (source, native_id, event_id) "
                     "VALUES (?, ?, ?)",
@@ -549,7 +666,7 @@ def ingest_event(
                 conn.execute(
                     """
                     UPDATE events
-                    SET session_id = ?, kind = ?, author_class = ?,
+                    SET session_id = ?, kind = ?, author_class = ?, ts = ?,
                         pr_url = ?, branch = ?, repo = ?, cwd = ?, thread_state = ?
                     WHERE event_id = ?
                     """,
@@ -557,6 +674,7 @@ def ingest_event(
                         _pick_session_id(cand["session_id"], session_id),
                         merged_kind,
                         merged_ac,
+                        cand["ts"] or ts,
                         cand["pr_url"] if cand["pr_url"] is not None else pr_url,
                         cand["branch"] if cand["branch"] is not None else branch,
                         cand["repo"] if cand["repo"] is not None else repo,

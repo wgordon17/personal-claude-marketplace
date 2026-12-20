@@ -285,7 +285,7 @@ def test_t3_ingest_filtering_backfill_and_watermark(
             src2.close()
 
         stats2 = ingest_t3(conn, config={}, roots=[t3_db])
-        assert stats2.read == 1
+        assert stats2.read == 2
         assert stats2.kept == 1
         m_web = conn.execute("SELECT pr_url FROM events WHERE native_id = 'm-web'").fetchone()
         assert m_web["pr_url"] == "https://github.com/org/repo/pull/101"
@@ -378,5 +378,103 @@ def test_t3_ingest_retries_three_attempts_on_locked_or_busy(
         assert sleeps == [pytest.approx(0.05), pytest.approx(0.10)]
         assert stats2.files == 0
         assert stats2.kept == 0
+    finally:
+        conn.close()
+
+
+def test_t3_same_timestamp_tie_and_streaming_floor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from review_rules.ingest.common import get_watermark
+
+    store = tmp_path / "store"
+    monkeypatch.setenv("REVIEW_RULES_DB", str(store / "review.db"))
+
+    workspace_dir = tmp_path / "ws"
+    workspace_dir.mkdir()
+    t3_db = tmp_path / "statev2.sqlite"
+    src = _create_t3_db(t3_db)
+    try:
+        src.execute("INSERT INTO projection_projects VALUES ('proj-1', ?)", (str(workspace_dir),))
+        src.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES ('thr-1', 'proj-1', ?)",
+            (json.dumps({"branch": "main", "worktreePath": str(workspace_dir)}),),
+        )
+        # T1 finalized, T2 streaming=1, T3 finalized
+        src.execute(
+            "INSERT INTO orchestration_v2_projection_messages VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                "m-t1",
+                "thr-1",
+                "user",
+                0,
+                "2026-11-20T10:00:00Z",
+                json.dumps({"text": "Turn 1", "createdBy": "user", "creationSource": "web"}),
+            ),
+        )
+        src.execute(
+            "INSERT INTO orchestration_v2_projection_messages VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                "m-t2-stream",
+                "thr-1",
+                "user",
+                1,
+                "2026-11-20T10:01:00Z",
+                json.dumps(
+                    {"text": "Turn 2 streaming", "createdBy": "user", "creationSource": "web"}
+                ),
+            ),
+        )
+        src.execute(
+            "INSERT INTO orchestration_v2_projection_messages VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                "m-t3",
+                "thr-1",
+                "user",
+                0,
+                "2026-11-20T10:02:00Z",
+                json.dumps({"text": "Turn 3", "createdBy": "user", "creationSource": "web"}),
+            ),
+        )
+        src.commit()
+    finally:
+        src.close()
+
+    conn = db.connect()
+    try:
+        stats1 = ingest_t3(conn, config={}, roots=[t3_db])
+        assert stats1.kept == 2
+        # Watermark must be capped strictly below T2 streaming floor (so 10:00:00Z, not 10:02:00Z)
+        assert get_watermark(conn, str(t3_db)) == "2026-11-20T10:00:00Z"
+
+        # Now add a same-timestamp tie at 10:00:00Z and finalize m-t2-stream
+        src2 = sqlite3.connect(t3_db)
+        try:
+            src2.execute(
+                "INSERT INTO orchestration_v2_projection_messages VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    "m-t1-tie",
+                    "thr-1",
+                    "user",
+                    0,
+                    "2026-11-20T10:00:00Z",
+                    json.dumps(
+                        {"text": "Turn 1 tie", "createdBy": "user", "creationSource": "web"}
+                    ),
+                ),
+            )
+            src2.execute(
+                "UPDATE orchestration_v2_projection_messages SET streaming = 0 "
+                "WHERE message_id = 'm-t2-stream'"
+            )
+            src2.commit()
+        finally:
+            src2.close()
+
+        stats2 = ingest_t3(conn, config={}, roots=[t3_db])
+        assert stats2.kept == 2
+        assert get_watermark(conn, str(t3_db)) == "2026-11-20T10:02:00Z"
+        native_ids = {r[0] for r in conn.execute("SELECT native_id FROM events").fetchall()}
+        assert native_ids == {"m-t1", "m-t1-tie", "m-t2-stream", "m-t3"}
     finally:
         conn.close()

@@ -9,7 +9,6 @@ import re
 import sqlite3
 import stat
 from collections.abc import Sequence
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +23,7 @@ from review_rules.ingest.common import (
     normalize_branch,
     read_incremental_jsonl_lines,
     set_file_state,
+    since_to_epoch,
 )
 from review_rules.paths import StoreInsecure
 from review_rules.redact import strip_system_reminders
@@ -49,13 +49,6 @@ _BASH_BODY_RE = re.compile(rf"{re.escape(_BASH_IN_OPEN)}(?P<a>[\s\S]*?){re.escap
 _NON_WS_RE = re.compile(r"\S")
 
 _EXCLUDED_TURN_ORIGINS = frozenset({"peer", "scheduled", "task_notification"})
-
-
-def _parse_since_epoch(since: str | None) -> float | None:
-    if not since:
-        return None
-    dt = datetime.strptime(since, "%Y-%m-%d").replace(tzinfo=UTC)
-    return dt.timestamp()
 
 
 def _discover_jsonl_files(
@@ -280,11 +273,15 @@ def ingest_claude_code(
     """Ingest Claude Code JSONL transcripts incrementally."""
     stats = IngestStats(source="claude_code")
     repo_resolver = resolver or RepoResolver()
-    since_epoch = _parse_since_epoch(since)
+    since_epoch = since_to_epoch(since)
     files = _discover_jsonl_files(config, roots, since_epoch)
 
     for file_path in files:
         path_str = str(file_path)
+        prev_row = conn.execute(
+            "SELECT size, mtime, byte_offset FROM ingest_files WHERE path = ?",
+            (path_str,),
+        ).fetchone()
         start_offset, _ = get_file_state(conn, path_str)
         try:
             raw_lines, new_offset, size, mtime = read_incremental_jsonl_lines(
@@ -310,9 +307,21 @@ def ingest_claude_code(
                 continue
             pending.extend(_extract_events_from_record(rec))
 
+        if (
+            not raw_lines
+            and prev_row is not None
+            and prev_row["byte_offset"] == new_offset
+            and prev_row["size"] == size
+            and prev_row["mtime"] == mtime
+        ):
+            continue
+
+        for row in pending:
+            row["repo"] = repo_resolver.resolve(row.get("cwd"))
+
+        truncated = size < start_offset
         with db.transaction(conn):
             for row in pending:
-                row["repo"] = repo_resolver.resolve(row.get("cwd"))
                 ingest_event(conn, row, stats=stats)
             set_file_state(
                 conn,
@@ -321,6 +330,7 @@ def ingest_claude_code(
                 size=size,
                 mtime=mtime,
                 byte_offset=new_offset,
+                reset=truncated,
             )
 
     return stats

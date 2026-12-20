@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import sqlite3
 import time
@@ -41,12 +42,18 @@ SELECT m.message_id, m.thread_id, m.created_at,
 FROM orchestration_v2_projection_threads t
 LEFT JOIN projection_projects p ON p.project_id = t.project_id
 CROSS JOIN orchestration_v2_projection_messages m
-  ON m.thread_id = t.thread_id AND m.created_at > :watermark
+  ON m.thread_id = t.thread_id AND m.created_at >= :watermark
 WHERE COALESCE(json_extract(t.payload_json, '$.lineage.relationshipToParent'), '') != 'subagent'
   AND m.role = 'user' AND m.streaming = 0
   AND json_extract(m.payload_json, '$.createdBy') = 'user'
   AND json_extract(m.payload_json, '$.creationSource') IN ('web', 'mobile')
 ORDER BY m.created_at, m.message_id
+"""
+
+_STREAMING_FLOOR_SQL = """
+SELECT MIN(m.created_at) AS min_ts
+FROM orchestration_v2_projection_messages m
+WHERE m.role = 'user' AND m.streaming = 1
 """
 
 _THREAD_PRS_SQL = """
@@ -99,18 +106,25 @@ def ingest_t3(
     for db_path in _resolve_t3_db_paths(roots):
         read_ok = False
         provider_rows: list[sqlite3.Row] = []
-        watermark = ""
+        watermark = get_watermark(conn, str(db_path)) or ""
         msg_rows: list[sqlite3.Row] = []
         thread_pr_rows: list[sqlite3.Row] = []
+        min_streaming_ts: str | None = None
 
         for attempt in range(1, 4):
             src_conn: sqlite3.Connection | None = None
             try:
                 src_conn = open_readonly_sqlite(db_path, immutable=False, retries=1)
+                src_conn.execute("BEGIN")
                 provider_rows = src_conn.execute(_PROVIDER_THREADS_SQL).fetchall()
-                watermark = get_watermark(conn, str(db_path)) or ""
                 msg_rows = src_conn.execute(_MESSAGES_SQL, {"watermark": watermark}).fetchall()
                 thread_pr_rows = src_conn.execute(_THREAD_PRS_SQL).fetchall()
+                floor_row = src_conn.execute(_STREAMING_FLOOR_SQL).fetchone()
+                min_streaming_ts = (
+                    str(floor_row["min_ts"])
+                    if floor_row is not None and floor_row["min_ts"] is not None
+                    else None
+                )
                 read_ok = True
                 break
             except sqlite3.OperationalError as exc:
@@ -127,13 +141,22 @@ def ingest_t3(
                 break
             finally:
                 if src_conn is not None:
+                    with contextlib.suppress(sqlite3.Error):
+                        if getattr(src_conn, "in_transaction", False):
+                            src_conn.execute("ROLLBACK")
                     src_conn.close()
 
         if not read_ok:
             continue
 
         stats.files += 1
-        max_created_at = watermark
+        new_watermark = watermark
+
+        resolved_rows: list[tuple[sqlite3.Row, str | None, str | None]] = []
+        for mrow in msg_rows:
+            cwd = _safe_cwd(mrow["worktree_path"], mrow["workspace_root"])
+            repo = repo_resolver.resolve(cwd)
+            resolved_rows.append((mrow, cwd, repo))
 
         with db.transaction(conn):
             for prow in provider_rows:
@@ -149,12 +172,14 @@ def ingest_t3(
             ).fetchall():
                 thread_to_sessions[str(map_row["thread_id"])].append(str(map_row["session_id"]))
 
-            for mrow in msg_rows:
+            for mrow, cwd, repo in resolved_rows:
                 stats.read += 1
                 stats.maybe_report_progress()
                 created_at = str(mrow["created_at"])
-                if created_at > max_created_at:
-                    max_created_at = created_at
+                if (
+                    min_streaming_ts is None or created_at < min_streaming_ts
+                ) and created_at > new_watermark:
+                    new_watermark = created_at
 
                 text = mrow["text"]
                 if not isinstance(text, str) or not text.strip():
@@ -163,8 +188,6 @@ def ingest_t3(
                 thread_id = str(mrow["thread_id"])
                 mapped_sessions = thread_to_sessions.get(thread_id, [])
                 session_id = mapped_sessions[0] if len(mapped_sessions) == 1 else f"t3:{thread_id}"
-                cwd = _safe_cwd(mrow["worktree_path"], mrow["workspace_root"])
-                repo = repo_resolver.resolve(cwd)
                 kind = "slash" if text.startswith("/") else "prompt"
 
                 ingest_event(
@@ -202,7 +225,7 @@ def ingest_t3(
                 conn,
                 path=str(db_path),
                 source="t3",
-                watermark=max_created_at,
+                watermark=new_watermark,
             )
 
     return stats

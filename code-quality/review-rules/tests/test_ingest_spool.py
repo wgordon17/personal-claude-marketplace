@@ -171,3 +171,73 @@ def test_cli_ingest_all_dispatch(
     out = capsys.readouterr().out
     for src in ("claude_code", "t3", "claude_mem", "omp", "cursor", "dev_guard", "hook"):
         assert src in out
+
+
+def test_cli_ingest_invalid_since_exits_2() -> None:
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main(["ingest", "all", "--since", "2026-02-30"])
+    assert exc_info.value.code == 2
+
+    with pytest.raises(SystemExit) as exc_info2:
+        cli.main(["ingest", "all", "--since", "2026-W01-1"])
+    assert exc_info2.value.code == 2
+
+
+def test_spool_lock_and_drain_lock_created_0600_and_rejects_symlinks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import stat
+
+    _db_path, spool_path = _setup_store(tmp_path, monkeypatch)
+    spool_path.write_text(
+        json.dumps(
+            {
+                "source": "hook",
+                "native_id": "s1:p1",
+                "session_id": "s1",
+                "ts": "2026-11-20T10:00:00Z",
+                "author_class": "owner",
+                "kind": "prompt",
+                "text": "Lock test",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    os.chmod(spool_path, 0o600)
+
+    conn = db.connect()
+    try:
+        stats = ingest_spool(conn, config={})
+        assert stats.kept == 1
+        for lock_name in ("spool.lock", "spool.drain.lock"):
+            lp = spool_path.with_name(lock_name)
+            assert lp.is_file()
+            assert stat.S_IMODE(os.lstat(lp).st_mode) == 0o600
+
+        # Symlinked spool.drain.lock must raise StoreInsecure
+        drain_lock = spool_path.with_name("spool.drain.lock")
+        drain_lock.unlink()
+        target = tmp_path / "target_lock"
+        target.write_text("", encoding="utf-8")
+        os.symlink(target, drain_lock)
+        spool_path.write_text(
+            json.dumps(
+                {
+                    "source": "hook",
+                    "native_id": "s1:p2",
+                    "session_id": "s1",
+                    "ts": "2026-11-20T10:00:00Z",
+                    "author_class": "owner",
+                    "kind": "prompt",
+                    "text": "Lock test 2",
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        os.chmod(spool_path, 0o600)
+        with pytest.raises(StoreInsecure):
+            ingest_spool(conn, config={})
+    finally:
+        conn.close()

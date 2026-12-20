@@ -203,7 +203,7 @@ def test_claude_mem_ingest_noise_and_watermark(
         stats = ingest_claude_mem(conn, config={}, roots=[cm_db])
         assert stats.kept == 1
         row = conn.execute("SELECT native_id, cwd, text FROM events").fetchone()
-        assert row["native_id"] == "1"
+        assert row["native_id"] == "s1:1"
         assert row["cwd"] is None
         assert row["text"] == "Check SQLite queries"
 
@@ -438,5 +438,167 @@ def test_decisions_unexpected_git_exit_code_fails_closed(
         assert stats.files == 0
         assert stats.kept == 0
         assert conn.execute("SELECT COUNT(*) FROM events").fetchone()[0] == 0
+    finally:
+        conn.close()
+
+
+def test_claude_mem_multi_db_overlapping_ids(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn = _open_store(tmp_path, monkeypatch)
+    try:
+        dbs: list[Path] = []
+        for idx, sid in enumerate(("sess-a", "sess-b")):
+            cm_db = tmp_path / f"db_{idx}" / "claude-mem.db"
+            cm_db.parent.mkdir()
+            c = sqlite3.connect(cm_db)
+            c.executescript(
+                """
+                CREATE TABLE sdk_sessions (content_session_id TEXT PRIMARY KEY, project TEXT);
+                CREATE TABLE user_prompts (
+                    id INTEGER PRIMARY KEY,
+                    content_session_id TEXT,
+                    prompt_text TEXT,
+                    created_at TEXT
+                );
+                """
+            )
+            c.execute("INSERT INTO sdk_sessions VALUES (?, 'proj')", (sid,))
+            c.execute(
+                "INSERT INTO user_prompts VALUES (1, ?, ?, '2026-11-20T10:00:00Z')",
+                (sid, f"Prompt from {sid}"),
+            )
+            c.commit()
+            c.close()
+            dbs.append(cm_db)
+
+        stats = ingest_claude_mem(conn, config={}, roots=dbs)
+        assert stats.kept == 2
+        native_ids = {r[0] for r in conn.execute("SELECT native_id FROM events").fetchall()}
+        assert native_ids == {"sess-a:1", "sess-b:1"}
+    finally:
+        conn.close()
+
+
+def test_decisions_git_ancestor_above_walk_root_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn = _open_store(tmp_path, monkeypatch)
+    try:
+        # Outer dir has .git; walk_root is inside outer dir
+        outer = tmp_path / "outer"
+        outer.mkdir()
+        (outer / ".git").mkdir()
+        walk_root = outer / "sub_root"
+        hack_dir = walk_root / "hack"
+        hack_dir.mkdir(parents=True)
+        (hack_dir / "review-decisions.json").write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "decisions": [
+                        {
+                            "fingerprint": "fp-1",
+                            "file": "a.py",
+                            "category": "security",
+                            "description_snippet": "desc",
+                            "decision": "Fix this",
+                            "decided_at": "2026-11-20T12:00:00Z",
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        monkeypatch.setattr(
+            decisions_mod.rules,
+            "run_git",
+            lambda *_args, **_kwargs: subprocess.CompletedProcess(
+                args=["git", "ls-files"],
+                returncode=128,
+                stdout="",
+                stderr="fatal: not a git repository",
+            ),
+        )
+        stats = ingest_decisions(conn, config={}, roots=[walk_root])
+        assert stats.files == 0
+        assert stats.kept == 0
+    finally:
+        conn.close()
+
+
+def test_cursor_nan_inf_overflow_and_invalid_json_handled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from review_rules.ingest.cursor import _normalize_cursor_ts
+
+    assert _normalize_cursor_ts(float("nan"), 1700000000000) == "2023-11-14T22:13:20Z"
+    assert _normalize_cursor_ts(float("inf"), None) is None
+    assert _normalize_cursor_ts(1e20, None) is None
+
+    conn = _open_store(tmp_path, monkeypatch)
+    try:
+        cur_db = tmp_path / "state.vscdb"
+        c = sqlite3.connect(cur_db)
+        c.execute("CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value TEXT)")
+        c.execute("INSERT INTO cursorDiskKV VALUES ('composerData:c1', '{bad')")
+        c.execute("INSERT INTO cursorDiskKV VALUES ('bubbleId:c1:b1', '{bad')")
+        c.execute(
+            "INSERT INTO cursorDiskKV VALUES ('bubbleId:c1:b2', ?)",
+            (json.dumps({"type": 1, "text": "Valid bubble", "createdAt": 1e20}),),
+        )
+        c.commit()
+        c.close()
+
+        stats = ingest_cursor(conn, config={}, roots=[cur_db])
+        assert stats.skipped_malformed == 1
+        assert stats.kept == 1
+        assert conn.execute("SELECT ts FROM events").fetchone()[0] is None
+    finally:
+        conn.close()
+
+
+def test_omp_header_skips_blank_malformed_and_supports_since(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from review_rules.ingest.omp import _read_session_header
+
+    conn = _open_store(tmp_path, monkeypatch)
+    try:
+        omp_root = tmp_path / "omp_sessions"
+        s1 = omp_root / "proj-a"
+        s1.mkdir(parents=True)
+        sess_file = s1 / "sess.jsonl"
+        sess_file.write_text(
+            "\n".join(
+                [
+                    "",
+                    "{malformed-header",
+                    json.dumps({"type": "session", "id": "omp-hdr", "cwd": "/tmp/hdr"}),
+                    json.dumps(
+                        {
+                            "type": "message",
+                            "id": "m1",
+                            "timestamp": "2026-11-20T10:00:00Z",
+                            "message": {
+                                "role": "user",
+                                "attribution": "user",
+                                "content": "Turn 1",
+                            },
+                        }
+                    ),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        assert _read_session_header(sess_file) == ("omp-hdr", "/tmp/hdr")
+
+        # Set mtime to 2020-01-01 -> skipped when --since 2026-01-01
+        os.utime(sess_file, (1577836800, 1577836800))
+        stats = ingest_omp(conn, config={}, roots=[omp_root], since="2026-01-01")
+        assert stats.files == 0
+        assert stats.kept == 0
     finally:
         conn.close()

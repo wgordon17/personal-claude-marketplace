@@ -11,6 +11,7 @@ Stdlib-only, fail-closed, silent (zero stdout/stderr, always exits 0).
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import hashlib
 import importlib.util
 import json
@@ -28,7 +29,7 @@ _MAX_GIT_FILE_BYTES = 4_096
 _MAX_GIT_HOPS = 64
 _MAX_BRANCH_LEN = 255
 
-# Additional automated T3/cross-session prefixes identified in Task 12 Step 0
+# Automated T3 and cross-session prompt prefixes
 _T3_AUTO_PREFIXES = (
     "[T3 Code: scheduled task ",
     "[T3 Code: the agent in T3 thread ",
@@ -171,37 +172,63 @@ def _write_spool(spool_path: Path, db_dir: Path, row: dict[str, Any]) -> None:
         return
     if _check_regular_if_exists(spool_path) == "insecure":
         return
-    flags = (
-        os.O_WRONLY
-        | os.O_CREAT
-        | os.O_APPEND
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_NONBLOCK", 0)
+    data = (json.dumps(row, separators=(",", ":")) + "\n").encode("utf-8")
+    lock_path = spool_path.with_name("spool.lock")
+    if _check_regular_if_exists(lock_path) == "insecure":
+        return
+    lock_flags = (
+        os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     )
     try:
-        fd = os.open(spool_path, flags, 0o600)
+        lock_fd = os.open(lock_path, lock_flags, 0o600)
     except OSError:
         return
     try:
-        st = os.fstat(fd)
+        lst = os.fstat(lock_fd)
         if (
-            not stat.S_ISREG(st.st_mode)
-            or st.st_uid != os.getuid()
-            or (stat.S_IMODE(st.st_mode) & 0o077) != 0
+            not stat.S_ISREG(lst.st_mode)
+            or lst.st_uid != os.getuid()
+            or (stat.S_IMODE(lst.st_mode) & 0o077) != 0
         ):
             return
-        data = (json.dumps(row, separators=(",", ":")) + "\n").encode("utf-8")
-        view = memoryview(data)
-        written = 0
-        while written < len(data):
-            n = os.write(fd, view[written:])
-            if n <= 0:
-                break
-            written += n
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+
+        flags = (
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_APPEND
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+        )
+        try:
+            fd = os.open(spool_path, flags, 0o600)
+        except OSError:
+            return
+        try:
+            st = os.fstat(fd)
+            if (
+                not stat.S_ISREG(st.st_mode)
+                or st.st_uid != os.getuid()
+                or (stat.S_IMODE(st.st_mode) & 0o077) != 0
+            ):
+                return
+            view = memoryview(data)
+            written = 0
+            while written < len(data):
+                n = os.write(fd, view[written:])
+                if n <= 0:
+                    break
+                written += n
+        except OSError:
+            return
+        finally:
+            os.close(fd)
     except OSError:
         return
     finally:
-        os.close(fd)
+        with contextlib.suppress(OSError):
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        os.close(lock_fd)
 
 
 def _run() -> None:
@@ -259,7 +286,7 @@ def _run() -> None:
     turn_origin = payload.get("turnOrigin") or payload.get("turn_origin")
     prompt_source = payload.get("promptSource") or payload.get("prompt_source")
     non_human = (
-        (isinstance(origin, dict) and origin.get("kind") != "human")
+        (isinstance(origin, dict) and (origin.get("kind") or "human") != "human")
         or turn_origin in ("peer", "scheduled", "task_notification")
         or prompt_source == "system"
     )
@@ -324,10 +351,14 @@ def _run() -> None:
             INSERT OR IGNORE INTO events (
                 event_id, source, native_id, session_id, ts, cwd, repo, branch,
                 pr_url, author, author_class, kind, text, text_sha256, thread_state, ingested_at
-            ) VALUES (
+            )
+            SELECT
                 :event_id, :source, :native_id, :session_id, :ts, :cwd, :repo, :branch,
                 :pr_url, :author, :author_class, :kind, :text, :text_sha256,
                 :thread_state, :ingested_at
+            WHERE NOT EXISTS (
+                SELECT 1 FROM event_aliases
+                WHERE source = :source AND native_id = :native_id
             )
             """,
             row,
