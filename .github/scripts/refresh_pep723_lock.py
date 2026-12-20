@@ -147,7 +147,13 @@ def refresh_pep723_lock(
             check=True,
         )
     except Exception:
-        _atomic_write_text(target_path, original_content, mode=original_mode)
+        try:
+            _atomic_write_text(target_path, original_content, mode=original_mode)
+        except OSError as rollback_exc:
+            print(
+                f"Warning: failed to restore {target_path} after lock error: {rollback_exc}",
+                file=sys.stderr,
+            )
         raise
 
     return True
