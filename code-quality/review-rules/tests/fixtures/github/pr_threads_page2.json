@@ -1,0 +1,47 @@
+{
+  "data": {
+    "repository": {
+      "pullRequest": {
+        "reviewThreads": {
+          "pageInfo": {
+            "hasNextPage": false,
+            "endCursor": null
+          },
+          "nodes": [
+            {
+              "id": "PRRT_thread_004",
+              "isResolved": true,
+              "isOutdated": false,
+              "resolvedBy": {
+                "__typename": "User",
+                "login": "carol-collab"
+              },
+              "path": "src/widgets/metrics.py",
+              "line": 9,
+              "comments": {
+                "pageInfo": {
+                  "hasNextPage": false,
+                  "endCursor": null
+                },
+                "nodes": [
+                  {
+                    "id": "PRRC_comment_004",
+                    "author": {
+                      "__typename": "User",
+                      "login": "carol-collab"
+                    },
+                    "authorAssociation": "COLLABORATOR",
+                    "body": "Avoid mutating the shared metric labels dict across threads.",
+                    "createdAt": "2026-11-18T11:00:00Z",
+                    "url": "https://github.com/acme-org/widget-api/pull/42#discussion_r1004",
+                    "diffHunk": "@@ -6,3 +6,4 @@ def record_hit(labels):\n+    labels['hit'] = True"
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      }
+    }
+  }
+}

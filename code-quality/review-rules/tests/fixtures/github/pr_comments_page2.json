@@ -1,0 +1,27 @@
+{
+  "data": {
+    "repository": {
+      "pullRequest": {
+        "comments": {
+          "pageInfo": {
+            "hasNextPage": false,
+            "endCursor": null
+          },
+          "nodes": [
+            {
+              "id": "IC_comment_page2_member",
+              "author": {
+                "__typename": "User",
+                "login": "bob-member"
+              },
+              "authorAssociation": "MEMBER",
+              "body": "Second page conversation comment confirming integration checks passed.",
+              "createdAt": "2026-11-18T12:00:00Z",
+              "url": "https://github.com/acme-org/widget-api/pull/42#issuecomment-102"
+            }
+          ]
+        }
+      }
+    }
+  }
+}

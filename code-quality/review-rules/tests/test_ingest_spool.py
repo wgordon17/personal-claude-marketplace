@@ -161,7 +161,11 @@ def test_spool_refuses_insecure_mode_and_symlink(
 def test_cli_ingest_all_dispatch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    _db_path, _spool_path = _setup_store(tmp_path, monkeypatch)
+    db_path, _spool_path = _setup_store(tmp_path, monkeypatch)
+    cfg_path = db_path.parent / "config.toml"
+    cfg_path.write_text("github_orgs = []\n", encoding="utf-8")
+    os.chmod(cfg_path, 0o600)
+    monkeypatch.setenv("REVIEW_RULES_CONFIG", str(cfg_path))
     empty_root = tmp_path / "empty_root"
     empty_root.mkdir()
     monkeypatch.setattr(Path, "home", staticmethod(lambda: tmp_path / "fake_home"))
@@ -169,8 +173,9 @@ def test_cli_ingest_all_dispatch(
     rc = cli.main(["ingest", "all", "--root", str(empty_root)])
     assert rc == 0
     out = capsys.readouterr().out
-    for src in ("claude_code", "t3", "claude_mem", "omp", "cursor", "dev_guard", "hook"):
+    for src in ("claude_code", "t3", "claude_mem", "omp", "cursor", "dev_guard", "github", "hook"):
         assert src in out
+    assert out.index("github") < out.index("hook")
 
 
 def test_cli_ingest_invalid_since_exits_2() -> None:

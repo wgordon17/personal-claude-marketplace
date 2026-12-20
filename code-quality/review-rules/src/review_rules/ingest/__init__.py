@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 import argparse
-import re
+import sys
 from collections.abc import Callable, Sequence
-from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +14,12 @@ from review_rules.ingest.claude_mem import ingest_claude_mem
 from review_rules.ingest.common import IngestStats, RepoResolver
 from review_rules.ingest.cursor import ingest_cursor
 from review_rules.ingest.decisions import ingest_decisions
+from review_rules.ingest.github import (
+    ingest_github,
+    validate_date_iso,
+    validate_repo_slug,
+    validate_slug_segment,
+)
 from review_rules.ingest.omp import ingest_omp
 from review_rules.ingest.spool import ingest_spool
 from review_rules.ingest.t3 import ingest_t3
@@ -34,6 +39,7 @@ ALL_SOURCES: tuple[str, ...] = (
     "omp",
     "cursor",
     "decisions",
+    "github",
     "spool",
 )
 
@@ -44,6 +50,7 @@ ADAPTERS: dict[str, Callable[..., IngestStats]] = {
     "omp": ingest_omp,
     "cursor": ingest_cursor,
     "decisions": ingest_decisions,
+    "github": ingest_github,
     "spool": ingest_spool,
 }
 
@@ -53,8 +60,10 @@ def run_ingest(
     *,
     roots: Sequence[Path] = (),
     since: str | None = None,
+    orgs: Sequence[str] = (),
+    repos: Sequence[str] = (),
 ) -> list[IngestStats]:
-    """Run one or all local history ingest adapters."""
+    """Run one or all local history and GitHub ingest adapters."""
     sources = ALL_SOURCES if target == "all" else (target,)
     config: dict[str, Any] = load_config()
     resolver = RepoResolver()
@@ -64,7 +73,18 @@ def run_ingest(
     try:
         for src in sources:
             fn = ADAPTERS[src]
-            stats = fn(conn, config=config, roots=roots, since=since, resolver=resolver)
+            if src == "github":
+                stats = fn(
+                    conn,
+                    config=config,
+                    roots=roots,
+                    since=since,
+                    resolver=resolver,
+                    orgs=orgs,
+                    repos=repos,
+                )
+            else:
+                stats = fn(conn, config=config, roots=roots, since=since, resolver=resolver)
             stats.print_summary()
             results.append(stats)
     finally:
@@ -72,27 +92,42 @@ def run_ingest(
     return results
 
 
-_SINCE_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-
-
 def _parse_since_date(value: str) -> str:
-    if _SINCE_DATE_RE.fullmatch(value) is None:
-        raise argparse.ArgumentTypeError(f"Invalid --since date {value!r}; expected YYYY-MM-DD")
     try:
-        date.fromisoformat(value)
+        return validate_date_iso(value)
     except ValueError as exc:
         raise argparse.ArgumentTypeError(
             f"Invalid --since date {value!r}; expected YYYY-MM-DD"
         ) from exc
-    return value
+
+
+def _parse_org_slug(value: str) -> str:
+    try:
+        return validate_slug_segment(value, label="org")
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
+def _parse_repo_slug(value: str) -> str:
+    try:
+        owner, name = validate_repo_slug(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+    return f"{owner}/{name}"
 
 
 def _cmd_ingest(args: argparse.Namespace) -> int:
-    run_ingest(
-        args.target,
-        roots=args.root or (),
-        since=args.since,
-    )
+    try:
+        run_ingest(
+            args.target,
+            roots=args.root or (),
+            since=args.since,
+            orgs=args.org or (),
+            repos=args.repo or (),
+        )
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     return 0
 
 
@@ -100,7 +135,7 @@ def register_subparsers(subparsers: argparse._SubParsersAction[argparse.Argument
     """Register the `ingest` subcommand on the root CLI parser."""
     p = subparsers.add_parser(
         "ingest",
-        help="Ingest typed feedback and decisions from local agent history.",
+        help="Ingest typed feedback and decisions from local agent history and GitHub.",
     )
     p.add_argument(
         "target",
@@ -120,6 +155,24 @@ def register_subparsers(subparsers: argparse._SubParsersAction[argparse.Argument
         type=_parse_since_date,
         default=None,
         metavar="YYYY-MM-DD",
-        help="Skip transcript files with mtime older than YYYY-MM-DD.",
+        help=(
+            "Skip transcript files with mtime older than YYYY-MM-DD (or GitHub PRs updated before)."
+        ),
+    )
+    p.add_argument(
+        "--org",
+        action="append",
+        type=_parse_org_slug,
+        default=[],
+        metavar="ORG",
+        help="Override configured github_orgs for GitHub ingest (repeatable).",
+    )
+    p.add_argument(
+        "--repo",
+        action="append",
+        type=_parse_repo_slug,
+        default=[],
+        metavar="OWNER/REPO",
+        help="Target specific OWNER/REPO instead of org search for GitHub ingest (repeatable).",
     )
     p.set_defaults(func=_cmd_ingest)

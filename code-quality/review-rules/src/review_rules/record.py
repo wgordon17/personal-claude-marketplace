@@ -49,6 +49,7 @@ __all__ = [
     "VALID_OUTCOME_STRENGTHS",
     "VALID_VERDICTS",
     "RecordInputError",
+    "anchor_in_file",
     "compute_finding_key",
     "fetch_file_at_ref",
     "finalize_run",
@@ -386,6 +387,14 @@ def _anchor_in_file(stored_anchor: str, file_text: str) -> bool:
     return False
 
 
+def anchor_in_file(stored_anchor: str, file_text: str) -> bool:
+    """Return True if stored_anchor (whitespace-normalized) matches a line in file_text."""
+    norm_anchor = _normalize_ws(stored_anchor)
+    if not norm_anchor:
+        return False
+    return _anchor_in_file(norm_anchor, file_text)
+
+
 def _parse_http_response(raw: bytes) -> tuple[int, dict[str, str], bytes] | None:
     pos = 0
     status: int | None = None
@@ -439,11 +448,15 @@ def fetch_file_at_ref(
     merge_commit: str,
     *,
     timeout: float = 30.0,
+    on_rate_limit: Callable[[dict[str, str]], bool] | None = None,
 ) -> tuple[str, str | None]:
     """Fetch a file via `gh api -i` at a 40-char lowercase commit SHA.
 
     Returns ('ok', text), ('not_found', None), or ('error', None).
     Raises ValueError on invalid repo, path, or merge_commit.
+    When ``on_rate_limit`` is supplied and GitHub returns HTTP 429 or a rate-limit
+    HTTP 403 (``x-ratelimit-remaining == "0"`` or ``retry-after`` header present),
+    invokes ``on_rate_limit(headers)`` once and retries once if it returns True.
     """
     validate_repo(repo)
     if not isinstance(merge_commit, str) or not _HEX40_LOWER_RE.fullmatch(merge_commit):
@@ -464,80 +477,89 @@ def fetch_file_at_ref(
     env = os.environ.copy()
     env["GH_PROMPT_DISABLED"] = "1"
 
-    try:
-        with subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            bufsize=0,
-            env=env,
-        ) as proc:
-            assert proc.stdout is not None
-            deadline = time.monotonic() + timeout
-            chunks: list[bytes] = []
-            total = 0
-            failed = False
-            completed_read = False
-            sel = selectors.DefaultSelector()
-            try:
-                sel.register(proc.stdout, selectors.EVENT_READ)
-                while True:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        failed = True
-                        break
-                    events = sel.select(timeout=remaining)
-                    if not events:
-                        failed = True
-                        break
-                    chunk = proc.stdout.read(65_536)
-                    if not chunk:
-                        completed_read = True
-                        break
-                    total += len(chunk)
-                    if total > MAX_GH_FETCH_BYTES:
-                        failed = True
-                        break
-                    chunks.append(chunk)
-            except OSError:
-                failed = True
-            finally:
-                sel.close()
-                if failed or not completed_read:
-                    with contextlib.suppress(OSError):
-                        proc.kill()
-                    with contextlib.suppress(OSError, subprocess.TimeoutExpired):
-                        proc.wait(timeout=5)
-                else:
-                    rem = max(0.1, deadline - time.monotonic())
-                    try:
-                        proc.wait(timeout=rem)
-                    except subprocess.TimeoutExpired:
+    for attempt in range(2):
+        try:
+            with subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                bufsize=0,
+                env=env,
+            ) as proc:
+                assert proc.stdout is not None
+                deadline = time.monotonic() + timeout
+                chunks: list[bytes] = []
+                total = 0
+                failed = False
+                completed_read = False
+                sel = selectors.DefaultSelector()
+                try:
+                    sel.register(proc.stdout, selectors.EVENT_READ)
+                    while True:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            failed = True
+                            break
+                        events = sel.select(timeout=remaining)
+                        if not events:
+                            failed = True
+                            break
+                        chunk = proc.stdout.read(65_536)
+                        if not chunk:
+                            completed_read = True
+                            break
+                        total += len(chunk)
+                        if total > MAX_GH_FETCH_BYTES:
+                            failed = True
+                            break
+                        chunks.append(chunk)
+                except OSError:
+                    failed = True
+                finally:
+                    sel.close()
+                    if failed or not completed_read:
                         with contextlib.suppress(OSError):
                             proc.kill()
                         with contextlib.suppress(OSError, subprocess.TimeoutExpired):
                             proc.wait(timeout=5)
-                        failed = True
-            returncode = proc.returncode
-    except OSError:
-        return "error", None
-
-    if failed:
-        return "error", None
-
-    parsed = _parse_http_response(b"".join(chunks))
-    if parsed is None:
-        return "error", None
-    status, headers, body = parsed
-    if status == 404:
-        return "not_found", None
-    if status == 200:
-        if returncode != 0:
+                    else:
+                        rem = max(0.1, deadline - time.monotonic())
+                        try:
+                            proc.wait(timeout=rem)
+                        except subprocess.TimeoutExpired:
+                            with contextlib.suppress(OSError):
+                                proc.kill()
+                            with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                                proc.wait(timeout=5)
+                            failed = True
+                returncode = proc.returncode
+        except OSError:
             return "error", None
-        ctype = headers.get("content-type", "").lower()
-        if ctype.startswith("application/json"):
+
+        if failed:
+            return "error", None
+
+        parsed = _parse_http_response(b"".join(chunks))
+        if parsed is None:
+            return "error", None
+        status, headers, body = parsed
+        if status == 404:
             return "not_found", None
-        return "ok", body.decode("utf-8", errors="replace")
+        if status == 200:
+            if returncode != 0:
+                return "error", None
+            ctype = headers.get("content-type", "").lower()
+            if ctype.startswith("application/json"):
+                return "not_found", None
+            return "ok", body.decode("utf-8", errors="replace")
+        is_rate_limit = status == 429 or (
+            status == 403
+            and (headers.get("x-ratelimit-remaining") == "0" or "retry-after" in headers)
+        )
+        if attempt == 0 and on_rate_limit is not None and is_rate_limit and on_rate_limit(headers):
+            continue
+        return "error", None
+
     return "error", None
 
 
