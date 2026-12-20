@@ -149,7 +149,7 @@
       "postUpgradeTasks": {
         "commands": [
           "khepri-verify-pypi-source '{{{packageName}}}' '{{{newVersion}}}'",
-          "uv run --no-project python -I .github/scripts/skillsaw_custom_rules.py --fix"
+          "khepri-run-verified-script .github/scripts/skillsaw_custom_rules.py --fix"
         ],
         "executionMode": "update"
       }
@@ -179,7 +179,7 @@
       ],
       "postUpgradeTasks": {
         "commands": [
-          "uv run --no-project python -I .github/scripts/skillsaw_custom_rules.py --fix"
+          "khepri-run-verified-script .github/scripts/skillsaw_custom_rules.py --fix"
         ],
         "fileFilters": [
           "*/.claude-plugin/plugin.json",
@@ -202,8 +202,8 @@
       "postUpgradeTasks": {
         "commands": [
           "khepri-verify-pypi-source '{{{packageName}}}' '{{{newVersion}}}'",
-          "uv run --no-project python -I .github/scripts/refresh_pep723_lock.py '{{{packageFile}}}'",
-          "uv run --no-project python -I .github/scripts/skillsaw_custom_rules.py --fix"
+          "khepri-run-verified-script .github/scripts/refresh_pep723_lock.py '{{{packageFile}}}'",
+          "khepri-run-verified-script .github/scripts/skillsaw_custom_rules.py --fix"
         ],
         "executionMode": "update"
       }
