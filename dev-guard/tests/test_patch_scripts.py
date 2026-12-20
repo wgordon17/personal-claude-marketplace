@@ -7,6 +7,7 @@ test_stop_hook.py's TestInjectReferenceHook: each script takes a file path
 argument, mutates it in place, and exits 0/1.
 """
 
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -18,6 +19,8 @@ PATCH_TOKEN_EFFICIENCY_SCRIPT = REPO_ROOT / ".github" / "scripts" / "patch-token
 PATCH_DRAWIO_XML_REFERENCE_SCRIPT = (
     REPO_ROOT / ".github" / "scripts" / "patch-drawio-xml-reference.sh"
 )
+PATCH_DRAWIO_FIND_SHAPES_SCRIPT = REPO_ROOT / ".github" / "scripts" / "patch-drawio-find-shapes.sh"
+CHECK_DRAWIO_SYNC_SCRIPT = REPO_ROOT / ".github" / "scripts" / "check-drawio-sync.sh"
 
 
 def _run_script(script: Path, *args: str) -> subprocess.CompletedProcess:
@@ -255,52 +258,79 @@ class TestPatchTokenEfficiencyScript:
 class TestPatchDrawioXmlReferenceScript:
     """Black-box subprocess tests for patch-drawio-xml-reference.sh."""
 
-    _OLD_TEXT = (
-        "fetch and follow the instructions at:\n"
+    _MERMAID_BLOCK = (
+        "When authoring Mermaid, fetch and follow the shared Mermaid reference:\n\n"
+        "https://raw.githubusercontent.com/jgraph/drawio-mcp/main/shared/mermaid-reference.md\n"
+    )
+    _XML_ESSENTIALS_BLOCK = (
+        "Before authoring XML, fetch and follow the condensed XML rules:\n"
+        "https://raw.githubusercontent.com/jgraph/drawio-mcp/main/shared/xml-essentials.md\n"
+    )
+    _XML_REF_BLOCK = (
+        "When needed, also fetch the full XML reference:\n"
         "https://raw.githubusercontent.com/jgraph/drawio-mcp/main/shared/xml-reference.md\n"
     )
-    _SURROUNDING = (
-        "---\n"
-        "name: drawio\n"
-        "description: Always use when user asks to create a diagram.\n"
-        "---\n"
-        "\n"
-        "# Draw.io Diagram Skill\n"
-        "\n"
-        "Before drawing anything, {}Then proceed.\n"
-    )
+    _SCRIPT_LINE = "Run `node <skill-folder>/scripts/find-shapes.js` for icons.\n"
 
-    def test_rewrites_upstream_url_reference(self, tmp_path):
+    def _fixture_content(self, body: str | None = None) -> str:
+        if body is None:
+            body = (
+                f"{self._SCRIPT_LINE}\n"
+                f"{self._MERMAID_BLOCK}\n"
+                f"{self._XML_ESSENTIALS_BLOCK}\n"
+                f"{self._XML_REF_BLOCK}"
+            )
+        return (
+            "---\n"
+            "name: drawio\n"
+            'description: "Always use when user asks to create a diagram."\n'
+            "---\n"
+            "\n"
+            "# Draw.io Diagram Skill\n"
+            "\n"
+            f"{body}"
+        )
+
+    def test_rewrites_upstream_urls_and_skill_folder(self, tmp_path):
         fixture = tmp_path / "SKILL.md"
-        fixture.write_text(self._SURROUNDING.format(self._OLD_TEXT))
+        fixture.write_text(self._fixture_content())
         result = _run_script(PATCH_DRAWIO_XML_REFERENCE_SCRIPT, str(fixture))
-        assert result.returncode == 0, result.stdout
+        assert result.returncode == 0, result.stderr
         patched = fixture.read_text()
         assert "raw.githubusercontent.com" not in patched
-        assert (
-            "vendored sibling file `[{skill_dir}/xml-reference.md](./xml-reference.md)`" in patched
-        )
+        assert "<skill-folder>" not in patched
+        assert "node {skill_dir}/scripts/find-shapes.js" in patched
+        for ref in ("mermaid-reference.md", "xml-essentials.md", "xml-reference.md"):
+            assert f"Vendored sibling file: `[{{skill_dir}}/{ref}](./{ref})`" in patched
+        assert "read and follow the shared Mermaid reference:" in patched
+        assert "read and follow the condensed XML rules:" in patched
+        assert "also read the full XML reference:" in patched
         assert "compatibility: Optional PNG/SVG/PDF export requires draw.io Desktop CLI" in patched
         assert "allowed-tools: Read Write Bash" in patched
         assert '> **Note:** `{skill_dir}` refers to the absolute "Skill directory" path' in patched
 
-    def test_replaces_all_occurrences_on_same_line(self, tmp_path):
-        """perl's s/// without /g replaces only the first match. A doc that
-        repeats the OLD URL-instruction text twice (e.g. once in a body
-        section, once in an FAQ) would otherwise leave the second occurrence
-        unpatched -- locks in the /g flag added alongside the same fix in
-        patch-token-efficiency.sh."""
-        fixture = tmp_path / "SKILL.md"
-        fixture.write_text(
-            self._SURROUNDING.format(self._OLD_TEXT + "\nAnd again, " + self._OLD_TEXT)
+    def test_replaces_all_occurrences_including_duplicates(self, tmp_path):
+        """perl's s/// with /g must replace repeated occurrences of both URL
+        blocks and <skill-folder> placeholders across the document."""
+        body = (
+            f"{self._SCRIPT_LINE}"
+            "And again: `node <skill-folder>/scripts/mermaid-to-drawio.js`\n\n"
+            f"{self._MERMAID_BLOCK}\n"
+            f"{self._XML_ESSENTIALS_BLOCK}\n"
+            f"{self._XML_REF_BLOCK}\n"
+            f"{self._XML_REF_BLOCK}"
         )
+        fixture = tmp_path / "SKILL.md"
+        fixture.write_text(self._fixture_content(body))
         result = _run_script(PATCH_DRAWIO_XML_REFERENCE_SCRIPT, str(fixture))
-        assert result.returncode == 0, result.stdout
+        assert result.returncode == 0, result.stderr
         patched = fixture.read_text()
         assert "raw.githubusercontent.com" not in patched
+        assert "<skill-folder>" not in patched
+        assert patched.count("{skill_dir}/scripts/") == 2
         assert (
             patched.count(
-                "vendored sibling file `[{skill_dir}/xml-reference.md](./xml-reference.md)`"
+                "Vendored sibling file: `[{skill_dir}/xml-reference.md](./xml-reference.md)`"
             )
             == 2
         )
@@ -309,13 +339,13 @@ class TestPatchDrawioXmlReferenceScript:
         """Running the patch script a second time on an already-patched file
         must not duplicate frontmatter keys or the {skill_dir} note."""
         fixture = tmp_path / "SKILL.md"
-        fixture.write_text(self._SURROUNDING.format(self._OLD_TEXT))
+        fixture.write_text(self._fixture_content())
         first = _run_script(PATCH_DRAWIO_XML_REFERENCE_SCRIPT, str(fixture))
-        assert first.returncode == 0, first.stdout
+        assert first.returncode == 0, first.stderr
         after_first = fixture.read_text()
 
         second = _run_script(PATCH_DRAWIO_XML_REFERENCE_SCRIPT, str(fixture))
-        assert second.returncode == 0, second.stdout
+        assert second.returncode == 0, second.stderr
         after_second = fixture.read_text()
         assert after_second == after_first
         assert after_second.count("allowed-tools:") == 1
@@ -323,7 +353,7 @@ class TestPatchDrawioXmlReferenceScript:
         assert after_second.count("> **Note:** `{skill_dir}`") == 1
 
     def test_round_trip_reproduces_vendored_drawio_skill_byte_for_byte(self, tmp_path):
-        """Reverting our 3 local patches on drawio/skills/drawio/SKILL.md to
+        """Reverting our local patches on drawio/skills/drawio/SKILL.md to
         reconstruct the upstream SKILL.md and running patch-drawio-xml-reference.sh
         must reproduce drawio/skills/drawio/SKILL.md byte-for-byte."""
         vendored_path = REPO_ROOT / "drawio" / "skills" / "drawio" / "SKILL.md"
@@ -342,77 +372,351 @@ class TestPatchDrawioXmlReferenceScript:
                 "",
                 1,
             )
+            .replace("node {skill_dir}/scripts/", "node <skill-folder>/scripts/")
             .replace(
-                "read and follow the instructions in the vendored sibling file "
-                "`[{skill_dir}/xml-reference.md](./xml-reference.md)`.",
-                "fetch and follow the instructions at:\n"
+                "When authoring Mermaid, read and follow",
+                "When authoring Mermaid, fetch and follow",
+                1,
+            )
+            .replace(
+                "Before authoring XML, read and follow",
+                "Before authoring XML, fetch and follow",
+                1,
+            )
+            .replace("also read the full XML reference", "also fetch the full XML reference", 1)
+            .replace(
+                "Vendored sibling file: "
+                "`[{skill_dir}/mermaid-reference.md](./mermaid-reference.md)`",
+                "https://raw.githubusercontent.com/jgraph/drawio-mcp/main/shared/"
+                "mermaid-reference.md",
+                1,
+            )
+            .replace(
+                "Vendored sibling file: `[{skill_dir}/xml-essentials.md](./xml-essentials.md)`",
+                "https://raw.githubusercontent.com/jgraph/drawio-mcp/main/shared/xml-essentials.md",
+                1,
+            )
+            .replace(
+                "Vendored sibling file: `[{skill_dir}/xml-reference.md](./xml-reference.md)`",
                 "https://raw.githubusercontent.com/jgraph/drawio-mcp/main/shared/xml-reference.md",
                 1,
             )
         )
         assert upstream_simulated != vendored_text
+        assert upstream_simulated.count("node <skill-folder>/scripts/") >= 1
 
         fixture = tmp_path / "SKILL.md"
         fixture.write_text(upstream_simulated)
         result = _run_script(PATCH_DRAWIO_XML_REFERENCE_SCRIPT, str(fixture))
-        assert result.returncode == 0, result.stdout
+        assert result.returncode == 0, result.stderr
         assert fixture.read_text() == vendored_text
+
+    def test_partial_frontmatter_injects_only_missing_key(self, tmp_path):
+        """If compatibility: is already present without allowed-tools: (or vice
+        versa), only the missing key is injected without duplicating the existing one."""
+        with_compat_only = self._fixture_content().replace(
+            "\n---\n",
+            "\ncompatibility: Optional PNG/SVG/PDF export requires draw.io Desktop CLI\n---\n",
+            1,
+        )
+        fixture_a = tmp_path / "compat-only.md"
+        fixture_a.write_text(with_compat_only)
+        res_a = _run_script(PATCH_DRAWIO_XML_REFERENCE_SCRIPT, str(fixture_a))
+        assert res_a.returncode == 0, res_a.stderr
+        patched_a = fixture_a.read_text()
+        assert patched_a.count("compatibility:") == 1
+        assert patched_a.count("allowed-tools:") == 1
+
+        with_tools_only = self._fixture_content().replace(
+            "\n---\n",
+            "\nallowed-tools: Read Write Bash\n---\n",
+            1,
+        )
+        fixture_b = tmp_path / "tools-only.md"
+        fixture_b.write_text(with_tools_only)
+        res_b = _run_script(PATCH_DRAWIO_XML_REFERENCE_SCRIPT, str(fixture_b))
+        assert res_b.returncode == 0, res_b.stderr
+        patched_b = fixture_b.read_text()
+        assert patched_b.count("compatibility:") == 1
+        assert patched_b.count("allowed-tools:") == 1
+
+    def test_fetch_word_boundary_and_multiple_fetch_tokens(self, tmp_path):
+        """Only the last whole-word 'fetch' before the colon is rewritten;
+        'prefetch' and earlier 'fetch' occurrences on the same line stay intact."""
+        body = (
+            f"{self._SCRIPT_LINE}\n"
+            f"{self._MERMAID_BLOCK}\n"
+            f"{self._XML_ESSENTIALS_BLOCK}\n"
+            "Do not prefetch; either fetch locally or fetch the full XML reference:\n"
+            "https://raw.githubusercontent.com/jgraph/drawio-mcp/main/shared/xml-reference.md\n"
+        )
+        fixture = tmp_path / "SKILL.md"
+        fixture.write_text(self._fixture_content(body))
+        result = _run_script(PATCH_DRAWIO_XML_REFERENCE_SCRIPT, str(fixture))
+        assert result.returncode == 0, result.stderr
+        patched = fixture.read_text()
+        assert (
+            "Do not prefetch; either fetch locally or read the full XML reference:\n"
+            "Vendored sibling file: `[{skill_dir}/xml-reference.md](./xml-reference.md)`"
+        ) in patched
 
     def test_missing_argument_exits_1(self):
         result = _run_script(PATCH_DRAWIO_XML_REFERENCE_SCRIPT)
         assert result.returncode == 1
-        assert "Usage: patch-drawio-xml-reference.sh" in result.stdout
+        assert "Usage: patch-drawio-xml-reference.sh" in result.stderr
 
     def test_nonexistent_file_exits_1(self, tmp_path):
         result = _run_script(PATCH_DRAWIO_XML_REFERENCE_SCRIPT, str(tmp_path / "missing.md"))
         assert result.returncode == 1
-        assert "requires a path to an existing file" in result.stdout
-
-    def test_safety_assertion_rejects_surviving_url(self, tmp_path):
-        """If the surrounding text doesn't match the substitution pattern
-        (e.g. upstream reworded it), the old URL survives and the safety
-        assertion must catch it."""
-        fixture = tmp_path / "SKILL.md"
-        fixture.write_text(
-            "no matching text here, so the URL below survives untouched:\n"
-            "https://raw.githubusercontent.com/jgraph/drawio-mcp/main/shared/xml-reference.md\n"
-        )
-        result = _run_script(PATCH_DRAWIO_XML_REFERENCE_SCRIPT, str(fixture))
-        assert result.returncode == 1
-        assert "still contains upstream xml-reference URL after patching" in result.stdout
+        assert "requires a path to an existing file" in result.stderr
 
     @pytest.mark.parametrize(
-        ("content", "expected_error"),
+        "extra_url",
+        [
+            "no matching text here, so the URL below survives untouched:\n"
+            "https://raw.githubusercontent.com/jgraph/drawio-mcp/main/shared/xml-reference.md\n",
+            "Also fetch the style reference:\n"
+            "https://raw.githubusercontent.com/jgraph/drawio-mcp/main/shared/style-reference.md\n",
+            "Trailing space after colon fails closed — fetch reference: \n"
+            "https://raw.githubusercontent.com/jgraph/drawio-mcp/main/shared/xml-reference.md\n",
+        ],
+    )
+    def test_safety_assertion_rejects_surviving_url(self, tmp_path, extra_url):
+        """Any surviving raw.githubusercontent.com URL (from reworded surrounding
+        text, trailing space after colon, or a newly added upstream reference)
+        must trip Post-condition 1."""
+        fixture = tmp_path / "SKILL.md"
+        fixture.write_text(self._fixture_content() + "\n" + extra_url)
+        result = _run_script(PATCH_DRAWIO_XML_REFERENCE_SCRIPT, str(fixture))
+        assert result.returncode == 1
+        assert (
+            "still contains upstream raw.githubusercontent.com URL after patching" in result.stderr
+        )
+
+    @pytest.mark.parametrize(
+        ("mutate", "expected_error"),
         [
             (
-                "# Draw.io Diagram Skill\n\n"
-                "Before generating any XML, fetch and follow the instructions at:\n"
-                "https://raw.githubusercontent.com/jgraph/drawio-mcp/main/shared/xml-reference.md\n",
+                lambda text: text.split("\n# Draw.io Diagram Skill", 1)[1].lstrip("\n"),
                 "missing expected 'allowed-tools: Read Write Bash' frontmatter after patching",
             ),
             (
-                "---\nname: drawio\ndescription: Draw.io skill\n---\n\n"
-                "# Renamed Heading\n\n"
-                "Before generating any XML, fetch and follow the instructions at:\n"
-                "https://raw.githubusercontent.com/jgraph/drawio-mcp/main/shared/xml-reference.md\n",
+                lambda text: text.replace(
+                    "\n---\n",
+                    "\ncompatibility: Something unexpected\n---\n",
+                    1,
+                ),
+                "missing expected 'compatibility:' frontmatter after patching",
+            ),
+            (
+                lambda text: text.replace("# Draw.io Diagram Skill", "# Renamed Heading", 1),
                 "missing expected '{skill_dir}' note after patching",
             ),
             (
-                "---\nname: drawio\ndescription: Draw.io skill\n---\n\n"
-                "# Draw.io Diagram Skill\n\n"
-                "Upstream removed the XML reference instruction entirely.\n",
-                "missing expected vendored sibling link after patching",
+                lambda text: text.replace(TestPatchDrawioXmlReferenceScript._MERMAID_BLOCK, "", 1),
+                "missing expected vendored sibling link for mermaid-reference.md after patching",
+            ),
+            (
+                lambda text: text.replace(
+                    TestPatchDrawioXmlReferenceScript._XML_ESSENTIALS_BLOCK, "", 1
+                ),
+                "missing expected vendored sibling link for xml-essentials.md after patching",
+            ),
+            (
+                lambda text: text.replace(TestPatchDrawioXmlReferenceScript._XML_REF_BLOCK, "", 1),
+                "missing expected vendored sibling link for xml-reference.md after patching",
             ),
         ],
     )
     def test_post_conditions_reject_missing_injected_sections(
-        self, tmp_path, content, expected_error
+        self, tmp_path, mutate, expected_error
     ):
         fixture = tmp_path / "SKILL.md"
-        fixture.write_text(content)
+        fixture.write_text(mutate(self._fixture_content()))
         result = _run_script(PATCH_DRAWIO_XML_REFERENCE_SCRIPT, str(fixture))
         assert result.returncode == 1
-        assert expected_error in result.stdout
+        assert expected_error in result.stderr
+
+
+class TestPatchDrawioFindShapesScript:
+    """Black-box subprocess tests for patch-drawio-find-shapes.sh."""
+
+    _SHA = "43cbb800b53778f4b60de21ae4d9d94e8c57be2c"
+    _ALT_SHA = "0123456789abcdef0123456789abcdef01234567"
+    _SAMPLE_JS = (
+        'var INDEX_URL = "https://cdn.jsdelivr.net/gh/jgraph/drawio-mcp@main/'
+        'shape-search/search-index.json";\n'
+    )
+
+    def test_pins_main_to_sha_including_duplicates(self, tmp_path):
+        fixture = tmp_path / "find-shapes.js"
+        fixture.write_text(self._SAMPLE_JS + self._SAMPLE_JS.replace("INDEX_URL", "BACKUP_URL"))
+        result = _run_script(PATCH_DRAWIO_FIND_SHAPES_SCRIPT, str(fixture), self._SHA)
+        assert result.returncode == 0, result.stderr
+        patched = fixture.read_text()
+        assert "@main" not in patched
+        assert patched.count(f"jgraph/drawio-mcp@{self._SHA}/shape-search/search-index.json") == 2
+
+    def test_idempotent_and_repinning(self, tmp_path):
+        fixture = tmp_path / "find-shapes.js"
+        fixture.write_text(self._SAMPLE_JS)
+        first = _run_script(PATCH_DRAWIO_FIND_SHAPES_SCRIPT, str(fixture), self._SHA)
+        assert first.returncode == 0, first.stderr
+        after_first = fixture.read_text()
+
+        second = _run_script(PATCH_DRAWIO_FIND_SHAPES_SCRIPT, str(fixture), self._SHA)
+        assert second.returncode == 0, second.stderr
+        assert fixture.read_text() == after_first
+
+        repinned = _run_script(PATCH_DRAWIO_FIND_SHAPES_SCRIPT, str(fixture), self._ALT_SHA)
+        assert repinned.returncode == 0, repinned.stderr
+        assert f"jgraph/drawio-mcp@{self._ALT_SHA}/shape-search/search-index.json" in (
+            fixture.read_text()
+        )
+
+    def test_round_trip_reproduces_vendored_find_shapes_byte_for_byte(self, tmp_path):
+        upstream_md = (REPO_ROOT / "drawio" / "UPSTREAM.md").read_text()
+        match = re.search(r"\*\*Vendored SHA\*\* \| `([0-9a-f]{40})`", upstream_md)
+        assert match is not None, "Could not parse Vendored SHA from drawio/UPSTREAM.md"
+        vendored_sha = match.group(1)
+
+        vendored_path = REPO_ROOT / "drawio" / "skills" / "drawio" / "scripts" / "find-shapes.js"
+        vendored_text = vendored_path.read_text()
+        upstream_simulated = vendored_text.replace(
+            f"jgraph/drawio-mcp@{vendored_sha}/",
+            "jgraph/drawio-mcp@main/",
+            1,
+        )
+        assert upstream_simulated != vendored_text
+
+        fixture = tmp_path / "find-shapes.js"
+        fixture.write_text(upstream_simulated)
+        result = _run_script(PATCH_DRAWIO_FIND_SHAPES_SCRIPT, str(fixture), vendored_sha)
+        assert result.returncode == 0, result.stderr
+        assert fixture.read_text() == vendored_text
+
+    @pytest.mark.parametrize(
+        ("args_fn", "expected_error"),
+        [
+            (lambda _f: (), "Usage: patch-drawio-find-shapes.sh"),
+            (lambda f: (str(f),), "Usage: patch-drawio-find-shapes.sh"),
+            (lambda f: (str(f), "a" * 40, "extra"), "Usage: patch-drawio-find-shapes.sh"),
+            (lambda f: (str(f.parent / "missing.js"), "a" * 40), "requires a path to an existing"),
+            (lambda f: (str(f), "not-a-sha"), "40-character lowercase hex commit SHA"),
+            (lambda f: (str(f), "a" * 39), "40-character lowercase hex commit SHA"),
+            (lambda f: (str(f), "a" * 41), "40-character lowercase hex commit SHA"),
+            (lambda f: (str(f), "A" * 40), "40-character lowercase hex commit SHA"),
+        ],
+    )
+    def test_rejects_bad_arguments(self, tmp_path, args_fn, expected_error):
+        fixture = tmp_path / "find-shapes.js"
+        fixture.write_text(self._SAMPLE_JS)
+        res = _run_script(PATCH_DRAWIO_FIND_SHAPES_SCRIPT, *args_fn(fixture))
+        assert res.returncode == 1
+        assert expected_error in res.stderr
+
+    def test_rejects_surviving_main_or_missing_index_url(self, tmp_path):
+        surviving = tmp_path / "surviving.js"
+        surviving.write_text(
+            self._SAMPLE_JS
+            + 'var OTHER = "https://cdn.jsdelivr.net/gh/jgraph/drawio-mcp@main/x";\n'
+        )
+        res1 = _run_script(PATCH_DRAWIO_FIND_SHAPES_SCRIPT, str(surviving), self._SHA)
+        assert res1.returncode == 1
+        assert "still contains mutable jgraph/drawio-mcp@main URL" in res1.stderr
+
+        missing = tmp_path / "missing-url.js"
+        missing.write_text("var INDEX_URL = 'https://example.com/index.json';\n")
+        res2 = _run_script(PATCH_DRAWIO_FIND_SHAPES_SCRIPT, str(missing), self._SHA)
+        assert res2.returncode == 1
+        assert "missing expected SHA-pinned INDEX_URL" in res2.stderr
+
+
+class TestCheckDrawioSyncScript:
+    """Black-box subprocess tests for check-drawio-sync.sh."""
+
+    _SHA_A = "43cbb800b53778f4b60de21ae4d9d94e8c57be2c"
+    _SHA_B = "0123456789abcdef0123456789abcdef01234567"
+
+    def test_check_unicode_accepts_clean_utf8(self, tmp_path):
+        clean = tmp_path / "clean.md"
+        clean.write_text("Draw.io diagrams — arrows → boxes (20×40).\n", encoding="utf-8")
+        res = _run_script(CHECK_DRAWIO_SYNC_SCRIPT, "check-unicode", str(clean))
+        assert res.returncode == 0, res.stderr
+
+    @pytest.mark.parametrize(
+        "codepoint",
+        [0x061C, 0x200B, 0x200E, 0x200F, 0x202E, 0x2060, 0x2066, 0xFE0F, 0xFEFF, 0xE0001, 0xE0100],
+    )
+    def test_check_unicode_rejects_invisible_and_bidi_chars(self, tmp_path, codepoint):
+        tainted = tmp_path / "tainted.md"
+        tainted.write_text(f"safe text{chr(codepoint)}more text\n", encoding="utf-8")
+        res = _run_script(CHECK_DRAWIO_SYNC_SCRIPT, "check-unicode", str(tainted))
+        assert res.returncode == 1
+        assert "Unicode bidi-control, zero-width, variation-selector, or tag characters" in (
+            res.stderr
+        )
+
+    def test_check_size_boundaries(self, tmp_path):
+        local = tmp_path / "local.md"
+        new = tmp_path / "new.md"
+        new.write_bytes(b"x" * 200)
+
+        # Missing local file (initial vendor) passes
+        res_missing = _run_script(CHECK_DRAWIO_SYNC_SCRIPT, "check-size", str(local), str(new))
+        assert res_missing.returncode == 0, res_missing.stderr
+
+        # Exact 2x limit passes
+        local.write_bytes(b"x" * 100)
+        res_exact = _run_script(CHECK_DRAWIO_SYNC_SCRIPT, "check-size", str(local), str(new))
+        assert res_exact.returncode == 0, res_exact.stderr
+
+        # 2x + 1 fails
+        new.write_bytes(b"x" * 201)
+        res_over = _run_script(CHECK_DRAWIO_SYNC_SCRIPT, "check-size", str(local), str(new))
+        assert res_over.returncode == 1
+        assert "exceeds 2x current vendored size" in res_over.stderr
+
+    def test_diff_find_shapes_ignores_sha_only_change_and_detects_code_change(self, tmp_path):
+        tpl = (
+            'var INDEX_URL = "https://cdn.jsdelivr.net/gh/jgraph/drawio-mcp@{sha}/'
+            'shape-search/search-index.json";\n'
+        )
+        up = tmp_path / "upstream.js"
+        loc = tmp_path / "local.js"
+        up.write_text(tpl.format(sha=self._SHA_A))
+
+        # Missing local file -> changed (exit 1)
+        assert (
+            _run_script(CHECK_DRAWIO_SYNC_SCRIPT, "diff-find-shapes", str(up), str(loc)).returncode
+            == 1
+        )
+
+        # SHA-only difference -> unchanged (exit 0)
+        loc.write_text(tpl.format(sha=self._SHA_B))
+        res_sha_only = _run_script(CHECK_DRAWIO_SYNC_SCRIPT, "diff-find-shapes", str(up), str(loc))
+        assert res_sha_only.returncode == 0, res_sha_only.stderr
+
+        # Real code difference -> changed (exit 1)
+        up.write_text(tpl.format(sha=self._SHA_A) + "var LIMIT = 10;\n")
+        res_code_diff = _run_script(CHECK_DRAWIO_SYNC_SCRIPT, "diff-find-shapes", str(up), str(loc))
+        assert res_code_diff.returncode == 1
+
+        # SHA change on a different asset path must NOT be normalized away -> changed (exit 1)
+        other_tpl = (
+            'var OTHER_URL = "https://cdn.jsdelivr.net/gh/jgraph/drawio-mcp@{sha}/'
+            'other/asset.json";\n'
+        )
+        up.write_text(tpl.format(sha=self._SHA_A) + other_tpl.format(sha=self._SHA_A))
+        loc.write_text(tpl.format(sha=self._SHA_B) + other_tpl.format(sha=self._SHA_B))
+        res_other = _run_script(CHECK_DRAWIO_SYNC_SCRIPT, "diff-find-shapes", str(up), str(loc))
+        assert res_other.returncode == 1
+
+        # Missing upstream file -> usage error (exit 2)
+        res_err = _run_script(
+            CHECK_DRAWIO_SYNC_SCRIPT, "diff-find-shapes", str(tmp_path / "nope.js"), str(loc)
+        )
+        assert res_err.returncode == 2
 
 
 @pytest.mark.skipif(shutil.which("shellcheck") is None, reason="shellcheck not installed")
