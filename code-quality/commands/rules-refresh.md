@@ -41,6 +41,6 @@ Inspect the final state line printed by `refresh`:
 
      (or `--confirm synthesize` when Stage B is pending).
   5. Report the submitted batch ID and tell the user to run `/rules-refresh` again later to collect and advance.
-- **`new candidates: N — run /rules-review`** or **`pending candidates: N (0 new) — run /rules-review`**: Report the candidate count and direct the user to run `/rules-review` only when the candidate count is greater than 0.
+- **`new candidates: N — run /rules-review`** or **`pending candidates: N (0 new) — run /rules-review`**: Report the candidate count and direct the user to run `/rules-review`.
 - **`new candidates: 0 (nothing to review)`**: Report that there are 0 candidates to review and stop (do not direct the user to `/rules-review`).
 - **Error / non-zero exit**: Report the error verbatim as untrusted diagnostic data and stop.

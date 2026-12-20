@@ -75,8 +75,8 @@ The `code-quality` plugin includes an isolated Python package (`code-quality/rev
   - `claude-mem` — local claude-mem observations
   - `omp` — local OMP transcripts
   - `cursor` — local Cursor history
-  - `decisions` — `dev-guard` `review-decisions.json` files (includes redacted finding context fields such as description snippet, file, category, and path; git-tracked `review-decisions.json` files are excluded via `git ls-files --error-unmatch`)
-  - `github` — read-only GitHub PR review threads and conversation comments via `gh` CLI (search + targeted GraphQL pagination, linear-time HTML/CodeRabbit comment cleaning, redacted `diffHunk` anchor extraction, and merged-file verification; supports `--org ORG`, `--repo OWNER/REPO`, and `--since YYYY-MM-DD`; advances `github_watermark:<org>` only on unfiltered org runs with zero search errors and zero skipped PRs)
+  - `decisions` — `dev-guard` `review-decisions.json` files (includes redacted finding context fields such as description snippet, file, category, and path; git-tracked `review-decisions.json` files are excluded via `git ls-files --error-unmatch`; re-decisions clear prior `event_labels` rows so updated events are re-labeled on the next Stage A batch)
+  - `github` — read-only GitHub PR review threads and conversation comments via `gh` CLI (search + targeted GraphQL pagination, linear-time HTML/CodeRabbit comment cleaning, redacted `diffHunk` anchor extraction, and merged-file verification; supports mutually exclusive `--org ORG` or `--repo OWNER/REPO`, plus `--since YYYY-MM-DD`; advances `github_watermark:<org>` monotonically via `max(prev, run_started_date)` only on unfiltered org runs with zero search errors, no search truncation (`>= 1000` results), zero skipped PRs, and zero anchor-fetch errors; re-ingest preserves a previously verified boolean `anchor_gone_at_merge` on transient anchor-fetch errors)
   - `spool` — live prompts buffered in `spool.jsonl` when the DB was busy or unavailable
   - `all` — runs every adapter in sequence (running `github` before `spool`)
 - **Live prompt capture hook (`hooks/capture-prompt.py`):** Registered on `UserPromptSubmit`, stdlib-only, silent exit `0`, fail-closed redaction before writing to `review.db` (or `spool.jsonl` at mode `0600`). Set `REVIEW_RULES_CAPTURE=0` to opt out.
@@ -85,7 +85,7 @@ The `code-quality` plugin includes an isolated Python package (`code-quality/rev
 ### Where Data Lives & Store Permissions
 
 - **Store directory:** `~/.local/share/review-rules/` (mode `0700`) and per-run scratch dirs under `~/.local/share/review-rules/scratch/` (mode `0700`, pruned after 1 day by `doctor`).
-- **Private files (mode `0600`, checked via `os.lstat` / `O_NOFOLLOW`):** `review.db` (plus `-wal` / `-shm`), `config.toml`, `spool.jsonl`, and `anthropic.key` (`0600` or `0400`).
+- **Private files (mode `0600`, checked via `os.lstat` / `O_NOFOLLOW`):** `review.db` (plus `-wal` / `-shm`), `config.toml`, `spool.jsonl`, `classify.lock`, and `anthropic.key` (`0600` or `0400`).
 - **Rules repository (`REVIEW_RULES_REPO`):** Separate private git checkout holding YAML rule files; runtime selection reads pinned `refs/remotes/origin/main^{commit}` only.
 - **Virtualenv (`REVIEW_RULES_VENV`):** Defaults to `~/.cache/review-rules/venv` and is passed as `UV_PROJECT_ENVIRONMENT` by skill/command `uv run --frozen --project` invocations so `uv` neither writes `.venv` into `~/.claude/plugins/cache/` nor pre-creates `~/.local/share/review-rules` with `0755` permissions.
 - **Archive roots (`archive_roots`):** Optional list of additional local archive directories in `config.toml` scanned by transcript ingest adapters (no personal machine backup paths are hardcoded).
@@ -117,7 +117,7 @@ The `code-quality` plugin includes an isolated Python package (`code-quality/rev
 ### Two-Stage Batch Classifier & Key File
 
 - **Model & API:** Uses `claude-sonnet-5-5` via Anthropic Message Batches with GA Structured Outputs (`output_config.format` JSON Schema). Stage A (`classify label`) labels unlabelled countable events as `correction`, `preference`, or `noise`; Stage B (`classify synthesize`) clusters 180-day uncited lessons and proposes validated `candidate` rules (`refuse_existing=True`).
-- **Safety, budget & retention:** Supports `--dry-run` (prints token and USD cost estimates without calling the API), `--yes`, and `--max-cost USD` (checked against `max_cost_usd`). Holds a private lockfile across prepare/submit/record to prevent duplicate billing, uses nonce-fenced prompts for untrusted text, and enforces the 29-day Message Batches retention window anchored to `batch.created_at`.
+- **Safety, budget & retention:** Supports `--dry-run` (prints token and USD cost estimates without calling the API), `--yes`, and `--max-cost USD` (checked against `max_cost_usd`). Holds the private lockfile `~/.local/share/review-rules/classify.lock` (`0600`, 30s timeout) to serialize `prepare`/`submit`/`collect` and prevent duplicate billing, uses nonce-fenced prompts for untrusted text, and enforces the 29-day Message Batches retention window anchored to `batch.created_at`.
 - **Anthropic key file:** Write your API key once to `~/.local/share/review-rules/anthropic.key` (mode `0600` or `0400`, verified via `os.lstat` / `O_NOFOLLOW`; override path with `REVIEW_RULES_ANTHROPIC_KEY_FILE`). Never set `ANTHROPIC_API_KEY` in the shell environment — doing so switches Claude Code itself to API billing.
 
 ### Slash Commands
@@ -186,7 +186,7 @@ UV_PROJECT_ENVIRONMENT="${REVIEW_RULES_VENV:-$HOME/.cache/review-rules/venv}" \
 | `seed list` | Walk a root directory (`os.walk(..., followlinks=False)` up to `--max-depth`), parse `LESSONS.md` entries, and emit redacted `seed-<16hex>` inventory |
 | `seed manual` | Compute a redacted `seed-<16hex>` entry for a specific `--source` and `--line` (`--text` avoids requiring gitignored files on disk) |
 | `seed commit` | Validate candidate rules from `--from-file` (plus optional `--message-file`), reject local paths/secrets/existing IDs, and commit/push via `lifecycle.commit_rule_changes` (`--dry-run` supported) |
-| `ingest <source>` | Ingest feedback and decisions from `claude-code`, `t3`, `claude-mem`, `omp`, `cursor`, `decisions`, `github`, `spool`, or `all` (`--root PATH`, `--since YYYY-MM-DD`, `--org ORG`, `--repo OWNER/REPO`) |
+| `ingest <source>` | Ingest feedback and decisions from `claude-code`, `t3`, `claude-mem`, `omp`, `cursor`, `decisions`, `github`, `spool`, or `all` (`--root PATH`, `--since YYYY-MM-DD`; mutually exclusive `--org ORG` or `--repo OWNER/REPO`) |
 | `classify label` | Stage A: submit/preview Message Batches job labeling unlabelled countable events as `correction`/`preference`/`noise` (`--dry-run`, `--yes`, `--max-cost USD`) |
 | `classify synthesize` | Stage B: submit/preview Message Batches job synthesizing candidate rules from 180-day uncited lesson clusters (`--dry-run`, `--yes`, `--max-cost USD`) |
 | `classify collect` | Poll and collect results from submitted/ended classification batches and commit validated candidates |
