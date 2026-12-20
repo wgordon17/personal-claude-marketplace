@@ -1123,7 +1123,7 @@ class TestTokenEfficiencyDocSafety:
             f"in token-efficiency.md: {hits}"
         )
 
-    def test_python3_mentions_are_all_uv_run_prefixed(self):
+    def test_python_mentions_outside_line1_are_uv_run_prefixed(self):
         """Every lowercase 'python' or 'python3' mention outside line 1 must
         be prefixed by 'uv run ' -- a bare reference slipping through fails
         this occurrence parity check."""

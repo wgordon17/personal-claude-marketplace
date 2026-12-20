@@ -168,44 +168,21 @@ class TestPatchTokenEfficiencyScript:
         assert second.returncode == 0, second.stderr
         assert fixture.read_text() == after_first
 
-    def test_safety_assertion_rejects_bare_python_on_same_line_as_patched(self, tmp_path):
-        """Occurrence-based parity must reject a bare python3 sharing a line
-        with an already-prefixed `uv run python3`."""
+    def test_rule3_preserves_backticked_python_on_attribution_line(self, tmp_path):
+        """Rule 3 skips line 1 (`if $. > 1`) so backticked python/python3
+        examples in the attribution comment are left verbatim."""
+        attr_line = '<!-- attribution naming `python3 -c "x"` and `python -c "y"` -->\n'
         fixture = tmp_path / "injected-instruction.md"
         fixture.write_text(
-            self._ATTRIBUTION_LINE + "`| head -50`, `| tail -20`,\n"
+            attr_line + "`| head -50`, `| tail -20`,\n"
             "`grep -m 20`, `wc -l` before contents, Read with offset/limit.\n"
-            '`uv run python3 -c "import x"` and bare python3 -c "import y"\n'
+            '`python3 -c "import x"`\n'
         )
         result = _run_script(PATCH_TOKEN_EFFICIENCY_SCRIPT, str(fixture))
-        assert result.returncode == 1
-        assert "'python3' mention count" in result.stderr
-
-    def test_safety_assertion_rejects_unquoted_python_between_backticks(self, tmp_path):
-        """Prose `python3` situated between two unrelated backtick spans must
-        not be misparsed as an inline code span — it must survive untouched and
-        fail Safety Assertion #2."""
-        fixture = tmp_path / "injected-instruction.md"
-        fixture.write_text(
-            self._ATTRIBUTION_LINE + "`| head -50`, `| tail -20`,\n"
-            "`grep -m 20`, `wc -l` before contents, Read with offset/limit.\n"
-            'See `foo` python3 -c "import x" `bar`.\n'
-        )
-        result = _run_script(PATCH_TOKEN_EFFICIENCY_SCRIPT, str(fixture))
-        assert result.returncode == 1
-        assert "'python3' mention count" in result.stderr
-
-    def test_safety_assertion_rejects_bare_python_without_3(self, tmp_path):
-        """Bare `python` (without 3) outside line 1 must also fail parity."""
-        fixture = tmp_path / "injected-instruction.md"
-        fixture.write_text(
-            self._ATTRIBUTION_LINE + "`| head -50`, `| tail -20`,\n"
-            "`grep -m 20`, `wc -l` before contents, Read with offset/limit.\n"
-            'run python -c "import x" directly\n'
-        )
-        result = _run_script(PATCH_TOKEN_EFFICIENCY_SCRIPT, str(fixture))
-        assert result.returncode == 1
-        assert "'python'/'python3' mention count" in result.stderr
+        assert result.returncode == 0, result.stderr
+        lines = fixture.read_text().splitlines(keepends=True)
+        assert lines[0] == attr_line
+        assert '`uv run python3 -c "import x"`' in "".join(lines[1:])
 
     def test_missing_argument_exits_1(self):
         result = _run_script(PATCH_TOKEN_EFFICIENCY_SCRIPT)
@@ -227,14 +204,42 @@ class TestPatchTokenEfficiencyScript:
         assert result.returncode == 1
         assert "blocked-tool mention(s) found outside line 1" in result.stderr
 
-    def test_safety_assertion_rejects_bare_python3(self, tmp_path):
-        """A bare python3 mention not prefixed by 'uv run ' must fail the
-        python3-count parity check."""
+    @pytest.mark.parametrize(
+        "snippet",
+        [
+            pytest.param('run python3 -c "import x" directly\n', id="unquoted-python3"),
+            pytest.param('run python -c "import x" directly\n', id="unquoted-python"),
+            pytest.param(
+                '`uv run python3 -c "import x"` and bare python3 -c "import y"\n',
+                id="same-line-mixed",
+            ),
+            pytest.param('See `foo` python3 -c "import x" `bar`.\n', id="prose-between-backticks"),
+            pytest.param(
+                'Run `cd app && python3 -c "import x"` or `ls; python -c "print(1)"`.\n',
+                id="multi-command-span",
+            ),
+            pytest.param(
+                'Run `python3 -c "a" && python3 -c "b"`.\n',
+                id="compound-span-starting-with-python3",
+            ),
+            pytest.param(
+                "Check that `python3` is installed.\n",
+                id="bare-python3-no-trailing-ws",
+            ),
+        ],
+    )
+    def test_safety_assertion_rejects_bare_python(self, tmp_path, snippet):
+        """Any unprefixed python/python3 outside line 1 (unquoted prose,
+        same-line mixed mentions, prose between backtick spans, or compound
+        multi-command backtick spans) must fail Safety Assertion #2."""
         fixture = tmp_path / "injected-instruction.md"
-        fixture.write_text(self._ATTRIBUTION_LINE + 'run python3 -c "import x" directly\n')
+        fixture.write_text(
+            self._ATTRIBUTION_LINE + "`| head -50`, `| tail -20`,\n"
+            "`grep -m 20`, `wc -l` before contents, Read with offset/limit.\n" + snippet
+        )
         result = _run_script(PATCH_TOKEN_EFFICIENCY_SCRIPT, str(fixture))
         assert result.returncode == 1
-        assert "'python3' mention count" in result.stderr
+        assert "'python'/'python3' mention count" in result.stderr
 
     def test_safety_assertion_rejects_missing_read_tool_text(self, tmp_path):
         """If Rule 2's OLD text isn't present in the fixture, the
