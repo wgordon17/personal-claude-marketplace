@@ -369,7 +369,7 @@ QUALITY GATE
 Work type: [code / research / plan / config / question / mixed]
 
 Layer 1 — Self-Review:
-  Rounds completed: [N/6]
+  Rounds completed: [N/7]
   Issues found: [count]
   Issues fixed: [count]
   Identified-but-unactioned caught: [count]

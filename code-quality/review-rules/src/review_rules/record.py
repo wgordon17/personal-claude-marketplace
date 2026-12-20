@@ -35,7 +35,7 @@ from review_rules.paths import (
     verify_scratch_dir,
 )
 from review_rules.redact import redact_event
-from review_rules.reviewers import resolve_reviewer
+from review_rules.reviewers import resolve_finding_reviewer, resolve_reviewer
 from review_rules.rules import RulesUnavailable, load_rules, run_git, run_git_bytes
 from review_rules.select import resolve_repo
 
@@ -801,7 +801,7 @@ def record_findings(
                 else:
                     invalid_citations += 1
 
-            primary_reviewer = mapped[0] if mapped else (reviewer.lower() or "unknown")
+            primary_reviewer = resolve_finding_reviewer(skill, reviewer)
             cls = rule_id if rule_id is not None else f"{primary_reviewer}:{category}"
 
             red_desc = redact_event(item["description"])

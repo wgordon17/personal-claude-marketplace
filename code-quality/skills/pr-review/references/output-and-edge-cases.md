@@ -66,7 +66,7 @@ Decisions Needed → Performance → Style & Conventions). Within each category,
 sort by location (file path). All findings in category sections are `needs-fix` at this point —
 either originally or promoted from `needs-input` via Phase 3.5 user confirmation.
 For the `[Reviewer]` tag, use the short reviewer name: Security, QA, Performance, Code Quality,
-Correctness, Plan Adherence.
+Correctness, Plan Adherence, Convention Adherence.
 
 Omit category sections with zero findings.
 
@@ -98,7 +98,7 @@ Files changed: {changedFiles} | Additions: +{additions} | Deletions: -{deletions
 {suppressed_count} findings suppressed (dismissed earlier)
 
 No verified issues found.
-Checked for: security, test coverage, performance, code quality, correctness, plan adherence.
+Checked for: security, test coverage, performance, code quality, correctness, plan adherence, convention adherence.
 
 Reviewed by: {reviewer_list}
 Total raw: {total_raw} | Verified: 0 | False positives removed: {false_positive_count} | Needs context: 0 | Deferred: 0

@@ -648,6 +648,145 @@ def test_record_unmapped_reviewer_with_star_or_verifier_citation(
     assert rows[res["findings"][2]["finding_key"]] is None
 
 
+def test_record_convention_adherence_and_code_quality_distinct_keys(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _set_env(monkeypatch, tmp_path)
+    repo_dir = tmp_path / "repo"
+    sha = _init_git_repo(repo_dir, files={"src/app.py": "def run(): return 1\n"})
+    _insert_run(
+        run_id="run-ca-1",
+        skill="pr-review",
+        repo="owner/repo",
+        repo_path=repo_dir,
+        head_sha=sha,
+        loaded=[],
+    )
+    payload = [
+        {
+            "reviewer": "Code Quality",
+            "category": "Style & Conventions",
+            "rule": "none",
+            "path": "src/app.py",
+            "line": 1,
+            "anchor": None,
+            "description": "Use explicit helper naming",
+            "verdict": "verified",
+            "classification": "needs-fix",
+        },
+        {
+            "reviewer": "Convention Adherence",
+            "category": "Style & Conventions",
+            "rule": "none",
+            "path": "src/app.py",
+            "line": 1,
+            "anchor": None,
+            "description": "Use explicit helper naming",
+            "verdict": "needs_context",
+            "classification": "needs-input",
+        },
+    ]
+    findings_file = _write_json(tmp_path / "ca.json", payload)
+    res1 = record_findings(run_id="run-ca-1", findings_file=findings_file)
+    cq_key = res1["findings"][0]["finding_key"]
+    ca_key = res1["findings"][1]["finding_key"]
+    assert cq_key != ca_key
+    assert [f["duplicate"] for f in res1["findings"]] == [False, False]
+    assert cq_key == compute_finding_key(
+        repo="owner/repo",
+        path="src/app.py",
+        cls="code-quality:Style & Conventions",
+        anchor_part="def run(): return 1",
+        occurrence=0,
+    )
+    assert ca_key == compute_finding_key(
+        repo="owner/repo",
+        path="src/app.py",
+        cls="convention-adherence:Style & Conventions",
+        anchor_part="def run(): return 1",
+        occurrence=0,
+    )
+
+    conn = db.connect()
+    try:
+        rows = {
+            r["finding_key"]: dict(r)
+            for r in conn.execute("SELECT * FROM findings WHERE run_id = 'run-ca-1'")
+        }
+        assert set(rows) == {cq_key, ca_key}
+        assert rows[cq_key]["reviewer"] == "Code Quality"
+        assert rows[cq_key]["verdict"] == "verified"
+        assert rows[ca_key]["reviewer"] == "Convention Adherence"
+        assert rows[ca_key]["verdict"] == "needs_context"
+
+        # Suppress only the Code Quality finding; Convention Adherence must remain unsuppressed.
+        now = datetime.now(UTC)
+        conn.execute(
+            "INSERT INTO suppressions (finding_key, reason, created_at, expires_at) "
+            "VALUES (?, ?, ?, ?)",
+            (
+                cq_key,
+                "dismissed (user-answer: ref-cq)",
+                now.isoformat(),
+                (now + timedelta(days=30)).isoformat(),
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    _insert_run(
+        run_id="run-ca-2",
+        skill="pr-review",
+        repo="owner/repo",
+        repo_path=repo_dir,
+        head_sha=sha,
+        loaded=[],
+    )
+    res2 = record_findings(run_id="run-ca-2", findings_file=findings_file)
+    assert res2["findings"][0]["finding_key"] == cq_key
+    assert res2["findings"][1]["finding_key"] == ca_key
+    assert res2["findings"][0]["suppressed"] is True
+    assert res2["findings"][1]["suppressed"] is False
+
+    # Convention Adherence can validly cite a loaded code-quality rule.
+    _insert_run(
+        run_id="run-ca-cite",
+        skill="pr-review",
+        repo="owner/repo",
+        repo_path=repo_dir,
+        head_sha=sha,
+        loaded=[("r-cq-shared", "code-quality")],
+    )
+    cited_file = _write_json(
+        tmp_path / "ca-cite.json",
+        [
+            {
+                "reviewer": "Convention Adherence",
+                "category": "Style & Conventions",
+                "rule": "r-cq-shared",
+                "path": "src/app.py",
+                "line": 1,
+                "anchor": None,
+                "description": "Matches shared code-quality rule",
+                "verdict": "verified",
+                "classification": "needs-fix",
+            }
+        ],
+    )
+    res_cite = record_findings(run_id="run-ca-cite", findings_file=cited_file)
+    assert res_cite["invalid_citations"] == 0
+    conn = db.connect()
+    try:
+        cited_row = conn.execute(
+            "SELECT rule_id, cited_rule FROM findings WHERE run_id = 'run-ca-cite'"
+        ).fetchone()
+        assert cited_row["rule_id"] == "r-cq-shared"
+        assert cited_row["cited_rule"] == "r-cq-shared"
+    finally:
+        conn.close()
+
+
 def test_record_rejects_bad_paths_symlinks_oversize_and_errors(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
