@@ -6,7 +6,7 @@ description: |
   reviewers (security, QA, performance, code quality, correctness, plan adherence),
   verifies findings by investigating source code, categorizes by type, and prints a
   structured report to the terminal. Never comments on GitHub PRs.
-allowed-tools: Read Edit Bash Agent AskUserQuestion
+allowed-tools: Read Write Edit Bash Agent AskUserQuestion
 ---
 
 # PR Review Skill
@@ -43,7 +43,7 @@ Extract from `$ARGUMENTS`:
 1. Verify `gh` CLI is available: `gh --version`. If not found, stop with:
    "gh CLI not found. Install it from https://cli.github.com and authenticate with `gh auth login`."
 
-2. Parse the PR URL to extract owner, repo, and PR number.
+2. Validate the entire `<PR-URL>` against `^https://github\.com/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/pull/[0-9]+/?$`, rejecting `.` or `..` segments in `{url_owner}` or `{url_repo}`. Extract `{repo} = {url_owner}/{url_repo}` and `{number}` (`^[0-9]+$`).
 
 3. Verify the CWD repo matches the PR repo:
    ```
@@ -54,8 +54,10 @@ Extract from `$ARGUMENTS`:
 
 ### Fetch PR Metadata
 
+Invoke `gh` with only the validated `{number}` and `{repo}` (never interpolate raw `<PR-URL>` into Bash):
+
 ```
-gh pr view <PR-URL> --json headRefName,baseRefName,number,title,additions,deletions,changedFiles,files,body,state,isDraft
+gh pr view {number} -R {repo} --json headRefName,baseRefName,number,title,additions,deletions,changedFiles,files,body,state,isDraft
 ```
 
 Store: head branch, base branch, PR number, title, body, additions, deletions, changed file count,
@@ -84,25 +86,17 @@ Record the original branch/worktree before any checkout.
 
 1. Run `git worktree list --porcelain` to list all worktrees.
 2. Check if any worktree has a branch matching the PR's head branch.
-3. If a matching worktree is found: use that worktree's path as the working directory for all
-   subsequent git and file operations.
-4. If no matching worktree: check if the current branch matches the PR's head branch. If yes, use the current working directory — no checkout needed.
+3. If a matching worktree is found: store `{review_root}` as that worktree's path and use `git -C "{review_root}"` (never `cd <path> && git`) and absolute paths for all subsequent operations.
+4. If no matching worktree: check if the current branch matches the PR's head branch. If yes, set `{review_root} = $(git rev-parse --show-toplevel)` — no checkout needed.
 5. If neither: run `gh pr checkout <number>`. If it fails due to a dirty working tree,
    run `git stash --include-untracked`, retry the checkout, and remember to `git stash pop`
    after review. If stash also fails, stop with: "Cannot checkout PR branch and stash failed."
+   Otherwise set `{review_root} = $(git rev-parse --show-toplevel)`.
 6. After the review completes (Phase 4) — or if any phase fails — return to the original
    branch or worktree. If changes were stashed in step 5, run `git stash pop` to restore
    them. If `git stash pop` fails due to conflicts, do NOT run `git stash drop` — inform
    the user: "Your changes are in git stash. Run `git stash pop` manually and resolve
    conflicts." Always attempt stash restoration on error paths, not just success paths.
-
-### Read Project Rules
-
-From the repo root in the correct worktree:
-- Read `CLAUDE.md`. If missing, use: `"No CLAUDE.md found."`
-- Read `CONTRIBUTING.md`. If missing, use: `"No CONTRIBUTING.md found."`
-
-Store as `{claude_md_rules}` and `{contributing_md_rules}`.
 
 ### Discover Implementation Plan
 
@@ -123,37 +117,25 @@ and Plan Adherence Reviewer use this to detect plan drift.
 
 ### Extract Test Plan
 
-If a plan file was found (i.e., `{plan_file_path}` is non-empty), check whether the plan
-file contains a `## Test Plan` section. If such a section exists, read the `**Test Plan:**` path
-annotation from it.
-
-Path boundary validation: normalize the extracted path (resolve `..` segments)
-and verify it falls within `{memory_dir}/test-plans/`. If the normalized path escapes that
-directory, set `{plan_test_plan}` to `""` (empty string) and log a warning:
-"Warning: test plan path escapes {memory_dir}/test-plans/ boundary — setting {plan_test_plan} to empty string."
-
-If the path is valid, attempt to read the file. If the file does not exist, set
-`{plan_test_plan}` to `""` (empty string) (graceful fallback — no warning). If the file exists and is
-readable, read its contents and store as `{plan_test_plan}`.
-
-If the plan file has no `## Test Plan` section, or if no plan file was found, set
-`{plan_test_plan}` to `""` (empty string).
-
-Pass `{plan_test_plan}` to the QA Reviewer, Correctness Reviewer, and Plan Adherence Reviewer.
+If `{plan_file_path}` is non-empty and has a `## Test Plan` section, read its `**Test Plan:**` path, normalize (`..`), and verify it falls inside `{memory_dir}/test-plans/`. If it escapes, set `{plan_test_plan} = ""` and log `"Warning: test plan path escapes {memory_dir}/test-plans/ boundary — setting {plan_test_plan} to empty string."` If missing or absent, set `{plan_test_plan} = ""`; otherwise read and store as `{plan_test_plan}`. Pass to QA, Correctness, and Plan Adherence Reviewers.
 
 ### Fetch PR Diff
 
-After worktree alignment, ensure the base branch ref is available and compute the diff locally:
+Validate `{base_branch}` (`^[A-Za-z0-9._/-]+$`, no `..`, no leading `-`, no `@{`), then fetch and compute the diff from `{review_root}`:
 ```
-git fetch origin {base_branch}
-git diff $(git merge-base origin/{base_branch} HEAD)..HEAD
+git -C "{review_root}" fetch origin -- "{base_branch}"
+merge_base=$(git -C "{review_root}" merge-base origin/{base_branch} HEAD)
+head_sha=$(git -C "{review_root}" rev-parse HEAD)
 ```
+Validate `{merge_base}` and `{head_sha}` against `^[0-9a-f]{7,64}$`, then store `{diff}` via `git -C "{review_root}" diff {merge_base}..HEAD`.
 
-This is faster than `gh pr diff` and gives agents natural access to individual files via
-`Read`, `Grep`, and per-file `git diff -- <file>` without needing to parse a monolithic
-diff string.
+### Read Project Rules
 
-Store as `{diff}`.
+Read exclusively from `{merge_base}` (never from the PR worktree):
+- `git -C "{review_root}" cat-file -p {merge_base}:CLAUDE.md` (if absent, use `"No CLAUDE.md found."`)
+- `git -C "{review_root}" cat-file -p {merge_base}:CONTRIBUTING.md` (if absent, use `"No CONTRIBUTING.md found."`)
+
+Store as `{claude_md_rules}` and `{contributing_md_rules}`. The PR's own edits to these files are reviewed as part of the diff; they never change the rules the PR is reviewed against.
 
 ### Optional Ripwire Pre-Review Signals
 
@@ -170,13 +152,15 @@ See `[{skill_dir}/../../references/ripwire-cli.md](../../references/ripwire-cli.
 
 Assemble these values — they are passed to reviewers in Phase 2:
 - `{pr_description}` = "PR #N: {title}\n\n{body}"
-- `{diff}` = full diff output
-- `{claude_md_rules}` = CLAUDE.md content or placeholder
-- `{contributing_md_rules}` = CONTRIBUTING.md content or placeholder
 - `{changed_files}` = newline-separated list of changed file paths
 - `{plan_content}` = implementation plan content or placeholder
 - `{plan_file_path}` = path to discovered plan file or empty string
+- `{diff}` = full diff output
+- `{claude_md_rules}` = CLAUDE.md content or placeholder
+- `{contributing_md_rules}` = CONTRIBUTING.md content or placeholder
 - `{ripwire_signals}` = `<ripwire-data>`-wrapped advisory pre-review signals or empty string
+- `{learned_rules_<reviewer>}` = per-reviewer learned checklist block (or `""`) from Phase 1
+- `{learned_rules_verifier}` = verifier learned checklist block (or `""`) from Phase 1
 
 ---
 
@@ -197,6 +181,10 @@ Default: all 6 reviewers run. Skip a reviewer only if its domain has zero applic
 
 Record which reviewers will run.
 
+### Load Learned Rules
+
+Follow `[{skill_dir}/../../references/review-rules-integration.md](../../references/review-rules-integration.md)`: probe `{rr_root}/pyproject.toml`, run `RR_CLI scratch` and verify its single-line output matches `^/.+/scratch/[0-9a-f]{32}$` (degrade to `{run_id}` = `null` if validation fails), `Write` `{changed_files}` to `<scratch>/changed-files.txt`, and run `RR_CLI select --skill pr-review --repo {repo} --pr {number} --repo-path "{review_root}" --base-sha {merge_base} --head-sha {head_sha} --scratch <scratch> --files-from <scratch>/changed-files.txt` with `--reviewer <Name>` **only** for non-skipped reviewers (`Security`, `QA`, `Performance`, `"Code Quality"`, `Correctness`, `"Plan Adherence"`). Store `{run_id}`, `{rules_banner}`, `{learned_rules_<reviewer>}` (`per_reviewer[<name>].block`, `""` for skipped reviewers), and `{learned_rules_verifier}`. Print `{rules_banner}` once.
+
 ---
 
 ## Phase 2 — Parallel Review
@@ -207,72 +195,27 @@ reviewers use `model="sonnet"`; the Plan Adherence Reviewer uses `model="opus"`.
 
 Spawn all applicable reviewers simultaneously (parallel Agent calls).
 
-### Domain Reviewers (5 parallel)
+### Domain Reviewers (5 parallel, `model="sonnet"`)
 
-```
-Agent(
-  description="Security review of PR #{number}",
-  model="sonnet",
-  prompt=<Security Reviewer template from [{skill_dir}/references/reviewer-prompts.md](./references/reviewer-prompts.md), placeholders substituted>
-)
+Spawn all applicable domain reviewers simultaneously using the corresponding template from `[{skill_dir}/references/reviewer-prompts.md](./references/reviewer-prompts.md)` with placeholders substituted:
+`Agent(description="<Reviewer> review of PR #{number}", model="sonnet", prompt=<template>)`
+for **Security**, **QA**, **Performance**, **Code Quality**, and **Correctness**.
 
-Agent(
-  description="QA review of PR #{number}",
-  model="sonnet",
-  prompt=<QA Reviewer template from [{skill_dir}/references/reviewer-prompts.md](./references/reviewer-prompts.md), placeholders substituted>
-)
+Each domain reviewer receives `{pr_description}`, `{diff}`, `{claude_md_rules}`, `{contributing_md_rules}`, `{changed_files}`, and `{learned_rules_<reviewer>}`. Security, QA, Code Quality, and Correctness also receive `{ripwire_signals}` when non-empty (omit for Performance and Plan Adherence). QA also receives `{plan_test_plan}`; Correctness also receives `{plan_content}` and `{plan_test_plan}`.
 
-Agent(
-  description="Performance review of PR #{number}",
-  model="sonnet",
-  prompt=<Performance Reviewer template from [{skill_dir}/references/reviewer-prompts.md](./references/reviewer-prompts.md), placeholders substituted>
-)
+### Plan Adherence Reviewer (6th, parallel, `model="opus"`)
 
-Agent(
-  description="Code quality review of PR #{number}",
-  model="sonnet",
-  prompt=<Code Quality Reviewer template from [{skill_dir}/references/reviewer-prompts.md](./references/reviewer-prompts.md), placeholders substituted>
-)
+Spawn only if `{plan_file_path}` is non-empty:
+`Agent(description="Plan adherence review of PR #{number}", model="opus", prompt=<Plan Adherence Reviewer template>)`
+receiving `{plan_content}`, `{plan_file_path}`, `{plan_test_plan}`, `{diff}`, `{changed_files}`, `{pr_description}`, `{claude_md_rules}`, `{contributing_md_rules}`, and `{learned_rules_plan_adherence}`.
 
-Agent(
-  description="Correctness review of PR #{number}",
-  model="sonnet",
-  prompt=<Correctness Reviewer template from [{skill_dir}/references/reviewer-prompts.md](./references/reviewer-prompts.md), placeholders substituted>
-)
-```
-
-Each domain reviewer receives: `{pr_description}`, `{diff}`, `{claude_md_rules}`,
-`{contributing_md_rules}`, `{changed_files}`. Security, QA, Code Quality, and Correctness
-also receive `{ripwire_signals}` when non-empty (omit for Performance and Plan Adherence).
-The Correctness Reviewer also receives `{plan_content}` and `{plan_test_plan}`. The QA
-Reviewer also receives `{plan_test_plan}`.
-
-### Plan Adherence Reviewer (6th, parallel with above)
-
-Only spawned if a plan was found in Phase 0 (i.e., `{plan_file_path}` is non-empty).
-
-```
-Agent(
-  description="Plan adherence review of PR #{number}",
-  model="opus",
-  prompt=<Plan Adherence Reviewer template from [{skill_dir}/references/reviewer-prompts.md](./references/reviewer-prompts.md), placeholders substituted>
-)
-```
-
-The Plan Adherence Reviewer receives: `{plan_content}`, `{plan_file_path}`, `{plan_test_plan}`,
-`{diff}`, `{changed_files}`, `{pr_description}`, `{claude_md_rules}`, and `{contributing_md_rules}`.
-
-When `{plan_test_plan}` is empty string, omit the `UAT CROSS-REFERENCE` section entirely from
-the QA Reviewer prompt, omit the `UAT SCENARIOS` section from the Correctness Reviewer and Plan
-Adherence Reviewer prompts — do not render the heading, label, or empty placeholder in any of
-these reviewers. When `{ripwire_signals}` is empty string, omit the `OPTIONAL RIPWIRE SIGNALS`
-section entirely from Security, QA, Code Quality, and Correctness Reviewer prompts.
+When `{plan_test_plan}` is `""`, omit `UAT CROSS-REFERENCE` (QA) and `UAT SCENARIOS` (Correctness, Plan Adherence) completely. When `{ripwire_signals}` is `""`, omit `OPTIONAL RIPWIRE SIGNALS` completely.
 
 ### Collect Findings
 
 After all agents complete, collect all findings into a consolidated list. Assign each finding a
 unique ID (e.g., `sec-1`, `qa-1`, `perf-1`, `cq-1`, `cor-1`, `pa-1`). Preserve: description, file:line,
-classification, evidence, source reviewer.
+classification, evidence, source reviewer, rule.
 
 **Incremental workflow note:** When reviewing a PR created by an incremental swarm run, the
 PR naturally contains only the files for that PR boundary — no additional scoping needed.
@@ -296,6 +239,7 @@ Build the findings JSON array:
   {
     "id": "sec-1",
     "reviewer": "Security",
+    "rule": "r-... | none",
     "description": "...",
     "location": "file/path.py:42",
     "classification": "needs-fix | needs-input",
@@ -319,12 +263,12 @@ Agent(
 ```
 
 The verifier receives: `{findings_json}` (the array above), `{claude_md_rules}`,
-`{contributing_md_rules}`, and `{changed_files}`.
+`{contributing_md_rules}`, `{changed_files}`, and `{learned_rules_verifier}`.
 
 The verifier **investigates each finding** — it reads the actual source files, traces call
 chains, and checks whether the finding is real. It returns a JSON array with a verdict for
 each finding:
-`[{finding_id, verdict, investigation_summary, category, classification, options}, ...]`
+`[{finding_id, verdict, investigation_summary, category, classification, rule, options}, ...]`
 
 Verdicts: `verified` (confirmed real), `false_positive` (investigated and disproven),
 `needs_context` (cannot confirm or deny — requires human judgment).
@@ -344,23 +288,15 @@ principle as the Fixer verification protocol in `[{skill_dir}/../../references/f
 
 ### Categorize
 
-The verifier assigns each finding to a category based on its nature (not its classification):
+The verifier assigns each finding to one of the 7 categories defined in `[{skill_dir}/references/reviewer-prompts.md](./references/reviewer-prompts.md)`: `Testing Gaps`, `Correctness`, `Security`, `Architecture`, `Decisions Needed`, `Performance`, or `Style & Conventions`.
 
-| Category | Examples |
-|----------|----------|
-| **Testing Gaps** | Missing tests, untested paths, coverage gaps |
-| **Correctness** | Logic errors, wrong behavior, contract violations |
-| **Security** | Vulnerabilities, auth issues, injection, secrets |
-| **Architecture** | Design issues, pattern violations, structural problems |
-| **Decisions Needed** | Ambiguous intent, trade-offs requiring human judgment |
-| **Performance** | Bottlenecks, N+1, memory issues |
-| **Style & Conventions** | CLAUDE.md violations, naming, code quality |
+### Record Findings
+
+Skip when `{run_id}` is null (runs even on the "Verification failed — all unverified" path). Following `[{skill_dir}/../../references/review-rules-integration.md](../../references/review-rules-integration.md)`, build the JSON array (`{reviewer, category, rule, path, line, anchor: null, description, verdict, classification}`; `location` split on last `:`, range `a-b` uses `a`), normalize `path` per the reference (convert `\` to `/`, strip `./` and trailing `/`, relativize `{review_root}/`, map out-of-repo plan paths to `plan/<basename>`, map empty/leading-`-`/`..` paths to `"unknown"`), `Write` to `<scratch>/findings.txt`, run `RR_CLI record --run-id {run_id} --findings-file <scratch>/findings.txt`, and attach each returned `finding_key`.
 
 ### Filter
 
-Remove findings with verdict `false_positive`. Keep all `verified`, `needs_context`, and
-`unverified` findings. Treat `unverified` findings as `needs_context` for output purposes —
-they appear in the Needs Context section with the verification failure note.
+Remove findings with verdict `false_positive` or `suppressed: true` (counting `{suppressed_count}`) before Phase 3.5 `AskUserQuestion`. Keep all remaining `verified`, `needs_context`, and `unverified` findings (treat `unverified` as `needs_context` for output).
 
 ---
 
@@ -405,6 +341,8 @@ For each `needs-input` finding:
 
 Every `needs-input` item gets a recorded user decision, not silent deferral.
 
+If `{run_id}` is non-null and at least one decision occurred, following `[{skill_dir}/../../references/review-rules-integration.md](../../references/review-rules-integration.md)`, build the resolved decisions JSON array (skipping any finding without a `finding_key`: `{finding_key, kind: "dismissed" for Defer else "accepted", strength: "strong", source: "user-answer", ref: option label, run_id: "{run_id}", repo: "{repo}", carried_over: true if "Decision persistence: auto-applying …" accompanied AskUserQuestion else false, dp: "{file},{line},{Reviewer},pr-review"}`); if non-empty, `Write` to `<scratch>/outcomes.txt` and run `RR_CLI outcome --outcomes-file <scratch>/outcomes.txt`.
+
 ---
 
 ## Phase 4 — Terminal Output
@@ -413,21 +351,15 @@ Print the structured `CODE REVIEW — PR #{number}` report following the `Findin
 
 ### Counter Increment
 
-After producing the Phase 4 terminal output, increment the `pr-review-cycle` lifecycle counter
-on the plan file. This is the only plan file modification pr-review makes. The counter increments
-only after successful review completion (Phase 4 terminal output produced). Error paths that
-exit before Phase 4 do not increment the counter.
+After Phase 4 terminal output (never on error exits), increment `pr-review-cycle` on `{plan_file_path}` (skip silently if no plan file or `**Iterations:**` block):
+1. Re-read `{plan_file_path}` (absolute path from Phase 0) and locate `**Iterations:**`.
+2. Read `N` from `- pr-review-cycle: {N}`; skip if not digits-only non-negative integer.
+3. `Edit` `- pr-review-cycle: {N}` to `- pr-review-cycle: {N+1}`.
 
-1. If a plan file was discovered in Phase 0 (via branch-header matching), re-read it using the
-   stored `{plan_file_path}` absolute path from Phase 0 (do not re-discover — the working
-   directory may differ after worktree alignment)
-2. Find the `**Iterations:**` block
-3. Read the current `pr-review-cycle` value N from the line matching `- pr-review-cycle: {N}`
-4. Verify N is a non-negative integer (digits only, e.g. `0`, `1`, `12`). If N is not a valid
-   integer, skip the increment silently
-5. Increment `pr-review-cycle` by 1: use Edit to replace `- pr-review-cycle: {N}` with
-   `- pr-review-cycle: {N+1}`, where `{N}` is the actual integer read in step 3
-6. If no plan file was discovered in Phase 0, or no `**Iterations:**` block found, skip silently
+### Finalize Learned Rules
+
+Skip when `{run_id}` is null (also runs on the no-findings path). After output and counter increment, run:
+`RR_CLI reconcile --run-id {run_id}`, `RR_CLI merge-check --repo {repo}`, and `RR_CLI finalize --run-id {run_id}`.
 
 ### Cleanup
 
