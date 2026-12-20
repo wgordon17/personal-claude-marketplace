@@ -51,7 +51,7 @@ in the environment or `settings.json`.
 
 **Skills:**
 - `/deep-research` - Multi-hop research (40+ sources) with Bridged mode for internal+external analysis
-- `/business-panel` - Multi-stakeholder business impact analysis
+- `/business-panel` - Multi-stakeholder business analysis with multi-agent deliberation
 - `/file-audit` - Deep code quality audit system
 - `/bug-investigation` - PROACTIVE interactive bug hunting with background agents
 - `/unfuck` - Comprehensive one-shot repo cleanup
