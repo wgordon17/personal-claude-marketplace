@@ -46,6 +46,11 @@ at the same SHA so the skill reads them locally without runtime fetches.
 
 See [UPSTREAM.md](UPSTREAM.md) for the current vendored commit SHA.
 
+## Runtime Trust Boundaries
+
+- `scripts/find-shapes.js` pins its shape-index URL on `cdn.jsdelivr.net` to the vendored upstream commit SHA during sync; fallback icon searches query `icons.diagrams.net`.
+- `scripts/mermaid-to-drawio.js` is vendored verbatim from upstream and only runs when draw.io Desktop is unavailable. It loads draw.io's official converter scripts from `viewer.diagrams.net` inside a local headless browser (Mermaid source stays local) and automatically falls back to `--no-sandbox` only when running as Linux root or when Chrome cannot initialize its sandbox.
+
 ## License
 
 The vendored skill content is licensed under Apache 2.0 by JGraph Ltd.

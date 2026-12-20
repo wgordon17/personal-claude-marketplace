@@ -11,6 +11,15 @@ concurrency:
   group: sync-drawio-skill
   cancel-in-progress: true
 
+env:
+  VENDORED_FILES: |
+    plugins/claude-code/skills/drawio/SKILL.md:SKILL.md
+    plugins/claude-code/skills/drawio/scripts/find-shapes.js:scripts/find-shapes.js
+    plugins/claude-code/skills/drawio/scripts/mermaid-to-drawio.js:scripts/mermaid-to-drawio.js
+    shared/mermaid-reference.md:mermaid-reference.md
+    shared/xml-essentials.md:xml-essentials.md
+    shared/xml-reference.md:xml-reference.md
+
 jobs:
   sync:
     name: Sync upstream skill files
@@ -29,7 +38,7 @@ jobs:
         run: |
           OWNER=$(gh api repos/jgraph/drawio-mcp --jq '.owner.login')
           if [[ "$OWNER" != "jgraph" ]]; then
-            echo "::error::Upstream repo owner resolved to '$OWNER', expected 'jgraph' -- refusing to fetch"
+            echo "::error::Upstream repo owner resolved to '$OWNER', expected 'jgraph' -- refusing to fetch" >&2
             exit 1
           fi
 
@@ -40,7 +49,7 @@ jobs:
         run: |
           UPSTREAM_SHA=$(gh api repos/jgraph/drawio-mcp/commits/main --jq '.sha')
           if ! [[ "$UPSTREAM_SHA" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::Could not extract valid commit SHA from GitHub API"
+            echo "::error::Could not extract valid commit SHA from GitHub API" >&2
             exit 1
           fi
           echo "sha=$UPSTREAM_SHA" >> "$GITHUB_OUTPUT"
@@ -51,41 +60,60 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/upstream/scripts"
 
-          fetch_file() {
-            local src="$1"
-            local dst="$2"
+          while IFS=: read -r src rel; do
+            [[ -z "$src" ]] && continue
+            dst="$RUNNER_TEMP/upstream/${rel}"
             curl -sfL \
               "https://raw.githubusercontent.com/jgraph/drawio-mcp/${UPSTREAM_SHA}/${src}" \
               -o "$dst"
-            test -s "$dst" || { echo "::error::${src} fetch failed or empty"; exit 1; }
-          }
-
-          fetch_file "plugins/claude-code/skills/drawio/SKILL.md" "$RUNNER_TEMP/upstream/SKILL.md"
-          fetch_file "plugins/claude-code/skills/drawio/scripts/find-shapes.js" "$RUNNER_TEMP/upstream/scripts/find-shapes.js"
-          fetch_file "plugins/claude-code/skills/drawio/scripts/mermaid-to-drawio.js" "$RUNNER_TEMP/upstream/scripts/mermaid-to-drawio.js"
-          fetch_file "shared/mermaid-reference.md" "$RUNNER_TEMP/upstream/mermaid-reference.md"
-          fetch_file "shared/xml-essentials.md" "$RUNNER_TEMP/upstream/xml-essentials.md"
-          fetch_file "shared/xml-reference.md" "$RUNNER_TEMP/upstream/xml-reference.md"
-
-          node --check "$RUNNER_TEMP/upstream/scripts/find-shapes.js"
-          node --check "$RUNNER_TEMP/upstream/scripts/mermaid-to-drawio.js"
+            test -s "$dst" || { echo "::error::${src} fetch failed or empty" >&2; exit 1; }
+            if ! perl -CSD -ne 'exit 1 if /[\x{202A}-\x{202E}\x{2066}-\x{2069}\x{200B}-\x{200D}\x{FEFF}\x{E0000}-\x{E007F}]/' "$dst"; then
+              echo "::error::${src} contains Unicode bidi-control, zero-width, or tag characters -- refusing to sync" >&2
+              exit 1
+            fi
+            if [[ "$rel" == *.js ]]; then
+              node --check "$dst"
+            fi
+          done <<< "$VENDORED_FILES"
 
           .github/scripts/patch-drawio-xml-reference.sh "$RUNNER_TEMP/upstream/SKILL.md"
+          .github/scripts/patch-drawio-find-shapes.sh "$RUNNER_TEMP/upstream/scripts/find-shapes.js" "$UPSTREAM_SHA"
+          node --check "$RUNNER_TEMP/upstream/scripts/find-shapes.js"
 
       - name: Check for changes
         id: diff
         run: |
           changed=false
-          for rel in \
-            SKILL.md \
-            mermaid-reference.md \
-            xml-essentials.md \
-            xml-reference.md \
-            scripts/find-shapes.js \
-            scripts/mermaid-to-drawio.js; do
-            diff -q "$RUNNER_TEMP/upstream/${rel}" "drawio/skills/drawio/${rel}" > /dev/null 2>&1 || changed=true
-          done
+          while IFS=: read -r src rel; do
+            [[ -z "$src" ]] && continue
+            upstream="$RUNNER_TEMP/upstream/${rel}"
+            local_file="drawio/skills/drawio/${rel}"
+            if [[ "$rel" == "scripts/find-shapes.js" && -f "$local_file" ]]; then
+              diff -q \
+                <(perl -pe 's|jgraph/drawio-mcp\@[0-9a-f]{40}/|jgraph/drawio-mcp\@PINNED_SHA/|g' "$upstream") \
+                <(perl -pe 's|jgraph/drawio-mcp\@[0-9a-f]{40}/|jgraph/drawio-mcp\@PINNED_SHA/|g' "$local_file") \
+                > /dev/null 2>&1 || changed=true
+            else
+              diff -q "$upstream" "$local_file" > /dev/null 2>&1 || changed=true
+            fi
+          done <<< "$VENDORED_FILES"
           echo "changed=$changed" >> "$GITHUB_OUTPUT"
+
+      - name: Enforce size ceiling
+        if: steps.diff.outputs.changed == 'true'
+        run: |
+          while IFS=: read -r src rel; do
+            [[ -z "$src" ]] && continue
+            local_file="drawio/skills/drawio/${rel}"
+            [[ -f "$local_file" ]] || continue
+            OLD_SIZE=$(wc -c < "$local_file")
+            NEW_SIZE=$(wc -c < "$RUNNER_TEMP/upstream/${rel}")
+            LIMIT=$((OLD_SIZE * 2))
+            if (( OLD_SIZE > 0 && NEW_SIZE > LIMIT )); then
+              echo "::error::${rel} size (${NEW_SIZE} bytes) exceeds 2x current vendored size (${OLD_SIZE} bytes, limit ${LIMIT}) -- refusing to sync" >&2
+              exit 1
+            fi
+          done <<< "$VENDORED_FILES"
 
       - name: Update vendored files
         if: steps.diff.outputs.changed == 'true'
@@ -93,12 +121,12 @@ jobs:
           UPSTREAM_SHA: ${{ steps.resolve.outputs.sha }}
         run: |
           mkdir -p drawio/skills/drawio/scripts
-          cp "$RUNNER_TEMP/upstream/SKILL.md" drawio/skills/drawio/SKILL.md
-          cp "$RUNNER_TEMP/upstream/mermaid-reference.md" drawio/skills/drawio/mermaid-reference.md
-          cp "$RUNNER_TEMP/upstream/xml-essentials.md" drawio/skills/drawio/xml-essentials.md
-          cp "$RUNNER_TEMP/upstream/xml-reference.md" drawio/skills/drawio/xml-reference.md
-          cp "$RUNNER_TEMP/upstream/scripts/find-shapes.js" drawio/skills/drawio/scripts/find-shapes.js
-          cp "$RUNNER_TEMP/upstream/scripts/mermaid-to-drawio.js" drawio/skills/drawio/scripts/mermaid-to-drawio.js
+          SOURCE_PATHS=""
+          while IFS=: read -r src rel; do
+            [[ -z "$src" ]] && continue
+            cp "$RUNNER_TEMP/upstream/${rel}" "drawio/skills/drawio/${rel}"
+            SOURCE_PATHS+="${SOURCE_PATHS:+, }\`${src}\`"
+          done <<< "$VENDORED_FILES"
 
           TODAY=$(date -u +%Y-%m-%d)
 
@@ -108,12 +136,17 @@ jobs:
           | Field | Value |
           |-------|-------|
           | **Source repo** | [jgraph/drawio-mcp](https://github.com/jgraph/drawio-mcp) |
-          | **Source paths** | \`plugins/claude-code/skills/drawio/SKILL.md\`, \`plugins/claude-code/skills/drawio/scripts/find-shapes.js\`, \`plugins/claude-code/skills/drawio/scripts/mermaid-to-drawio.js\`, \`shared/mermaid-reference.md\`, \`shared/xml-essentials.md\`, \`shared/xml-reference.md\` |
+          | **Source paths** | ${SOURCE_PATHS} |
           | **License** | Apache 2.0 |
           | **Vendored SHA** | \`${UPSTREAM_SHA}\` |
           | **Last synced** | \`${TODAY}\` |
 
           This file is updated automatically by the \`sync-drawio-skill\` GitHub Actions workflow.
+
+          ## Runtime Trust Boundaries
+
+          - \`scripts/find-shapes.js\`: \`INDEX_URL\` is pinned at sync time to the vendored \`jgraph/drawio-mcp\` commit SHA on \`cdn.jsdelivr.net\` (see \`.github/scripts/patch-drawio-find-shapes.sh\`). Fallback icon lookups query \`icons.diagrams.net\`.
+          - \`scripts/mermaid-to-drawio.js\`: kept verbatim from upstream. When draw.io Desktop is absent, it runs a local headless Chrome/Edge/Chromium instance loading draw.io's official converter bundles from \`viewer.diagrams.net\` (Mermaid source stays local) and only falls back to \`--no-sandbox\` when running as root on Linux or when Chrome reports an unavailable sandbox.
           UPSTREAM_EOF
 
       - name: Set up uv
@@ -135,17 +168,19 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git checkout -b "$BRANCH"
-          git add \
-            drawio/skills/drawio/SKILL.md \
-            drawio/skills/drawio/mermaid-reference.md \
-            drawio/skills/drawio/xml-essentials.md \
-            drawio/skills/drawio/xml-reference.md \
-            drawio/skills/drawio/scripts/find-shapes.js \
-            drawio/skills/drawio/scripts/mermaid-to-drawio.js \
-            drawio/UPSTREAM.md \
-            drawio/.claude-plugin/plugin.json \
-            drawio/plugin.json \
+
+          ADD_PATHS=(
+            drawio/UPSTREAM.md
+            drawio/.claude-plugin/plugin.json
+            drawio/plugin.json
             .claude-plugin/marketplace.json
+          )
+          while IFS=: read -r src rel; do
+            [[ -z "$src" ]] && continue
+            ADD_PATHS+=("drawio/skills/drawio/${rel}")
+          done <<< "$VENDORED_FILES"
+          git add "${ADD_PATHS[@]}"
+
           git commit -m "chore(drawio): syncs upstream skill files to v${NEW_VERSION}"
           git push origin "$BRANCH"
 
@@ -157,16 +192,17 @@ jobs:
 
       - name: Open or update failure issue
         # Every step above runs sequentially with no continue-on-error, so any
-        # failure (owner check, SHA resolution, fetch failure, JS syntax check,
-        # or patch-drawio-xml-reference.sh safety assertion) skips straight to
-        # here -- no PR gets created in any of those cases, so there is no PR
-        # check to fail. This is the only durable, notification-triggering signal.
+        # failure (owner check, SHA resolution, fetch failure, Unicode guard,
+        # JS syntax check, patch safety assertion, or size ceiling) skips
+        # straight to here -- no PR gets created in any of those cases, so
+        # there is no PR check to fail. This is the only durable,
+        # notification-triggering signal.
         if: failure()
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           RUN_URL="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
-          BODY="The weekly drawio skill sync workflow failed before it could open a PR -- no PR check exists to catch this. Likely causes: upstream moved or reworded the reference URL-instruction text that .github/scripts/patch-drawio-xml-reference.sh expects, or an upstream skill/reference/script fetch failed.
+          BODY="The weekly drawio skill sync workflow failed before it could open a PR -- no PR check exists to catch this. Likely causes: upstream moved or reworded the reference URL-instruction text that .github/scripts/patch-drawio-xml-reference.sh expects, find-shapes.js INDEX_URL format changed, a safety guard (Unicode/size ceiling) tripped, or an upstream fetch failed.
 
           Failed run: $RUN_URL
 

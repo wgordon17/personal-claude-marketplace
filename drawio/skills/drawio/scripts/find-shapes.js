@@ -9,7 +9,7 @@
 // per match. A shape matches when every word of the query is one of its tags; the
 // first tag is its library (aws4, azure2, gcp2, cisco19, kubernetes, ...).
 
-var INDEX_URL = "https://cdn.jsdelivr.net/gh/jgraph/drawio-mcp@main/shape-search/search-index.json";
+var INDEX_URL = "https://cdn.jsdelivr.net/gh/jgraph/drawio-mcp@43cbb800b53778f4b60de21ae4d9d94e8c57be2c/shape-search/search-index.json";
 var ICON_SEARCH_URL = "https://icons.diagrams.net/api/icons/search?p=0&c=3&q=";
 
 // ICON_STYLE_PREFIX in shared/icon-search.js
