@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import json
 import os
 import shutil
@@ -25,11 +26,13 @@ from review_rules.rules import (
     MAX_RULE_BYTES,
     RuleCheck,
     RulesUnavailable,
+    acquire_rules_repo_lock,
     closed_form_violations,
     default_rule_metadata,
     lint_directory,
     load_rules,
     run_git,
+    sanitize_single_line,
     validate_rule,
 )
 from tests.conftest import RulesRepo
@@ -786,6 +789,40 @@ class TestCliLint:
         schema_path.write_text(json.dumps(schema_data, indent=2) + "\n", encoding="utf-8")
         assert main(["lint", "--worktree"]) == 1
         assert "schema drift" in capsys.readouterr().err
+
+
+class TestSharedPrimitives:
+    def test_sanitize_single_line_contract_and_unicode_whitespace(self) -> None:
+        raw = (
+            "  \tHello\r\nworld"
+            + chr(0x00A0)
+            + "\x0b\x0c"
+            + chr(0x200B)
+            + chr(0x202E)
+            + chr(0x2028)
+            + "test~~~  "
+        )
+        assert sanitize_single_line(raw) == "Hello world test~~~"
+        assert sanitize_single_line(raw, exclude_chars="~") == "Hello world test"
+        assert sanitize_single_line(chr(0x200B) + "\r\n\t") == ""
+
+    def test_acquire_rules_repo_lock_contention_raises_timeout(self, tmp_path: Path) -> None:
+        store_dir = ensure_store_dir(tmp_path / "store")
+        lock_path = store_dir / "rules-repo.lock"
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with (
+                pytest.raises(TimeoutError, match="Timed out waiting for rules repo lock"),
+                acquire_rules_repo_lock(store_dir, timeout=0.12),
+            ):
+                pass
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+        with acquire_rules_repo_lock(store_dir, timeout=1.0):
+            pass
 
     def test_lint_directory_rejects_symlink_dir_subdir_and_invalid_filename(
         self, tmp_path: Path

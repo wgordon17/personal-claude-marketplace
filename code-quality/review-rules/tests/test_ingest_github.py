@@ -19,11 +19,17 @@ from review_rules import cli, db
 from review_rules.ingest.common import ingest_event
 from review_rules.ingest.github import (
     _INITIAL_PR_QUERY,
+    _MAX_PAGES,
     _PR_COMMENTS_PAGE_QUERY,
     _REVIEWS_PAGE_QUERY,
     _THREAD_COMMENTS_PAGE_QUERY,
     _THREADS_PAGE_QUERY,
     _compute_header_wait,
+    _extract_diff_hunk_anchor,
+    _lookup_persisted_anchor_state,
+    _paginate_connection,
+    _preserve_existing_anchor_state,
+    _PrFetchError,
     _run_gh,
     clean_comment_body,
     ingest_github,
@@ -2101,7 +2107,10 @@ def test_run_gh_timeout_and_stdout_byte_cap(
         "    time.sleep(5)\n"
         "elif sys.argv[1:] == ['big']:\n"
         "    sys.stdout.write('x' * 1024)\n"
-        "    sys.stdout.flush()\n",
+        "    sys.stdout.flush()\n"
+        "elif sys.argv[1:] == ['big_err']:\n"
+        "    sys.stderr.write('e' * 1024)\n"
+        "    sys.stderr.flush()\n",
         encoding="utf-8",
     )
     os.chmod(gh_path, stat.S_IRWXU)
@@ -2118,6 +2127,12 @@ def test_run_gh_timeout_and_stdout_byte_cap(
     assert "exceeded" in cap_res.error
     assert cap_res.stdout == ""
     assert cap_res.stderr == ""
+
+    err_cap_res = _run_gh(["big_err"], timeout=5.0, max_stderr_bytes=100)
+    assert err_cap_res.error is not None
+    assert "stderr exceeded" in err_cap_res.error
+    assert err_cap_res.stdout == ""
+    assert err_cap_res.stderr == ""
 
 
 def test_transient_anchor_error_blocks_watermark_and_preserves_verified_state(
@@ -2204,7 +2219,7 @@ def test_transient_anchor_error_blocks_watermark_and_preserves_verified_state(
         assert wm2 is not None and wm2["value"] == "2026-11-19"
         assert st2["anchor_gone_at_merge"] is True
 
-        # 3. Re-ingest during transient REST 500 preserves anchor_gone_at_merge=True
+        # 3. Re-ingest reuses persisted anchor_gone_at_merge=True without hitting REST 500
         ingest_github(
             conn,
             config={"github_orgs": ["acme-org"]},
@@ -2217,6 +2232,15 @@ def test_transient_anchor_error_blocks_watermark_and_preserves_verified_state(
             ).fetchone()["thread_state"]
         )
         assert st3["anchor_gone_at_merge"] is True
+        preserved = json.loads(
+            _preserve_existing_anchor_state(
+                conn,
+                "github",
+                "c_anchor_err",
+                json.dumps({"anchor_gone_at_merge": None}, separators=(",", ":")),
+            )
+        )
+        assert preserved["anchor_gone_at_merge"] is True
     finally:
         conn.close()
 
@@ -2297,3 +2321,473 @@ def test_watermark_monotonic_never_regresses(
 
     assert wm is not None
     assert wm["value"] == "2026-12-01"
+
+
+def test_store_reingest_merged_pr_skips_redundant_anchor_fetch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _setup_store(tmp_path, monkeypatch)
+    pr_v1 = _make_pr_payload(
+        number=55,
+        merged=True,
+        merge_commit=_MERGE_SHA_1,
+        threads=[
+            _make_thread(
+                "PRRT_cached_reingest",
+                [
+                    _make_comment(
+                        "c_cached_reingest",
+                        "Avoid bare except blocks.",
+                        author={"__typename": "Bot", "login": "coderabbitai[bot]"},
+                        diff_hunk="@@ -1,1 +1,1 @@\n+    except:",
+                        number=55,
+                    )
+                ],
+                path="src/widgets/cached.py",
+                is_resolved=False,
+            )
+        ],
+    )
+    pr_v2 = copy.deepcopy(pr_v1)
+    pr_v2["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"][0]["isResolved"] = True
+    pr_v2["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"][0]["resolvedBy"] = {
+        "__typename": "User",
+        "login": "alice",
+    }
+
+    endpoint = f"repos/acme-org/widget-api/contents/src/widgets/cached.py?ref={_MERGE_SHA_1}"
+    log_path = _install_fake_gh(
+        tmp_path,
+        monkeypatch,
+        {
+            "login": "alice",
+            "searches": {
+                "acme-org|--author": {"stdout": [_search_item("acme-org/widget-api", 55)]},
+                "acme-org|--commenter": {"stdout": []},
+                "acme-org|--reviewed-by": {"stdout": []},
+            },
+            "graphql": {
+                "initial|acme-org/widget-api#55": [{"stdout": pr_v1}, {"stdout": pr_v2}],
+            },
+            "rest": {
+                endpoint: _http_response(404, "Not Found", "{}", content_type="application/json"),
+            },
+        },
+    )
+
+    conn = db.connect()
+    try:
+        ingest_github(
+            conn,
+            config={"github_orgs": ["acme-org"]},
+            now_fn=lambda: _FIXED_NOW,
+            sleep_fn=lambda _s: None,
+        )
+        rest_after_first = [c for c in _read_gh_log(log_path) if c[:2] == ["api", "-i"]]
+        assert len(rest_after_first) == 1
+
+        # Second ingest of the same merged PR must reuse persisted bool anchor_gone_at_merge
+        # without issuing any additional REST file fetches, while still updating isResolved.
+        ingest_github(
+            conn,
+            config={"github_orgs": ["acme-org"]},
+            now_fn=lambda: _FIXED_NOW,
+            sleep_fn=lambda _s: None,
+        )
+        rest_after_second = [c for c in _read_gh_log(log_path) if c[:2] == ["api", "-i"]]
+        assert len(rest_after_second) == 1
+        st = json.loads(
+            conn.execute(
+                "SELECT thread_state FROM events WHERE native_id = 'c_cached_reingest'"
+            ).fetchone()["thread_state"]
+        )
+        assert st["anchor_gone_at_merge"] is True
+        assert st["isResolved"] is True
+        assert st["resolved_by_class"] == "human"
+    finally:
+        conn.close()
+
+
+def test_paginate_connection_max_pages_cap() -> None:
+    calls = 0
+
+    def _next_page(_cursor: str) -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        return {
+            "nodes": [{"id": f"n{calls}"}],
+            "pageInfo": {"hasNextPage": True, "endCursor": f"c{calls}"},
+        }
+
+    with pytest.raises(_PrFetchError, match=rf"exceeded max pagination pages \({_MAX_PAGES}\)"):
+        _paginate_connection(
+            initial_conn={
+                "nodes": [{"id": "n0"}],
+                "pageInfo": {"hasNextPage": True, "endCursor": "c0"},
+            },
+            fetch_page=_next_page,
+            label="reviewThreads",
+        )
+    assert calls == _MAX_PAGES - 1
+
+
+def test_paginate_connection_missing_end_cursor() -> None:
+    def _should_not_call(_cursor: str) -> dict[str, Any]:
+        raise AssertionError("fetch_page should not be called when endCursor is missing")
+
+    with pytest.raises(_PrFetchError, match="missing endCursor with hasNextPage=true"):
+        _paginate_connection(
+            initial_conn={
+                "nodes": [{"id": "n0"}],
+                "pageInfo": {"hasNextPage": True, "endCursor": None},
+            },
+            fetch_page=_should_not_call,
+            label="comments",
+        )
+
+
+@pytest.mark.parametrize(
+    "search_stdout",
+    [
+        "{not-json",
+        {"items": []},
+        [
+            {
+                "url": "https://github.com/acme-org/widget-api/pull/1",
+                "repository": {"nameWithOwner": "acme-org/widget-api"},
+                "number": "1",
+            }
+        ],
+        [
+            {
+                "url": "https://github.com/acme-org/widget-api/pull/1",
+                "repository": {"nameWithOwner": "../evil"},
+                "number": 1,
+            }
+        ],
+    ],
+)
+def test_search_prs_malformed_and_invalid_items_block_watermark(
+    search_stdout: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _setup_store(tmp_path, monkeypatch)
+    log_path = _install_fake_gh(
+        tmp_path,
+        monkeypatch,
+        {
+            "login": "alice",
+            "searches": {
+                "acme-org|--author": {"stdout": search_stdout},
+                "acme-org|--commenter": {"stdout": []},
+                "acme-org|--reviewed-by": {"stdout": []},
+            },
+        },
+    )
+
+    conn = db.connect()
+    try:
+        stats = ingest_github(
+            conn,
+            config={"github_orgs": ["acme-org"]},
+            now_fn=lambda: _FIXED_NOW,
+            sleep_fn=lambda _s: None,
+        )
+        wm = conn.execute(
+            "SELECT value FROM meta WHERE key = 'github_watermark:acme-org'"
+        ).fetchone()
+    finally:
+        conn.close()
+
+    assert stats.prs_scanned == 0
+    assert wm is None
+    assert not [c for c in _read_gh_log(log_path) if c[:2] == ["api", "graphql"]]
+
+
+@pytest.mark.parametrize(
+    ("stored_state", "expected"),
+    [
+        (
+            json.dumps(
+                {
+                    "merged": True,
+                    "mergeCommit": _MERGE_SHA_1,
+                    "path": "src/a.py",
+                    "anchor": "x = 1",
+                    "anchor_gone_at_merge": False,
+                }
+            ),
+            False,
+        ),
+        (
+            json.dumps(
+                {
+                    "merged": True,
+                    "mergeCommit": _MERGE_SHA_2,
+                    "path": "src/a.py",
+                    "anchor": "x = 1",
+                    "anchor_gone_at_merge": True,
+                }
+            ),
+            None,
+        ),
+        (
+            json.dumps(
+                {
+                    "merged": True,
+                    "mergeCommit": _MERGE_SHA_1,
+                    "path": "src/other.py",
+                    "anchor": "x = 1",
+                    "anchor_gone_at_merge": True,
+                }
+            ),
+            None,
+        ),
+        (
+            json.dumps(
+                {
+                    "merged": True,
+                    "mergeCommit": _MERGE_SHA_1,
+                    "path": "src/a.py",
+                    "anchor": "x = 2",
+                    "anchor_gone_at_merge": True,
+                }
+            ),
+            None,
+        ),
+        (
+            json.dumps(
+                {
+                    "merged": True,
+                    "mergeCommit": _MERGE_SHA_1,
+                    "path": "src/a.py",
+                    "anchor": "x = 1",
+                    "anchor_gone_at_merge": None,
+                }
+            ),
+            None,
+        ),
+        (
+            json.dumps(
+                {
+                    "merged": False,
+                    "mergeCommit": _MERGE_SHA_1,
+                    "path": "src/a.py",
+                    "anchor": "x = 1",
+                    "anchor_gone_at_merge": True,
+                }
+            ),
+            None,
+        ),
+        ("{bad-json", None),
+    ],
+)
+def test_lookup_persisted_anchor_state_edge_cases(
+    stored_state: str,
+    expected: bool | None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _setup_store(tmp_path, monkeypatch)
+    conn = db.connect()
+    try:
+        with db.transaction(conn):
+            ingest_event(
+                conn,
+                {
+                    "source": "github",
+                    "native_id": "c_edge_1",
+                    "session_id": "https://github.com/acme-org/widget-api/pull/99",
+                    "ts": "2026-11-19T10:00:00Z",
+                    "repo": "acme-org/widget-api",
+                    "branch": "main",
+                    "pr_url": "https://github.com/acme-org/widget-api/pull/99",
+                    "author": "alice",
+                    "author_class": "owner",
+                    "kind": "review_comment",
+                    "text": "Check edge case",
+                    "thread_state": stored_state,
+                },
+            )
+        got = _lookup_persisted_anchor_state(
+            conn,
+            [{"id": "c_missing"}, {"id": "c_edge_1"}],
+            merge_commit=_MERGE_SHA_1,
+            path="src/a.py",
+            anchor="x = 1",
+        )
+        assert got is expected
+    finally:
+        conn.close()
+
+
+def test_store_reingest_merged_pr_reuses_false_anchor_without_fetch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _setup_store(tmp_path, monkeypatch)
+    pr = _make_pr_payload(
+        number=56,
+        merged=True,
+        merge_commit=_MERGE_SHA_1,
+        threads=[
+            _make_thread(
+                "PRRT_false_reingest",
+                [
+                    _make_comment(
+                        "c_false_reingest",
+                        "Line still present after merge.",
+                        author={"__typename": "Bot", "login": "coderabbitai[bot]"},
+                        diff_hunk="@@ -1,1 +1,1 @@\n+    kept_line()",
+                        number=56,
+                    )
+                ],
+                path="src/widgets/kept.py",
+            )
+        ],
+    )
+    endpoint = f"repos/acme-org/widget-api/contents/src/widgets/kept.py?ref={_MERGE_SHA_1}"
+    log_path = _install_fake_gh(
+        tmp_path,
+        monkeypatch,
+        {
+            "login": "alice",
+            "searches": {
+                "acme-org|--author": {"stdout": [_search_item("acme-org/widget-api", 56)]},
+                "acme-org|--commenter": {"stdout": []},
+                "acme-org|--reviewed-by": {"stdout": []},
+            },
+            "graphql": {"initial|acme-org/widget-api#56": {"stdout": pr}},
+            "rest": {
+                endpoint: _http_response(200, "OK", "def f():\n    kept_line()\n"),
+            },
+        },
+    )
+    conn = db.connect()
+    try:
+        ingest_github(
+            conn,
+            config={"github_orgs": ["acme-org"]},
+            now_fn=lambda: _FIXED_NOW,
+            sleep_fn=lambda _s: None,
+        )
+        assert len([c for c in _read_gh_log(log_path) if c[:2] == ["api", "-i"]]) == 1
+        ingest_github(
+            conn,
+            config={"github_orgs": ["acme-org"]},
+            now_fn=lambda: _FIXED_NOW,
+            sleep_fn=lambda _s: None,
+        )
+        assert len([c for c in _read_gh_log(log_path) if c[:2] == ["api", "-i"]]) == 1
+        st = json.loads(
+            conn.execute(
+                "SELECT thread_state FROM events WHERE native_id = 'c_false_reingest'"
+            ).fetchone()["thread_state"]
+        )
+        assert st["anchor_gone_at_merge"] is False
+    finally:
+        conn.close()
+
+
+def test_extract_diff_hunk_anchor_skips_trailing_blank_added_line() -> None:
+    hunk = "@@ -1,2 +1,4 @@\n def f():\n+    return compute()\n+   \n+"
+    assert _extract_diff_hunk_anchor(hunk) == "return compute()"
+
+
+def test_search_prs_rate_limit_waits_and_retries_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _setup_store(tmp_path, monkeypatch)
+    reset_ts = int(_FIXED_NOW.timestamp()) + 30
+    log_path = _install_fake_gh(
+        tmp_path,
+        monkeypatch,
+        {
+            "login": "alice",
+            "searches": {
+                "acme-org|--author": [
+                    {
+                        "returncode": 1,
+                        "stderr": "gh: API rate limit exceeded for user (HTTP 403)",
+                    },
+                    {"stdout": [_search_item("acme-org/widget-api", 77)]},
+                ],
+                "acme-org|--commenter": {"stdout": []},
+                "acme-org|--reviewed-by": {"stdout": []},
+            },
+            "rate_limit_reset": reset_ts,
+            "graphql": {
+                "initial|acme-org/widget-api#77": {"stdout": _make_pr_payload(number=77)},
+            },
+        },
+    )
+    slept: list[float] = []
+    conn = db.connect()
+    try:
+        stats = ingest_github(
+            conn,
+            config={"github_orgs": ["acme-org"]},
+            now_fn=lambda: _FIXED_NOW,
+            sleep_fn=slept.append,
+        )
+        wm = conn.execute(
+            "SELECT value FROM meta WHERE key = 'github_watermark:acme-org'"
+        ).fetchone()
+    finally:
+        conn.close()
+
+    assert stats.prs_scanned == 1
+    assert stats.rate_limit_waits == 1
+    assert len(slept) == 1 and slept[0] > 0.0
+    assert ["api", "rate_limit", "-q", ".resources.search.reset"] in _read_gh_log(log_path)
+    assert wm is not None and wm["value"] == "2026-11-19"
+
+
+def test_human_comment_quoting_walkthrough_marker_is_kept(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _setup_store(tmp_path, monkeypatch)
+    pr = _make_pr_payload(
+        number=78,
+        pr_comments=[
+            _make_comment(
+                "IC_human_quotes_wt",
+                "We skip bot comments with walkthrough_start or summarize by coderabbit.ai.",
+                author={"__typename": "User", "login": "alice"},
+                author_assoc="OWNER",
+                diff_hunk=None,
+            ),
+            _make_comment(
+                "IC_bot_wt",
+                "<!-- walkthrough_start -->\nSummary by coderabbit.ai",
+                author={"__typename": "Bot", "login": "coderabbitai[bot]"},
+                diff_hunk=None,
+            ),
+        ],
+    )
+    _install_fake_gh(
+        tmp_path,
+        monkeypatch,
+        {
+            "login": "alice",
+            "searches": {
+                "acme-org|--author": {"stdout": [_search_item("acme-org/widget-api", 78)]},
+                "acme-org|--commenter": {"stdout": []},
+                "acme-org|--reviewed-by": {"stdout": []},
+            },
+            "graphql": {"initial|acme-org/widget-api#78": {"stdout": pr}},
+        },
+    )
+    conn = db.connect()
+    try:
+        ingest_github(
+            conn,
+            config={"github_orgs": ["acme-org"]},
+            now_fn=lambda: _FIXED_NOW,
+            sleep_fn=lambda _s: None,
+        )
+        ids = {r["native_id"] for r in conn.execute("SELECT native_id FROM events").fetchall()}
+    finally:
+        conn.close()
+
+    assert ids == {"IC_human_quotes_wt"}

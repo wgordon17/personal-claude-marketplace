@@ -47,6 +47,8 @@ __all__ = [
     "edit_rule",
     "evaluate_auto_activate_candidate",
     "event_cluster_key",
+    "fetch_events_with_latest_label",
+    "find_unredacted_rule_field",
     "get_candidates",
     "get_recent_auto",
     "get_suggestions",
@@ -228,11 +230,19 @@ def _pull_rebase_origin_main(resolved_repo: Path) -> None:
         )
 
 
-def _check_all_rule_strings_redaction(rule_dict: dict[str, Any]) -> None:
+def find_unredacted_rule_field(rule_dict: dict[str, Any]) -> str | None:
+    """Return the first rule field path whose string value triggers redaction, or None."""
     for field_path, val in rules.iter_rule_strings(rule_dict):
         red = redact_event(val)
         if red.action != "keep" or red.text != val:
-            raise LifecycleError(f"redaction triggered on rule field {field_path}")
+            return field_path
+    return None
+
+
+def _check_all_rule_strings_redaction(rule_dict: dict[str, Any]) -> None:
+    field_path = find_unredacted_rule_field(rule_dict)
+    if field_path is not None:
+        raise LifecycleError(f"redaction triggered on rule field {field_path}")
 
 
 def _build_commit_message(
@@ -1479,10 +1489,13 @@ class _DuplicateStatementSkip(Exception):
     """Internal control-flow signal when post-pull active_statements collides."""
 
 
-def _fetch_evidence_rows(conn: sqlite3.Connection, event_ids: Sequence[str]) -> list[sqlite3.Row]:
+def fetch_events_with_latest_label(
+    conn: sqlite3.Connection, event_ids: Sequence[str]
+) -> dict[str, sqlite3.Row]:
+    """Fetch events with their latest event_labels.label in 500-ID chunks, keyed by event_id."""
     deduped = list(dict.fromkeys(event_ids))
     if not deduped:
-        return []
+        return {}
     by_id: dict[str, sqlite3.Row] = {}
     for start in range(0, len(deduped), 500):
         chunk = deduped[start : start + 500]
@@ -1491,6 +1504,7 @@ def _fetch_evidence_rows(conn: sqlite3.Connection, event_ids: Sequence[str]) -> 
             f"""
             SELECT
                 e.event_id,
+                e.source,
                 e.session_id,
                 e.ts,
                 e.cwd,
@@ -1514,6 +1528,12 @@ def _fetch_evidence_rows(conn: sqlite3.Connection, event_ids: Sequence[str]) -> 
         ).fetchall()
         for row in rows:
             by_id[str(row["event_id"])] = row
+    return by_id
+
+
+def _fetch_evidence_rows(conn: sqlite3.Connection, event_ids: Sequence[str]) -> list[sqlite3.Row]:
+    deduped = list(dict.fromkeys(event_ids))
+    by_id = fetch_events_with_latest_label(conn, deduped)
     return [by_id[eid] for eid in deduped if eid in by_id]
 
 

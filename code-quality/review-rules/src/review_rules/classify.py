@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import contextlib
 import errno
-import fcntl
 import json
 import math
 import os
@@ -16,7 +15,7 @@ import stat
 import sys
 import time
 import unicodedata
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -75,6 +74,7 @@ STAGE_A_MAX_TOKENS = 4096
 STAGE_A_EFFORT: Literal["low"] = "low"
 STAGE_A_PROMPT_VERSION = "label_v1"
 STAGE_A_CHUNK_SIZE = 25
+STAGE_A_MAX_REQUEST_CHARS = 240_000
 
 STAGE_B_MAX_TOKENS = 8192
 STAGE_B_EFFORT: Literal["medium"] = "medium"
@@ -96,7 +96,6 @@ _MAX_SNIPPET_CHARS = 400
 _MAX_RULE_SLUG_LEN = 40
 _HEADER_SANITIZE_RE = re.compile(r"[^A-Za-z0-9_./:-]")
 _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
-_WS_RUN_RE = re.compile(r" +")
 
 STAGE_A_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -327,35 +326,20 @@ def _make_client(
 
 
 @contextlib.contextmanager
-def _acquire_classify_lock(*, timeout: float = 30.0) -> Iterator[None]:
+def _acquire_classify_lock(*, timeout: float = 30.0) -> Generator[None]:
     """Serialize prepare/submit/collect under a private 0600 lockfile with bounded timeout."""
     store_dir = paths.ensure_store_dir()
-    lock_path = store_dir / "classify.lock"
-    lock_fd = paths.open_private_lock(lock_path)
-    locked = False
-    try:
-        deadline = time.monotonic() + timeout
-        while True:
-            try:
-                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                locked = True
-                break
-            except BlockingIOError as exc:
-                if time.monotonic() >= deadline:
-                    raise ClassifyError(
-                        f"Timed out waiting for classify lock {lock_path} after {timeout}s"
-                    ) from exc
-                time.sleep(0.05)
+    with paths.acquire_private_lock(
+        store_dir / "classify.lock",
+        label="classify lock",
+        timeout=timeout,
+        timeout_exc_cls=ClassifyError,
+    ):
         yield
-    finally:
-        if locked:
-            with contextlib.suppress(OSError):
-                fcntl.flock(lock_fd, fcntl.LOCK_UN)
-        os.close(lock_fd)
 
 
 @contextlib.contextmanager
-def _read_snapshot(conn: sqlite3.Connection) -> Iterator[None]:
+def _read_snapshot(conn: sqlite3.Connection) -> Generator[None]:
     """Wrap multi-query reads in a short deferred SQLite snapshot when not in a transaction."""
     started = False
     if not conn.in_transaction:
@@ -387,15 +371,7 @@ def _sanitize_header_attr(val: str | None, *, max_len: int = 200) -> str:
 
 
 def _sanitize_single_line(text: str) -> str:
-    out: list[str] = []
-    for ch in text:
-        if ch in ("\r", "\n", "\t"):
-            out.append(" ")
-        elif unicodedata.category(ch) in rules.FORBIDDEN_UNICODE_CATEGORIES:
-            continue
-        else:
-            out.append(ch)
-    return _WS_RUN_RE.sub(" ", "".join(out)).strip()
+    return rules.sanitize_single_line(text)
 
 
 def _sanitize_multiline(text: str) -> str:
@@ -675,11 +651,24 @@ def prepare_label_requests(
 
     for key in sorted(partitions):
         entries = partitions[key]
-        for start in range(0, len(entries), STAGE_A_CHUNK_SIZE):
-            chunk = entries[start : start + STAGE_A_CHUNK_SIZE]
+        idx = 0
+        while idx < len(entries):
             nonce = secrets.token_hex(6)
+            chunk_entries: list[tuple[Mapping[str, Any], str]] = []
+            blocks: list[str] = []
+            chunk_chars = len(preamble)
+            while idx < len(entries) and len(chunk_entries) < STAGE_A_CHUNK_SIZE:
+                r, txt = entries[idx]
+                block = _render_stage_a_event(r, txt, nonce)
+                added_chars = len(block) + 2
+                if chunk_entries and chunk_chars + added_chars > STAGE_A_MAX_REQUEST_CHARS:
+                    break
+                chunk_entries.append((r, txt))
+                blocks.append(block)
+                chunk_chars += added_chars
+                idx += 1
+
             custom_id = f"a-{secrets.token_hex(6)}"
-            blocks = [_render_stage_a_event(r, txt, nonce) for r, txt in chunk]
             user_text = preamble + "\n\n" + "\n\n".join(blocks)
             req = _build_request(
                 custom_id,
@@ -689,7 +678,7 @@ def prepare_label_requests(
                 effort=STAGE_A_EFFORT,
                 schema=STAGE_A_SCHEMA,
             )
-            eids = [str(r["event_id"]) for r, _ in chunk]
+            eids = [str(r["event_id"]) for r, _ in chunk_entries]
             requests.append((req, eids))
             item_count += len(eids)
 
@@ -927,30 +916,8 @@ def _load_request_map(conn: sqlite3.Connection, batch_id: str) -> dict[str, list
 def _fetch_event_rows_map(
     conn: sqlite3.Connection, event_ids: Sequence[str]
 ) -> dict[str, dict[str, Any]]:
-    deduped = list(dict.fromkeys(event_ids))
-    out: dict[str, dict[str, Any]] = {}
-    for start in range(0, len(deduped), 500):
-        chunk = deduped[start : start + 500]
-        placeholders = ",".join("?" for _ in chunk)
-        rows = conn.execute(
-            f"""
-            SELECT e.event_id, e.source, e.kind, e.repo, e.author_class, e.ts,
-                   e.session_id, e.pr_url, e.thread_state,
-                   (
-                       SELECT el.label
-                       FROM event_labels el
-                       WHERE el.event_id = e.event_id
-                       ORDER BY el.labeled_at DESC, el.rowid DESC
-                       LIMIT 1
-                   ) AS label
-            FROM events e
-            WHERE e.event_id IN ({placeholders})
-            """,
-            tuple(chunk),
-        ).fetchall()
-        for row in rows:
-            out[str(row["event_id"])] = dict(row)
-    return out
+    by_id = lifecycle.fetch_events_with_latest_label(conn, event_ids)
+    return {eid: dict(row) for eid, row in by_id.items()}
 
 
 def _validate_stage_a_item(
@@ -1142,15 +1109,15 @@ def _collect_label_batch(
     return total_in, total_out, written, skipped, rejected, True
 
 
-def _load_existing_rule_index(repo_path: Path) -> _ExistingRuleIndex:
+def _load_existing_rule_index(repo_path: Path, *, fetch: bool = True) -> _ExistingRuleIndex:
     cited: set[str] = set()
     statements: set[str] = set()
     prompt_statements: list[str] = []
     seen_prompt_norm: set[str] = set()
     rule_ids: set[str] = set()
-    candidate_ids: set[str] = set()
 
-    def _ingest_load_result(res: rules.LoadResult) -> None:
+    def _ingest_load_result(res: rules.LoadResult) -> set[str]:
+        found_cands: set[str] = set()
         for grp, is_cand in (
             (res.active, False),
             (res.candidates, True),
@@ -1159,7 +1126,7 @@ def _load_existing_rule_index(repo_path: Path) -> _ExistingRuleIndex:
             for r in grp:
                 rule_ids.add(r.id)
                 if is_cand:
-                    candidate_ids.add(r.id)
+                    found_cands.add(r.id)
                 norm = rules.normalize_text(r.statement)
                 statements.add(norm)
                 if norm not in seen_prompt_norm:
@@ -1171,18 +1138,21 @@ def _load_existing_rule_index(repo_path: Path) -> _ExistingRuleIndex:
             stem = Path(rej.path).stem
             if stem:
                 rule_ids.add(stem)
+        return found_cands
 
     try:
-        pinned = rules.load_rules(repo_path, fetch=False)
+        pinned = rules.load_rules(repo_path, fetch=fetch)
     except rules.RulesUnavailable as exc:
         raise ClassifyError(f"Cannot load rules at pinned SHA: {exc}") from exc
-    _ingest_load_result(pinned)
+    candidate_ids = _ingest_load_result(pinned)
 
     rules_dir = repo_path / "rules"
     if rules_dir.exists() and rules_dir.is_dir():
         with contextlib.suppress(rules.RulesUnavailable):
             wt = rules.lint_directory(rules_dir)
-            _ingest_load_result(wt)
+            wt_all_ids = {r.id for r in (*wt.active, *wt.candidates, *wt.retired)}
+            wt_cands = _ingest_load_result(wt)
+            candidate_ids = (candidate_ids - wt_all_ids) | wt_cands
         with contextlib.suppress(OSError), os.scandir(rules_dir) as it:
             for entry in it:
                 if entry.name.endswith(".yaml"):
@@ -1264,6 +1234,118 @@ def _render_stage_b_user_text(
     )
 
 
+def _load_uncited_synth_buckets(
+    rows: Sequence[sqlite3.Row],
+    *,
+    cited_event_ids: frozenset[str],
+    in_flight: set[str],
+    cutoff: datetime,
+) -> dict[tuple[str, str], dict[str, dict[str, Any]]]:
+    primary_buckets: dict[tuple[str, str], dict[str, dict[str, Any]]] = {}
+    lang_repos: dict[str, set[str]] = {}
+    lang_events: dict[str, dict[str, dict[str, Any]]] = {}
+
+    for raw_row in rows:
+        row = dict(raw_row)
+        eid = str(row["event_id"])
+        if eid in cited_event_ids or eid in in_flight:
+            continue
+        ts_dt = parse_utc_timestamp(row.get("ts"))
+        if ts_dt is None or ts_dt < cutoff:
+            continue
+        countable, _strong = lifecycle.classify_evidence_event(row, require_label=True)
+        if not countable:
+            continue
+        if lifecycle.event_cluster_key(row) is None:
+            continue
+        lesson = _sanitize_single_line(str(row.get("lesson") or ""))
+        if not lesson:
+            continue
+
+        try:
+            raw_langs = json.loads(str(row.get("languages") or "[]"))
+            langs = [x for x in raw_langs if isinstance(x, str) and x in _VALID_LANG_SET]
+        except json.JSONDecodeError:
+            langs = []
+        try:
+            raw_paths = json.loads(str(row.get("paths") or "[]"))
+            parsed_paths = [x for x in raw_paths if isinstance(x, str)]
+        except json.JSONDecodeError:
+            parsed_paths = []
+
+        row["lesson"] = lesson
+        row["parsed_paths"] = parsed_paths
+        row["_ts_dt"] = ts_dt
+        row["_labeled_dt"] = parse_utc_timestamp(row.get("labeled_at"))
+
+        repo_key = str(row["repo"]).lower() if row.get("repo") else "__chat__"
+        bucket_langs = list(dict.fromkeys(langs)) if langs else ["*"]
+        for lang in bucket_langs:
+            primary_buckets.setdefault((repo_key, lang), {})[eid] = row
+            lang_repos.setdefault(lang, set()).add(repo_key)
+            lang_events.setdefault(lang, {})[eid] = row
+
+    all_buckets: dict[tuple[str, str], dict[str, dict[str, Any]]] = dict(primary_buckets)
+    for lang, rkeys in lang_repos.items():
+        if len(rkeys) >= 2:
+            all_buckets[("*", lang)] = lang_events[lang]
+    return all_buckets
+
+
+def _interleave_bucket_clusters(
+    by_cluster: Mapping[str, list[dict[str, Any]]],
+    epoch: datetime,
+) -> list[dict[str, Any]]:
+    cluster_lists = [
+        sorted(
+            evs,
+            key=lambda r: (r["_ts_dt"] or epoch, str(r["event_id"])),
+            reverse=True,
+        )
+        for evs in by_cluster.values()
+    ]
+    cluster_lists.sort(
+        key=lambda evs: (evs[0]["_ts_dt"] or epoch, str(evs[0]["event_id"])),
+        reverse=True,
+    )
+    ordered: list[dict[str, Any]] = []
+    max_len = max(len(evs) for evs in cluster_lists)
+    for idx in range(max_len):
+        for evs in cluster_lists:
+            if idx < len(evs):
+                ordered.append(evs[idx])
+    return ordered
+
+
+def _build_bucket_requests(
+    bucket_label: str,
+    qualifying_chunks: Sequence[Sequence[dict[str, Any]]],
+    *,
+    system: str,
+    existing_lines: str,
+) -> list[tuple[Request, list[str]]]:
+    bucket_requests: list[tuple[Request, list[str]]] = []
+    for chunk in qualifying_chunks:
+        nonce = secrets.token_hex(6)
+        custom_id = f"s-{secrets.token_hex(6)}"
+        user_text = _render_stage_b_user_text(
+            bucket_label,
+            chunk,
+            existing_lines,
+            nonce,
+        )
+        req = _build_request(
+            custom_id,
+            system,
+            user_text,
+            max_tokens=STAGE_B_MAX_TOKENS,
+            effort=STAGE_B_EFFORT,
+            schema=STAGE_B_SCHEMA,
+        )
+        bucket_requests.append((req, [str(r["event_id"]) for r in chunk]))
+    return bucket_requests
+
+
 def prepare_synthesize_requests(
     conn: sqlite3.Connection,
     *,
@@ -1302,53 +1384,12 @@ def prepare_synthesize_requests(
             """
         ).fetchall()
 
-    primary_buckets: dict[tuple[str, str], dict[str, dict[str, Any]]] = {}
-    lang_repos: dict[str, set[str]] = {}
-    lang_events: dict[str, dict[str, dict[str, Any]]] = {}
-
-    for raw_row in rows:
-        row = dict(raw_row)
-        eid = str(row["event_id"])
-        if eid in rule_index.cited_event_ids or eid in in_flight:
-            continue
-        ts_dt = parse_utc_timestamp(row.get("ts"))
-        if ts_dt is None or ts_dt < cutoff:
-            continue
-        countable, _strong = lifecycle.classify_evidence_event(row, require_label=True)
-        if not countable:
-            continue
-        lesson = _sanitize_single_line(str(row.get("lesson") or ""))
-        if not lesson:
-            continue
-
-        try:
-            raw_langs = json.loads(str(row.get("languages") or "[]"))
-            langs = [x for x in raw_langs if isinstance(x, str) and x in _VALID_LANG_SET]
-        except json.JSONDecodeError:
-            langs = []
-        try:
-            raw_paths = json.loads(str(row.get("paths") or "[]"))
-            parsed_paths = [x for x in raw_paths if isinstance(x, str)]
-        except json.JSONDecodeError:
-            parsed_paths = []
-
-        row["lesson"] = lesson
-        row["parsed_paths"] = parsed_paths
-        row["_ts_dt"] = ts_dt
-        row["_labeled_dt"] = parse_utc_timestamp(row.get("labeled_at"))
-
-        repo_key = str(row["repo"]).lower() if row.get("repo") else "__chat__"
-        bucket_langs = list(dict.fromkeys(langs)) if langs else ["*"]
-        for lang in bucket_langs:
-            primary_buckets.setdefault((repo_key, lang), {})[eid] = row
-            lang_repos.setdefault(lang, set()).add(repo_key)
-            lang_events.setdefault(lang, {})[eid] = row
-
-    all_buckets: dict[tuple[str, str], dict[str, dict[str, Any]]] = dict(primary_buckets)
-    for lang, rkeys in lang_repos.items():
-        if len(rkeys) >= 2:
-            all_buckets[("*", lang)] = lang_events[lang]
-
+    all_buckets = _load_uncited_synth_buckets(
+        rows,
+        cited_event_ids=rule_index.cited_event_ids,
+        in_flight=in_flight,
+        cutoff=cutoff,
+    )
     existing_lines = (
         "\n".join(
             f"- {_neutralize_fence(_sanitize_single_line(s))}"
@@ -1374,66 +1415,36 @@ def prepare_synthesize_requests(
         if len(by_cluster) < 2:
             continue
 
-        prev_times = [max_prev_submitted[eid] for eid in event_map if eid in max_prev_submitted]
-        if prev_times:
-            bucket_max_prev = max(prev_times)
-            has_new_or_relabeled = any(
-                eid not in max_prev_submitted
-                or (r["_labeled_dt"] is not None and r["_labeled_dt"] > bucket_max_prev)
-                for eid, r in event_map.items()
-            )
-            if not has_new_or_relabeled:
-                continue
-
-        # Round-robin interleave newest-first across clusters before chunking.
-        cluster_lists = [
-            sorted(
-                evs,
-                key=lambda r: (r["_ts_dt"] or epoch, str(r["event_id"])),
-                reverse=True,
-            )
-            for evs in by_cluster.values()
-        ]
-        cluster_lists.sort(
-            key=lambda evs: (evs[0]["_ts_dt"] or epoch, str(evs[0]["event_id"])),
-            reverse=True,
-        )
-        ordered: list[dict[str, Any]] = []
-        max_len = max(len(evs) for evs in cluster_lists)
-        for idx in range(max_len):
-            for evs in cluster_lists:
-                if idx < len(evs):
-                    ordered.append(evs[idx])
-
-        bucket_emitted = False
+        ordered = _interleave_bucket_clusters(by_cluster, epoch)
+        qualifying_chunks: list[list[dict[str, Any]]] = []
         for start in range(0, len(ordered), STAGE_B_CHUNK_SIZE):
             chunk = ordered[start : start + STAGE_B_CHUNK_SIZE]
             chunk_clusters = {
                 ck for r in chunk if (ck := lifecycle.event_cluster_key(r)) is not None
             }
-            if len(chunk_clusters) < 2:
-                continue
-            nonce = secrets.token_hex(6)
-            custom_id = f"s-{secrets.token_hex(6)}"
-            user_text = _render_stage_b_user_text(
-                f"{repo_key}:{lang}",
-                chunk,
-                existing_lines,
-                nonce,
-            )
-            req = _build_request(
-                custom_id,
-                system,
-                user_text,
-                max_tokens=STAGE_B_MAX_TOKENS,
-                effort=STAGE_B_EFFORT,
-                schema=STAGE_B_SCHEMA,
-            )
-            eids = [str(r["event_id"]) for r in chunk]
-            requests.append((req, eids))
-            total_lessons += len(eids)
-            bucket_emitted = True
-        if bucket_emitted:
+            if len(chunk_clusters) >= 2:
+                qualifying_chunks.append(chunk)
+        if not qualifying_chunks:
+            continue
+
+        submittable = [r for chunk in qualifying_chunks for r in chunk]
+        has_new_or_relabeled = any(
+            (eid := str(r["event_id"])) not in max_prev_submitted
+            or (r["_labeled_dt"] is not None and r["_labeled_dt"] > max_prev_submitted[eid])
+            for r in submittable
+        )
+        if not has_new_or_relabeled:
+            continue
+
+        bucket_reqs = _build_bucket_requests(
+            f"{repo_key}:{lang}",
+            qualifying_chunks,
+            system=system,
+            existing_lines=existing_lines,
+        )
+        if bucket_reqs:
+            requests.extend(bucket_reqs)
+            total_lessons += sum(len(eids) for _req, eids in bucket_reqs)
             qualifying_buckets += 1
 
     batches, est_in, est_out = _batch_and_estimate_requests(
@@ -1540,11 +1551,239 @@ def _make_rule_id(statement: str, reserved_ids: set[str]) -> str | None:
 
 
 def _check_candidate_redaction(rule_dict: dict[str, Any]) -> str | None:
-    for field_path, val in rules.iter_rule_strings(rule_dict):
-        red = redact.redact_event(val)
-        if red.action != "keep" or red.text != val:
-            return f"redaction triggered on {field_path}"
+    field_path = lifecycle.find_unredacted_rule_field(rule_dict)
+    if field_path is not None:
+        return f"redaction triggered on {field_path}"
     return None
+
+
+def _extract_proposal_evidence(
+    raw_eids: Any,
+    *,
+    allowed_set: set[str],
+    event_meta: Mapping[str, dict[str, Any]],
+) -> tuple[list[dict[str, str]] | None, int, str | None]:
+    if not isinstance(raw_eids, list):
+        return None, 0, "evidence_event_ids not a list"
+
+    kept_evidence: list[dict[str, str]] = []
+    clusters: set[str] = set()
+    seen_eids: set[str] = set()
+    for eid in raw_eids:
+        if not isinstance(eid, str) or eid not in allowed_set or eid in seen_eids:
+            continue
+        ev_row = event_meta.get(eid)
+        if ev_row is None:
+            continue
+        countable, is_strong = lifecycle.classify_evidence_event(ev_row, require_label=True)
+        if not countable:
+            continue
+        seen_eids.add(eid)
+        ck = lifecycle.event_cluster_key(ev_row)
+        if ck is not None:
+            clusters.add(ck)
+        kept_evidence.append(
+            {
+                "event_id": eid,
+                "kind": _evidence_kind_for_source(str(ev_row["source"]), str(ev_row["kind"])),
+                "strength": "strong" if is_strong else "weak",
+                "author_class": str(ev_row["author_class"]),
+            }
+        )
+
+    if len(clusters) < 2:
+        return None, 0, f"<2 countable evidence clusters ({len(clusters)})"
+    return kept_evidence, len(clusters), None
+
+
+@dataclass(frozen=True)
+class _CandidateProposal:
+    cluster_count: int
+    evidence_count: int
+    rule_id: str
+    norm_statement: str
+    rule_dict: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class _SynthesizeBatchResult:
+    input_tokens: int
+    output_tokens: int
+    committed_count: int
+    dropped_count: int
+    pushed: bool | None
+    outcome: str
+
+
+def _validate_stage_b_proposal(
+    raw_prop: Any,
+    *,
+    allowed_set: set[str],
+    event_meta: Mapping[str, dict[str, Any]],
+    reserved_ids: set[str],
+    seen_statements: set[str],
+    batch_model: str,
+    created_at: str,
+) -> tuple[_CandidateProposal | None, str | None]:
+    if not isinstance(raw_prop, dict):
+        return None, "not an object"
+
+    kept_evidence, cluster_count, ev_err = _extract_proposal_evidence(
+        raw_prop.get("evidence_event_ids"),
+        allowed_set=allowed_set,
+        event_meta=event_meta,
+    )
+    if kept_evidence is None:
+        return None, ev_err
+
+    scope_core, scope_err = _validate_stage_b_scope(raw_prop.get("scope"))
+    if scope_core is None:
+        return None, scope_err
+
+    raw_stmt = raw_prop.get("statement")
+    raw_rat = raw_prop.get("rationale")
+    raw_dnaw = raw_prop.get("do_not_apply_when")
+    raw_cat = raw_prop.get("category")
+    if (
+        not isinstance(raw_stmt, str)
+        or not isinstance(raw_rat, str)
+        or not isinstance(raw_dnaw, list)
+        or not all(isinstance(x, str) for x in raw_dnaw)
+        or not isinstance(raw_cat, str)
+        or raw_cat not in _VALID_CAT_SET
+    ):
+        return None, "invalid field types or category"
+
+    statement = _sanitize_single_line(raw_stmt)
+    rationale = _sanitize_multiline(raw_rat)
+    dnaw = [_sanitize_single_line(x) for x in raw_dnaw]
+
+    norm_stmt = rules.normalize_text(statement)
+    if norm_stmt in seen_statements:
+        return None, "duplicate statement"
+
+    rule_id = _make_rule_id(statement, reserved_ids)
+    if rule_id is None:
+        return None, "exhausted slug collision suffixes"
+
+    meta = rules.default_rule_metadata(raw_cat, created_at)
+    candidate: dict[str, Any] = {
+        "id": rule_id,
+        "status": "candidate",
+        "trial": meta["trial"],
+        "category": raw_cat,
+        "statement": statement,
+        "rationale": rationale,
+        "do_not_apply_when": dnaw,
+        "scope": {
+            "repos": scope_core["repos"],
+            "globs": scope_core["globs"],
+            "languages": scope_core["languages"],
+            "reviewers": meta["scope"]["reviewers"],
+            "skills": meta["scope"]["skills"],
+        },
+        "evidence": kept_evidence,
+        "provenance": {
+            "created_by": "classifier",
+            "model": batch_model,
+            "prompt_version": STAGE_B_PROMPT_VERSION,
+            "created_at": created_at,
+        },
+        "review_by": meta["review_by"],
+    }
+
+    red_err = _check_candidate_redaction(candidate)
+    if red_err is not None:
+        return None, red_err
+
+    val_errs = rules.validate_rule(candidate, rule_id)
+    if val_errs:
+        err_cats = "; ".join(dict.fromkeys(_safe_log_summary(e.split(":", 1)[0]) for e in val_errs))
+        return None, f"validation failed ({err_cats})"
+
+    yaml_bytes = yaml.safe_dump(candidate, sort_keys=False, allow_unicode=True).encode("utf-8")
+    if len(yaml_bytes) > rules.MAX_RULE_BYTES:
+        return (
+            None,
+            f"serialized rule exceeds {rules.MAX_RULE_BYTES} bytes ({len(yaml_bytes)} bytes)",
+        )
+
+    return (
+        _CandidateProposal(
+            cluster_count=cluster_count,
+            evidence_count=len(kept_evidence),
+            rule_id=rule_id,
+            norm_statement=norm_stmt,
+            rule_dict=candidate,
+        ),
+        None,
+    )
+
+
+def _commit_candidate_rules(
+    repo_path: Path,
+    batch_id: str,
+    kept: Sequence[_CandidateProposal],
+) -> tuple[int, bool | None, bool]:
+    if not kept:
+        return 0, None, True
+    writes = {f"rules/{cand.rule_id}.yaml": cand.rule_dict for cand in kept}
+    commit_msg = f"rules: classifier candidates ({len(writes)})"
+    try:
+        res = lifecycle.commit_rule_changes(repo_path, writes, commit_msg, refuse_existing=True)
+        return len(writes), res.pushed, True
+    except lifecycle.PushFailedError as exc:
+        if exc.result.committed:
+            print(
+                f"warning: committed candidates but push failed (pushed: no): {exc}",
+                file=sys.stderr,
+            )
+            return len(writes), False, True
+        print(
+            f"error: failed to commit candidates for batch {batch_id}: {exc}",
+            file=sys.stderr,
+        )
+        return 0, False, False
+    except lifecycle.LifecycleError as exc:
+        print(
+            f"error: failed to commit candidates for batch {batch_id}: {exc}",
+            file=sys.stderr,
+        )
+        return 0, None, False
+
+
+def _finalize_synthesize_batch(
+    conn: sqlite3.Connection,
+    batch_id: str,
+    *,
+    final_status: str,
+    total_in: int,
+    total_out: int,
+    request_map: Mapping[str, list[str]],
+    succeeded_cids: set[str],
+) -> bool:
+    with db.transaction(conn):
+        upd = conn.execute(
+            """
+            UPDATE classify_batches
+            SET status = ?, input_tokens = ?, output_tokens = ?
+            WHERE batch_id = ? AND status IN ('submitted', 'ended')
+            """,
+            (final_status, total_in, total_out, batch_id),
+        )
+        if upd.rowcount == 0:
+            return False
+        if final_status == "collected":
+            failed_cids = [cid for cid in request_map if cid not in succeeded_cids]
+            for start in range(0, len(failed_cids), 500):
+                chunk = failed_cids[start : start + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                conn.execute(
+                    f"DELETE FROM classify_requests "
+                    f"WHERE batch_id = ? AND custom_id IN ({placeholders})",
+                    (batch_id, *chunk),
+                )
+    return True
 
 
 def _collect_synthesize_batch(
@@ -1556,12 +1795,8 @@ def _collect_synthesize_batch(
     config: Mapping[str, Any],
     created_at: str,
     model: str = MODEL,
-) -> tuple[int, int, int, int, bool | None, str]:
-    """Process Stage B results and commit surviving candidates in one atomic commit.
-
-    Returns (in_tok, out_tok, committed_count, dropped_count, pushed, outcome) where outcome is
-    one of 'collected', 'failed', 'skipped', or 'uncommitted'.
-    """
+) -> _SynthesizeBatchResult:
+    """Process Stage B results and commit surviving candidates in one atomic commit."""
     request_map = _load_request_map(conn, batch_id)
     rule_index = _load_existing_rule_index(repo_path)
     all_ids = [eid for eids in request_map.values() for eid in eids]
@@ -1574,7 +1809,7 @@ def _collect_synthesize_batch(
     succeeded_cids: set[str] = set()
     reserved_ids = set(rule_index.existing_ids)
     seen_statements = set(rule_index.existing_statements)
-    candidates: list[tuple[int, int, str, dict[str, Any]]] = []
+    candidates: list[_CandidateProposal] = []
 
     for entry in stream:
         cid = str(getattr(entry, "custom_id", ""))
@@ -1594,6 +1829,7 @@ def _collect_synthesize_batch(
         in_tok, out_tok = _extract_usage_tokens(result)
         total_in += in_tok
         total_out += out_tok
+        succeeded_cids.add(cid)
 
         proposals, err = _parse_succeeded_json(result, "rules")
         if proposals is None:
@@ -1604,212 +1840,59 @@ def _collect_synthesize_batch(
             )
             continue
 
-        succeeded_cids.add(cid)
         allowed_set = set(item_ids)
         for raw_prop in proposals:
-            if not isinstance(raw_prop, dict):
-                dropped += 1
-                print(f"dropped proposal ({cid}): not an object")
-                continue
-
-            raw_eids = raw_prop.get("evidence_event_ids")
-            if not isinstance(raw_eids, list):
-                dropped += 1
-                print(f"dropped proposal ({cid}): evidence_event_ids not a list")
-                continue
-
-            kept_evidence: list[dict[str, str]] = []
-            clusters: set[str] = set()
-            seen_eids: set[str] = set()
-            for eid in raw_eids:
-                if not isinstance(eid, str) or eid not in allowed_set or eid in seen_eids:
-                    continue
-                ev_row = event_meta.get(eid)
-                if ev_row is None:
-                    continue
-                countable, is_strong = lifecycle.classify_evidence_event(ev_row, require_label=True)
-                if not countable:
-                    continue
-                seen_eids.add(eid)
-                ck = lifecycle.event_cluster_key(ev_row)
-                if ck is not None:
-                    clusters.add(ck)
-                kept_evidence.append(
-                    {
-                        "event_id": eid,
-                        "kind": _evidence_kind_for_source(
-                            str(ev_row["source"]), str(ev_row["kind"])
-                        ),
-                        "strength": "strong" if is_strong else "weak",
-                        "author_class": str(ev_row["author_class"]),
-                    }
-                )
-
-            if len(clusters) < 2:
-                dropped += 1
-                print(f"dropped proposal ({cid}): <2 countable evidence clusters ({len(clusters)})")
-                continue
-
-            scope_core, scope_err = _validate_stage_b_scope(raw_prop.get("scope"))
-            if scope_core is None:
-                dropped += 1
-                print(f"dropped proposal ({cid}): {scope_err}")
-                continue
-
-            raw_stmt = raw_prop.get("statement")
-            raw_rat = raw_prop.get("rationale")
-            raw_dnaw = raw_prop.get("do_not_apply_when")
-            raw_cat = raw_prop.get("category")
-            if (
-                not isinstance(raw_stmt, str)
-                or not isinstance(raw_rat, str)
-                or not isinstance(raw_dnaw, list)
-                or not all(isinstance(x, str) for x in raw_dnaw)
-                or not isinstance(raw_cat, str)
-                or raw_cat not in _VALID_CAT_SET
-            ):
-                dropped += 1
-                print(f"dropped proposal ({cid}): invalid field types or category")
-                continue
-
-            statement = _sanitize_single_line(raw_stmt)
-            rationale = _sanitize_multiline(raw_rat)
-            dnaw = [_sanitize_single_line(x) for x in raw_dnaw]
-
-            norm_stmt = rules.normalize_text(statement)
-            if norm_stmt in seen_statements:
-                dropped += 1
-                print(f"dropped proposal ({cid}): duplicate statement")
-                continue
-
-            rule_id = _make_rule_id(statement, reserved_ids)
-            if rule_id is None:
-                dropped += 1
-                print(f"dropped proposal ({cid}): exhausted slug collision suffixes")
-                continue
-
-            meta = rules.default_rule_metadata(raw_cat, created_at)
-            candidate: dict[str, Any] = {
-                "id": rule_id,
-                "status": "candidate",
-                "trial": meta["trial"],
-                "category": raw_cat,
-                "statement": statement,
-                "rationale": rationale,
-                "do_not_apply_when": dnaw,
-                "scope": {
-                    "repos": scope_core["repos"],
-                    "globs": scope_core["globs"],
-                    "languages": scope_core["languages"],
-                    "reviewers": meta["scope"]["reviewers"],
-                    "skills": meta["scope"]["skills"],
-                },
-                "evidence": kept_evidence,
-                "provenance": {
-                    "created_by": "classifier",
-                    "model": batch_model,
-                    "prompt_version": STAGE_B_PROMPT_VERSION,
-                    "created_at": created_at,
-                },
-                "review_by": meta["review_by"],
-            }
-
-            red_err = _check_candidate_redaction(candidate)
-            if red_err is not None:
-                dropped += 1
-                print(f"dropped proposal ({cid}): {red_err}")
-                continue
-
-            val_errs = rules.validate_rule(candidate, rule_id)
-            if val_errs:
-                dropped += 1
-                err_cats = "; ".join(
-                    dict.fromkeys(_safe_log_summary(e.split(":", 1)[0]) for e in val_errs)
-                )
-                print(f"dropped proposal ({cid}): validation failed ({err_cats})")
-                continue
-
-            yaml_bytes = yaml.safe_dump(candidate, sort_keys=False, allow_unicode=True).encode(
-                "utf-8"
+            cand, drop_reason = _validate_stage_b_proposal(
+                raw_prop,
+                allowed_set=allowed_set,
+                event_meta=event_meta,
+                reserved_ids=reserved_ids,
+                seen_statements=seen_statements,
+                batch_model=batch_model,
+                created_at=created_at,
             )
-            if len(yaml_bytes) > rules.MAX_RULE_BYTES:
+            if cand is None:
                 dropped += 1
-                print(
-                    f"dropped proposal ({cid}): serialized rule exceeds "
-                    f"{rules.MAX_RULE_BYTES} bytes ({len(yaml_bytes)} bytes)"
-                )
+                print(f"dropped proposal ({cid}): {drop_reason}")
                 continue
-
-            reserved_ids.add(rule_id)
-            seen_statements.add(norm_stmt)
-            candidates.append((len(clusters), len(kept_evidence), rule_id, candidate))
+            reserved_ids.add(cand.rule_id)
+            seen_statements.add(cand.norm_statement)
+            candidates.append(cand)
 
     raw_cap = config.get("max_candidates_per_run", 50)
     max_cap = raw_cap if isinstance(raw_cap, int) and not isinstance(raw_cap, bool) else 50
     max_cap = max(0, max_cap)
 
-    candidates.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+    candidates.sort(
+        key=lambda item: (item.cluster_count, item.evidence_count, item.rule_id),
+        reverse=True,
+    )
     kept = candidates[:max_cap]
     if len(candidates) > len(kept):
-        for _cl, _ev, rid, _cand in candidates[max_cap:]:
+        for cand in candidates[max_cap:]:
             dropped += 1
-            print(f"dropped proposal ({rid}): exceeds max_candidates_per_run={max_cap}")
+            print(f"dropped proposal ({cand.rule_id}): exceeds max_candidates_per_run={max_cap}")
 
-    pushed: bool | None = None
-    committed_count = 0
-    if kept:
-        writes = {f"rules/{cand['id']}.yaml": cand for _cl, _ev, _rid, cand in kept}
-        commit_msg = f"rules: classifier candidates ({len(writes)})"
-        try:
-            res = lifecycle.commit_rule_changes(repo_path, writes, commit_msg, refuse_existing=True)
-            committed_count = len(writes)
-            pushed = res.pushed
-        except lifecycle.PushFailedError as exc:
-            if exc.result.committed:
-                committed_count = len(writes)
-                pushed = False
-                print(
-                    f"warning: committed candidates but push failed (pushed: no): {exc}",
-                    file=sys.stderr,
-                )
-            else:
-                print(
-                    f"error: failed to commit candidates for batch {batch_id}: {exc}",
-                    file=sys.stderr,
-                )
-                return total_in, total_out, 0, dropped, False, "uncommitted"
-        except lifecycle.LifecycleError as exc:
-            print(
-                f"error: failed to commit candidates for batch {batch_id}: {exc}",
-                file=sys.stderr,
-            )
-            return total_in, total_out, 0, dropped, None, "uncommitted"
+    committed_count, pushed, commit_ok = _commit_candidate_rules(repo_path, batch_id, kept)
+    if not commit_ok:
+        return _SynthesizeBatchResult(total_in, total_out, 0, dropped, pushed, "uncommitted")
 
     final_status = "failed" if (not succeeded_cids and committed_count == 0) else "collected"
-    with db.transaction(conn):
-        upd = conn.execute(
-            """
-            UPDATE classify_batches
-            SET status = ?, input_tokens = ?, output_tokens = ?
-            WHERE batch_id = ? AND status IN ('submitted', 'ended')
-            """,
-            (final_status, total_in, total_out, batch_id),
-        )
-        if upd.rowcount == 0:
-            return 0, 0, 0, 0, None, "skipped"
-        if final_status == "collected":
-            failed_cids = [cid for cid in request_map if cid not in succeeded_cids]
-            if failed_cids:
-                for start in range(0, len(failed_cids), 500):
-                    chunk = failed_cids[start : start + 500]
-                    placeholders = ",".join("?" for _ in chunk)
-                    conn.execute(
-                        f"DELETE FROM classify_requests "
-                        f"WHERE batch_id = ? AND custom_id IN ({placeholders})",
-                        (batch_id, *chunk),
-                    )
+    updated = _finalize_synthesize_batch(
+        conn,
+        batch_id,
+        final_status=final_status,
+        total_in=total_in,
+        total_out=total_out,
+        request_map=request_map,
+        succeeded_cids=succeeded_cids,
+    )
+    if not updated:
+        return _SynthesizeBatchResult(0, 0, 0, 0, None, "skipped")
 
-    return total_in, total_out, committed_count, dropped, pushed, final_status
+    return _SynthesizeBatchResult(
+        total_in, total_out, committed_count, dropped, pushed, final_status
+    )
 
 
 def _mark_batch_status(conn: sqlite3.Connection, batch_id: str, status: str) -> bool:
@@ -1820,6 +1903,152 @@ def _mark_batch_status(conn: sqlite3.Connection, batch_id: str, status: str) -> 
             (status, batch_id),
         )
         return cur.rowcount > 0
+
+
+@dataclass
+class _CollectTotals:
+    checked: int = 0
+    collected: int = 0
+    failed: int = 0
+    in_flight: int = 0
+    labels_written: int = 0
+    labels_skipped: int = 0
+    labels_rejected: int = 0
+    candidates_committed: int = 0
+    proposals_dropped: int = 0
+    pushed_any: bool | None = None
+    uncommitted_error: bool = False
+
+
+def _fail_batch(
+    conn: sqlite3.Connection,
+    batch_id: str,
+    totals: _CollectTotals,
+    warning_msg: str,
+) -> None:
+    if _mark_batch_status(conn, batch_id, "failed"):
+        totals.failed += 1
+        print(warning_msg, file=sys.stderr)
+
+
+def _collect_single_batch(
+    conn: sqlite3.Connection,
+    row: sqlite3.Row,
+    totals: _CollectTotals,
+    *,
+    api_client: Any,
+    cfg: Mapping[str, Any],
+    target_repo: Path,
+    now: datetime,
+    now_iso: str,
+    today_iso: str,
+) -> None:
+    totals.checked += 1
+    batch_id = str(row["batch_id"])
+    stage = str(row["stage"])
+    batch_model = str(row["model"] or "") or MODEL
+    prompt_version = str(row["prompt_version"])
+    prev_status = str(row["status"])
+
+    try:
+        batch = api_client.messages.batches.retrieve(batch_id)
+    except anthropic.NotFoundError:
+        _fail_batch(
+            conn,
+            batch_id,
+            totals,
+            f"warning: batch_id={batch_id} not found (expired); marked failed",
+        )
+        return
+
+    expiry_reason = _batch_expiry_reason(batch, now)
+    if expiry_reason is not None:
+        _fail_batch(
+            conn,
+            batch_id,
+            totals,
+            f"warning: batch_id={batch_id} unavailable ({expiry_reason}); marked failed",
+        )
+        return
+
+    if getattr(batch, "processing_status", None) != "ended":
+        totals.in_flight += 1
+        print(f"in flight: batch_id={batch_id} stage={stage} status={batch.processing_status}")
+        return
+
+    if prev_status != "ended" and not _mark_batch_status(conn, batch_id, "ended"):
+        return
+
+    try:
+        stream = api_client.messages.batches.results(batch_id)
+    except anthropic.NotFoundError:
+        _fail_batch(
+            conn,
+            batch_id,
+            totals,
+            f"warning: batch_id={batch_id} results not found; marked failed",
+        )
+        return
+
+    try:
+        if stage == "label":
+            _in_t, _out_t, w, s, r, did_collect = _collect_label_batch(
+                conn,
+                batch_id,
+                prompt_version,
+                stream,
+                labeled_at=now_iso,
+                model=batch_model,
+            )
+            if not did_collect:
+                return
+            totals.labels_written += w
+            totals.labels_skipped += s
+            totals.labels_rejected += r
+            totals.collected += 1
+            print(f"collected batch_id={batch_id} stage=label written={w} skipped={s} rejected={r}")
+            return
+
+        synth_res = _collect_synthesize_batch(
+            conn,
+            batch_id,
+            stream,
+            repo_path=target_repo,
+            config=cfg,
+            created_at=today_iso,
+            model=batch_model,
+        )
+        if synth_res.outcome == "skipped":
+            return
+        totals.candidates_committed += synth_res.committed_count
+        totals.proposals_dropped += synth_res.dropped_count
+        if synth_res.pushed is not None:
+            totals.pushed_any = (
+                synth_res.pushed
+                if totals.pushed_any is None
+                else (totals.pushed_any and synth_res.pushed)
+            )
+        if synth_res.outcome == "uncommitted":
+            totals.uncommitted_error = True
+        elif synth_res.outcome == "failed":
+            totals.failed += 1
+            print(
+                f"warning: batch_id={batch_id} stage=synthesize "
+                f"had zero succeeded requests; marked failed",
+                file=sys.stderr,
+            )
+        else:
+            totals.collected += 1
+            push_txt = "n/a" if synth_res.pushed is None else ("yes" if synth_res.pushed else "no")
+            print(
+                f"collected batch_id={batch_id} stage=synthesize "
+                f"candidates={synth_res.committed_count} dropped={synth_res.dropped_count} "
+                f"pushed: {push_txt}"
+            )
+    finally:
+        close_fn = getattr(stream, "close", None)
+        if callable(close_fn):
+            close_fn()
 
 
 def collect_batches(
@@ -1853,139 +2082,33 @@ def collect_batches(
         now = _now_utc(now_fn)
         now_iso = now.strftime("%Y-%m-%dT%H:%M:%SZ")
         today_iso = now.strftime("%Y-%m-%d")
-
-        checked = 0
-        collected = 0
-        failed = 0
-        in_flight = 0
-        labels_written = 0
-        labels_skipped = 0
-        labels_rejected = 0
-        candidates_committed = 0
-        proposals_dropped = 0
-        pushed_any: bool | None = None
-        uncommitted_error = False
+        totals = _CollectTotals()
 
         for row in rows:
-            checked += 1
-            batch_id = str(row["batch_id"])
-            stage = str(row["stage"])
-            batch_model = str(row["model"] or "") or MODEL
-            prompt_version = str(row["prompt_version"])
-            prev_status = str(row["status"])
-
-            try:
-                batch = api_client.messages.batches.retrieve(batch_id)
-            except anthropic.NotFoundError:
-                if _mark_batch_status(conn, batch_id, "failed"):
-                    failed += 1
-                    print(
-                        f"warning: batch_id={batch_id} not found (expired); marked failed",
-                        file=sys.stderr,
-                    )
-                continue
-
-            expiry_reason = _batch_expiry_reason(batch, now)
-            if expiry_reason is not None:
-                if _mark_batch_status(conn, batch_id, "failed"):
-                    failed += 1
-                    print(
-                        f"warning: batch_id={batch_id} unavailable ({expiry_reason}); "
-                        "marked failed",
-                        file=sys.stderr,
-                    )
-                continue
-
-            if getattr(batch, "processing_status", None) != "ended":
-                in_flight += 1
-                print(
-                    f"in flight: batch_id={batch_id} stage={stage} status={batch.processing_status}"
-                )
-                continue
-
-            if prev_status != "ended" and not _mark_batch_status(conn, batch_id, "ended"):
-                continue
-
-            try:
-                stream = api_client.messages.batches.results(batch_id)
-            except anthropic.NotFoundError:
-                if _mark_batch_status(conn, batch_id, "failed"):
-                    failed += 1
-                    print(
-                        f"warning: batch_id={batch_id} results not found; marked failed",
-                        file=sys.stderr,
-                    )
-                continue
-
-            try:
-                if stage == "label":
-                    _in_t, _out_t, w, s, r, did_collect = _collect_label_batch(
-                        conn,
-                        batch_id,
-                        prompt_version,
-                        stream,
-                        labeled_at=now_iso,
-                        model=batch_model,
-                    )
-                    if not did_collect:
-                        continue
-                    labels_written += w
-                    labels_skipped += s
-                    labels_rejected += r
-                    collected += 1
-                    print(
-                        f"collected batch_id={batch_id} stage=label "
-                        f"written={w} skipped={s} rejected={r}"
-                    )
-                else:
-                    _in_t, _out_t, c_cnt, d_cnt, p_ok, outcome = _collect_synthesize_batch(
-                        conn,
-                        batch_id,
-                        stream,
-                        repo_path=target_repo,
-                        config=cfg,
-                        created_at=today_iso,
-                        model=batch_model,
-                    )
-                    if outcome == "skipped":
-                        continue
-                    candidates_committed += c_cnt
-                    proposals_dropped += d_cnt
-                    if p_ok is not None:
-                        pushed_any = p_ok if pushed_any is None else (pushed_any and p_ok)
-                    if outcome == "uncommitted":
-                        uncommitted_error = True
-                    elif outcome == "failed":
-                        failed += 1
-                        print(
-                            f"warning: batch_id={batch_id} stage=synthesize "
-                            f"had zero succeeded requests; marked failed",
-                            file=sys.stderr,
-                        )
-                    else:
-                        collected += 1
-                        push_txt = "n/a" if p_ok is None else ("yes" if p_ok else "no")
-                        print(
-                            f"collected batch_id={batch_id} stage=synthesize "
-                            f"candidates={c_cnt} dropped={d_cnt} pushed: {push_txt}"
-                        )
-            finally:
-                close_fn = getattr(stream, "close", None)
-                if callable(close_fn):
-                    close_fn()
+            _collect_single_batch(
+                conn,
+                row,
+                totals,
+                api_client=api_client,
+                cfg=cfg,
+                target_repo=target_repo,
+                now=now,
+                now_iso=now_iso,
+                today_iso=today_iso,
+            )
 
         return CollectSummary(
-            batches_checked=checked,
-            batches_collected=collected,
-            batches_failed=failed,
-            batches_in_flight=in_flight,
-            labels_written=labels_written,
-            labels_skipped=labels_skipped,
-            labels_rejected=labels_rejected,
-            candidates_committed=candidates_committed,
-            proposals_dropped=proposals_dropped,
-            pushed=pushed_any,
-            uncommitted_error=uncommitted_error,
+            batches_checked=totals.checked,
+            batches_collected=totals.collected,
+            batches_failed=totals.failed,
+            batches_in_flight=totals.in_flight,
+            labels_written=totals.labels_written,
+            labels_skipped=totals.labels_skipped,
+            labels_rejected=totals.labels_rejected,
+            candidates_committed=totals.candidates_committed,
+            proposals_dropped=totals.proposals_dropped,
+            pushed=totals.pushed_any,
+            uncommitted_error=totals.uncommitted_error,
         )
 
 
@@ -2127,6 +2250,14 @@ def refresh(
                 _print_estimate(label_plan, config, max_cost)
                 print("label pending — confirm with --confirm label")
                 return 0
+            if label_plan.dropped_redaction_ids:
+                with db.transaction(conn):
+                    _write_skipped_labels(
+                        conn,
+                        label_plan.dropped_redaction_ids,
+                        prompt_version=STAGE_A_PROMPT_VERSION,
+                        labeled_at=now_iso,
+                    )
 
             synth_in_flight = _in_flight_batch_ids(conn, "synthesize")
             if synth_in_flight:

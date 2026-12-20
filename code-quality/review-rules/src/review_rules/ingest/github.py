@@ -838,7 +838,7 @@ def _extract_diff_hunk_anchor(diff_hunk: Any) -> str | None:
         return None
     last_added: str | None = None
     for line in diff_hunk.splitlines():
-        if line.startswith("+") and not line.startswith("+++ "):
+        if line.startswith("+") and not line.startswith("+++ ") and line[1:].strip():
             last_added = line[1:]
     if last_added is None:
         return None
@@ -870,6 +870,8 @@ def _search_prs_for_target(
     scope_value: str,
     since_date: str | None,
     stats: GitHubIngestStats,
+    now_fn: Callable[[], datetime] | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> tuple[list[_PrRef], bool]:
     """Run 3 gh search prs queries (--author, --commenter, --reviewed-by) for an org or repo."""
     found: list[_PrRef] = []
@@ -892,6 +894,15 @@ def _search_prs_for_target(
             cmd.extend(["--updated", f">={since_date}"])
 
         res = _run_gh(cmd)
+        if res.error is None and res.returncode != 0 and _is_graphql_rate_limited(None, res.stderr):
+            _wait_for_rate_limit(
+                stats=stats,
+                now_fn=now_fn,
+                sleep_fn=sleep_fn,
+                resource="search",
+            )
+            res = _run_gh(cmd)
+
         if res.error is not None or res.returncode != 0:
             print(
                 f"[github] search failed ({scope_flag} {scope_value} {role_flag}): "
@@ -1097,53 +1108,30 @@ def _fetch_pr_bundle(
     if not isinstance(pr, dict):
         raise _PrFetchError("GraphQL response missing repository.pullRequest")
 
-    def _fetch_reviews_page(cursor: str) -> Any:
-        page_data = _run_graphql(
-            _REVIEWS_PAGE_QUERY,
-            string_vars={**base_str_vars, "cursor": cursor},
-            int_vars=base_int_vars,
-            stats=stats,
-            now_fn=now_fn,
-            sleep_fn=sleep_fn,
-        )
-        r = page_data.get("repository")
-        p = r.get("pullRequest") if isinstance(r, Mapping) else None
-        return p.get("reviews") if isinstance(p, Mapping) else None
+    def _make_pr_connection_fetcher(query: str, field: str) -> Callable[[str], Any]:
+        def _fetch_page(cursor: str) -> Any:
+            page_data = _run_graphql(
+                query,
+                string_vars={**base_str_vars, "cursor": cursor},
+                int_vars=base_int_vars,
+                stats=stats,
+                now_fn=now_fn,
+                sleep_fn=sleep_fn,
+            )
+            r = page_data.get("repository")
+            p = r.get("pullRequest") if isinstance(r, Mapping) else None
+            return p.get(field) if isinstance(p, Mapping) else None
 
-    def _fetch_threads_page(cursor: str) -> Any:
-        page_data = _run_graphql(
-            _THREADS_PAGE_QUERY,
-            string_vars={**base_str_vars, "cursor": cursor},
-            int_vars=base_int_vars,
-            stats=stats,
-            now_fn=now_fn,
-            sleep_fn=sleep_fn,
-        )
-        r = page_data.get("repository")
-        p = r.get("pullRequest") if isinstance(r, Mapping) else None
-        return p.get("reviewThreads") if isinstance(p, Mapping) else None
-
-    def _fetch_pr_comments_page(cursor: str) -> Any:
-        page_data = _run_graphql(
-            _PR_COMMENTS_PAGE_QUERY,
-            string_vars={**base_str_vars, "cursor": cursor},
-            int_vars=base_int_vars,
-            stats=stats,
-            now_fn=now_fn,
-            sleep_fn=sleep_fn,
-        )
-        r = page_data.get("repository")
-        p = r.get("pullRequest") if isinstance(r, Mapping) else None
-        return p.get("comments") if isinstance(p, Mapping) else None
+        return _fetch_page
 
     reviews = _paginate_connection(
         initial_conn=pr.get("reviews"),
-        fetch_page=_fetch_reviews_page,
+        fetch_page=_make_pr_connection_fetcher(_REVIEWS_PAGE_QUERY, "reviews"),
         label="reviews",
     )
     threads = _paginate_connection(
         initial_conn=pr.get("reviewThreads"),
-        fetch_page=_fetch_threads_page,
+        fetch_page=_make_pr_connection_fetcher(_THREADS_PAGE_QUERY, "reviewThreads"),
         label="reviewThreads",
     )
     thread_comments_by_id: dict[str, list[dict[str, Any]]] = {}
@@ -1175,7 +1163,7 @@ def _fetch_pr_bundle(
 
     pr_comments = _paginate_connection(
         initial_conn=pr.get("comments"),
-        fetch_page=_fetch_pr_comments_page,
+        fetch_page=_make_pr_connection_fetcher(_PR_COMMENTS_PAGE_QUERY, "comments"),
         label="comments",
     )
     return pr, reviews, threads, thread_comments_by_id, pr_comments
@@ -1221,6 +1209,56 @@ def _resolve_anchor_gone_at_merge(
     return None, True
 
 
+@dataclass(frozen=True)
+class _PreparedThread:
+    comments: list[dict[str, Any]]
+    thread_state_json: str
+    anchor_fetch_err: bool
+
+
+def _lookup_persisted_anchor_state(
+    conn: sqlite3.Connection,
+    comments: Sequence[Mapping[str, Any]],
+    *,
+    merge_commit: str,
+    path: str,
+    anchor: str,
+) -> bool | None:
+    """Reuse an already-verified boolean anchor_gone_at_merge for an immutable merge commit."""
+    comment_ids = list(
+        dict.fromkeys(
+            cid for cmt in comments if isinstance((cid := cmt.get("id")), str) and bool(cid)
+        )
+    )
+    if not comment_ids:
+        return None
+    for start in range(0, len(comment_ids), 500):
+        chunk = comment_ids[start : start + 500]
+        placeholders = ",".join("?" for _ in chunk)
+        rows = conn.execute(
+            f"SELECT thread_state FROM events WHERE source = 'github' "
+            f"AND native_id IN ({placeholders})",
+            tuple(chunk),
+        ).fetchall()
+        for row in rows:
+            if not isinstance(row["thread_state"], str):
+                continue
+            try:
+                existing = json.loads(row["thread_state"])
+            except json.JSONDecodeError:
+                continue
+            if (
+                isinstance(existing, dict)
+                and existing.get("merged") is True
+                and existing.get("mergeCommit") == merge_commit
+                and existing.get("path") == path
+                and existing.get("anchor") == anchor
+                and isinstance(existing.get("anchor_gone_at_merge"), bool)
+            ):
+                return existing["anchor_gone_at_merge"]
+    return None
+
+
 def _preserve_existing_anchor_state(
     conn: sqlite3.Connection,
     source: str,
@@ -1231,16 +1269,6 @@ def _preserve_existing_anchor_state(
         "SELECT thread_state FROM events WHERE source = ? AND native_id = ?",
         (source, native_id),
     ).fetchone()
-    if row is None:
-        row = conn.execute(
-            """
-            SELECT e.thread_state
-            FROM event_aliases ea
-            JOIN events e ON e.event_id = ea.event_id
-            WHERE ea.source = ? AND ea.native_id = ?
-            """,
-            (source, native_id),
-        ).fetchone()
     if row is None or not isinstance(row["thread_state"], str):
         return new_thread_state_json
     try:
@@ -1252,6 +1280,142 @@ def _preserve_existing_anchor_state(
         updated["anchor_gone_at_merge"] = existing["anchor_gone_at_merge"]
         return json.dumps(updated, separators=(",", ":"))
     return new_thread_state_json
+
+
+def _prepare_thread_states(
+    conn: sqlite3.Connection,
+    *,
+    pr_ref: _PrRef,
+    threads: Sequence[Mapping[str, Any]],
+    thread_comments_by_id: Mapping[str, list[dict[str, Any]]],
+    merged: bool,
+    merge_commit: str | None,
+    me_lower: str,
+    verified_members: frozenset[str],
+    stats: GitHubIngestStats,
+    file_fetch_cache: dict[tuple[str, str, str], tuple[str, str | None]],
+    on_rate_limit: Callable[[dict[str, str]], bool],
+) -> tuple[list[_PreparedThread], bool]:
+    prepared_threads: list[_PreparedThread] = []
+    had_anchor_error = False
+    for thread in threads:
+        stats.threads += 1
+        tid = thread.get("id")
+        comments = thread_comments_by_id.get(tid, []) if isinstance(tid, str) else []
+        is_resolved = bool(thread.get("isResolved") is True)
+        is_outdated = bool(thread.get("isOutdated") is True)
+        resolved_by = thread.get("resolvedBy")
+        resolved_by_login = (
+            resolved_by["login"]
+            if isinstance(resolved_by, Mapping) and isinstance(resolved_by.get("login"), str)
+            else None
+        )
+        resolved_by_class = _classify_resolved_by(is_resolved, resolved_by, verified_members)
+        addressed_marker, addressed_by_class = _scan_thread_addressed_markers(
+            comments, me_lower, verified_members
+        )
+        raw_path = thread.get("path")
+        path = raw_path if isinstance(raw_path, str) and raw_path else None
+        raw_line = thread.get("line")
+        line_val = (
+            raw_line if isinstance(raw_line, int) and not isinstance(raw_line, bool) else None
+        )
+        first_diff_hunk = comments[0].get("diffHunk") if comments else None
+        anchor = _extract_diff_hunk_anchor(first_diff_hunk)
+        persisted = (
+            _lookup_persisted_anchor_state(
+                conn,
+                comments,
+                merge_commit=merge_commit,
+                path=path,
+                anchor=anchor,
+            )
+            if (merged and merge_commit and path and anchor)
+            else None
+        )
+        if persisted is not None:
+            anchor_gone_at_merge: bool | None = persisted
+            anchor_fetch_err = False
+        else:
+            anchor_gone_at_merge, anchor_fetch_err = _resolve_anchor_gone_at_merge(
+                repo_slug=pr_ref.repo_slug,
+                merged=merged,
+                merge_commit=merge_commit,
+                path=path,
+                anchor=anchor,
+                file_fetch_cache=file_fetch_cache,
+                on_rate_limit=on_rate_limit,
+            )
+        if anchor_fetch_err:
+            had_anchor_error = True
+        thread_state_obj = {
+            "isResolved": is_resolved,
+            "isOutdated": is_outdated,
+            "resolvedBy": resolved_by_login,
+            "resolved_by_class": resolved_by_class,
+            "addressed_marker": addressed_marker,
+            "addressed_by_class": addressed_by_class,
+            "path": path,
+            "line": line_val,
+            "anchor": anchor,
+            "merged": merged,
+            "mergeCommit": merge_commit,
+            "anchor_gone_at_merge": anchor_gone_at_merge,
+        }
+        prepared_threads.append(
+            _PreparedThread(
+                comments=comments,
+                thread_state_json=json.dumps(thread_state_obj, separators=(",", ":")),
+                anchor_fetch_err=anchor_fetch_err,
+            )
+        )
+    return prepared_threads, had_anchor_error
+
+
+def _ingest_github_comment(
+    conn: sqlite3.Connection,
+    cmt: Mapping[str, Any],
+    *,
+    comment_id: str,
+    cleaned: str,
+    pr_ref: _PrRef,
+    pr_url: str | None,
+    head_ref_name: str | None,
+    me_lower: str,
+    thread_state: str | None,
+    stats: GitHubIngestStats,
+) -> None:
+    author = cmt.get("author")
+    author_map = author if isinstance(author, Mapping) else None
+    author_login = (
+        author_map["login"]
+        if author_map is not None and isinstance(author_map.get("login"), str)
+        else None
+    )
+    author_assoc = (
+        cmt.get("authorAssociation") if isinstance(cmt.get("authorAssociation"), str) else None
+    )
+    author_class = _classify_author(author_map, author_assoc, me_lower)
+    created_at = cmt.get("createdAt") if isinstance(cmt.get("createdAt"), str) else None
+    outcome = ingest_event(
+        conn,
+        {
+            "source": "github",
+            "native_id": comment_id,
+            "session_id": pr_url,
+            "ts": created_at,
+            "repo": pr_ref.repo_slug,
+            "branch": head_ref_name,
+            "pr_url": pr_url,
+            "author": author_login,
+            "author_class": author_class,
+            "kind": "review_comment",
+            "text": cleaned,
+            "thread_state": thread_state,
+        },
+        stats=stats,
+    )
+    _record_ingest_outcome(stats, outcome)
 
 
 def _process_pr(
@@ -1302,72 +1466,33 @@ def _process_pr(
         return True
 
     # Perform all network anchor checks before opening the SQLite write transaction.
-    prepared_threads: list[tuple[list[dict[str, Any]], str, bool]] = []
-    had_anchor_error = False
-    for thread in threads:
-        stats.threads += 1
-        tid = thread.get("id")
-        comments = thread_comments_by_id.get(tid, []) if isinstance(tid, str) else []
-        is_resolved = bool(thread.get("isResolved") is True)
-        is_outdated = bool(thread.get("isOutdated") is True)
-        resolved_by = thread.get("resolvedBy")
-        resolved_by_login = (
-            resolved_by["login"]
-            if isinstance(resolved_by, Mapping) and isinstance(resolved_by.get("login"), str)
-            else None
-        )
-        resolved_by_class = _classify_resolved_by(is_resolved, resolved_by, verified_members)
-        addressed_marker, addressed_by_class = _scan_thread_addressed_markers(
-            comments, me_lower, verified_members
-        )
-        raw_path = thread.get("path")
-        path = raw_path if isinstance(raw_path, str) and raw_path else None
-        raw_line = thread.get("line")
-        line_val = (
-            raw_line if isinstance(raw_line, int) and not isinstance(raw_line, bool) else None
-        )
-        first_diff_hunk = comments[0].get("diffHunk") if comments else None
-        anchor = _extract_diff_hunk_anchor(first_diff_hunk)
-        anchor_gone_at_merge, anchor_fetch_err = _resolve_anchor_gone_at_merge(
-            repo_slug=pr_ref.repo_slug,
-            merged=merged,
-            merge_commit=merge_commit,
-            path=path,
-            anchor=anchor,
-            file_fetch_cache=file_fetch_cache,
-            on_rate_limit=_on_rest_rate_limit,
-        )
-        if anchor_fetch_err:
-            had_anchor_error = True
-        thread_state_obj = {
-            "isResolved": is_resolved,
-            "isOutdated": is_outdated,
-            "resolvedBy": resolved_by_login,
-            "resolved_by_class": resolved_by_class,
-            "addressed_marker": addressed_marker,
-            "addressed_by_class": addressed_by_class,
-            "path": path,
-            "line": line_val,
-            "anchor": anchor,
-            "merged": merged,
-            "mergeCommit": merge_commit,
-            "anchor_gone_at_merge": anchor_gone_at_merge,
-        }
-        prepared_threads.append(
-            (comments, json.dumps(thread_state_obj, separators=(",", ":")), anchor_fetch_err)
-        )
+    prepared_threads, had_anchor_error = _prepare_thread_states(
+        conn,
+        pr_ref=pr_ref,
+        threads=threads,
+        thread_comments_by_id=thread_comments_by_id,
+        merged=merged,
+        merge_commit=merge_commit,
+        me_lower=me_lower,
+        verified_members=verified_members,
+        stats=stats,
+        file_fetch_cache=file_fetch_cache,
+        on_rate_limit=_on_rest_rate_limit,
+    )
 
     with db.transaction(conn):
-        for comments, thread_state_json, anchor_fetch_err in prepared_threads:
-            for cmt in comments:
+        for prepared in prepared_threads:
+            for cmt in prepared.comments:
                 comment_id = cmt.get("id")
                 if not isinstance(comment_id, str) or not comment_id:
                     stats.comments_skipped += 1
                     continue
                 effective_state = (
-                    _preserve_existing_anchor_state(conn, "github", comment_id, thread_state_json)
-                    if anchor_fetch_err
-                    else thread_state_json
+                    _preserve_existing_anchor_state(
+                        conn, "github", comment_id, prepared.thread_state_json
+                    )
+                    if prepared.anchor_fetch_err
+                    else prepared.thread_state_json
                 )
                 if upsert_thread_state(conn, "github", comment_id, effective_state):
                     stats.comments_skipped += 1
@@ -1380,39 +1505,18 @@ def _process_pr(
                 if not cleaned:
                     stats.comments_skipped += 1
                     continue
-                author = cmt.get("author")
-                author_map = author if isinstance(author, Mapping) else None
-                author_login = (
-                    author_map["login"]
-                    if author_map is not None and isinstance(author_map.get("login"), str)
-                    else None
-                )
-                author_assoc = (
-                    cmt.get("authorAssociation")
-                    if isinstance(cmt.get("authorAssociation"), str)
-                    else None
-                )
-                author_class = _classify_author(author_map, author_assoc, me_lower)
-                created_at = cmt.get("createdAt") if isinstance(cmt.get("createdAt"), str) else None
-                outcome = ingest_event(
+                _ingest_github_comment(
                     conn,
-                    {
-                        "source": "github",
-                        "native_id": comment_id,
-                        "session_id": pr_url,
-                        "ts": created_at,
-                        "repo": pr_ref.repo_slug,
-                        "branch": head_ref_name,
-                        "pr_url": pr_url,
-                        "author": author_login,
-                        "author_class": author_class,
-                        "kind": "review_comment",
-                        "text": cleaned,
-                        "thread_state": thread_state_json,
-                    },
+                    cmt,
+                    comment_id=comment_id,
+                    cleaned=cleaned,
+                    pr_ref=pr_ref,
+                    pr_url=pr_url,
+                    head_ref_name=head_ref_name,
+                    me_lower=me_lower,
+                    thread_state=prepared.thread_state_json,
                     stats=stats,
                 )
-                _record_ingest_outcome(stats, outcome)
 
         for cmt in pr_comments:
             comment_id = cmt.get("id")
@@ -1423,47 +1527,34 @@ def _process_pr(
             if not isinstance(raw_body, str):
                 stats.comments_skipped += 1
                 continue
-            capped = raw_body[:PRE_SLICE_LIMIT]
-            if _is_walkthrough_comment(capped):
-                stats.comments_skipped += 1
-                continue
-            cleaned = clean_comment_body(capped)
-            if not cleaned:
-                stats.comments_skipped += 1
-                continue
             author = cmt.get("author")
             author_map = author if isinstance(author, Mapping) else None
-            author_login = (
-                author_map["login"]
-                if author_map is not None and isinstance(author_map.get("login"), str)
-                else None
-            )
             author_assoc = (
                 cmt.get("authorAssociation")
                 if isinstance(cmt.get("authorAssociation"), str)
                 else None
             )
             author_class = _classify_author(author_map, author_assoc, me_lower)
-            created_at = cmt.get("createdAt") if isinstance(cmt.get("createdAt"), str) else None
-            outcome = ingest_event(
+            capped = raw_body[:PRE_SLICE_LIMIT]
+            if author_class in {"coderabbit", "bot"} and _is_walkthrough_comment(capped):
+                stats.comments_skipped += 1
+                continue
+            cleaned = clean_comment_body(capped)
+            if not cleaned:
+                stats.comments_skipped += 1
+                continue
+            _ingest_github_comment(
                 conn,
-                {
-                    "source": "github",
-                    "native_id": comment_id,
-                    "session_id": pr_url,
-                    "ts": created_at,
-                    "repo": pr_ref.repo_slug,
-                    "branch": head_ref_name,
-                    "pr_url": pr_url,
-                    "author": author_login,
-                    "author_class": author_class,
-                    "kind": "review_comment",
-                    "text": cleaned,
-                    "thread_state": None,
-                },
+                cmt,
+                comment_id=comment_id,
+                cleaned=cleaned,
+                pr_ref=pr_ref,
+                pr_url=pr_url,
+                head_ref_name=head_ref_name,
+                me_lower=me_lower,
+                thread_state=None,
                 stats=stats,
             )
-            _record_ingest_outcome(stats, outcome)
     return had_anchor_error
 
 
@@ -1541,6 +1632,8 @@ def ingest_github(
                 scope_value=repo_slug,
                 since_date=validated_since,
                 stats=stats,
+                now_fn=now_fn,
+                sleep_fn=sleep,
             )
             for pr_ref in found:
                 prs_by_url.setdefault(pr_ref.url, pr_ref)
@@ -1558,6 +1651,8 @@ def ingest_github(
                 scope_value=org,
                 since_date=org_since,
                 stats=stats,
+                now_fn=now_fn,
+                sleep_fn=sleep,
             )
             org_had_error[org] = org_had_error.get(org, False) or had_err
             for pr_ref in found:

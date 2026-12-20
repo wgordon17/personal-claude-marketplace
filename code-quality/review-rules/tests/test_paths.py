@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import os
 import stat
 from pathlib import Path
@@ -11,6 +12,7 @@ import pytest
 from review_rules.paths import (
     CONFIG_DEFAULTS,
     StoreInsecure,
+    acquire_private_lock,
     ensure_store_dir,
     get_anthropic_key_path,
     get_config_path,
@@ -295,3 +297,31 @@ class TestStoreSecurity:
         assert after == before
         assert stat.S_IMODE(os.lstat(explicit).st_mode) == 0o700
         assert stat.S_IMODE(os.lstat(explicit / "scratch").st_mode) == 0o700
+
+    def test_acquire_private_lock_timeout_and_unlock_on_exception(self, tmp_path: Path) -> None:
+        lock_path = tmp_path / "test.lock"
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with (
+                pytest.raises(TimeoutError, match="Timed out waiting for unit lock"),
+                acquire_private_lock(lock_path, label="unit lock", timeout=0.12),
+            ):
+                pass
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+        # Exception inside the locked block still releases the flock cleanly.
+        with (
+            pytest.raises(RuntimeError, match="boom"),
+            acquire_private_lock(lock_path, label="unit lock", timeout=1.0),
+        ):
+            raise RuntimeError("boom")
+
+        verify_fd = os.open(lock_path, os.O_RDWR)
+        try:
+            fcntl.flock(verify_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(verify_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(verify_fd)

@@ -75,7 +75,7 @@ The `code-quality` plugin includes an isolated Python package (`code-quality/rev
   - `claude-mem` — local claude-mem observations
   - `omp` — local OMP transcripts
   - `cursor` — local Cursor history
-  - `decisions` — `dev-guard` `review-decisions.json` files (includes redacted finding context fields such as description snippet, file, category, and path; git-tracked `review-decisions.json` files are excluded via `git ls-files --error-unmatch`; re-decisions clear prior `event_labels` rows so updated events are re-labeled on the next Stage A batch)
+  - `decisions` — `dev-guard` `review-decisions.json` files (includes redacted finding context fields such as description snippet, file, and category; git-tracked `review-decisions.json` files are excluded via `git ls-files --error-unmatch`; re-decisions clear prior `event_labels` rows so updated events are re-labeled on the next Stage A batch)
   - `github` — read-only GitHub PR review threads and conversation comments via `gh` CLI (search + targeted GraphQL pagination, linear-time HTML/CodeRabbit comment cleaning, redacted `diffHunk` anchor extraction, and merged-file verification; supports mutually exclusive `--org ORG` or `--repo OWNER/REPO`, plus `--since YYYY-MM-DD`; advances `github_watermark:<org>` monotonically via `max(prev, run_started_date)` only on unfiltered org runs with zero search errors, no search truncation (`>= 1000` results), zero skipped PRs, and zero anchor-fetch errors; re-ingest preserves a previously verified boolean `anchor_gone_at_merge` on transient anchor-fetch errors)
   - `spool` — live prompts buffered in `spool.jsonl` when the DB was busy or unavailable
   - `all` — runs every adapter in sequence (running `github` before `spool`)
