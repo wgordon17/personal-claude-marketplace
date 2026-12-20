@@ -8,7 +8,7 @@ Verifies that:
    stale 6-round / 6-reviewer references.
 3. Layer 1 & 2 skills (13 included, 8 excluded) and all 8 agents maintain exact
    reference paths, handoff rules, and exclusions.
-4. All 3 manifests agree on code-quality's version (>= 3.38.0).
+4. All 3 manifests agree on code-quality's version (>= 3.39.0).
 
 These are static structural tests — no LLM calls, no subprocess execution.
 """
