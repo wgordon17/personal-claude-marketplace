@@ -33,7 +33,7 @@ Python 3.13+. Ruff line-length 100, select `E,W,F,I,UP,B,SIM`. Tests live in per
 
 1. **Develop and test locally** — Run `make all` before committing.
 2. **Branch, commit, push, PR** — Branch from `origin/main`. Conventional commits. Show the PR link to the user.
-3. **Wait for CI** — `gh pr checks <number> --watch`. Do not merge on red. Three CI workflows run on every PR to `main`, with no path filters because their jobs are meant to be required checks: `ci.yml` (`make all`), `plugin-lint.yml` (`uvx skillsaw@0.23.0 lint --strict --no-plugins`, ShellCheck, actionlint, link check), and `secrets-scan.yml` (Gitleaks, also on `push` to `main`).
+3. **Wait for CI** — `gh pr checks <number> --watch`. Do not merge on red. Three CI workflows run on every PR to `main`, with no path filters because their jobs are meant to be required checks: `ci.yml` (`make all`), `plugin-lint.yml` (`uvx skillsaw@0.23.0 lint --strict --no-plugins`, ShellCheck, actionlint, link check, plus the advisory Skill Eval Coverage Check), and `secrets-scan.yml` (Gitleaks, also on `push` to `main`).
 4. **Wait for user to merge** — Do NOT merge automatically. Tell the user the PR is ready for review and wait for them to confirm the merge. Only proceed to step 5 after the user says it's merged.
 5. **Update local plugin** — After merge, run these commands (do not hand them to the user).
    Claude Code blocks nested `claude` CLI invocations (since v2.1.39). Prefix with `CLAUDECODE=""` to bypass:
