@@ -1,26 +1,9 @@
 name: CI
 
 on:
+  # No paths filter: a required check that never starts blocks its PR forever.
   pull_request:
     branches: [main]
-    paths:
-      - '**/*.py'
-      - '**.md'
-      - '**.json'
-      - '**.yaml'
-      - '**.yml'
-      - '**.sh'
-      - '**.ts'
-      - '**/pyproject.toml'
-      - '**/uv.lock'
-      - 'renovate.json'
-      - 'Makefile'
-      - '.pre-commit-config.yaml'
-      - '.github/workflows/ci.yml'
-      - '.github/scripts/**'
-      - 'dev-guard/hooks/**'
-      - 'dev-guard/references/**'
-      - 'chai-bot/hooks/**'
   workflow_dispatch:
 
 permissions:
