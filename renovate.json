@@ -4,7 +4,8 @@
     "Managed by khepri-deps/renovate — global config provides weekly Monday schedule, 14-day release cooldown, and vulnerability alert bypass."
   ],
   "ignorePaths": [
-    "skill-eval/codebases/**"
+    "skill-eval/codebases/**",
+    "**/tests/**"
   ],
   "pep723": {
     "managerFilePatterns": [
@@ -189,6 +190,25 @@
           "dev-guard/hooks/hooks.json"
         ],
         "executionMode": "update"
+      }
+    },
+    {
+      "description": "Auto-bump 3 plugin manifests when lock file maintenance refreshes a plugin's lockfile",
+      "matchUpdateTypes": [
+        "lockFileMaintenance"
+      ],
+      "postUpgradeTasks": {
+        "commands": [
+          "khepri-run-verified-script .github/scripts/skillsaw_custom_rules.py --fix"
+        ],
+        "fileFilters": [
+          "*/.claude-plugin/plugin.json",
+          "*/plugin.json",
+          ".claude-plugin/marketplace.json",
+          "*/mcp.json",
+          "dev-guard/hooks/hooks.json"
+        ],
+        "executionMode": "branch"
       }
     },
     {

@@ -394,10 +394,23 @@ def _not_found_error(message: str = "batch expired") -> anthropic.NotFoundError:
     return anthropic.NotFoundError(message, response=resp, body={"message": message})
 
 
+def _without_enum_types(node: Any) -> Any:
+    """Drop the redundant ``type`` beside ``enum``, as ``anthropic.transform_schema`` does."""
+    if isinstance(node, dict):
+        return {
+            key: _without_enum_types(value)
+            for key, value in node.items()
+            if not (key == "type" and "enum" in node)
+        }
+    if isinstance(node, list):
+        return [_without_enum_types(item) for item in node]
+    return node
+
+
 class TestSchemaContract:
     def test_schema_contract_transform_and_forbidden_params(self) -> None:
-        assert anthropic.transform_schema(classify.STAGE_A_SCHEMA) == classify.STAGE_A_SCHEMA
-        assert anthropic.transform_schema(classify.STAGE_B_SCHEMA) == classify.STAGE_B_SCHEMA
+        for schema in (classify.STAGE_A_SCHEMA, classify.STAGE_B_SCHEMA):
+            assert anthropic.transform_schema(schema) == _without_enum_types(schema)
 
         stage_specs: tuple[tuple[dict[str, Any], Literal["low", "medium"], int], ...] = (
             (classify.STAGE_A_SCHEMA, classify.STAGE_A_EFFORT, classify.STAGE_A_MAX_TOKENS),

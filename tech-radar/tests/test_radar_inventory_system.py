@@ -97,6 +97,10 @@ def test_system_inventory_entities_kinds_and_contexts(
     launchd_roots = [r for r in out.extra_roots if r.root_source == "launchd"]
     assert any(r.path.name == "llm-gateway" for r in launchd_roots)
 
+    # Git config: pager, diff tool and "!" shell aliases count; plain git aliases do not
+    git_cmds = {f.token for f in out.fingerprints if f.context == "system:git-config"}
+    assert git_cmds == {"delta", "difft", "lazygit"}
+
     # SYS-18 nix flake.lock + dotfiles root
     assert ("nix:nixpkgs", "system:nix") in usages_by_pair
     dotfiles_roots = [r for r in out.extra_roots if r.root_source == "dotfiles"]

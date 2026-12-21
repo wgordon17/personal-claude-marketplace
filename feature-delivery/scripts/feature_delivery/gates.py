@@ -243,9 +243,8 @@ def next_cycles(state: dict[str, Any], now: str) -> dict[str, Any]:
                 )
                 if need_review:
                     candidates.append({"story": skey, "kind": "pr-review", "number": pr["number"]})
-            elif pr_state == "ready":
-                if pcyc["kind"] != "post-ready" or pstatus == "queued":
-                    candidates.append({"story": skey, "kind": "post-ready", "number": pr["number"]})
+            elif pr_state == "ready" and (pcyc["kind"] != "post-ready" or pstatus == "queued"):
+                candidates.append({"story": skey, "kind": "post-ready", "number": pr["number"]})
 
     caps = state["settings"]["caps"]
     cap_build = int(caps["build"])
