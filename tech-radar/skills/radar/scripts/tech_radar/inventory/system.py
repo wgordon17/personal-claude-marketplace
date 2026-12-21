@@ -899,17 +899,16 @@ def _collect_git_config(ctx: Ctx, out: SystemInventoryOutput) -> None:
                         token=prog,
                     )
                 )
-        elif key_low.startswith("alias."):
-            if val_str.startswith("!"):
-                prog = fp.extract_command_name(val_str[1:])
-                if prog:
-                    out.fingerprints.append(
-                        fp.FingerprintRecord(
-                            context="system:git-config",
-                            kind="cmd",
-                            token=prog,
-                        )
+        elif key_low.startswith("alias.") and val_str.startswith("!"):
+            prog = fp.extract_command_name(val_str[1:])
+            if prog:
+                out.fingerprints.append(
+                    fp.FingerprintRecord(
+                        context="system:git-config",
+                        kind="cmd",
+                        token=prog,
                     )
+                )
 
 
 def _collect_dotfiles_and_nix(ctx: Ctx, out: SystemInventoryOutput) -> None:

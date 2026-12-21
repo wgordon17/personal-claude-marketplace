@@ -347,11 +347,11 @@ def test_plugin_manifests_and_registries_synced() -> None:
     ag_market = json.loads((REPO_ROOT / ".agents" / "plugins" / "marketplace.json").read_text())
 
     assert root_manifest["name"] == cc_manifest["name"] == "tech-radar"
-    assert root_manifest["version"] == cc_manifest["version"] == "0.1.0"
+    assert root_manifest["version"] == cc_manifest["version"]
     assert root_manifest["description"] == cc_manifest["description"]
 
     cc_entry = next(p for p in cc_market["plugins"] if p["name"] == "tech-radar")
-    assert cc_entry["version"] == "0.1.0"
+    assert cc_entry["version"] == root_manifest["version"]
     assert cc_entry["description"] == root_manifest["description"]
     assert any(p["name"] == "tech-radar" for p in ag_market["plugins"])
 
