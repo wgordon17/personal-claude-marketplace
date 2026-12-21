@@ -166,22 +166,33 @@ jobs:
           EOF
           } > "$RUNNER_TEMP/pr-body.md"
 
-      - name: Create branch and commit
+      - name: Create branch and signed commit
+        # Uses GitHub's GraphQL createCommitOnBranch mutation so the commit gets
+        # a verified GitHub web-flow signature with GITHUB_TOKEN (satisfying
+        # main's required_signatures ruleset without storing a signing key).
+        # Note: PRs created with GITHUB_TOKEN do not auto-trigger pull_request
+        # CI workflows; close and reopen the PR (or switch to a GitHub App token)
+        # to trigger CI checks.
         if: steps.diff.outputs.changed == 'true'
         id: branch
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           NEW_VERSION: ${{ steps.prbody.outputs.new_version }}
         run: |
           BRANCH="chore/sync-token-efficiency-$(date -u +%Y%m%d)-${GITHUB_RUN_ID}"
           echo "branch=$BRANCH" >> "$GITHUB_OUTPUT"
+          BASE_SHA=$(git rev-parse HEAD)
 
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git checkout -b "$BRANCH"
-          git add dev-guard/references/token-efficiency.md dev-guard/UPSTREAM.md \
-            dev-guard/.claude-plugin/plugin.json dev-guard/plugin.json .claude-plugin/marketplace.json
-          git commit -m "chore(dev-guard): syncs upstream token-efficiency ruleset to v${NEW_VERSION}"
-          git push origin "$BRANCH"
+          uv run --no-project python -I .github/scripts/create_signed_commit.py \
+            --repo "${GITHUB_REPOSITORY}" \
+            --branch "$BRANCH" \
+            --base-sha "$BASE_SHA" \
+            --headline "chore(dev-guard): syncs upstream token-efficiency ruleset to v${NEW_VERSION}" \
+            --add dev-guard/references/token-efficiency.md \
+            --add dev-guard/UPSTREAM.md \
+            --add dev-guard/.claude-plugin/plugin.json \
+            --add dev-guard/plugin.json \
+            --add .claude-plugin/marketplace.json
 
       - name: Create draft PR
         if: steps.diff.outputs.changed == 'true'
@@ -193,7 +204,7 @@ jobs:
           if ! gh pr create --head "$BRANCH" --base main --draft \
             --title "chore(dev-guard): syncs upstream token-efficiency ruleset to v${NEW_VERSION}" \
             --body-file "$RUNNER_TEMP/pr-body.md"; then
-            git push origin --delete "$BRANCH" || true
+            gh api --method DELETE "repos/${GITHUB_REPOSITORY}/git/refs/heads/${BRANCH}" || true
             exit 1
           fi
 

@@ -151,38 +151,57 @@ jobs:
         if: steps.diff.outputs.changed == 'true'
         run: uv run --no-project python -I .github/scripts/skillsaw_custom_rules.py --bump-plugin drawio
 
-      - name: Create PR
+      - name: Create branch and signed commit
+        # Uses GitHub's GraphQL createCommitOnBranch mutation so the commit gets
+        # a verified GitHub web-flow signature with GITHUB_TOKEN (satisfying
+        # main's required_signatures ruleset without storing a signing key).
+        # Note: PRs created with GITHUB_TOKEN do not auto-trigger pull_request
+        # CI workflows; close and reopen the PR (or switch to a GitHub App token)
+        # to trigger CI checks.
         if: steps.diff.outputs.changed == 'true'
+        id: branch
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           NEW_VERSION=$(jq -r '.version' drawio/.claude-plugin/plugin.json)
           BRANCH="chore/sync-drawio-skill-$(date -u +%Y%m%d)-${GITHUB_RUN_ID}"
+          BASE_SHA=$(git rev-parse HEAD)
+          echo "new_version=$NEW_VERSION" >> "$GITHUB_OUTPUT"
+          echo "branch=$BRANCH" >> "$GITHUB_OUTPUT"
 
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git checkout -b "$BRANCH"
-
-          ADD_PATHS=(
-            drawio/UPSTREAM.md
-            drawio/.claude-plugin/plugin.json
-            drawio/plugin.json
-            .claude-plugin/marketplace.json
+          ADD_ARGS=(
+            --add drawio/UPSTREAM.md
+            --add drawio/.claude-plugin/plugin.json
+            --add drawio/plugin.json
+            --add .claude-plugin/marketplace.json
           )
           while IFS=: read -r src rel; do
             [[ -z "$src" ]] && continue
-            ADD_PATHS+=("drawio/skills/drawio/${rel}")
+            ADD_ARGS+=(--add "drawio/skills/drawio/${rel}")
           done <<< "$VENDORED_FILES"
-          git add "${ADD_PATHS[@]}"
 
-          git commit -m "chore(drawio): syncs upstream skill files to v${NEW_VERSION}"
-          git push origin "$BRANCH"
+          uv run --no-project python -I .github/scripts/create_signed_commit.py \
+            --repo "${GITHUB_REPOSITORY}" \
+            --branch "$BRANCH" \
+            --base-sha "$BASE_SHA" \
+            --headline "chore(drawio): syncs upstream skill files to v${NEW_VERSION}" \
+            "${ADD_ARGS[@]}"
 
-          gh pr create --head "$BRANCH" --base main --draft \
+      - name: Create draft PR
+        if: steps.diff.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BRANCH: ${{ steps.branch.outputs.branch }}
+          NEW_VERSION: ${{ steps.branch.outputs.new_version }}
+        run: |
+          if ! gh pr create --head "$BRANCH" --base main --draft \
             --title "chore(drawio): syncs upstream skill files to v${NEW_VERSION}" \
             --body "## Summary
           - Syncs vendored skill files from [jgraph/drawio-mcp](https://github.com/jgraph/drawio-mcp) main
-          - Auto-bumps drawio plugin version to ${NEW_VERSION}"
+          - Auto-bumps drawio plugin version to ${NEW_VERSION}"; then
+            gh api --method DELETE "repos/${GITHUB_REPOSITORY}/git/refs/heads/${BRANCH}" || true
+            exit 1
+          fi
 
       - name: Open or update failure issue
         # Every step above runs sequentially with no continue-on-error, so any
