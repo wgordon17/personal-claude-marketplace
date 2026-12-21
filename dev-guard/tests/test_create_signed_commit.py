@@ -8,6 +8,7 @@ import base64
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -130,19 +131,16 @@ if args[:3] == ["api", "--method", "DELETE"]:
         sys.exit(1)
     sys.exit(0)
 
+if args[:2] == ["pr", "create"]:
+    sys.exit(1 if mode == "fail_pr" else 0)
+
 sys.stderr.write(f"Unexpected gh invocation: {args}\\n")
 sys.exit(2)
 """
 
 
-def _run_cli(
-    args: list[str],
-    tmp_path: Path,
-    *,
-    mode: str = "ok",
-    delete_fail: bool = False,
-    cwd: Path | None = None,
-) -> tuple[subprocess.CompletedProcess[str], list[dict[str, Any]]]:
+def _fake_gh_env(tmp_path: Path, mode: str) -> tuple[dict[str, str], Path]:
+    """Install the fake gh and return an environment using it plus its call log path."""
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(exist_ok=True)
     fake_gh = bin_dir / "gh"
@@ -155,8 +153,26 @@ def _run_cli(
         "PATH": f"{bin_dir}:{os.environ['PATH']}",
         "FAKE_GH_LOG": str(log_file),
         "FAKE_GH_MODE": mode,
-        "FAKE_GH_DELETE_FAIL": "1" if delete_fail else "0",
     }
+    return env, log_file
+
+
+def _read_calls(log_file: Path) -> list[dict[str, Any]]:
+    if not log_file.exists():
+        return []
+    return [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines() if line]
+
+
+def _run_cli(
+    args: list[str],
+    tmp_path: Path,
+    *,
+    mode: str = "ok",
+    delete_fail: bool = False,
+    cwd: Path | None = None,
+) -> tuple[subprocess.CompletedProcess[str], list[dict[str, Any]]]:
+    env, log_file = _fake_gh_env(tmp_path, mode)
+    env["FAKE_GH_DELETE_FAIL"] = "1" if delete_fail else "0"
     result = subprocess.run(
         [sys.executable, "-I", str(SCRIPT_PATH), *args],
         capture_output=True,
@@ -165,12 +181,22 @@ def _run_cli(
         cwd=str(cwd) if cwd is not None else None,
         check=False,
     )
-    calls = (
-        [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines() if line]
-        if log_file.exists()
-        else []
-    )
-    return result, calls
+    return result, _read_calls(log_file)
+
+
+def _cli_args(tmp_path: Path, *, add: str = "a.txt") -> list[str]:
+    """Create a repo containing only a.txt and return CLI args that add one path."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "a.txt").write_text("x", encoding="utf-8")
+    return [
+        *("--repo", "owner/repo"),
+        *("--branch", "chore/test"),
+        *("--base-sha", BASE_SHA),
+        *("--headline", "chore: test"),
+        *("--add", add),
+        *("--repo-root", str(repo)),
+    ]
 
 
 class TestValidation:
@@ -428,24 +454,8 @@ class TestCliEndToEnd:
         }
 
     def test_missing_local_file_aborts_before_calling_gh(self, tmp_path: Path) -> None:
-        repo = tmp_path / "repo"
-        repo.mkdir()
-
         result, calls = _run_cli(
-            [
-                "--repo",
-                "owner/repo",
-                "--branch",
-                "chore/test",
-                "--base-sha",
-                BASE_SHA,
-                "--headline",
-                "chore: test",
-                "--add",
-                "does-not-exist.md",
-                "--repo-root",
-                str(repo),
-            ],
+            _cli_args(tmp_path, add="does-not-exist.md"),
             tmp_path,
         )
 
@@ -454,30 +464,14 @@ class TestCliEndToEnd:
         assert calls == []
 
     def test_ref_creation_failure_does_not_call_graphql_or_delete(self, tmp_path: Path) -> None:
-        repo = tmp_path / "repo"
-        repo.mkdir()
-        (repo / "a.txt").write_text("x", encoding="utf-8")
-
         result, calls = _run_cli(
-            [
-                "--repo",
-                "owner/repo",
-                "--branch",
-                "chore/test",
-                "--base-sha",
-                BASE_SHA,
-                "--headline",
-                "chore: test",
-                "--add",
-                "a.txt",
-                "--repo-root",
-                str(repo),
-            ],
+            _cli_args(tmp_path),
             tmp_path,
             mode="fail_ref",
         )
 
         assert result.returncode == 1
+        assert "gh api --method POST repos/owner/repo/git/refs failed: 422" in result.stderr
         assert len(calls) == 1
         assert calls[0]["args"][:3] == ["api", "--method", "POST"]
 
@@ -494,25 +488,8 @@ class TestCliEndToEnd:
     def test_graphql_or_signature_failure_cleans_up_branch(
         self, tmp_path: Path, failure_mode: str
     ) -> None:
-        repo = tmp_path / "repo"
-        repo.mkdir()
-        (repo / "a.txt").write_text("x", encoding="utf-8")
-
         result, calls = _run_cli(
-            [
-                "--repo",
-                "owner/repo",
-                "--branch",
-                "chore/test-branch",
-                "--base-sha",
-                BASE_SHA,
-                "--headline",
-                "chore: test",
-                "--add",
-                "a.txt",
-                "--repo-root",
-                str(repo),
-            ],
+            _cli_args(tmp_path),
             tmp_path,
             mode=failure_mode,
         )
@@ -526,31 +503,14 @@ class TestCliEndToEnd:
             "api",
             "--method",
             "DELETE",
-            "repos/owner/repo/git/refs/heads/chore/test-branch",
+            "repos/owner/repo/git/refs/heads/chore/test",
         ]
 
     def test_cleanup_delete_failure_warns_without_masking_original_error(
         self, tmp_path: Path
     ) -> None:
-        repo = tmp_path / "repo"
-        repo.mkdir()
-        (repo / "a.txt").write_text("x", encoding="utf-8")
-
         result, calls = _run_cli(
-            [
-                "--repo",
-                "owner/repo",
-                "--branch",
-                "chore/test-branch",
-                "--base-sha",
-                BASE_SHA,
-                "--headline",
-                "chore: test",
-                "--add",
-                "a.txt",
-                "--repo-root",
-                str(repo),
-            ],
+            _cli_args(tmp_path),
             tmp_path,
             mode="fail_graphql_errors",
             delete_fail=True,
@@ -560,6 +520,98 @@ class TestCliEndToEnd:
         assert "::warning::Failed to clean up branch" in result.stderr
         assert "::error::GraphQL createCommitOnBranch returned errors" in result.stderr
         assert len(calls) == 3
+
+
+COMMIT_STEP = "Create branch and signed commit"
+PR_STEP = "Create draft PR"
+
+
+def _load_sync_job(workflow_name: str) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+    path = REPO_ROOT / ".github" / "workflows" / workflow_name
+    workflow = yaml.safe_load(path.read_text(encoding="utf-8"))
+    job = workflow["jobs"]["sync"]
+    return workflow, {s["name"]: s for s in job["steps"] if "name" in s}
+
+
+def _run_sync_steps(
+    workflow_name: str, step_names: list[str], tmp_path: Path, *, mode: str = "ok"
+) -> tuple[subprocess.CompletedProcess[str], list[dict[str, Any]]]:
+    """Run workflow steps under ``bash -e`` in the real repo with gh and git faked.
+
+    Step env expressions resolve only against outputs that earlier steps wrote,
+    so a missing or misnamed output raises KeyError.
+    """
+    env, log_file = _fake_gh_env(tmp_path, mode)
+    fake_git = tmp_path / "bin" / "git"
+    fake_git.write_text(f"#!/bin/sh\n[ \"$*\" = 'rev-parse HEAD' ] && echo {BASE_SHA}\n")
+    fake_git.chmod(0o755)
+
+    workflow, steps = _load_sync_job(workflow_name)
+    env |= workflow.get("env", {})
+    env |= {
+        "GITHUB_REPOSITORY": "owner/repo",
+        "GITHUB_RUN_ID": "12345",
+        "RUNNER_TEMP": str(tmp_path),
+    }
+    outputs = {
+        "secrets.GITHUB_TOKEN": "fake-token",
+        "steps.diff.outputs.old_sha": "c" * 40,
+        "steps.resolve.outputs.sha": "d" * 40,
+        "steps.ruledrift.outputs.rule_count_changed": "false",
+        "steps.ruledrift.outputs.old_count": "5",
+        "steps.ruledrift.outputs.new_count": "5",
+    }
+
+    for name in step_names:
+        step = steps[name]
+        output_file = tmp_path / "github_output"
+        output_file.write_text("", encoding="utf-8")
+        step_env = {
+            key: re.sub(r"\$\{\{ (\S+) \}\}", lambda m: outputs[m[1]], value)
+            for key, value in step.get("env", {}).items()
+        }
+        result = subprocess.run(
+            ["bash", "-e", "-c", step["run"]],
+            cwd=REPO_ROOT,
+            env={**env, **step_env, "GITHUB_OUTPUT": str(output_file)},
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if result.returncode != 0:
+            break
+        for line in output_file.read_text(encoding="utf-8").splitlines():
+            key, _, value = line.partition("=")
+            outputs[f"steps.{step['id']}.outputs.{key}"] = value
+    return result, _read_calls(log_file)
+
+
+SYNC_CASES = [
+    pytest.param(
+        "sync-token-efficiency.yml",
+        ["Construct PR body", COMMIT_STEP, PR_STEP],
+        "dev-guard",
+        "chore(dev-guard): syncs upstream token-efficiency ruleset to v",
+        ["dev-guard/references/token-efficiency.md"],
+        id="token-efficiency",
+    ),
+    pytest.param(
+        "sync-drawio-skill.yml",
+        [COMMIT_STEP, PR_STEP],
+        "drawio",
+        "chore(drawio): syncs upstream skill files to v",
+        [
+            "drawio/skills/drawio/SKILL.md",
+            "drawio/skills/drawio/scripts/find-shapes.js",
+            "drawio/skills/drawio/scripts/mermaid-to-drawio.js",
+            "drawio/skills/drawio/mermaid-reference.md",
+            "drawio/skills/drawio/xml-essentials.md",
+            "drawio/skills/drawio/xml-reference.md",
+        ],
+        id="drawio",
+    ),
+]
 
 
 class TestSyncWorkflowContracts:
@@ -581,3 +633,68 @@ class TestSyncWorkflowContracts:
         assert ".github/scripts/create_signed_commit.py" in commit_step["run"]
         assert pr_step["env"]["GH_TOKEN"] == "${{ secrets.GITHUB_TOKEN }}"
         assert "gh api --method DELETE" in pr_step["run"]
+
+    @pytest.mark.parametrize("workflow_path", SYNC_WORKFLOWS, ids=lambda p: p.name)
+    def test_sync_steps_are_gated_on_changes_and_can_write(self, workflow_path: Path) -> None:
+        workflow, steps = _load_sync_job(workflow_path.name)
+        for name in (COMMIT_STEP, PR_STEP):
+            assert steps[name]["if"] == "steps.diff.outputs.changed == 'true'"
+        permissions = workflow["jobs"]["sync"]["permissions"]
+        assert permissions["contents"] == "write"
+        assert permissions["pull-requests"] == "write"
+
+    @pytest.mark.parametrize(
+        ("workflow_name", "step_names", "plugin", "title_prefix", "vendored"), SYNC_CASES
+    )
+    def test_sync_steps_commit_all_files_and_open_pr_from_new_branch(
+        self,
+        tmp_path: Path,
+        workflow_name: str,
+        step_names: list[str],
+        plugin: str,
+        title_prefix: str,
+        vendored: list[str],
+    ) -> None:
+        result, calls = _run_sync_steps(workflow_name, step_names, tmp_path)
+        assert result.returncode == 0, result.stderr
+
+        manifest = json.loads((REPO_ROOT / plugin / "plugin.json").read_text(encoding="utf-8"))
+        title = title_prefix + manifest["version"]
+
+        ref_call, commit_call, pr_call = calls
+        assert ref_call["args"][3] == "repos/owner/repo/git/refs"
+        ref = json.loads(ref_call["stdin"])
+        assert ref["sha"] == BASE_SHA
+        branch = ref["ref"].removeprefix("refs/heads/")
+        assert re.fullmatch(r"chore/sync-[a-z-]+-\d{8}-12345", branch)
+
+        commit = json.loads(commit_call["stdin"])["variables"]["input"]
+        assert commit["branch"] == {"repositoryNameWithOwner": "owner/repo", "branchName": branch}
+        assert commit["expectedHeadOid"] == BASE_SHA
+        assert commit["message"]["headline"] == title
+        assert {f["path"] for f in commit["fileChanges"]["additions"]} == {
+            f"{plugin}/UPSTREAM.md",
+            f"{plugin}/.claude-plugin/plugin.json",
+            f"{plugin}/plugin.json",
+            ".claude-plugin/marketplace.json",
+            *vendored,
+        }
+
+        pr_args = pr_call["args"]
+        assert pr_args[:2] == ["pr", "create"]
+        assert "--draft" in pr_args
+        assert pr_args[pr_args.index("--head") + 1] == branch
+        assert pr_args[pr_args.index("--base") + 1] == "main"
+        assert pr_args[pr_args.index("--title") + 1] == title
+
+    @pytest.mark.parametrize(
+        ("workflow_name", "step_names"),
+        [pytest.param(*case.values[:2], id=case.id) for case in SYNC_CASES],
+    )
+    def test_pr_creation_failure_deletes_branch_and_fails_step(
+        self, tmp_path: Path, workflow_name: str, step_names: list[str]
+    ) -> None:
+        result, calls = _run_sync_steps(workflow_name, step_names, tmp_path, mode="fail_pr")
+        assert result.returncode == 1
+        ref = json.loads(calls[0]["stdin"])["ref"]
+        assert calls[-1]["args"] == ["api", "--method", "DELETE", f"repos/owner/repo/git/{ref}"]

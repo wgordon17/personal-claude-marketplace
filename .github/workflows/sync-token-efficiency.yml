@@ -170,9 +170,9 @@ jobs:
         # Uses GitHub's GraphQL createCommitOnBranch mutation so the commit gets
         # a verified GitHub web-flow signature with GITHUB_TOKEN (satisfying
         # main's required_signatures ruleset without storing a signing key).
-        # Note: PRs created with GITHUB_TOKEN do not auto-trigger pull_request
-        # CI workflows; close and reopen the PR (or switch to a GitHub App token)
-        # to trigger CI checks.
+        # Note: pull_request CI runs on PRs created with GITHUB_TOKEN wait for a
+        # user with write access to select "Approve workflows to run" on the PR
+        # (a GitHub App token or PAT avoids the approval).
         if: steps.diff.outputs.changed == 'true'
         id: branch
         env:
@@ -212,16 +212,16 @@ jobs:
         # Every step above runs sequentially with no continue-on-error, so any
         # failure (owner spoofing, bad SHA, fetch failure, header/Unicode
         # check, a patch-token-efficiency.sh safety assertion tripping on
-        # upstream drift, or PR creation failure) skips straight to here -- no
-        # PR gets created in any of those cases, so there is no PR check to
-        # fail. This is the only durable, notification-triggering signal for
-        # those failures.
+        # upstream drift, or signed branch/commit or PR creation failure) skips
+        # straight to here -- no PR gets created in any of those cases, so there
+        # is no PR check to fail. This is the only durable,
+        # notification-triggering signal for those failures.
         if: failure()
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           RUN_URL="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
-          BODY="The weekly token-efficiency sync workflow failed before it could open a PR -- no PR check exists to catch this. Likely causes: upstream changed text that .github/scripts/patch-token-efficiency.sh's Rules 1-3 substitutions or safety assertions rejected, an earlier safety check (owner verification, SHA resolution, header format, Unicode bidi/zero-width guard, size ceiling) tripped, or version-bump/PR-creation failed.
+          BODY="The weekly token-efficiency sync workflow failed before it could open a PR -- no PR check exists to catch this. Likely causes: upstream changed text that .github/scripts/patch-token-efficiency.sh's Rules 1-3 substitutions or safety assertions rejected, an earlier safety check (owner verification, SHA resolution, header format, Unicode bidi/zero-width guard, size ceiling) tripped, or version-bump/signed-commit/PR-creation failed.
 
           Failed run: $RUN_URL
 

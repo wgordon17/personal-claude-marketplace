@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# /// script
+# requires-python = ">=3.13"
+# ///
 """Create a GitHub-signed commit on a new branch via GraphQL createCommitOnBranch.
 
 Used by automated sync workflows (sync-token-efficiency.yml, sync-drawio-skill.yml)
@@ -14,11 +17,11 @@ Flow:
 4. If step 3 fails, delete the newly created remote branch ref on a best-effort
    basis so failed runs do not leave orphaned branches behind.
 
-Note on GitHub Actions CI triggers: when authenticated with the default
-``GITHUB_TOKEN``, ``createCommitOnBranch`` produces a verified signature, but
-GitHub Actions suppresses ``pull_request`` workflow triggers on PRs opened with
-``GITHUB_TOKEN``. Triggering CI automatically requires a GitHub App token or
-PAT, or manually closing and reopening the draft PR.
+Note on GitHub Actions CI triggers: ``pull_request`` workflow runs on PRs opened
+with the default ``GITHUB_TOKEN`` are created in an approval-required state. A
+user with write access starts them via "Approve workflows to run" on the PR;
+running CI without approval requires a GitHub App token or PAT.
+See https://docs.github.com/en/actions/concepts/security/github_token
 """
 
 from __future__ import annotations
@@ -198,7 +201,7 @@ def _run_gh_json(args: list[str], payload: dict[str, Any] | None = None) -> dict
         detail = (
             result.stderr.strip() or result.stdout.strip() or f"exit status {result.returncode}"
         )
-        raise SignedCommitError(f"gh {' '.join(args[:3])} failed: {detail}")
+        raise SignedCommitError(f"gh {' '.join(args[:4])} failed: {detail}")
 
     stdout = result.stdout.strip()
     if not stdout:

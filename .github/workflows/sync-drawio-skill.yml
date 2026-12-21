@@ -155,9 +155,9 @@ jobs:
         # Uses GitHub's GraphQL createCommitOnBranch mutation so the commit gets
         # a verified GitHub web-flow signature with GITHUB_TOKEN (satisfying
         # main's required_signatures ruleset without storing a signing key).
-        # Note: PRs created with GITHUB_TOKEN do not auto-trigger pull_request
-        # CI workflows; close and reopen the PR (or switch to a GitHub App token)
-        # to trigger CI checks.
+        # Note: pull_request CI runs on PRs created with GITHUB_TOKEN wait for a
+        # user with write access to select "Approve workflows to run" on the PR
+        # (a GitHub App token or PAT avoids the approval).
         if: steps.diff.outputs.changed == 'true'
         id: branch
         env:
@@ -206,16 +206,17 @@ jobs:
       - name: Open or update failure issue
         # Every step above runs sequentially with no continue-on-error, so any
         # failure (owner check, SHA resolution, fetch failure, Unicode guard,
-        # JS syntax check, patch safety assertion, or size ceiling) skips
-        # straight to here -- no PR gets created in any of those cases, so
-        # there is no PR check to fail. This is the only durable,
-        # notification-triggering signal.
+        # JS syntax check, patch safety assertion, size ceiling, version bump,
+        # signed branch/commit creation, or PR creation) skips straight to
+        # here -- no PR gets created in any of those cases, so there is no PR
+        # check to fail. This is the only durable, notification-triggering
+        # signal.
         if: failure()
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           RUN_URL="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
-          BODY="The weekly drawio skill sync workflow failed before it could open a PR -- no PR check exists to catch this. Likely causes: upstream moved or reworded the reference URL-instruction text that .github/scripts/patch-drawio-xml-reference.sh expects, find-shapes.js INDEX_URL format changed, a safety guard (Unicode/size ceiling) tripped, or an upstream fetch failed.
+          BODY="The weekly drawio skill sync workflow failed before it could open a PR -- no PR check exists to catch this. Likely causes: upstream moved or reworded the reference URL-instruction text that .github/scripts/patch-drawio-xml-reference.sh expects, find-shapes.js INDEX_URL format changed, a safety guard (Unicode/size ceiling) tripped, an upstream fetch failed, or version-bump/signed-commit/PR-creation failed.
 
           Failed run: $RUN_URL
 
