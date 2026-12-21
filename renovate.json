@@ -5,7 +5,7 @@
   ],
   "ignorePaths": [
     "skill-eval/codebases/**",
-    "tech-radar/tests/fixtures/**"
+    "**/tests/**"
   ],
   "pep723": {
     "managerFilePatterns": [
@@ -190,6 +190,25 @@
           "dev-guard/hooks/hooks.json"
         ],
         "executionMode": "update"
+      }
+    },
+    {
+      "description": "Auto-bump 3 plugin manifests when lock file maintenance refreshes a plugin's lockfile",
+      "matchUpdateTypes": [
+        "lockFileMaintenance"
+      ],
+      "postUpgradeTasks": {
+        "commands": [
+          "khepri-run-verified-script .github/scripts/skillsaw_custom_rules.py --fix"
+        ],
+        "fileFilters": [
+          "*/.claude-plugin/plugin.json",
+          "*/plugin.json",
+          ".claude-plugin/marketplace.json",
+          "*/mcp.json",
+          "dev-guard/hooks/hooks.json"
+        ],
+        "executionMode": "branch"
       }
     },
     {
