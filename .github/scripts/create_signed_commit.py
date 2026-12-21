@@ -238,7 +238,9 @@ def parse_commit_response(response: dict[str, Any]) -> str:
             f"GraphQL createCommitOnBranch returned errors: {'; '.join(messages)}"
         )
 
-    commit = response.get("data", {}).get("createCommitOnBranch", {}).get("commit")
+    data = response.get("data")
+    mutation_payload = data.get("createCommitOnBranch") if isinstance(data, dict) else None
+    commit = mutation_payload.get("commit") if isinstance(mutation_payload, dict) else None
     if not isinstance(commit, dict):
         raise SignedCommitError("GraphQL createCommitOnBranch response missing commit object")
 

@@ -15,6 +15,7 @@ from types import ModuleType
 from typing import Any
 
 import pytest
+import yaml
 
 REPO_ROOT = Path(__file__).parent.parent.parent
 SCRIPT_PATH = REPO_ROOT / ".github" / "scripts" / "create_signed_commit.py"
@@ -87,6 +88,9 @@ if args[:2] == ["api", "graphql"]:
             )
         )
         sys.exit(0)
+    if mode == "fail_null_data":
+        print(json.dumps({"data": None}))
+        sys.exit(0)
     if mode == "fail_no_signature":
         print(
             json.dumps(
@@ -121,7 +125,7 @@ if args[:2] == ["api", "graphql"]:
     sys.exit(0)
 
 if args[:3] == ["api", "--method", "DELETE"]:
-    if mode == "fail_delete_ignored":
+    if os.environ.get("FAKE_GH_DELETE_FAIL") == "1":
         sys.stderr.write("404 Not Found\\n")
         sys.exit(1)
     sys.exit(0)
@@ -136,6 +140,7 @@ def _run_cli(
     tmp_path: Path,
     *,
     mode: str = "ok",
+    delete_fail: bool = False,
     cwd: Path | None = None,
 ) -> tuple[subprocess.CompletedProcess[str], list[dict[str, Any]]]:
     bin_dir = tmp_path / "bin"
@@ -150,6 +155,7 @@ def _run_cli(
         "PATH": f"{bin_dir}:{os.environ['PATH']}",
         "FAKE_GH_LOG": str(log_file),
         "FAKE_GH_MODE": mode,
+        "FAKE_GH_DELETE_FAIL": "1" if delete_fail else "0",
     }
     result = subprocess.run(
         [sys.executable, "-I", str(SCRIPT_PATH), *args],
@@ -170,7 +176,16 @@ def _run_cli(
 class TestValidation:
     @pytest.mark.parametrize(
         "bad_repo",
-        ["", "noslash", "a/b/c", "../evil", "owner/repo with space", "owner/repo?x=1"],
+        [
+            "",
+            "noslash",
+            "a/b/c",
+            "../evil",
+            "owner/.",
+            "owner/..",
+            "owner/repo with space",
+            "owner/repo?x=1",
+        ],
     )
     def test_rejects_invalid_repo(self, bad_repo: str) -> None:
         with pytest.raises(MOD.SignedCommitError, match="--repo"):
@@ -247,6 +262,101 @@ class TestValidation:
             ],
             "deletions": [{"path": "old/removed.txt"}],
         }
+
+    def test_payload_includes_non_empty_body_and_omits_empty_body(self) -> None:
+        with_body = MOD.build_graphql_payload(
+            repo="owner/repo",
+            branch="chore/test",
+            base_sha=BASE_SHA,
+            headline="chore: subject",
+            body="details here",
+            file_changes={"deletions": [{"path": "old.txt"}]},
+        )
+        assert with_body["variables"]["input"]["message"] == {
+            "headline": "chore: subject",
+            "body": "details here",
+        }
+
+        empty_body = MOD.build_graphql_payload(
+            repo="owner/repo",
+            branch="chore/test",
+            base_sha=BASE_SHA,
+            headline="chore: subject",
+            body="",
+            file_changes={"deletions": [{"path": "old.txt"}]},
+        )
+        assert empty_body["variables"]["input"]["message"] == {"headline": "chore: subject"}
+
+
+class TestResponseAndGhParsing:
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            {"data": None},
+            {"data": {"createCommitOnBranch": None}},
+            {"data": {"createCommitOnBranch": {"commit": None}}},
+            {"data": {}},
+        ],
+    )
+    def test_parse_commit_response_rejects_null_or_missing_nested_fields(
+        self, payload: dict[str, Any]
+    ) -> None:
+        with pytest.raises(MOD.SignedCommitError, match="missing commit object"):
+            MOD.parse_commit_response(payload)
+
+    @pytest.mark.parametrize("bad_oid", [None, 123, "abc123", "B" * 40])
+    def test_parse_commit_response_rejects_invalid_oid(self, bad_oid: Any) -> None:
+        payload = {
+            "data": {
+                "createCommitOnBranch": {
+                    "commit": {
+                        "oid": bad_oid,
+                        "signature": {"isValid": True, "wasSignedByGitHub": True},
+                    }
+                }
+            }
+        }
+        with pytest.raises(MOD.SignedCommitError, match="invalid commit oid"):
+            MOD.parse_commit_response(payload)
+
+    @pytest.mark.parametrize(
+        "sig",
+        [
+            {"isValid": True, "wasSignedByGitHub": False},
+            {"isValid": False, "wasSignedByGitHub": True},
+        ],
+    )
+    def test_parse_commit_response_rejects_partial_signature_flags(
+        self, sig: dict[str, Any]
+    ) -> None:
+        payload = {
+            "data": {"createCommitOnBranch": {"commit": {"oid": COMMIT_OID, "signature": sig}}}
+        }
+        with pytest.raises(MOD.SignedCommitError, match="not a valid GitHub signature"):
+            MOD.parse_commit_response(payload)
+
+    def test_parse_commit_response_handles_non_dict_graphql_errors(self) -> None:
+        with pytest.raises(MOD.SignedCommitError, match="plain message"):
+            MOD.parse_commit_response({"errors": ["plain message"]})
+
+    def test_run_gh_json_handles_empty_stdout_and_bad_json(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def _fake_run(stdout: str):
+            return lambda *a, **kw: subprocess.CompletedProcess(
+                args=["gh"], returncode=0, stdout=stdout, stderr=""
+            )
+
+        monkeypatch.setattr(MOD.subprocess, "run", _fake_run(""))
+        assert MOD._run_gh_json(["api", "test"]) == {}
+
+        monkeypatch.setattr(MOD.subprocess, "run", _fake_run("not-json"))
+        with pytest.raises(MOD.SignedCommitError, match="Invalid JSON"):
+            MOD._run_gh_json(["api", "test"])
+
+        monkeypatch.setattr(MOD.subprocess, "run", _fake_run("[]"))
+        with pytest.raises(MOD.SignedCommitError, match="Unexpected JSON response type"):
+            MOD._run_gh_json(["api", "test"])
 
 
 class TestCliEndToEnd:
@@ -373,7 +483,13 @@ class TestCliEndToEnd:
 
     @pytest.mark.parametrize(
         "failure_mode",
-        ["fail_graphql_cli", "fail_graphql_errors", "fail_unsigned", "fail_no_signature"],
+        [
+            "fail_graphql_cli",
+            "fail_graphql_errors",
+            "fail_null_data",
+            "fail_unsigned",
+            "fail_no_signature",
+        ],
     )
     def test_graphql_or_signature_failure_cleans_up_branch(
         self, tmp_path: Path, failure_mode: str
@@ -402,6 +518,7 @@ class TestCliEndToEnd:
         )
 
         assert result.returncode == 1
+        assert "::error::" in result.stderr
         assert len(calls) == 3
         assert calls[0]["args"][:3] == ["api", "--method", "POST"]
         assert calls[1]["args"][:2] == ["api", "graphql"]
@@ -411,6 +528,38 @@ class TestCliEndToEnd:
             "DELETE",
             "repos/owner/repo/git/refs/heads/chore/test-branch",
         ]
+
+    def test_cleanup_delete_failure_warns_without_masking_original_error(
+        self, tmp_path: Path
+    ) -> None:
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        (repo / "a.txt").write_text("x", encoding="utf-8")
+
+        result, calls = _run_cli(
+            [
+                "--repo",
+                "owner/repo",
+                "--branch",
+                "chore/test-branch",
+                "--base-sha",
+                BASE_SHA,
+                "--headline",
+                "chore: test",
+                "--add",
+                "a.txt",
+                "--repo-root",
+                str(repo),
+            ],
+            tmp_path,
+            mode="fail_graphql_errors",
+            delete_fail=True,
+        )
+
+        assert result.returncode == 1
+        assert "::warning::Failed to clean up branch" in result.stderr
+        assert "::error::GraphQL createCommitOnBranch returned errors" in result.stderr
+        assert len(calls) == 3
 
 
 class TestSyncWorkflowContracts:
@@ -422,3 +571,13 @@ class TestSyncWorkflowContracts:
         assert ".github/scripts/create_signed_commit.py" in content
         assert "git commit" not in content
         assert "git push" not in content
+
+        workflow = yaml.safe_load(content)
+        steps = workflow["jobs"]["sync"]["steps"]
+        commit_step = next(s for s in steps if s.get("name") == "Create branch and signed commit")
+        pr_step = next(s for s in steps if s.get("name") == "Create draft PR")
+
+        assert commit_step["env"]["GH_TOKEN"] == "${{ secrets.GITHUB_TOKEN }}"
+        assert ".github/scripts/create_signed_commit.py" in commit_step["run"]
+        assert pr_step["env"]["GH_TOKEN"] == "${{ secrets.GITHUB_TOKEN }}"
+        assert "gh api --method DELETE" in pr_step["run"]
