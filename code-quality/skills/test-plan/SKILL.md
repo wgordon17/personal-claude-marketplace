@@ -113,6 +113,8 @@ Read and parse the input plan file before doing anything else.
    BDD infra: {framework | none detected}
    ```
 
+- **Convention context** — Light tier per `[{skill_dir}/../../references/codebase-audit-prerequisite.md](../../references/codebase-audit-prerequisite.md)`. If `{memory_dir}/conventions/convention-exemplars.md` exists and passes safety and freshness checks, read its `Testing` section to inform test scenario structure, naming patterns, and fixture conventions.
+
 ---
 
 ## Phase 1 — User Journey Mapping

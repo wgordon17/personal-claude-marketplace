@@ -37,7 +37,7 @@ digraph quality_gate {
   rankdir=TB;
   node [shape=box];
   detect [label="Step 0: Detect work type"];
-  layer1 [label="Layer 1: Self-Review Loop\n6 rounds, rotating lenses"];
+  layer1 [label="Layer 1: Self-Review Loop\n7 rounds, rotating lenses"];
   layer1_5 [label="Layer 1.5: Domain Expert Review\n4 parallel reviewers (code/mixed only)"];
   layer1_75 [label="Layer 1.75: Plan Adherence Review\n(BLOCKING when plan file found)"];
   layer2 [label="Layer 2: Fresh-Context Subagents\n2 subagents x 2 passes"];
@@ -81,11 +81,13 @@ all changed files.
 
 **Optional Ripwire eligibility:** Step 0 decides eligibility only (`Code`/`Mixed`, or `Config/Artifact` with skill files) per `[{skill_dir}/references/gate-specifications.md](./references/gate-specifications.md)` (Optional Ripwire Pre-Review Signals) and `[{skill_dir}/../../references/ripwire-cli.md](../../references/ripwire-cli.md)`.
 
+**Convention context (Code and Mixed work types only):** Skip for Research, Planning, Config/Artifact, and Question. If `{memory_dir}/conventions/convention-exemplars.md` exists and passes safety/freshness checks per `[{skill_dir}/../../references/codebase-audit-prerequisite.md](../../references/codebase-audit-prerequisite.md)`, read it; otherwise fall back per Light tier in Step 0 (Round 7 runs Deep tier extraction if MISSING or STALE) per the reference.
+
 ---
 
 ## Layer 1: Self-Review Loop
 
-**6 rounds (Round 6: Structural applies to Code/Mixed only). All rounds are mandatory — do not exit early.**
+**7 rounds (Rounds 6-7: Structural and Convention Adherence apply to Code/Mixed only). All rounds are mandatory — do not exit early.**
 
 Each round uses a different adversarial lens. Rotating lenses prevent anchoring fatigue and ensure
 comprehensive coverage from different angles.
@@ -100,6 +102,7 @@ comprehensive coverage from different angles.
 | 4 | **Simplicity (BLOCKING)** | What's over-engineered? What could be deleted? What's AI slop? Dead code, unnecessary abstractions, and unused imports are `needs-fix` — blocking. |
 | 5 | **Adversarial** | You are a hostile reviewer. The author claims this is done. Prove them wrong. For Planning/Mixed work with UAT scenarios (loaded in Step 0): assume you are a hostile QA tester — can you construct inputs that would break each UAT scenario? If not, the scenarios may be under-specified. |
 | 6 | **Structural** | What design flaws, race conditions, or failure modes exist in this system's architecture — not just in the current change, but in how it integrates? (Code/Mixed only) |
+| 7 | **Convention Adherence** | Do modified files follow the codebase's established patterns? Compare against convention exemplars. (Code/Mixed only) |
 
 Table shows code lenses. Other work types adapt lens names — e.g., planning uses "Feasibility"
 for Round 1, Q&A uses a reduced 3-round review. See `[{skill_dir}/references/lens-rubrics.md](./references/lens-rubrics.md)` for all
@@ -141,13 +144,14 @@ Execute this 7-step protocol for EVERY round (see `[{skill_dir}/references/lens-
 
 ### No Early Exit
 
-**All 6 rounds are mandatory for Code and Mixed work types.** Each round uses a categorically
+**All 7 rounds are mandatory for Code and Mixed work types.** Each round uses a categorically
 different lens — a clean Round 3 says nothing about Round 4 (Simplicity catches AI slop and
-over-engineering), Round 5 (Adversarial catches what you rationalized away), and Round 6
-(Structural catches integration issues invisible to single-component review).
+over-engineering), Round 5 (Adversarial catches what you rationalized away), Round 6
+(Structural catches integration issues invisible to single-component review), and Round 7
+(Convention Adherence catches deviations from established codebase patterns).
 
-For non-Code work types: Rounds 1-5 always run. Round 6 (Structural) is skipped since it
-targets code architecture integration.
+Rounds 1-5 always run. Round 6 (Structural) and Round 7 (Convention Adherence) are Code/Mixed
+only and skipped for other work types.
 
 Do NOT exit early because a round "produced zero findings." Each lens catches categorically
 different issues. The next round will find what this round cannot see.
@@ -174,6 +178,8 @@ In scan-only mode:
 - Layer 2 subagents receive scan-only findings as additional context for verification
 - If a scan-only finding is clearly critical (security vulnerability, data loss), override
   scan-only and fix immediately — use judgment, not a blanket rule
+
+**Round 7 exemption:** Round 7 (Convention Adherence) is not subject to adaptive degradation and always runs fully for Code/Mixed work types since convention violations are not detectable by Rounds 1-4.
 
 ---
 

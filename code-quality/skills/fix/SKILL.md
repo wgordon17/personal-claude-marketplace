@@ -80,6 +80,8 @@ Fix target: {source} — {target_description}
 Actionable findings: {count}
 ```
 
+- **Convention context** — Read `{memory_dir}/conventions/convention-exemplars.md` if fresh/safe per `[{skill_dir}/../../references/codebase-audit-prerequisite.md](../../references/codebase-audit-prerequisite.md)`; else run Standard tier extraction.
+
 ---
 
 ## Phase 0.5 — Finding Normalization

@@ -27,7 +27,12 @@ from review_rules.paths import (
     verify_scratch_dir,
     write_atomic_nofollow,
 )
-from review_rules.reviewers import REVIEWER_ALIASES, resolve_reviewer
+from review_rules.reviewers import (
+    FINDING_REVIEWER_OVERRIDES,
+    REVIEWER_ALIASES,
+    resolve_finding_reviewer,
+    resolve_reviewer,
+)
 from review_rules.rules import (
     LoadResult,
     Rule,
@@ -200,6 +205,33 @@ class TestReviewerAliasesAndSkillContracts:
                 else:
                     assert native_name in skill_texts[skill]
 
+        for (skill, native_name), prefix in FINDING_REVIEWER_OVERRIDES.items():
+            assert skill in REVIEWER_ALIASES, (
+                f"Unknown skill in FINDING_REVIEWER_OVERRIDES: {skill}"
+            )
+            assert native_name in REVIEWER_ALIASES[skill], (
+                f"Override ({skill!r}, {native_name!r}) missing from REVIEWER_ALIASES"
+            )
+            assert prefix and prefix == prefix.lower() and not any(ch.isspace() for ch in prefix), (
+                f"Invalid override prefix {prefix!r}"
+            )
+            assert resolve_finding_reviewer(skill, native_name) == prefix
+
+        pr_finding_prefixes = [
+            resolve_finding_reviewer("pr-review", native_name)
+            for native_name in REVIEWER_ALIASES["pr-review"]
+        ]
+        assert len(pr_finding_prefixes) == len(set(pr_finding_prefixes)), (
+            f"Duplicate pr-review finding-key prefixes: {pr_finding_prefixes}"
+        )
+
+        assert resolve_reviewer("pr-review", "Convention Adherence") == ("code-quality",)
+        assert (
+            resolve_finding_reviewer("pr-review", "Convention Adherence") == "convention-adherence"
+        )
+        assert resolve_finding_reviewer("pr-review", "Code Quality") == "code-quality"
+        assert resolve_finding_reviewer("pr-review", "UnknownReviewer") == "unknownreviewer"
+        assert resolve_finding_reviewer("pr-review", "") == "unknown"
         assert resolve_reviewer("pr-review", "UnknownReviewer") == ()
         assert resolve_reviewer("unknown-skill", "Security") == ()
 
@@ -696,6 +728,58 @@ class TestCapAndRank:
                 (res["run_id"],),
             ).fetchone()[0]
             assert ver_count == 30
+        finally:
+            conn.close()
+
+    def test_convention_adherence_shares_code_quality_rule_and_dedupes_loaded(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        _set_env(monkeypatch, tmp_path)
+        files_list = tmp_path / "files.txt"
+        files_list.write_text("src/a.py\n", encoding="utf-8")
+
+        cq_rule = _make_rule(
+            "r-cq-shared",
+            category="style",
+            reviewers=("code-quality",),
+            skills=("pr-review",),
+        )
+
+        def _loader(*, fetch: bool = True) -> LoadResult:
+            _ = fetch
+            return LoadResult(
+                sha="e" * 40,
+                fetched=False,
+                fetch_error=None,
+                active=(cq_rule,),
+                candidates=(),
+                retired=(),
+                rejected=(),
+            )
+
+        res = select_rules(
+            skill="pr-review",
+            files_from=files_list,
+            reviewers=["Code Quality", "Convention Adherence"],
+            repo="org/app",
+            repo_path=tmp_path,
+            rules_loader=_loader,
+        )
+        assert res["status"] == "ok"
+        assert res["per_reviewer"]["Code Quality"]["rule_ids"] == ["r-cq-shared"]
+        assert res["per_reviewer"]["Convention Adherence"]["rule_ids"] == ["r-cq-shared"]
+        assert res["verifier"]["rule_ids"] == ["r-cq-shared"]
+
+        conn = db.connect()
+        try:
+            loaded_rows = conn.execute(
+                "SELECT rule_id, reviewer FROM loaded WHERE run_id = ? ORDER BY rule_id, reviewer",
+                (res["run_id"],),
+            ).fetchall()
+            assert [(r["rule_id"], r["reviewer"]) for r in loaded_rows] == [
+                ("r-cq-shared", "code-quality"),
+                ("r-cq-shared", "verifier"),
+            ]
         finally:
             conn.close()
 
