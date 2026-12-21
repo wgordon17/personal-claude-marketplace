@@ -34,6 +34,8 @@ select = ["E", "W", "F", "I", "UP", "B", "SIM"]
 
 [tool.ruff.format]
 quote-style = "double"
+# Markdown code blocks include skill-eval fixtures whose exact text is test input.
+exclude = ["*.md"]
 
 [tool.pyright]
 include = ["dev-guard/hooks", "chai-bot/hooks", "code-quality/hooks", ".github/scripts", "git-tools/scripts", "feature-delivery/scripts", "tech-radar/skills/radar/scripts"]

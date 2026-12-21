@@ -1512,13 +1512,30 @@ class TestRenovateConfig:
         )
 
     def test_renovate_json_schema_and_ignore_paths(self):
-        """renovate.json must parse as valid JSON and exclude skill-eval/codebases/**."""
+        """renovate.json must parse as valid JSON and exclude eval codebases and test fixtures."""
         cfg = self._load_renovate_config()
         assert cfg.get("$schema") == "https://docs.renovatebot.com/renovate-schema.json"
-        ignore_paths = cfg.get("ignorePaths", [])
-        assert "skill-eval/codebases/**" in ignore_paths, (
-            f"renovate.json ignorePaths missing 'skill-eval/codebases/**': {ignore_paths}"
-        )
+        missing = {"skill-eval/codebases/**", "**/tests/**"} - set(cfg.get("ignorePaths", []))
+        assert not missing, f"renovate.json ignorePaths missing {sorted(missing)}"
+
+    def test_lock_file_maintenance_bumps_plugin_versions(self):
+        """Lock file maintenance has no datasource, so it needs its own manifest auto-bump rule."""
+        rules = [
+            r
+            for r in self._load_renovate_config()["packageRules"]
+            if r.get("matchUpdateTypes") == ["lockFileMaintenance"]
+        ]
+        assert len(rules) == 1
+        tasks = rules[0]["postUpgradeTasks"]
+        assert tasks["commands"] == [
+            "khepri-run-verified-script .github/scripts/skillsaw_custom_rules.py --fix"
+        ]
+        assert tasks["executionMode"] == "branch"
+        assert {
+            "*/.claude-plugin/plugin.json",
+            "*/plugin.json",
+            ".claude-plugin/marketplace.json",
+        } <= set(tasks["fileFilters"])
 
     def test_pep723_manager_file_patterns_match_all_hook_scripts(self):
         """pep723.managerFilePatterns must match all PEP-723 hook and utility scripts."""

@@ -1,26 +1,9 @@
 name: Plugin Lint
 
 on:
+  # No paths filter: a required check that never starts blocks its PR forever.
   pull_request:
     branches: [main]
-    paths:
-      - '**.json'
-      - '**.md'
-      - '**.sh'
-      - '**.yaml'
-      - '**.yml'
-      - '**.py'
-      - '**.ts'
-      - '**/.mcp.json'
-      - '**/mcp.json'
-      - '**/hooks.json'
-      - '**/plugin.json'
-      - '**/SKILL.md'
-      - '.agents/**'
-      - '.skillsaw.yaml'
-      - '.github/scripts/**'
-      - '.github/workflows/**'
-      - 'renovate.json'
   workflow_dispatch:
 
 permissions:

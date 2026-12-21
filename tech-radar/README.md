@@ -33,9 +33,9 @@ Scheduled personal tech radar: new features you could use, compromises, lifecycl
 
 First-time setup is split between an interactive terminal (for privileged `†` commands) and a T3 thread, with **`bootstrap lockdown` run last** so schedule creation is never blocked by `dontAsk` rules:
 
-1. **Terminal — Initialize directories, DB, app copy, hourly job, and baseline inventory:**
+1. **Terminal — Initialize directories, DB, app copy, hourly job, and baseline inventory** (replace `VERSION` with the installed plugin version):
    ```bash
-   uv run --script --locked --isolated ~/.claude/plugins/cache/personal-claude-marketplace/tech-radar/0.1.0/skills/radar/scripts/radar.py bootstrap init --channel cli
+   uv run --script --locked --isolated ~/.claude/plugins/cache/personal-claude-marketplace/tech-radar/VERSION/skills/radar/scripts/radar.py bootstrap init --channel cli
    ```
    This creates `~/.local/share/tech-radar` (`0700`), `~/.local/share/tech-radar-run` (`0700`), `~/SynologyDrive/ActiveProjects/personal/tech-radar-data` (`0700`), and `~/.local/state/tech-radar` (`0700`); initializes `radar.db` (`0600`); writes `TASTE_PROFILE.md` and `WATCHLIST.md` templates; writes `~/.local/share/tech-radar-run/RADAR_CMD` (using bare `uv run --script --locked --isolated ...`); syncs the verified app copy (`app sync`) and installs the hourly `launchd` agent (`launchd install`); runs `collect --inventory-only`; and writes `~/.local/share/tech-radar-run/runs/bootstrap/interview-context.json` (containing public names and `private-project-N` aliases only).
 2. **T3 Thread — Run `/tech-radar:radar bootstrap`:**

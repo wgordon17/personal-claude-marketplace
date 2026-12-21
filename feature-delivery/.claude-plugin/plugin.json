@@ -1,7 +1,7 @@
 {
   "name": "feature-delivery",
   "description": "Feature delivery across T3 Code threads: one orchestrator, single-cycle worker threads, a tracker thread and an end-to-end test thread, backed by a state and gate CLI",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "author": {
     "name": "wgordon17"
   }

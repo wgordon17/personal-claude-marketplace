@@ -350,7 +350,7 @@ class LiveTransport:
         for ip_str in resolved_ips:
             validate_ip(ip_str)
 
-        req_headers = {"User-Agent": "tech-radar/0.1.0", **dict(headers)}
+        req_headers = {"User-Agent": "tech-radar", **dict(headers)}
         norm_method = method.upper()
         max_attempts = 2 if norm_method in ("GET", "HEAD") else 1
 
