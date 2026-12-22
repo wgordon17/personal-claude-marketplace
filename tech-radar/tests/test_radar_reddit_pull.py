@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import io
 import json
+import re
+import shutil
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import pytest
+import radar_pep723
 import reddit_pull
 from tech_radar import context, http, procs, sources
 from tech_radar.sources import community
@@ -21,19 +25,84 @@ REDDIT_LOCK = SCRIPTS_DIR / "reddit_pull.py.lock"
 
 
 def test_a_pep723_header_exact_pin_exclude_newer_and_lockfile_exists() -> None:
-    """(a) PEP 723 header pins wafer-py==0.7.14 (exact ==) with exclude-newer, lockfile exists."""
-    assert REDDIT_SCRIPT.is_file()
-    assert REDDIT_LOCK.is_file()
+    """(a) PEP 723 header pins only wafer-py (exact ==) with exclude-newer, lockfile in sync."""
+    assert set(radar_pep723.assert_pinned_and_locked(REDDIT_SCRIPT)) == {"wafer-py"}
+    assert "tech_radar" not in REDDIT_SCRIPT.read_text(encoding="utf-8")
 
+
+@pytest.mark.parametrize(
+    ("old", "new", "error"),
+    [
+        ("{pin}", "wafer-py>={version}", "must be an exact"),
+        ("{pin}", "wafer-py=={version},<99", "must be an exact"),
+        ("{pin}", "wafer-py==0.*", "must be an exact"),
+        ("{pin}", "wafer-py", "must be an exact"),
+        ("{pin}", "wafer-py[browser]=={version}", "must be an exact"),
+        ("{pin}", "wafer-py==0.0.0", "requirements do not match"),
+        ("{cutoff}", "9999-01-01T00:00:00Z", "is in the future"),
+        ("{cutoff}", "2020-01-01T00:00:00", "must carry a UTC offset"),
+        ("{cutoff}", "2020-01-01T00:00:00Z", "cutoff is later than"),
+        ("exclude-newer", "other-key", "must set exclude-newer and nothing else"),
+        (
+            "# [tool.uv]",
+            "# [tool.uv]\n# exclude-newer-package = {{ wafer-py = false }}",
+            "must set exclude-newer and nothing else",
+        ),
+        ("# /// script", "# script", "Missing PEP 723 script block"),
+        ('"{pin}"', "", "No PEP 723 dependencies"),
+    ],
+)
+def test_a_pep723_check_rejects_loosened_or_unsynced_metadata(
+    tmp_path: Path, old: str, new: str, error: str
+) -> None:
+    """(a) The PEP 723 check fails on each loosened pin, bad cutoff, or stale lockfile."""
     text = REDDIT_SCRIPT.read_text(encoding="utf-8")
-    assert "# /// script" in text
-    assert '"wafer-py==0.7.14"' in text
-    assert 'exclude-newer = "2026-12-15T00:00:00Z"' in text
-    assert "tech_radar" not in text
+    version = radar_pep723.assert_pinned_and_locked(REDDIT_SCRIPT)["wafer-py"]
+    cutoff_match = re.search(r'exclude-newer = "([^"]+)"', text)
+    assert cutoff_match is not None
+    values = {"pin": f"wafer-py=={version}", "version": version, "cutoff": cutoff_match[1]}
+    old, new = old.format(**values), new.format(**values)
+    assert text.count(old) == 1
+
+    script = tmp_path / REDDIT_SCRIPT.name
+    script.write_text(text.replace(old, new), encoding="utf-8")
+    shutil.copy(REDDIT_LOCK, tmp_path / REDDIT_LOCK.name)
+    with pytest.raises(AssertionError, match=error):
+        radar_pep723.assert_pinned_and_locked(script)
+
+
+def test_a_pep723_check_rejects_missing_or_wrong_lockfile(tmp_path: Path) -> None:
+    """(a) The PEP 723 check fails without a lockfile, or if it locks another version."""
+    version = radar_pep723.assert_pinned_and_locked(REDDIT_SCRIPT)["wafer-py"]
+    script = Path(shutil.copy(REDDIT_SCRIPT, tmp_path))
+    with pytest.raises(AssertionError, match="Missing reddit_pull.py.lock"):
+        radar_pep723.assert_pinned_and_locked(script)
 
     lock_text = REDDIT_LOCK.read_text(encoding="utf-8")
-    assert 'name = "wafer-py"' in lock_text
-    assert 'version = "0.7.14"' in lock_text
+    entry = f'name = "wafer-py"\nversion = "{version}"'
+    assert lock_text.count(entry) == 1
+    (tmp_path / REDDIT_LOCK.name).write_text(
+        lock_text.replace(entry, 'name = "wafer-py"\nversion = "0.0.0"'), encoding="utf-8"
+    )
+    with pytest.raises(AssertionError, match="does not lock the pinned versions"):
+        radar_pep723.assert_pinned_and_locked(script)
+
+
+def test_a_pep723_cutoff_may_equal_now_but_not_exceed_it(tmp_path: Path) -> None:
+    """(a) The cutoff may equal the current time and be newer than the lockfile's cutoff."""
+    text = REDDIT_SCRIPT.read_text(encoding="utf-8")
+    cutoff_match = re.search(r'exclude-newer = "([^"]+)"', text)
+    assert cutoff_match is not None
+    cutoff = datetime.fromisoformat(cutoff_match[1])
+    radar_pep723.assert_pinned_and_locked(REDDIT_SCRIPT, now=cutoff)
+    with pytest.raises(AssertionError, match="is in the future"):
+        radar_pep723.assert_pinned_and_locked(REDDIT_SCRIPT, now=cutoff - timedelta(seconds=1))
+
+    refreshed = cutoff + timedelta(seconds=1)
+    script = tmp_path / REDDIT_SCRIPT.name
+    script.write_text(text.replace(cutoff_match[1], refreshed.isoformat()), encoding="utf-8")
+    shutil.copy(REDDIT_LOCK, tmp_path / REDDIT_LOCK.name)
+    radar_pep723.assert_pinned_and_locked(script, now=refreshed)
 
 
 def test_b_reddit_top_invokes_procs_run_with_timeout_600_and_minimal_env(

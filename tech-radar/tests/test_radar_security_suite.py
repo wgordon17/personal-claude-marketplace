@@ -29,6 +29,7 @@ for _p in (str(_SCRIPTS_DIR), str(_TESTS_DIR)):
         sys.path.insert(0, _p)
 
 import radar_db_builder  # noqa: E402
+import radar_pep723  # noqa: E402
 from tech_radar import (  # noqa: E402
     bootstrap,
     brief,
@@ -853,56 +854,19 @@ def test_c_structural_settings_and_skill_allowed_tools(
     assert "Edit" not in skill_tools
 
 
-def _parse_pep723_block(script_path: Path) -> tuple[list[str], str]:
-    text = script_path.read_text(encoding="utf-8")
-    deps_match = re.search(r"^#\s*dependencies\s*=\s*(\[[^\n]+\])", text, flags=re.MULTILINE)
-    assert deps_match is not None, f"Missing PEP 723 dependencies in {script_path}"
-    deps = json.loads(deps_match.group(1))
-    assert isinstance(deps, list) and len(deps) >= 1
-
-    excl_match = re.search(
-        r'^#\s*exclude-newer\s*=\s*"([^"]+)"',
-        text,
-        flags=re.MULTILINE,
-    )
-    assert excl_match is not None, f"Missing PEP 723 exclude-newer in {script_path}"
-    return [str(d) for d in deps], excl_match.group(1)
-
-
 def test_d_script_dependencies_locks_and_isolation(
     replay_http: Callable[..., http.ReplayHttp],
     replay_gh: Callable[..., procs.ReplayProcs],
     replay_procs: Callable[..., procs.ReplayProcs],
 ) -> None:
-    """`S/radar.py` and `S/reddit_pull.py` deps all `==`, `exclude-newer` set,
-    `S/radar.py.lock` and `S/reddit_pull.py.lock` exist, `reddit_pull.py` imports nothing from
+    """`S/radar.py` and `S/reddit_pull.py` deps all `==`, `exclude-newer` set and not in the
+    future, both lockfiles in sync with their scripts, `reddit_pull.py` imports nothing from
     `tech_radar` and is invoked with `timeout=600` and minimal env keys.
     """
-    radar_py = _SCRIPTS_DIR / "radar.py"
-    radar_lock = _SCRIPTS_DIR / "radar.py.lock"
     reddit_py = _SCRIPTS_DIR / "reddit_pull.py"
-    reddit_lock = _SCRIPTS_DIR / "reddit_pull.py.lock"
 
-    assert radar_py.is_file()
-    assert radar_lock.is_file() and radar_lock.stat().st_size > 0
-    assert reddit_py.is_file()
-    assert reddit_lock.is_file() and reddit_lock.stat().st_size > 0
-
-    for script in (radar_py, reddit_py):
-        deps, exclude_newer = _parse_pep723_block(script)
-        for dep in deps:
-            assert "==" in dep, f"Dependency {dep!r} in {script.name} must use exact '==' pin"
-            pkg_part, ver_part = dep.split("==", 1)
-            assert pkg_part.strip() and ver_part.strip()
-            assert "[" not in pkg_part, f"Unexpected extras in {dep!r} ({script.name})"
-        # exclude-newer must be valid ISO date at or before the lock refresh cutoff
-        excl_dt = datetime.fromisoformat(exclude_newer)
-        if excl_dt.tzinfo is None:
-            excl_dt = excl_dt.replace(tzinfo=UTC)
-        assert excl_dt <= datetime(2026, 12, 16, tzinfo=UTC)
-
-    reddit_deps, _ = _parse_pep723_block(reddit_py)
-    assert reddit_deps == ["wafer-py==0.7.14"]
+    radar_pep723.assert_pinned_and_locked(_SCRIPTS_DIR / "radar.py")
+    assert set(radar_pep723.assert_pinned_and_locked(reddit_py)) == {"wafer-py"}
 
     # AST check: reddit_pull.py imports nothing from tech_radar
     reddit_src = reddit_py.read_text(encoding="utf-8")
