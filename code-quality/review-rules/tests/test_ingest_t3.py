@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -325,7 +326,9 @@ def test_t3_ingest_retries_three_attempts_on_locked_or_busy(
         src.close()
 
     sleeps: list[float] = []
-    monkeypatch.setattr(t3_mod.time, "sleep", lambda s: sleeps.append(s))
+    # Rebind the module's name rather than time.sleep itself: subprocess polls with the global
+    # time.sleep while reaping the git child that repo resolution spawns.
+    monkeypatch.setattr(t3_mod, "time", SimpleNamespace(sleep=sleeps.append))
 
     # Case 1: fails twice during SELECT on locked/busy OperationalError, succeeds on attempt 3
     attempts = 0
