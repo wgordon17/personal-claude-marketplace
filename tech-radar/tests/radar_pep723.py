@@ -31,8 +31,12 @@ def assert_pinned_and_locked(script_path: Path, *, now: datetime | None = None) 
         pins[match["name"]] = match["version"]
     assert pins, f"No PEP 723 dependencies in {script_path.name}"
 
-    exclude_newer = meta.get("tool", {}).get("uv", {}).get("exclude-newer")
-    assert isinstance(exclude_newer, str), f"Missing exclude-newer in {script_path.name}"
+    # Other uv settings can exempt a package from the cutoff or change where it comes from.
+    uv_settings = meta.get("tool", {}).get("uv", {})
+    assert set(uv_settings) == {"exclude-newer"}, (
+        f"[tool.uv] in {script_path.name} must set exclude-newer and nothing else"
+    )
+    exclude_newer = uv_settings["exclude-newer"]
     cutoff = datetime.fromisoformat(exclude_newer)
     assert cutoff.tzinfo is not None, f"exclude-newer {exclude_newer!r} must carry a UTC offset"
     # A future cutoff excludes nothing, so later uploads could enter the next lock unreviewed.
@@ -41,7 +45,9 @@ def assert_pinned_and_locked(script_path: Path, *, now: datetime | None = None) 
     lock_path = script_path.with_name(f"{script_path.name}.lock")
     assert lock_path.is_file(), f"Missing {lock_path.name}"
     lock = tomllib.loads(lock_path.read_text(encoding="utf-8"))
-    assert lock["options"]["exclude-newer"] == exclude_newer, f"{lock_path.name} cutoff is stale"
+    # `uv lock` keeps the older cutoff when a refresh does not change the resolution.
+    lock_cutoff = datetime.fromisoformat(lock["options"]["exclude-newer"])
+    assert lock_cutoff <= cutoff, f"{lock_path.name} cutoff is later than {script_path.name}"
     requirements = {r["name"]: r.get("specifier") for r in lock["manifest"]["requirements"]}
     assert requirements == {name: f"=={version}" for name, version in pins.items()}, (
         f"{lock_path.name} requirements do not match {script_path.name}"
