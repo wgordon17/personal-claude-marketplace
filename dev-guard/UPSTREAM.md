@@ -5,8 +5,8 @@
 | **Source repo** | [JetBrains/benjamin-plus-skill](https://github.com/JetBrains/benjamin-plus-skill) |
 | **Source path** | `injected-instruction.md` |
 | **License** | MIT |
-| **Vendored SHA** | `b9c4ba62df2e1d946218932ef8016bced0d972b1` |
-| **Last synced** | `2026-08-19` |
+| **Vendored SHA** | `0f7b2df6887d18afb73e60b3a696e765e86eea5b` |
+| **Last synced** | `2026-12-22` |
 
 This file is updated automatically by the `sync-token-efficiency` GitHub Actions workflow.
 
