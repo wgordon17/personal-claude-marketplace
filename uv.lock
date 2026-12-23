@@ -570,15 +570,15 @@ llm = [
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "defusedxml", specifier = ">=0.7.1" },
-    { name = "pyright", specifier = ">=1.1.408" },
-    { name = "pytest", specifier = ">=8" },
-    { name = "pytest-xdist", specifier = ">=3" },
-    { name = "pyyaml", specifier = ">=6.0.2" },
-    { name = "ruff", specifier = ">=0.9" },
-    { name = "tomli-w", specifier = ">=1.1.0" },
+    { name = "defusedxml", specifier = "==0.7.1" },
+    { name = "pyright", specifier = "==1.1.414" },
+    { name = "pytest", specifier = "==9.2.0" },
+    { name = "pytest-xdist", specifier = "==3.9.0" },
+    { name = "pyyaml", specifier = "==6.0.5" },
+    { name = "ruff", specifier = "==0.17.8" },
+    { name = "tomli-w", specifier = "==1.2.0" },
 ]
-llm = [{ name = "anthropic", extras = ["vertex"], specifier = ">=0.59.0" }]
+llm = [{ name = "anthropic", extras = ["vertex"], specifier = "==2.23.0" }]
 
 [[package]]
 name = "pluggy"

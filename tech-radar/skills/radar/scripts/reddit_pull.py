@@ -1,8 +1,8 @@
 # /// script
 # requires-python = ">=3.13"
-# dependencies = ["wafer-py==0.7.14"]
+# dependencies = ["wafer-py==0.7.22"]
 # [tool.uv]
-# exclude-newer = "2026-12-15T00:00:00Z"
+# exclude-newer = "2026-12-23T01:33:41Z"
 # ///
 """Isolated PEP 723 Reddit top-posts puller using wafer-py."""
 

@@ -23,10 +23,10 @@ packages = ["src/standup_tool"]
 
 [dependency-groups]
 dev = [
-    "pytest>=8",
+    "pytest==9.2.0",
     "pytest-cov",
     "ruff",
-    "pyright>=1.1.408",
+    "pyright==1.1.414",
 ]
 
 [tool.pytest.ini_options]
