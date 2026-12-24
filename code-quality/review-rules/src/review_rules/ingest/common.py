@@ -683,6 +683,22 @@ def _apply_redecision_update(
                 (ev.text, ev.text_sha256, ev.thread_state, ev.ts, target_id),
             )
         conn.execute("DELETE FROM event_labels WHERE event_id = ?", (target_id,))
+        # In-flight label results describe the old text: detach the event so they are
+        # discarded at collection and the event is immediately eligible for labelling.
+        conn.execute(
+            """
+            UPDATE classify_requests
+            SET item_ids = (
+                SELECT json_group_array(value) FROM json_each(item_ids) WHERE value != ?
+            )
+            WHERE json_valid(item_ids) AND instr(item_ids, ?) > 0
+              AND batch_id IN (
+                  SELECT batch_id FROM classify_batches
+                  WHERE stage = 'label' AND status IN ('submitted', 'ended')
+              )
+            """,
+            (target_id, target_id),
+        )
         if stats is not None:
             stats.kept += 1
         return "kept"

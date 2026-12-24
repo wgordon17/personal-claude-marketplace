@@ -15,6 +15,7 @@ from review_rules.ingest.common import IngestStats, RepoResolver
 from review_rules.ingest.cursor import ingest_cursor
 from review_rules.ingest.decisions import ingest_decisions
 from review_rules.ingest.github import (
+    GitHubIngestStats,
     ingest_github,
     validate_date_iso,
     validate_repo_slug,
@@ -118,7 +119,7 @@ def _parse_repo_slug(value: str) -> str:
 
 def _cmd_ingest(args: argparse.Namespace) -> int:
     try:
-        run_ingest(
+        results = run_ingest(
             args.target,
             roots=args.root or (),
             since=args.since,
@@ -128,6 +129,9 @@ def _cmd_ingest(args: argparse.Namespace) -> int:
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
+    if any(isinstance(s, GitHubIngestStats) and s.all_repo_searches_failed for s in results):
+        print("error: all GitHub searches failed for the requested repos", file=sys.stderr)
+        return 1
     return 0
 
 

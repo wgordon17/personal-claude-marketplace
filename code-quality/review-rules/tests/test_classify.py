@@ -2434,6 +2434,110 @@ class TestStageBCoverageAndGuards:
         finally:
             conn.close()
 
+    @pytest.mark.parametrize("stop_reason", ["end_turn", "refusal"])
+    @pytest.mark.parametrize("changed_during", ["submit", "in_flight", "stream"])
+    def test_redecision_in_flight_discards_stale_label_results(
+        self,
+        changed_during: str,
+        stop_reason: Literal["end_turn", "refusal"],
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        rules_repo: RulesRepo,
+    ) -> None:
+        _set_env(monkeypatch, tmp_path, rules_repo, config_text=_priced_config())
+        now_dt = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+        conn = db.connect()
+
+        def _decide(native_id: str, text: str, ts: str) -> None:
+            with db.transaction(conn):
+                outcome = ingest_event(
+                    conn,
+                    {
+                        "source": "dev_guard",
+                        "native_id": native_id,
+                        "session_id": "sess-stale",
+                        "ts": ts,
+                        "repo": "example-org/alpha-app",
+                        "author_class": "owner",
+                        "kind": "decision",
+                        "text": text,
+                    },
+                    allow_redecision=True,
+                )
+            assert outcome == "kept"
+
+        try:
+            _decide("dg-changed", "Defer", "2026-12-10T10:00:00Z")
+            _decide("dg-same", "Always validate inputs", "2026-12-10T10:00:00Z")
+            ids = {
+                str(r["native_id"]): str(r["event_id"])
+                for r in conn.execute("SELECT native_id, event_id FROM events").fetchall()
+            }
+            changed, same = ids["dg-changed"], ids["dg-same"]
+            fake_client = _FakeAnthropicClient()
+            plan = classify.prepare_label_requests(conn)
+            assert len(plan.requests) == 1
+            req, eids = plan.requests[0]
+            assert set(eids) == {changed, same}
+            create = fake_client.messages.batches.create
+
+            def _create(**kwargs: Any) -> MessageBatch:
+                created = create(**kwargs)
+                if changed_during == "submit":
+                    _decide("dg-changed", "Fix", "2026-12-11T10:00:00Z")
+                return created
+
+            monkeypatch.setattr(fake_client.messages.batches, "create", _create)
+            (bid,) = classify._submit_batches(
+                conn, fake_client, plan, classify.STAGE_A_PROMPT_VERSION
+            )
+            response = _build_individual_response(
+                req["custom_id"],
+                stop_reason=stop_reason,
+                blocks=[
+                    {
+                        "type": "text",
+                        "payload": {
+                            "labels": [
+                                {
+                                    "event_id": eid,
+                                    "label": "correction",
+                                    "lesson": "Lesson from submitted text",
+                                    "languages": [],
+                                    "paths": [],
+                                    "confidence": 0.9,
+                                }
+                                for eid in eids
+                            ]
+                        },
+                    }
+                ],
+            )
+
+            def _stream(_batch_id: str) -> Iterator[MessageBatchIndividualResponse]:
+                if changed_during == "stream":
+                    _decide("dg-changed", "Fix", "2026-12-11T10:00:00Z")
+                yield response
+
+            if changed_during == "in_flight":
+                _decide("dg-changed", "Fix", "2026-12-11T10:00:00Z")
+            fake_client.messages.batches.batches[bid] = _make_batch(bid, created_at=now_dt)
+            monkeypatch.setattr(fake_client.messages.batches, "results", _stream)
+            summary = classify.collect_batches(
+                conn, repo_path=rules_repo.path, client=fake_client, now_fn=lambda: now_dt
+            )
+            assert summary.batches_collected == 1
+
+            labelled = {
+                str(r["event_id"]): str(r["label"])
+                for r in conn.execute("SELECT event_id, label FROM event_labels").fetchall()
+            }
+            assert labelled == {same: "correction" if stop_reason == "end_turn" else "skipped"}
+            next_plan = classify.prepare_label_requests(conn)
+            assert [eid for _req, eids in next_plan.requests for eid in eids] == [changed]
+        finally:
+            conn.close()
+
     @pytest.mark.parametrize("stop_reason", ["refusal", "max_tokens"])
     def test_stage_b_rejected_succeeded_response_marked_collected_no_rebill(
         self,
@@ -2609,6 +2713,79 @@ class TestStageBCoverageAndGuards:
             )
             queued_eids = {eid for _req, eids in next_plan.requests for eid in eids}
             assert queued_eids == {"ev-9400000000000003", "ev-9400000000000004"}
+        finally:
+            conn.close()
+
+    @pytest.mark.parametrize("legacy_ids", [False, True])
+    @pytest.mark.parametrize("result_type", ["canceled", "expired", "errored"])
+    def test_stage_b_failed_bucket_retries_when_sibling_bucket_shares_events(
+        self,
+        legacy_ids: bool,
+        result_type: str,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        rules_repo: RulesRepo,
+    ) -> None:
+        _set_env(monkeypatch, tmp_path, rules_repo, config_text=_priced_config())
+        now_dt = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+        fake_client = _FakeAnthropicClient()
+        conn = db.connect()
+
+        def _prepare() -> dict[str, str]:
+            """Return {bucket language: custom_id} for the next plan."""
+            plan = classify.prepare_synthesize_requests(
+                conn, repo_path=rules_repo.path, now_fn=lambda: now_dt
+            )
+            if plan.requests:
+                classify._submit_batches(conn, fake_client, plan, classify.STAGE_B_PROMPT_VERSION)
+            by_lang: dict[str, str] = {}
+            for req, _eids in plan.requests:
+                match = re.search(r"bucket=\S+:(\w+)>>>", json.dumps(req["params"]))
+                assert match is not None
+                by_lang[match.group(1)] = req["custom_id"]
+            return by_lang
+
+        def _collect(outcomes: dict[str, str]) -> None:
+            (bid,) = classify._in_flight_batch_ids(conn, "synthesize")
+            fake_client.messages.batches.batches[bid] = _make_batch(bid, created_at=now_dt)
+            fake_client.messages.batches.results_map[bid] = [
+                _build_individual_response(
+                    cid,
+                    result_type=outcome,
+                    blocks=[{"type": "text", "payload": {"rules": []}}],
+                )
+                for cid, outcome in outcomes.items()
+            ]
+            summary = classify.collect_batches(
+                conn, repo_path=rules_repo.path, client=fake_client, now_fn=lambda: now_dt
+            )
+            assert summary.batches_collected == 1
+
+        try:
+            for idx in (1, 2):
+                eid = f"ev-970000000000000{idx}"
+                _insert_event(conn, event_id=eid, session_id=f"sess-shared-{idx}")
+                _insert_label(conn, event_id=eid, languages=["python", "go"])
+
+            first = _prepare()
+            assert set(first) == {"python", "go"}
+            if legacy_ids:
+                # Batch submitted before custom_id carried the bucket key.
+                with db.transaction(conn):
+                    for lang, cid in first.items():
+                        conn.execute(
+                            "UPDATE classify_requests SET custom_id = ? WHERE custom_id = ?",
+                            (f"s-legacy-{lang}", cid),
+                        )
+                first = {lang: f"s-legacy-{lang}" for lang in first}
+            _collect({first["python"]: "succeeded", first["go"]: result_type})
+
+            retry = _prepare()
+            # Legacy rows cannot say which bucket failed, so both sharing buckets retry once.
+            assert set(retry) == ({"python", "go"} if legacy_ids else {"go"})
+            _collect(dict.fromkeys(retry.values(), "succeeded"))
+
+            assert _prepare() == {}
         finally:
             conn.close()
 

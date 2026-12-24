@@ -2237,7 +2237,7 @@ def test_transient_anchor_error_blocks_watermark_and_preserves_verified_state(
                 conn,
                 "github",
                 "c_anchor_err",
-                json.dumps({"anchor_gone_at_merge": None}, separators=(",", ":")),
+                json.dumps({**st3, "anchor_gone_at_merge": None}, separators=(",", ":")),
             )
         )
         assert preserved["anchor_gone_at_merge"] is True
@@ -2692,6 +2692,212 @@ def test_store_reingest_merged_pr_reuses_false_anchor_without_fetch(
 def test_extract_diff_hunk_anchor_skips_trailing_blank_added_line() -> None:
     hunk = "@@ -1,2 +1,4 @@\n def f():\n+    return compute()\n+   \n+"
     assert _extract_diff_hunk_anchor(hunk) == "return compute()"
+
+
+@pytest.mark.parametrize(
+    ("hunk", "expected"),
+    [
+        ("@@ -1,2 +1,3 @@\n+    unrelated()\n     return target()", "return target()"),
+        ("@@ -1,1 +1,2 @@\n     keep()\n+    added()", "added()"),
+        # A deleted line has no counterpart in the merged file, so it cannot be an anchor.
+        ("@@ -1,2 +1,2 @@\n+    unrelated()\n-    deleted()", None),
+        # A blank context line has no usable anchor; never borrow a neighbouring line.
+        ("@@ -1,1 +1,2 @@\n+    unrelated()\n ", None),
+        ("@@ -1,1 +1,3 @@\n+    unrelated()\n \n+", None),
+        ("@@ -1,1 +1,2 @@\n     keep()\n+", None),
+        ("@@ -1,1 +1,1 @@\n+    added()\n\\ No newline at end of file", "added()"),
+    ],
+)
+def test_extract_diff_hunk_anchor_uses_commented_line(hunk: str, expected: str | None) -> None:
+    assert _extract_diff_hunk_anchor(hunk) == expected
+
+
+def test_store_context_line_comment_survives_unrelated_added_line_removal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _setup_store(tmp_path, monkeypatch)
+    pr = _make_pr_payload(
+        number=57,
+        merged=True,
+        merge_commit=_MERGE_SHA_1,
+        threads=[
+            _make_thread(
+                "PRRT_context",
+                [
+                    _make_comment(
+                        "c_context",
+                        "This return value is wrong.",
+                        author={"__typename": "Bot", "login": "coderabbitai[bot]"},
+                        diff_hunk="@@ -1,2 +1,3 @@\n+    unrelated()\n     return target()",
+                    )
+                ],
+                path="src/widgets/context.py",
+            )
+        ],
+    )
+    endpoint = f"repos/acme-org/widget-api/contents/src/widgets/context.py?ref={_MERGE_SHA_1}"
+    _install_fake_gh(
+        tmp_path,
+        monkeypatch,
+        {
+            "searches": {
+                "acme-org|--author": {"stdout": [_search_item("acme-org/widget-api", 57)]},
+            },
+            "graphql": {"initial|acme-org/widget-api#57": {"stdout": pr}},
+            "rest": {endpoint: _http_response(200, "OK", "def f():\n    return target()\n")},
+        },
+    )
+    conn = db.connect()
+    try:
+        ingest_github(conn, config={"github_orgs": ["acme-org"]}, now_fn=lambda: _FIXED_NOW)
+        state = json.loads(conn.execute("SELECT thread_state FROM events").fetchone()[0])
+    finally:
+        conn.close()
+
+    assert state["anchor"] == "return target()"
+    assert state["anchor_gone_at_merge"] is False
+
+
+def test_transient_error_does_not_copy_result_from_different_anchor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _setup_store(tmp_path, monkeypatch)
+    pr = _make_pr_payload(
+        number=59,
+        merged=True,
+        merge_commit=_MERGE_SHA_1,
+        threads=[
+            _make_thread(
+                "PRRT_upgrade",
+                [
+                    _make_comment(
+                        "c_upgrade",
+                        "This return value is wrong.",
+                        author={"__typename": "Bot", "login": "coderabbitai[bot]"},
+                        diff_hunk="@@ -1,2 +1,3 @@\n+    unrelated()\n     return target()",
+                    )
+                ],
+                path="src/widgets/up.py",
+            )
+        ],
+    )
+    endpoint = f"repos/acme-org/widget-api/contents/src/widgets/up.py?ref={_MERGE_SHA_1}"
+    _install_fake_gh(
+        tmp_path,
+        monkeypatch,
+        {
+            "searches": {
+                "acme-org|--author": {"stdout": [_search_item("acme-org/widget-api", 59)]},
+            },
+            "graphql": {"initial|acme-org/widget-api#59": {"stdout": pr}},
+            "rest": {
+                endpoint: [
+                    _http_response(500, "Internal Server Error", "transient"),
+                    _http_response(200, "OK", "def f():\n    return target()\n"),
+                ]
+            },
+        },
+    )
+    old_state = {
+        "path": "src/widgets/up.py",
+        "anchor": "unrelated()",
+        "merged": True,
+        "mergeCommit": _MERGE_SHA_1,
+        "anchor_gone_at_merge": True,
+    }
+    results: list[bool | None] = []
+    conn = db.connect()
+    try:
+        with db.transaction(conn):
+            ingest_event(
+                conn,
+                {
+                    "source": "github",
+                    "native_id": "c_upgrade",
+                    "kind": "review_comment",
+                    "text": "This return value is wrong.",
+                    "thread_state": json.dumps(old_state),
+                },
+            )
+        for _ in range(2):
+            ingest_github(conn, config={"github_orgs": ["acme-org"]}, now_fn=lambda: _FIXED_NOW)
+            row = conn.execute("SELECT thread_state FROM events").fetchone()
+            results.append(json.loads(row["thread_state"])["anchor_gone_at_merge"])
+    finally:
+        conn.close()
+
+    assert results == [None, False]
+
+
+@pytest.mark.parametrize(
+    ("bad_items", "expected_code", "expected_errors"),
+    [
+        ([_search_item("acme-org/widget-api", 0)], 1, 3),
+        ([_search_item("bad slug", 1)], 1, 3),
+        ([_search_item("acme-org/widget-api", 0), _search_item("acme-org/widget-api", 60)], 0, 0),
+    ],
+)
+def test_find_cli_explicit_repo_all_results_rejected(
+    bad_items: list[dict[str, Any]],
+    expected_code: int,
+    expected_errors: int,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _setup_store(tmp_path, monkeypatch)
+    _install_fake_gh(
+        tmp_path,
+        monkeypatch,
+        {
+            "searches": {"acme-org/widget-api": {"stdout": bad_items}},
+            "graphql": {"initial": {"stdout": _make_pr_payload(number=60)}},
+        },
+    )
+    code = cli.main(["ingest", "github", "--repo", "acme-org/widget-api"])
+
+    assert code == expected_code
+    assert f"search_errors={expected_errors}" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("ok_searches", "expected_code", "expected_errors"),
+    [
+        ((), 1, 6),
+        (("acme-org/widget-api|--author",), 0, 5),
+        (("acme-org/other|--reviewed-by",), 0, 5),
+    ],
+)
+def test_find_cli_explicit_repo_search_failures(
+    ok_searches: tuple[str, ...],
+    expected_code: int,
+    expected_errors: int,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _setup_store(tmp_path, monkeypatch)
+    failure = {"returncode": 1, "stderr": "HTTP 502"}
+    _install_fake_gh(
+        tmp_path,
+        monkeypatch,
+        {
+            "searches": {
+                "acme-org/widget-api": failure,
+                "acme-org/other": failure,
+                **{key: {"stdout": []} for key in ok_searches},
+            },
+        },
+    )
+
+    code = cli.main(
+        ["ingest", "github", "--repo", "acme-org/widget-api", "--repo", "acme-org/other"]
+    )
+
+    captured = capsys.readouterr()
+    assert code == expected_code
+    assert f"search_errors={expected_errors}" in captured.out
+    assert ("all GitHub searches failed" in captured.err) is (expected_code == 1)
 
 
 def test_search_prs_rate_limit_waits_and_retries_once(

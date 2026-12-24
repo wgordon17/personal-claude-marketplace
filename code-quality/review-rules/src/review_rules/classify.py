@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import errno
+import hashlib
 import json
 import math
 import os
@@ -16,7 +17,7 @@ import sys
 import time
 import unicodedata
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
@@ -83,6 +84,7 @@ STAGE_B_CHUNK_SIZE = 150
 STAGE_B_WINDOW_DAYS = 180
 
 CUSTOM_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
+_SYNTH_CUSTOM_ID_RE = re.compile(r"s-([0-9a-f]{16})-[0-9a-f]{12}")
 VALID_LANGUAGES: tuple[str, ...] = tuple(
     sorted(set(select.LANGUAGE_EXTENSIONS.values()) | {"docker", "make"})
 )
@@ -211,6 +213,8 @@ class PreparedPlan:
     est_output_tokens: int
     dropped_redaction_ids: tuple[str, ...] = ()
     bucket_count: int = 0
+    # Label stage: event_id -> (ts, text) the requests were rendered from.
+    event_versions: Mapping[str, tuple[Any, Any]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -696,6 +700,11 @@ def prepare_label_requests(
         est_input_tokens=est_in,
         est_output_tokens=est_out,
         dropped_redaction_ids=tuple(dropped_ids),
+        event_versions={
+            str(r["event_id"]): (r["ts"], r["text"])
+            for entries in partitions.values()
+            for r, _ in entries
+        },
     )
 
 
@@ -795,6 +804,21 @@ def _batch_expiry_reason(batch: MessageBatch | Any, now: datetime) -> str | None
     return None
 
 
+def _changed_event_ids(conn: sqlite3.Connection, plan: PreparedPlan) -> set[str]:
+    """Return planned label events that were re-ingested since the plan was prepared."""
+    if not plan.event_versions:
+        return set()
+    rows = conn.execute(
+        "SELECT event_id, ts, text FROM events WHERE event_id IN (SELECT value FROM json_each(?))",
+        (json.dumps(list(plan.event_versions)),),
+    ).fetchall()
+    return {
+        str(r["event_id"])
+        for r in rows
+        if (r["ts"], r["text"]) != plan.event_versions[str(r["event_id"])]
+    }
+
+
 def _submit_batches(
     conn: sqlite3.Connection,
     api_client: Any,
@@ -810,13 +834,20 @@ def _submit_batches(
         submitted_at = (
             created_dt.strftime("%Y-%m-%dT%H:%M:%SZ") if created_dt is not None else utc_now_iso()
         )
-        req_rows = [
-            (batch_id, req["custom_id"], json.dumps(item_ids)) for req, item_ids in batch_items
-        ]
         try:
             for attempt in range(len(_DB_RETRY_BACKOFFS) + 1):
                 try:
                     with db.transaction(conn):
+                        # Re-ingest before this row exists cannot detach the event itself.
+                        changed = _changed_event_ids(conn, plan)
+                        req_rows = [
+                            (
+                                batch_id,
+                                req["custom_id"],
+                                json.dumps([eid for eid in item_ids if eid not in changed]),
+                            )
+                            for req, item_ids in batch_items
+                        ]
                         conn.execute(
                             """
                             INSERT INTO classify_batches (
@@ -1085,6 +1116,11 @@ def _collect_label_batch(
         if upd.rowcount == 0:
             return 0, 0, 0, 0, 0, False
 
+        # Re-ingest may have detached events whose text changed while results were streaming.
+        current_ids = {eid for eids in _load_request_map(conn, batch_id).values() for eid in eids}
+        label_rows = [row_vals for row_vals in label_rows if row_vals[0] in current_ids]
+        skipped_ids = [eid for eid in skipped_ids if eid in current_ids]
+
         for row_vals in label_rows:
             cur = conn.execute(
                 """
@@ -1167,17 +1203,31 @@ def _load_existing_rule_index(repo_path: Path, *, fetch: bool = True) -> _Existi
     )
 
 
-def _load_max_collected_synth_submitted(conn: sqlite3.Connection) -> dict[str, datetime]:
+def _synth_bucket_key(bucket_label: str) -> str:
+    return hashlib.sha256(bucket_label.encode("utf-8")).hexdigest()[:16]
+
+
+def _load_max_collected_synth_submitted(
+    conn: sqlite3.Connection,
+) -> dict[tuple[str | None, str], datetime]:
+    """Map (bucket key, event_id) to its latest collected submission.
+
+    The bucket key is None for requests submitted before custom_id carried it; those
+    count for every bucket so that upgrading does not re-bill collected lessons (events
+    shared with a failed request are removed from them at collection).
+    """
     rows = conn.execute(
         """
-        SELECT cb.submitted_at, cr.item_ids
+        SELECT cb.submitted_at, cr.custom_id, cr.item_ids
         FROM classify_batches cb
         JOIN classify_requests cr ON cr.batch_id = cb.batch_id
         WHERE cb.stage = 'synthesize' AND cb.status = 'collected'
         """
     ).fetchall()
-    out: dict[str, datetime] = {}
+    out: dict[tuple[str | None, str], datetime] = {}
     for row in rows:
+        match = _SYNTH_CUSTOM_ID_RE.fullmatch(str(row["custom_id"]))
+        bucket_key = match.group(1) if match is not None else None
         dt = parse_utc_timestamp(str(row["submitted_at"]))
         if dt is None:
             continue
@@ -1190,10 +1240,22 @@ def _load_max_collected_synth_submitted(conn: sqlite3.Connection) -> dict[str, d
         for eid in parsed:
             if not isinstance(eid, str):
                 continue
-            prev = out.get(eid)
+            prev = out.get((bucket_key, eid))
             if prev is None or dt > prev:
-                out[eid] = dt
+                out[(bucket_key, eid)] = dt
     return out
+
+
+def _is_new_or_relabeled(
+    row: Mapping[str, Any],
+    bucket_key: str,
+    max_prev_submitted: Mapping[tuple[str | None, str], datetime],
+) -> bool:
+    eid = str(row["event_id"])
+    prev = [
+        dt for key in (bucket_key, None) if (dt := max_prev_submitted.get((key, eid))) is not None
+    ]
+    return not prev or (row["_labeled_dt"] is not None and row["_labeled_dt"] > max(prev))
 
 
 def _render_stage_b_user_text(
@@ -1327,7 +1389,7 @@ def _build_bucket_requests(
     bucket_requests: list[tuple[Request, list[str]]] = []
     for chunk in qualifying_chunks:
         nonce = secrets.token_hex(6)
-        custom_id = f"s-{secrets.token_hex(6)}"
+        custom_id = f"s-{_synth_bucket_key(bucket_label)}-{secrets.token_hex(6)}"
         user_text = _render_stage_b_user_text(
             bucket_label,
             chunk,
@@ -1427,17 +1489,18 @@ def prepare_synthesize_requests(
         if not qualifying_chunks:
             continue
 
-        submittable = [r for chunk in qualifying_chunks for r in chunk]
+        bucket_label = f"{repo_key}:{lang}"
+        bucket_key = _synth_bucket_key(bucket_label)
         has_new_or_relabeled = any(
-            (eid := str(r["event_id"])) not in max_prev_submitted
-            or (r["_labeled_dt"] is not None and r["_labeled_dt"] > max_prev_submitted[eid])
-            for r in submittable
+            _is_new_or_relabeled(r, bucket_key, max_prev_submitted)
+            for chunk in qualifying_chunks
+            for r in chunk
         )
         if not has_new_or_relabeled:
             continue
 
         bucket_reqs = _build_bucket_requests(
-            f"{repo_key}:{lang}",
+            bucket_label,
             qualifying_chunks,
             system=system,
             existing_lines=existing_lines,
@@ -1783,6 +1846,24 @@ def _finalize_synthesize_batch(
                     f"WHERE batch_id = ? AND custom_id IN ({placeholders})",
                     (batch_id, *chunk),
                 )
+            # Requests without a bucket key count for every bucket, so a succeeded one must
+            # not cover events it shares with a failed one: the failed bucket is unknown.
+            failed_ids = {
+                eid
+                for cid in failed_cids
+                if _SYNTH_CUSTOM_ID_RE.fullmatch(cid) is None
+                for eid in request_map[cid]
+            }
+            for cid in succeeded_cids:
+                if _SYNTH_CUSTOM_ID_RE.fullmatch(cid) is None and not failed_ids.isdisjoint(
+                    request_map[cid]
+                ):
+                    kept_ids = [eid for eid in request_map[cid] if eid not in failed_ids]
+                    conn.execute(
+                        "UPDATE classify_requests SET item_ids = ? "
+                        "WHERE batch_id = ? AND custom_id = ?",
+                        (json.dumps(kept_ids), batch_id, cid),
+                    )
     return True
 
 
