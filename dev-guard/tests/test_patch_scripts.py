@@ -657,6 +657,28 @@ class TestCheckDrawioSyncScript:
             res.stderr
         )
 
+    @pytest.mark.parametrize(
+        "raw_bytes",
+        [
+            pytest.param(b"hello \xff world\n", id="invalid-byte"),
+            pytest.param(b"truncated \xe2\x80", id="truncated-multibyte"),
+            pytest.param(b"overlong \xc0\xaf\n", id="overlong-utf8"),
+            pytest.param(b"surrogate \xed\xa0\x80\n", id="utf8-surrogate"),
+            pytest.param("safe text\u200bmore text\n".encode("utf-16"), id="utf16-with-zwsp"),
+            pytest.param(
+                b"\xfe\xff" + "safe text\u202emore text\n".encode("utf-16-be"),
+                id="utf16be-with-bidi",
+            ),
+        ],
+    )
+    def test_check_unicode_fails_closed_on_invalid_utf8(self, tmp_path, raw_bytes):
+        malformed = tmp_path / "malformed.md"
+        malformed.write_bytes(raw_bytes)
+        res = _run_script(CHECK_DRAWIO_SYNC_SCRIPT, "check-unicode", str(malformed))
+        assert res.returncode == 2
+        assert "::error::" in res.stderr
+        assert "Unicode safety check failed" in res.stderr
+
     def test_check_size_boundaries(self, tmp_path):
         local = tmp_path / "local.md"
         new = tmp_path / "new.md"

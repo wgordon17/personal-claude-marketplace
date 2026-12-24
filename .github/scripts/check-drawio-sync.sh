@@ -20,17 +20,30 @@ case "$CMD" in
     perl -e '
       use strict;
       use warnings;
-      open my $fh, "<:encoding(UTF-8)", $ARGV[0] or do {
+      use Encode qw(decode FB_CROAK);
+      open my $fh, "<:raw", $ARGV[0] or do {
         warn "open $ARGV[0]: $!\n";
         exit 2;
       };
-      while (<$fh>) {
-        if (/[\x{061C}\x{200B}-\x{200F}\x{202A}-\x{202E}\x{2060}\x{2066}-\x{2069}\x{FE00}-\x{FE0F}\x{FEFF}\x{E0000}-\x{E007F}\x{E0100}-\x{E01EF}]/) {
-          close $fh;
-          exit 1;
-        }
-      }
+      local $/;
+      $! = 0;
+      my $raw = <$fh>;
       close $fh;
+      if (!defined $raw) {
+        if ($!) {
+          warn "read $ARGV[0]: $!\n";
+          exit 2;
+        }
+        $raw = "";
+      }
+      my $text = eval { decode("UTF-8", $raw, FB_CROAK) };
+      if ($@) {
+        warn "invalid UTF-8 in $ARGV[0]: $@";
+        exit 2;
+      }
+      if ($text =~ /[\x{061C}\x{200B}-\x{200F}\x{202A}-\x{202E}\x{2060}\x{2066}-\x{2069}\x{FE00}-\x{FE0F}\x{FEFF}\x{E0000}-\x{E007F}\x{E0100}-\x{E01EF}]/) {
+        exit 1;
+      }
       exit 0;
     ' -- "$FILE"
     status=$?
