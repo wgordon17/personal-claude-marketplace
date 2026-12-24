@@ -32,7 +32,7 @@ from anthropic.types.messages.message_batch_request_counts import MessageBatchRe
 from anthropic.types.shared import APIErrorObject, ErrorResponse
 
 from review_rules import classify, cli, db, ingest, lifecycle, record, rules
-from review_rules.ingest.common import ingest_event
+from review_rules.ingest.common import ingest_event, update_edited_text
 from tests.conftest import RulesRepo
 
 _FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures" / "classify"
@@ -2535,6 +2535,58 @@ class TestStageBCoverageAndGuards:
             assert labelled == {same: "correction" if stop_reason == "end_turn" else "skipped"}
             next_plan = classify.prepare_label_requests(conn)
             assert [eid for _req, eids in next_plan.requests for eid in eids] == [changed]
+        finally:
+            conn.close()
+
+    @pytest.mark.parametrize("with_submittable", [False, True])
+    @pytest.mark.parametrize("entrypoint", ["label", "refresh"])
+    def test_blank_comment_restored_after_snapshot_is_not_skipped(
+        self,
+        entrypoint: str,
+        with_submittable: bool,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        rules_repo: RulesRepo,
+    ) -> None:
+        _set_env(monkeypatch, tmp_path, rules_repo, config_text=_priced_config())
+        monkeypatch.setattr(ingest, "run_ingest", lambda *_a, **_k: 0)
+        monkeypatch.setattr(record, "merge_check", lambda *_a, **_k: 0)
+        restored, blank, usable = (f"ev-980000000000000{i}" for i in (1, 2, 3))
+        fake_client = _FakeAnthropicClient()
+        prepare = classify.prepare_label_requests
+        conn = db.connect()
+        try:
+            for eid in (restored, blank):
+                _insert_event(conn, event_id=eid, source="github", kind="review_comment", text="")
+            if with_submittable:
+                _insert_event(conn, event_id=usable)
+
+            def _prepare_then_restore(plan_conn: sqlite3.Connection) -> classify.PreparedPlan:
+                plan = prepare(plan_conn)
+                assert set(plan.dropped_redaction_ids) == {restored, blank}
+                with db.transaction(conn):
+                    outcome = update_edited_text(
+                        conn, "github", f"nat-{restored}", "Always validate inputs"
+                    )
+                assert outcome == "kept"
+                return plan
+
+            monkeypatch.setattr(classify, "prepare_label_requests", _prepare_then_restore)
+            if entrypoint == "label":
+                rc = classify.run_label(yes=True, client=fake_client)
+            else:
+                rc = classify.refresh(
+                    confirm="label" if with_submittable else None,
+                    repo_path=rules_repo.path,
+                    client=fake_client,
+                )
+            assert rc == 0
+
+            assert len(fake_client.messages.batches.created_requests) == int(with_submittable)
+            labels = conn.execute("SELECT event_id, label FROM event_labels").fetchall()
+            assert [tuple(r) for r in labels] == [(blank, "skipped")]
+            next_plan = prepare(conn)
+            assert [eid for _req, eids in next_plan.requests for eid in eids] == [restored]
         finally:
             conn.close()
 

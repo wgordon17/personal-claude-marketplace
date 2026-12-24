@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import os
+import sqlite3
 import stat
 import sys
 import time
@@ -24,6 +26,8 @@ from review_rules.ingest.github import (
     _REVIEWS_PAGE_QUERY,
     _THREAD_COMMENTS_PAGE_QUERY,
     _THREADS_PAGE_QUERY,
+    _WALKTHROUGH_MARKERS,
+    GitHubIngestStats,
     _compute_header_wait,
     _extract_diff_hunk_anchor,
     _lookup_persisted_anchor_state,
@@ -1760,7 +1764,7 @@ def test_store_entropy_dropped_diff_hunk_anchor_stores_null(
     assert rest_calls == []
 
 
-def test_store_reingest_updates_only_thread_state(
+def test_store_reingest_updates_edited_text_and_thread_state(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _setup_store(tmp_path, monkeypatch)
@@ -1791,7 +1795,7 @@ def test_store_reingest_updates_only_thread_state(
     thread_node = pr_node["reviewThreads"]["nodes"][0]
     thread_node["isResolved"] = True
     thread_node["resolvedBy"] = {"__typename": "User", "login": "bob-member"}
-    thread_node["comments"]["nodes"][0]["body"] = "Modified body that must NOT overwrite."
+    thread_node["comments"]["nodes"][0]["body"] = "Edited feedback body."
     pr_node["reviews"]["nodes"] = [
         {"author": {"__typename": "User", "login": "bob-member"}, "authorAssociation": "MEMBER"}
     ]
@@ -1840,13 +1844,226 @@ def test_store_reingest_updates_only_thread_state(
 
     assert len(rows) == 1
     after = dict(rows[0])
-    assert after["text"] == before["text"]
+    assert before["text"] == "Original feedback body."
+    assert after["text"] == "Edited feedback body."
     assert after["ingested_at"] == before["ingested_at"]
     after_state = json.loads(after["thread_state"])
     assert after_state["isResolved"] is True
     assert after_state["resolved_by_class"] == "human"
     assert after_state["merged"] is True
     assert after_state["anchor_gone_at_merge"] is True
+
+
+def _seed_label_and_batches(conn: sqlite3.Connection, event_id: str) -> None:
+    """Label the event and reference it from one in-flight and one collected label batch."""
+    with db.transaction(conn):
+        conn.execute(
+            "INSERT INTO event_labels (event_id, label, prompt_version, labeled_at) "
+            "VALUES (?, 'correction', 'v1', '2026-11-19T11:00:00Z')",
+            (event_id,),
+        )
+        for batch_id, status in (("b-live", "submitted"), ("b-done", "collected")):
+            conn.execute(
+                "INSERT INTO classify_batches "
+                "(batch_id, stage, model, prompt_version, submitted_at, status) "
+                "VALUES (?, 'label', 'm', 'v1', '2026-11-19T11:00:00Z', ?)",
+                (batch_id, status),
+            )
+            conn.execute(
+                "INSERT INTO classify_requests (batch_id, custom_id, item_ids) VALUES (?, 'r', ?)",
+                (batch_id, json.dumps([event_id, "ev-other"])),
+            )
+
+
+def _reingest_with_body(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    conn: sqlite3.Connection,
+    *,
+    in_thread: bool,
+    body: str,
+    is_resolved: bool = False,
+) -> GitHubIngestStats:
+    comment = _make_comment(
+        "c_edit", body, author={"__typename": "Bot", "login": "coderabbitai[bot]"}
+    )
+    pr = _make_pr_payload(
+        number=26,
+        threads=[_make_thread("PRRT_edit", [comment], is_resolved=is_resolved)]
+        if in_thread
+        else [],
+        pr_comments=[] if in_thread else [comment],
+    )
+    _install_fake_gh(
+        tmp_path,
+        monkeypatch,
+        {
+            "searches": {
+                "acme-org|--author": {"stdout": [_search_item("acme-org/widget-api", 26)]},
+            },
+            "graphql": {"initial|acme-org/widget-api#26": {"stdout": pr}},
+        },
+    )
+    return ingest_github(
+        conn,
+        config={"github_orgs": ["acme-org"]},
+        now_fn=lambda: _FIXED_NOW,
+        sleep_fn=lambda _s: None,
+    )
+
+
+def _label_state(conn: sqlite3.Connection) -> tuple[int, dict[str, list[str]]]:
+    labels = conn.execute("SELECT COUNT(*) FROM event_labels").fetchone()[0]
+    rows = conn.execute("SELECT batch_id, item_ids FROM classify_requests").fetchall()
+    return labels, {r["batch_id"]: json.loads(r["item_ids"]) for r in rows}
+
+
+@pytest.mark.parametrize("in_thread", [True, False])
+@pytest.mark.parametrize(
+    ("case", "expected_text", "counter"),
+    [
+        ("edited", "Edited feedback.", "comments_kept"),
+        ("empty", "", "comments_dropped"),
+        ("html_only", "", "comments_dropped"),
+        ("redaction_drop", "", "comments_dropped"),
+    ],
+)
+def test_store_reingest_edited_comment_replaces_text_and_discards_labels(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    in_thread: bool,
+    case: str,
+    expected_text: str,
+    counter: str,
+) -> None:
+    _setup_store(tmp_path, monkeypatch)
+    body = {
+        "edited": "Edited feedback.",
+        "empty": "",
+        "html_only": "<!-- nothing left -->",
+        "redaction_drop": _build_runtime_high_entropy_token(),
+    }[case]
+    conn = db.connect()
+    try:
+        _reingest_with_body(
+            tmp_path, monkeypatch, conn, in_thread=in_thread, body="Original feedback."
+        )
+        before = dict(conn.execute("SELECT * FROM events").fetchone())
+        event_id = before["event_id"]
+        _seed_label_and_batches(conn, event_id)
+
+        stats = _reingest_with_body(tmp_path, monkeypatch, conn, in_thread=in_thread, body=body)
+
+        (row,) = conn.execute("SELECT * FROM events").fetchall()
+        assert row["text"] == expected_text
+        assert row["text_sha256"] == hashlib.sha256(expected_text.encode()).hexdigest()
+        assert row["ts"] == before["ts"]
+        assert getattr(stats, counter) == 1
+        assert _label_state(conn) == (
+            0,
+            {"b-live": ["ev-other"], "b-done": [event_id, "ev-other"]},
+        )
+
+        # The edit is applied once: another run with the same body changes nothing.
+        with db.transaction(conn):
+            conn.execute(
+                "INSERT INTO event_labels (event_id, label, prompt_version, labeled_at) "
+                "VALUES (?, 'noise', 'v1', '2026-11-20T11:00:00Z')",
+                (event_id,),
+            )
+        _reingest_with_body(tmp_path, monkeypatch, conn, in_thread=in_thread, body=body)
+        assert _label_state(conn)[0] == 1
+    finally:
+        conn.close()
+
+
+def test_store_reingest_comment_edited_into_walkthrough_clears_text(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _setup_store(tmp_path, monkeypatch)
+    walkthrough = f"{_WALKTHROUGH_MARKERS[0]}\nGenerated summary."
+    conn = db.connect()
+    try:
+        for body in ("Original feedback.", walkthrough):
+            _reingest_with_body(tmp_path, monkeypatch, conn, in_thread=False, body=body)
+        assert [r["text"] for r in conn.execute("SELECT text FROM events")] == [""]
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("in_thread", [True, False])
+def test_store_reingest_unchanged_text_keeps_labels(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, in_thread: bool
+) -> None:
+    _setup_store(tmp_path, monkeypatch)
+    conn = db.connect()
+    try:
+        _reingest_with_body(
+            tmp_path, monkeypatch, conn, in_thread=in_thread, body="Original feedback."
+        )
+        event_id = conn.execute("SELECT event_id FROM events").fetchone()[0]
+        _seed_label_and_batches(conn, event_id)
+        # A whitespace-only difference has the same text_sha256.
+        stats = _reingest_with_body(
+            tmp_path,
+            monkeypatch,
+            conn,
+            in_thread=in_thread,
+            body="Original  feedback.",
+            is_resolved=True,
+        )
+        row = conn.execute("SELECT text, thread_state FROM events").fetchone()
+        assert row["text"] == "Original feedback."
+        assert stats.comments_skipped == 1
+        labels, batches = _label_state(conn)
+        assert labels == 1
+        assert batches["b-live"] == [event_id, "ev-other"]
+        if in_thread:
+            assert json.loads(row["thread_state"])["isResolved"] is True
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("in_thread", [True, False])
+@pytest.mark.parametrize("body", ["Edited GitHub copy.", ""])
+def test_store_reingest_edited_alias_keeps_other_source_text(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, in_thread: bool, body: str
+) -> None:
+    _setup_store(tmp_path, monkeypatch)
+    conn = db.connect()
+    try:
+        with db.transaction(conn):
+            ingest_event(
+                conn,
+                {
+                    "source": "claude_code",
+                    "native_id": "cc-26",
+                    "author_class": "owner",
+                    "kind": "prompt",
+                    "text": "Session copy.",
+                },
+            )
+            event_id = conn.execute("SELECT event_id FROM events").fetchone()[0]
+            conn.execute(
+                "INSERT INTO event_aliases (source, native_id, event_id) "
+                "VALUES ('github', 'c_edit', ?)",
+                (event_id,),
+            )
+        _seed_label_and_batches(conn, event_id)
+
+        _reingest_with_body(
+            tmp_path, monkeypatch, conn, in_thread=in_thread, body=body, is_resolved=True
+        )
+
+        (row,) = conn.execute("SELECT source, text, thread_state FROM events").fetchall()
+        assert (row["source"], row["text"]) == ("claude_code", "Session copy.")
+        labels, batches = _label_state(conn)
+        assert labels == 1
+        assert batches["b-live"] == [event_id, "ev-other"]
+        if in_thread:
+            assert json.loads(row["thread_state"])["isResolved"] is True
+    finally:
+        conn.close()
 
 
 def test_store_github_events_never_merged_with_other_sources(

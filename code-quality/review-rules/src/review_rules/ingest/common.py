@@ -46,6 +46,7 @@ __all__ = [
     "set_file_state",
     "since_to_epoch",
     "stream_incremental_jsonl_lines",
+    "update_edited_text",
     "upsert_thread_state",
     "utc_now_iso",
 ]
@@ -631,6 +632,27 @@ def _lookup_existing_event_id(conn: sqlite3.Connection, source: str, native_id: 
     return str(alias_row["event_id"]) if alias_row is not None else None
 
 
+def _discard_event_labels(conn: sqlite3.Connection, event_id: str) -> None:
+    """Drop labels derived from an event's previous text, including in-flight ones."""
+    conn.execute("DELETE FROM event_labels WHERE event_id = ?", (event_id,))
+    # In-flight label results describe the old text: detach the event so they are
+    # discarded at collection and the event is immediately eligible for labelling.
+    conn.execute(
+        """
+        UPDATE classify_requests
+        SET item_ids = (
+            SELECT json_group_array(value) FROM json_each(item_ids) WHERE value != ?
+        )
+        WHERE json_valid(item_ids) AND instr(item_ids, ?) > 0
+          AND batch_id IN (
+              SELECT batch_id FROM classify_batches
+              WHERE stage = 'label' AND status IN ('submitted', 'ended')
+          )
+        """,
+        (event_id, event_id),
+    )
+
+
 def _apply_redecision_update(
     conn: sqlite3.Connection,
     target_id: str,
@@ -682,23 +704,7 @@ def _apply_redecision_update(
                 """,
                 (ev.text, ev.text_sha256, ev.thread_state, ev.ts, target_id),
             )
-        conn.execute("DELETE FROM event_labels WHERE event_id = ?", (target_id,))
-        # In-flight label results describe the old text: detach the event so they are
-        # discarded at collection and the event is immediately eligible for labelling.
-        conn.execute(
-            """
-            UPDATE classify_requests
-            SET item_ids = (
-                SELECT json_group_array(value) FROM json_each(item_ids) WHERE value != ?
-            )
-            WHERE json_valid(item_ids) AND instr(item_ids, ?) > 0
-              AND batch_id IN (
-                  SELECT batch_id FROM classify_batches
-                  WHERE stage = 'label' AND status IN ('submitted', 'ended')
-              )
-            """,
-            (target_id, target_id),
-        )
+        _discard_event_labels(conn, target_id)
         if stats is not None:
             stats.kept += 1
         return "kept"
@@ -915,6 +921,47 @@ def ingest_event(
             stats.kept += 1
         return "kept"
     return "duplicate"
+
+
+def update_edited_text(
+    conn: sqlite3.Connection,
+    source: str,
+    native_id: str,
+    raw_text: str,
+    *,
+    stats: IngestStats | None = None,
+) -> Literal["kept", "duplicate", "dropped"]:
+    """Store the new text of an edited event and discard labels derived from the old text.
+
+    Returns "duplicate" when nothing changed or when (source, native_id) does not own the
+    event row: an event merged through event_aliases keeps the other source's text. An edit
+    that is empty or dropped by redaction blanks the stored text and returns "dropped"; the
+    row stays because rules may cite its event_id, and blank text is never sent for labelling.
+    """
+    row = conn.execute(
+        "SELECT event_id, text_sha256 FROM events WHERE source = ? AND native_id = ?",
+        (source, native_id),
+    ).fetchone()
+    if row is None:
+        return "duplicate"
+    redacted, hform = redact_and_hash_form(raw_text)
+    text = redacted.text if hform else ""
+    text_sha256 = hashlib.sha256(hform.encode("utf-8")).hexdigest()
+    if text_sha256 == row["text_sha256"]:
+        return "duplicate"
+    event_id = str(row["event_id"])
+    conn.execute(
+        "UPDATE events SET text = ?, text_sha256 = ? WHERE event_id = ?",
+        (text, text_sha256, event_id),
+    )
+    _discard_event_labels(conn, event_id)
+    if text:
+        if stats is not None:
+            stats.kept += 1
+        return "kept"
+    if stats is not None and redacted.action == "drop":
+        stats.dropped_by_redaction += 1
+    return "dropped"
 
 
 def upsert_thread_state(

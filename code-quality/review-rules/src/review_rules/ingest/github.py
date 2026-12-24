@@ -25,6 +25,7 @@ from review_rules.ingest.common import (
     IngestStats,
     RepoResolver,
     ingest_event,
+    update_edited_text,
     upsert_thread_state,
 )
 from review_rules.redact import PRE_SLICE_LIMIT, normalize_hash_whitespace, redact_event
@@ -1512,14 +1513,16 @@ def _process_pr(
                     if prepared.anchor_fetch_err
                     else prepared.thread_state_json
                 )
-                if upsert_thread_state(conn, "github", comment_id, effective_state):
-                    stats.comments_skipped += 1
-                    continue
+                exists = upsert_thread_state(conn, "github", comment_id, effective_state)
                 raw_body = cmt.get("body")
                 if not isinstance(raw_body, str):
                     stats.comments_skipped += 1
                     continue
                 cleaned = clean_comment_body(raw_body)
+                if exists:
+                    outcome = update_edited_text(conn, "github", comment_id, cleaned, stats=stats)
+                    _record_ingest_outcome(stats, outcome)
+                    continue
                 if not cleaned:
                     stats.comments_skipped += 1
                     continue
@@ -1554,10 +1557,14 @@ def _process_pr(
             )
             author_class = _classify_author(author_map, author_assoc, me_lower)
             capped = raw_body[:PRE_SLICE_LIMIT]
-            if author_class in {"coderabbit", "bot"} and _is_walkthrough_comment(capped):
-                stats.comments_skipped += 1
+            is_walkthrough = author_class in {"coderabbit", "bot"} and _is_walkthrough_comment(
+                capped
+            )
+            cleaned = "" if is_walkthrough else clean_comment_body(capped)
+            outcome = update_edited_text(conn, "github", comment_id, cleaned, stats=stats)
+            if outcome != "duplicate":
+                _record_ingest_outcome(stats, outcome)
                 continue
-            cleaned = clean_comment_body(capped)
             if not cleaned:
                 stats.comments_skipped += 1
                 continue

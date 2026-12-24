@@ -213,7 +213,7 @@ class PreparedPlan:
     est_output_tokens: int
     dropped_redaction_ids: tuple[str, ...] = ()
     bucket_count: int = 0
-    # Label stage: event_id -> (ts, text) the requests were rendered from.
+    # Label stage: event_id -> (ts, text) each planned or dropped event was read with.
     event_versions: Mapping[str, tuple[Any, Any]] = field(default_factory=dict)
 
 
@@ -628,6 +628,7 @@ def prepare_label_requests(
         ).fetchall()
 
     dropped_ids: list[str] = []
+    event_versions: dict[str, tuple[Any, Any]] = {}
     partitions: dict[tuple[str, str], list[tuple[Mapping[str, Any], str]]] = {}
 
     for row in rows:
@@ -638,6 +639,7 @@ def prepare_label_requests(
         countable, _strong = lifecycle.classify_evidence_event(row_dict, require_label=False)
         if not countable:
             continue
+        event_versions[event_id] = (row_dict["ts"], row_dict["text"])
         red = redact.redact_event(str(row_dict["text"]))
         if red.action == "drop" or not red.text.strip():
             dropped_ids.append(event_id)
@@ -700,11 +702,7 @@ def prepare_label_requests(
         est_input_tokens=est_in,
         est_output_tokens=est_out,
         dropped_redaction_ids=tuple(dropped_ids),
-        event_versions={
-            str(r["event_id"]): (r["ts"], r["text"])
-            for entries in partitions.values()
-            for r, _ in entries
-        },
+        event_versions=event_versions,
     )
 
 
@@ -817,6 +815,25 @@ def _changed_event_ids(conn: sqlite3.Connection, plan: PreparedPlan) -> set[str]
         for r in rows
         if (r["ts"], r["text"]) != plan.event_versions[str(r["event_id"])]
     }
+
+
+def _write_dropped_event_labels(
+    conn: sqlite3.Connection,
+    plan: PreparedPlan,
+    *,
+    labeled_at: str,
+) -> None:
+    """Mark the plan's unusable events as skipped, except those re-ingested since."""
+    if not plan.dropped_redaction_ids:
+        return
+    with db.transaction(conn):
+        changed = _changed_event_ids(conn, plan)
+        _write_skipped_labels(
+            conn,
+            [eid for eid in plan.dropped_redaction_ids if eid not in changed],
+            prompt_version=STAGE_A_PROMPT_VERSION,
+            labeled_at=labeled_at,
+        )
 
 
 def _submit_batches(
@@ -2223,26 +2240,12 @@ def run_label(
             plan = prepare_label_requests(conn)
             _print_estimate(plan, config, max_cost)
             if not plan.requests:
-                if plan.dropped_redaction_ids:
-                    with db.transaction(conn):
-                        _write_skipped_labels(
-                            conn,
-                            plan.dropped_redaction_ids,
-                            prompt_version=STAGE_A_PROMPT_VERSION,
-                            labeled_at=now_iso,
-                        )
+                _write_dropped_event_labels(conn, plan, labeled_at=now_iso)
                 print("label: no eligible events to submit")
                 return 0
             _check_budget_or_raise(plan, config, max_cost)
             api_client = _make_client(client=client, client_factory=client_factory)
-            if plan.dropped_redaction_ids:
-                with db.transaction(conn):
-                    _write_skipped_labels(
-                        conn,
-                        plan.dropped_redaction_ids,
-                        prompt_version=STAGE_A_PROMPT_VERSION,
-                        labeled_at=now_iso,
-                    )
+            _write_dropped_event_labels(conn, plan, labeled_at=now_iso)
             _submit_batches(conn, api_client, plan, STAGE_A_PROMPT_VERSION)
         finally:
             conn.close()
@@ -2331,14 +2334,7 @@ def refresh(
                 _print_estimate(label_plan, config, max_cost)
                 print("label pending — confirm with --confirm label")
                 return 0
-            if label_plan.dropped_redaction_ids:
-                with db.transaction(conn):
-                    _write_skipped_labels(
-                        conn,
-                        label_plan.dropped_redaction_ids,
-                        prompt_version=STAGE_A_PROMPT_VERSION,
-                        labeled_at=now_iso,
-                    )
+            _write_dropped_event_labels(conn, label_plan, labeled_at=now_iso)
 
             synth_in_flight = _in_flight_batch_ids(conn, "synthesize")
             if synth_in_flight:
@@ -2386,14 +2382,7 @@ def refresh(
                 _print_estimate(label_plan, config, max_cost)
                 _check_budget_or_raise(label_plan, config, max_cost)
                 api_client = _make_client(client=client, client_factory=client_factory)
-                if label_plan.dropped_redaction_ids:
-                    with db.transaction(conn):
-                        _write_skipped_labels(
-                            conn,
-                            label_plan.dropped_redaction_ids,
-                            prompt_version=STAGE_A_PROMPT_VERSION,
-                            labeled_at=now_iso,
-                        )
+                _write_dropped_event_labels(conn, label_plan, labeled_at=now_iso)
                 _submit_batches(conn, api_client, label_plan, STAGE_A_PROMPT_VERSION)
                 print("re-run /rules-refresh later to collect and advance")
                 return 0
