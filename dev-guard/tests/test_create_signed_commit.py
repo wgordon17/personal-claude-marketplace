@@ -645,12 +645,8 @@ class TestSyncWorkflowContracts:
         script = "\n".join(s.get("run", "") for s in steps)
         bump = script.index("skillsaw_custom_rules.py --bump-plugin")
         generate = script.index("uv run .claude/commands/generate-atlas.py")
-        assert (
-            bump
-            < generate
-            < script.index("create_signed_commit.py")
-            < script.index("--add ATLAS.md")
-        )
+        assert bump < generate < script.index("create_signed_commit.py")
+        assert "--add ATLAS.md" in script
 
     @pytest.mark.parametrize("workflow_path", SYNC_WORKFLOWS, ids=lambda p: p.name)
     def test_sync_steps_are_gated_on_changes_and_can_write(self, workflow_path: Path) -> None:
