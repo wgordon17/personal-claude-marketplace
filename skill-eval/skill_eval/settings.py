@@ -7,8 +7,8 @@ Stdlib-only, so the CLI can reject a bad configuration before importing DeepEval
                                 anthropic  api.anthropic.com with ANTHROPIC_API_KEY
                                 vertex     Vertex AI with ANTHROPIC_VERTEX_PROJECT_ID
   SKILL_EVAL_MODEL            Model for the judge and for every chain step.
-                              Defaults to claude-sonnet-4-6; required for gateway.
-  SKILL_EVAL_BASE_URL         gateway only. Defaults to http://127.0.0.1:8080.
+                              Defaults to claude-sonnet-5-6; required for gateway.
+  SKILL_EVAL_BASE_URL         gateway only. Defaults to http://127.0.0.1:8080/anthropic.
   SKILL_EVAL_STEP_BUDGET_USD  Spend cap for one chain step. Defaults to 5.
 """
 
@@ -22,8 +22,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
-DEFAULT_MODEL = "claude-sonnet-4-6"
-DEFAULT_GATEWAY_URL = "http://127.0.0.1:8080"
+DEFAULT_MODEL = "claude-sonnet-5-6"
+DEFAULT_GATEWAY_URL = "http://127.0.0.1:8080/anthropic"
 ANTHROPIC_URL = "https://api.anthropic.com"
 DEFAULT_STEP_BUDGET_USD = 5.0
 

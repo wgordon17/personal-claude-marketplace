@@ -35,7 +35,7 @@ class TestLoadSettings:
 
     def test_gateway_defaults(self):
         settings = load_settings(GATEWAY)
-        assert settings.base_url == "http://127.0.0.1:8080"
+        assert settings.base_url == "http://127.0.0.1:8080/anthropic"
         assert settings.base_model == "claude-sonnet-4-6"
         assert settings.step_budget_usd == 5
 
@@ -105,6 +105,7 @@ class TestLoadSettings:
         ("url", "expected"),
         [
             ("http://localhost:8080/", "http://localhost:8080"),
+            ("http://127.0.0.1:8080/anthropic/", "http://127.0.0.1:8080/anthropic"),
             ("https://127.0.0.1", "https://127.0.0.1"),
             ("http://[::1]:8080", "http://[::1]:8080"),
         ],
@@ -139,7 +140,7 @@ class TestClaudeCliEnv:
     def test_gateway_never_forwards_a_real_key(self):
         env = load_settings(GATEWAY).claude_cli_env({"ANTHROPIC_API_KEY": "real-key"})
         assert env["ANTHROPIC_API_KEY"] == GATEWAY_PLACEHOLDER_KEY
-        assert env["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:8080"
+        assert env["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:8080/anthropic"
         assert "127.0.0.1" in env["NO_PROXY"]
 
     def test_every_model_alias_is_pinned(self):
@@ -155,7 +156,7 @@ class TestClaudeCliEnv:
 
     def test_cli_settings_repeat_the_route_without_real_credentials(self):
         gateway = json.loads(load_settings(GATEWAY).claude_cli_settings())["env"]
-        assert gateway["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:8080"
+        assert gateway["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:8080/anthropic"
         assert gateway["ANTHROPIC_DEFAULT_OPUS_MODEL"] == "direct-200-claude-sonnet-4-6"
         assert gateway["CLAUDE_CODE_USE_VERTEX"] == ""
         direct = json.loads(EvalSettings("anthropic", DEFAULT_MODEL).claude_cli_settings())["env"]

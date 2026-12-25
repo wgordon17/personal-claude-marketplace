@@ -779,7 +779,9 @@ class TestRunCompositionEval:
         def fake_run(cmd, **kwargs):
             if cmd[0] != "claude":
                 return real_run(cmd, **kwargs)
-            (Path(kwargs["cwd"]) / "app.py").write_text(f"token = load()\nK = '{key}'\n")
+            (Path(kwargs["cwd"]) / "app.py").write_text(
+                f"token = load()\nK = '{key}'\n# Flask-SQLAlchemy task-management\n"
+            )
             return _mock_claude_proc(f"{_DEFAULT_OUTPUT} {key}")
 
         with patch("skill_eval.runner.subprocess.run", side_effect=fake_run):
@@ -792,6 +794,7 @@ class TestRunCompositionEval:
         assert "[REDACTED_KEY]" in result.step_results[0].skill_output
         # Ordinary code that mentions a token stays intact for the judge.
         assert "+token = load()" in result.repo_content
+        assert "Flask-SQLAlchemy task-management" in result.repo_content
 
     def test_global_gitignore_does_not_hide_files(self, tmp_path, monkeypatch):
         """The user's own ignore rules must not change what is scored."""

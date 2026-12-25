@@ -1074,7 +1074,7 @@ _SECRET_RE = re.compile(
     r"""[=: ]+(?:"[^"]*"|'[^']*'|\S+)"""
 )
 # Standalone API key patterns (Anthropic, Google OAuth, AWS).
-_API_KEY_RE = re.compile(r"sk-[a-zA-Z0-9_-]{10,}|ya29\.[a-zA-Z0-9_-]+|AKIA[A-Z0-9]{12,}")
+_API_KEY_RE = re.compile(r"\bsk-[a-zA-Z0-9_-]{10,}|ya29\.[a-zA-Z0-9_-]+|AKIA[A-Z0-9]{12,}")
 
 # Environment variables forwarded to claude CLI subprocesses.
 # Restricted to prevent leaking unrelated secrets (DB passwords, etc.).

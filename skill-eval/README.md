@@ -22,8 +22,8 @@ There is no default, so nothing is billed until you pick one.
 | Variable | Meaning |
 |----------|---------|
 | `SKILL_EVAL_BACKEND` | `gateway`, `anthropic`, or `vertex` |
-| `SKILL_EVAL_MODEL` | Model for the judge and every chain step. Default `claude-sonnet-4-6`; required for `gateway` |
-| `SKILL_EVAL_BASE_URL` | `gateway` only; loopback addresses only. Default `http://127.0.0.1:8080` |
+| `SKILL_EVAL_MODEL` | Model for the judge and every chain step. Default `claude-sonnet-5-6`; required for `gateway` |
+| `SKILL_EVAL_BASE_URL` | `gateway` only; loopback addresses only. Default `http://127.0.0.1:8080/anthropic` |
 | `SKILL_EVAL_STEP_BUDGET_USD` | Spend cap for one chain step, checked after each request, so the last one can overshoot. A capped step fails its trial. Default `5` |
 
 `anthropic` also needs `ANTHROPIC_API_KEY`, and `vertex` needs `ANTHROPIC_VERTEX_PROJECT_ID`.
@@ -40,7 +40,7 @@ bill a different account than the judge. The gateway backend is not affected.
 ### Local gateway
 
 ```bash
-SKILL_EVAL_BACKEND=gateway SKILL_EVAL_MODEL=direct-200-claude-sonnet-4-6 make eval-changed
+SKILL_EVAL_BACKEND=gateway SKILL_EVAL_MODEL=direct-200-claude-sonnet-5-6 make eval-changed
 ```
 
 Only pinned routes are accepted: `direct-200-claude-*`, `direct-40-claude-*`, and their

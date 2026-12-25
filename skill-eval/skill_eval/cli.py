@@ -39,9 +39,11 @@ import subprocess
 import sys
 from pathlib import Path
 
-from skill_eval.settings import DEFAULT_MODEL, SettingsError, WrongModelError, load_settings
+from skill_eval.settings import SettingsError, WrongModelError, load_settings
 
 _BASELINES_PATH = Path(__file__).parent.parent / "baselines.json"
+# The model behind baseline entries that name none.
+_UNLABELLED_BASELINE_MODEL = "claude-sonnet-4-6"
 
 # ---------------------------------------------------------------------------
 # Git helpers (stdlib-only, safe for fast-path)
@@ -352,7 +354,7 @@ def _print_compare_table(
 def _warn_on_baseline_model(model: str, skills: list[str]) -> None:
     """Warn when stored baselines are not comparable with new scores.
 
-    Entries without a "model" key were scored by DEFAULT_MODEL at fixed temperatures,
+    Entries without a "model" key were scored by claude-sonnet-4-6 at fixed temperatures,
     which the API no longer accepts.
     """
     if not _BASELINES_PATH.exists():
@@ -360,9 +362,9 @@ def _warn_on_baseline_model(model: str, skills: list[str]) -> None:
     data = json.loads(_BASELINES_PATH.read_text(encoding="utf-8"))
     entries = data.get("baselines", data)
     other = {
-        entries[s].get("model", DEFAULT_MODEL)
+        entries[s].get("model", _UNLABELLED_BASELINE_MODEL)
         for s in skills
-        if s in entries and entries[s].get("model", DEFAULT_MODEL) != model
+        if s in entries and entries[s].get("model", _UNLABELLED_BASELINE_MODEL) != model
     }
     if any(s in entries and "model" not in entries[s] for s in skills):
         print(
