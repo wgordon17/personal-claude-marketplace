@@ -27,3 +27,6 @@ jobs:
       - run: uv sync --group dev
       - run: git fetch origin main
       - run: make all
+      # Separate from `make all`, which must keep working while a local package
+      # cooldown withholds a newly pinned SDK version.
+      - run: make test-skill-eval

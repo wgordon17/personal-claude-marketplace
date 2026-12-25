@@ -58,6 +58,19 @@ diff --git a/app.py b/app.py
 ...
 ```
 
+## Composition Fixtures
+
+Fixtures in `composition/` are used by `test_cases/composition.json`, not by a
+single skill's test cases:
+
+- A composition names its fixture with a path-style key (`composition/terse-auth-plan`),
+  and step prompts insert it as `{fixture}`.
+- The `scaffold` frontmatter block is used, not only documentation. It lists the empty
+  `files` and the `requirements` committed to each trial repository.
+- `apply_diff: true` in `scaffold` also applies and commits the fixture's `diff` block,
+  so review chains start from the code under review.
+- The rest of the frontmatter, such as `planted_issues`, never reaches a prompt.
+
 ## Delimiter Safety
 
 Lines that exactly match `execute_skill` delimiter strings are stripped from

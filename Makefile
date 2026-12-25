@@ -1,4 +1,4 @@
-.PHONY: all lint lint-review-rules lint-standup format format-standup test test-review-rules test-standup test-llm test-live typecheck typecheck-review-rules typecheck-standup prek prek-install eval eval-changed eval-update-baselines eval-coverage-check
+.PHONY: all lint lint-review-rules lint-standup format format-standup test test-review-rules test-skill-eval test-standup test-llm test-live typecheck typecheck-review-rules typecheck-standup prek prek-install eval eval-changed eval-update-baselines eval-coverage-check eval-composition
 
 all: lint test typecheck  ## Full check suite (lint + test + typecheck)
 
@@ -27,6 +27,9 @@ test-review-rules:  ## Run code-quality/review-rules tests
 
 test-standup:  ## Run standup plugin tests
 	cd standup && uv run --group dev pytest
+
+test-skill-eval:  ## Lock check + skill-eval tests (fakes only, no model calls)
+	cd skill-eval && uv lock --check && uv run --group dev pytest -n4
 
 test-llm:  ## Run LLM integration tests (requires Vertex AI credentials)
 	uv run --group dev --group llm pytest -m llm -v
@@ -60,3 +63,6 @@ eval-update-baselines:  ## Update baselines.json with current scores
 
 eval-coverage-check:  ## CI: flag changed skills whose test_cases file wasn't updated (no AI creds needed)
 	cd skill-eval && uv run python -m skill_eval.cli --coverage-check
+
+eval-composition:  ## Run skill-chain evals (NAME=<composition> runs one; TRIALS=<n> averages n runs)
+	cd skill-eval && uv run python -m skill_eval.cli --composition test_cases/composition.json $(if $(NAME),--composition-name "$(NAME)") $(if $(TRIALS),--trials "$(TRIALS)")
