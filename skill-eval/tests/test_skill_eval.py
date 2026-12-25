@@ -15,7 +15,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 from deepeval.test_case import LLMTestCase
@@ -102,21 +102,6 @@ def tty_stdin():
         yield
 
 
-class TestDisabledCliMain:
-    """cli.main() was disabled in 6453cefb (PR #169) and exits 0 immediately."""
-
-    def test_cli_main_prints_disabled_and_exits_0(self, capsys):
-        from skill_eval import cli
-
-        with pytest.raises(SystemExit) as exc:
-            cli.main()
-
-        assert exc.value.code == 0
-        captured = capsys.readouterr()
-        assert "skill-eval is disabled." in captured.out
-
-
-@pytest.mark.skip(reason="cli.main() disabled in 6453cefb (PR #169)")
 class TestHookNoChangedSkills:
     """Pre-push and --all with no skills → exit 0."""
 
@@ -147,8 +132,7 @@ class TestHookNoChangedSkills:
         assert exc.value.code == 0
 
 
-@pytest.mark.skip(reason="cli.main() disabled in 6453cefb (PR #169)")
-class TestHookPassingBaseline:
+class TestExitCodeOnPass:
     """_eval_skills returns True → exit 0."""
 
     def test_passing_exits_0(self, tmp_path, tty_stdin):
@@ -169,8 +153,7 @@ class TestHookPassingBaseline:
         assert exc.value.code == 0
 
 
-@pytest.mark.skip(reason="cli.main() disabled in 6453cefb (PR #169)")
-class TestHookRegression:
+class TestExitCodeOnFailure:
     """_eval_skills returns False → exit 1."""
 
     def test_regression_exits_1(self, tmp_path, tty_stdin):
@@ -191,7 +174,6 @@ class TestHookRegression:
         assert exc.value.code == 1
 
 
-@pytest.mark.skip(reason="cli.main() disabled in 6453cefb (PR #169)")
 class TestHookAllFlag:
     """--all dispatches to _mode_all, not _mode_prepush."""
 
@@ -211,7 +193,6 @@ class TestHookAllFlag:
         mock_prepush.assert_not_called()
 
 
-@pytest.mark.skip(reason="cli.main() disabled in 6453cefb (PR #169)")
 class TestHookPrePushDispatch:
     """No flags → dispatches to _mode_prepush."""
 
@@ -229,7 +210,6 @@ class TestHookPrePushDispatch:
         mock_pp.assert_called_once_with(tmp_path)
 
 
-@pytest.mark.skip(reason="cli.main() disabled in 6453cefb (PR #169)")
 class TestHookCoverageCheckDispatch:
     """--coverage-check dispatches to _mode_coverage_check, not _mode_prepush."""
 
@@ -377,6 +357,301 @@ class TestModeCoverageCheck:
             side_effect=subprocess.CalledProcessError(1, "git"),
         ):
             assert cli._mode_coverage_check(tmp_path) is True
+
+
+class TestHookCompositionDispatch:
+    """--composition dispatches to _mode_composition, not _mode_prepush."""
+
+    def test_composition_flag_calls_mode_composition(self, tmp_path, tty_stdin):
+        from skill_eval import cli
+
+        with (
+            patch.object(sys, "argv", ["hook", "--composition", "/some/path.json"]),
+            patch("skill_eval.cli._repo_root", return_value=tmp_path),
+            patch("skill_eval.cli._mode_composition", return_value=True) as mock_comp,
+            patch("skill_eval.cli._mode_prepush") as mock_prepush,
+            pytest.raises(SystemExit),
+        ):
+            cli.main()
+
+        mock_comp.assert_called_once_with(Path("/some/path.json"), tmp_path, None, 1)
+        mock_prepush.assert_not_called()
+
+    def test_composition_name_flag_forwarded(self, tmp_path, tty_stdin):
+        from skill_eval import cli
+
+        with (
+            patch.object(
+                sys,
+                "argv",
+                [
+                    *("hook", "--composition", "/p.json"),
+                    *("--composition-name", "my-comp", "--trials", "3"),
+                ],
+            ),
+            patch("skill_eval.cli._repo_root", return_value=tmp_path),
+            patch("skill_eval.cli._mode_composition", return_value=True) as mock_comp,
+            pytest.raises(SystemExit),
+        ):
+            cli.main()
+
+        mock_comp.assert_called_once_with(Path("/p.json"), tmp_path, "my-comp", 3)
+
+
+# ── Group 1d: CLI configuration errors and baseline model ───────────────────
+
+
+class TestCliConfiguration:
+    def test_missing_backend_exits_2_before_any_eval(self, tmp_path, monkeypatch, capsys):
+        from skill_eval import cli
+
+        monkeypatch.delenv("SKILL_EVAL_BACKEND")
+        with (
+            patch.object(sys, "argv", ["cli", "--all"]),
+            patch("skill_eval.cli._repo_root", return_value=tmp_path),
+            patch("skill_eval.cli._skill_dirs_with_test_cases", return_value=[tmp_path]),
+            patch("skill_eval.cli._deferred_imports") as imports,
+            pytest.raises(SystemExit) as exc,
+        ):
+            cli.main()
+
+        assert exc.value.code == 2
+        assert "SKILL_EVAL_BACKEND" in capsys.readouterr().err
+        imports.assert_not_called()
+
+    def test_coverage_check_needs_no_backend(self, tmp_path, monkeypatch):
+        from skill_eval import cli
+
+        monkeypatch.delenv("SKILL_EVAL_BACKEND")
+        with (
+            patch.object(sys, "argv", ["cli", "--coverage-check"]),
+            patch("skill_eval.cli._repo_root", return_value=tmp_path),
+            patch("skill_eval.cli._merge_base", return_value="abc"),
+            patch("skill_eval.cli._changed_files", return_value=[]),
+            pytest.raises(SystemExit) as exc,
+        ):
+            cli.main()
+
+        assert exc.value.code == 0
+
+    @pytest.mark.parametrize(
+        "args",
+        [["--composition-name", "x"], ["--trials", "2"], ["--composition", "c", "--trials", "0"]],
+    )
+    def test_invalid_flag_combinations_rejected(self, args):
+        from skill_eval import cli
+
+        with (
+            patch.object(sys, "argv", ["cli", *args]),
+            pytest.raises(SystemExit) as exc,
+        ):
+            cli.main()
+
+        assert exc.value.code == 2
+
+    def test_baseline_model_round_trip(self, tmp_path, monkeypatch, capsys):
+        """_write_baselines records the model that _warn_on_baseline_model compares."""
+        from skill_eval import cli
+
+        path = tmp_path / "baselines.json"
+        path.write_text(json.dumps({"baselines": {"old": {"scores": {"m": 0.5}}}}))
+        monkeypatch.setattr(cli, "_BASELINES_PATH", path)
+
+        cli._write_baselines([{"skill": "new", "scores": {"m": 1.0}}], "claude-sonnet-5-5")
+        written = json.loads(path.read_text())
+        assert written["old"] == {"scores": {"m": 0.5}}
+        assert written["new"]["model"] == "claude-sonnet-5-5"
+
+        cli._warn_on_baseline_model("claude-sonnet-5-5", ["new", "absent"])
+        assert capsys.readouterr().err == ""
+        cli._warn_on_baseline_model("claude-sonnet-4-6", ["old"])
+        assert "noise alone" in capsys.readouterr().err
+        cli._warn_on_baseline_model("claude-sonnet-4-6", ["new"])
+        assert "scored by claude-sonnet-5-5, not claude-sonnet-4-6" in capsys.readouterr().err
+
+
+# ── Group 1e: _mode_composition ──────────────────────────────────────────────
+
+
+class TestModeComposition:
+    """The composition mode, with the chain engine and judge faked."""
+
+    @pytest.fixture
+    def run(self, tmp_path):
+        from skill_eval import cli
+        from skill_eval.runner import CompositionResult
+
+        configs = [{"name": n, "steps": [{}, {}]} for n in ("base", "longer")]
+        comp = {"name": "comp", "configs": configs, "rubrics": ["r1", "r2"]}
+        config = tmp_path / "c.json"
+        config.write_text(json.dumps({"compositions": [comp]}))
+
+        def _run(
+            base=0.9,
+            longer=0.9,
+            engine_error=None,
+            judge_error=None,
+            metric="m",
+            name=None,
+            trials=1,
+            path=config,
+        ):
+            results = {
+                n: CompositionResult(n, [], {} if s is None else {metric: s}, [{}], s is None)
+                for n, s in (("base", base), ("longer", longer))
+            }
+            with (
+                patch("skill_eval.judge.ClaudeJudge") as judge,
+                patch(
+                    "skill_eval.runner.run_composition_eval",
+                    return_value=results,
+                    side_effect=engine_error,
+                ) as engine,
+            ):
+                judge.return_value.k_samples = 5
+                judge.return_value.preflight.side_effect = judge_error
+                passed = cli._mode_composition(path, tmp_path, name, trials)
+            return passed, engine
+
+        return _run
+
+    def test_pass_prints_cost_and_scores(self, run, capsys):
+        passed, engine = run(trials=3)
+        out = capsys.readouterr().out
+        assert passed is True
+        assert engine.call_args.kwargs["n_trials"] == 3
+        assert "12 claude session(s), capped at $5 each ($60 in total)" in out
+        assert "about 60 judge calls" in out
+        assert "directional" not in out
+        assert "longer (vs base)" in out
+
+    def test_single_trial_is_labelled_directional(self, run, capsys):
+        run()
+        assert "directional only" in capsys.readouterr().out
+
+    def test_unusable_judge_stops_before_any_chain(self, run, capsys):
+        passed, engine = run(judge_error=RuntimeError("credit balance is too low"))
+        assert passed is False
+        engine.assert_not_called()
+        assert "credit balance" in capsys.readouterr().err
+
+    def test_no_compositions_passes(self, run, tmp_path):
+        empty = tmp_path / "empty.json"
+        empty.write_text('{"compositions": []}')
+        assert run(path=empty)[0] is True
+
+    def test_degradation_fails(self, run, capsys):
+        assert run(longer=0.5)[0] is False
+        assert "DEGRADATION DETECTED" in capsys.readouterr().out
+
+    def test_infra_error_fails(self, run, capsys):
+        assert run(longer=None)[0] is False
+        assert "comp/longer: infra error" in capsys.readouterr().err
+
+    def test_engine_exception_fails(self, run, capsys):
+        assert run(engine_error=RuntimeError("boom"))[0] is False
+        assert "boom" in capsys.readouterr().err
+
+    def test_assertion_that_every_config_fails_is_a_failure(self, run, capsys):
+        assert run(base=0.0, longer=0.0, metric="Contains Assertion Metric")[0] is False
+        assert "comp/base: an assertion failed" in capsys.readouterr().err
+
+    def test_incomplete_trials_are_reported(self, run, capsys):
+        run(trials=3)
+        captured = capsys.readouterr()
+        assert "1/3 trials scored" in captured.out
+        assert "left out of the average" in captured.err
+
+    def test_wrong_model_stops_remaining_compositions(self, run, capsys):
+        from skill_eval.settings import WrongModelError
+
+        assert run(engine_error=WrongModelError("gemini answered"))[0] is False
+        assert "Stopping: gemini answered" in capsys.readouterr().err
+
+    def test_unknown_name_and_missing_file_fail_without_running(self, run, tmp_path):
+        for kwargs in ({"name": "nope"}, {"path": tmp_path / "absent.json"}):
+            passed, engine = run(**kwargs)
+            assert passed is False
+            engine.assert_not_called()
+
+
+# ── Group 1f: _eval_skills ───────────────────────────────────────────────────
+
+
+class TestEvalSkills:
+    """The main eval loop, with the judge and run_eval faked."""
+
+    @pytest.fixture
+    def run(self, tmp_path, monkeypatch):
+        from skill_eval import cli
+
+        path = tmp_path / "baselines.json"
+        path.write_text(json.dumps({"fix": {"scores": {"m": 0.8}}}))
+        monkeypatch.setattr(cli, "_BASELINES_PATH", path)
+
+        def _run(result, judge_error=None, extra_skill=None, **kwargs):
+            skills = [tmp_path / s for s in ("fix", extra_skill) if s]
+
+            def fake_eval(skill, bundle, cases, rubrics, judge):
+                if isinstance(result, Exception):
+                    raise result
+                if skill == extra_skill:
+                    raise RuntimeError("crashed")
+                return {"skill": skill, "per_case_scores": {}, "pass_rate": 1.0} | result
+
+            with (
+                patch("skill_eval.judge.ClaudeJudge") as judge,
+                patch("skill_eval.runner.resolve_skill_bundle", return_value="# bundle"),
+                patch("skill_eval.runner.load_baselines", return_value={"fix": {"m": 0.8}}),
+                patch("skill_eval.runner.reset_progress_log"),
+                patch("skill_eval.runner.run_eval", side_effect=fake_eval) as evaluate,
+            ):
+                judge.return_value.preflight.side_effect = judge_error
+                passed = cli._eval_skills(skills, tmp_path, **kwargs)
+            return passed, judge, evaluate, json.loads(path.read_text())
+
+        return _run
+
+    def test_matching_baseline_passes_with_configured_judge(self, run):
+        passed, judge, evaluate, _ = run({"scores": {"m": 0.8}})
+        assert passed is True
+        assert judge.call_args.args[0].model == "direct-200-claude-sonnet-4-6"
+        assert evaluate.call_args.args[4] is judge.return_value
+
+    def test_regression_fails(self, run, capsys):
+        assert run({"scores": {"m": 0.1}})[0] is False
+        assert "REGRESSIONS DETECTED" in capsys.readouterr().err
+
+    def test_all_errors_fail_instead_of_passing(self, run, capsys):
+        assert run(RuntimeError("boom"))[0] is False
+        assert "All evaluations failed" in capsys.readouterr().err
+
+    def test_unusable_judge_stops_before_any_eval(self, run, capsys):
+        passed, _, evaluate, _ = run({"scores": {}}, judge_error=RuntimeError("no credit"))
+        assert passed is False
+        evaluate.assert_not_called()
+        assert "no credit" in capsys.readouterr().err
+
+    def test_update_baselines_records_scores_and_model(self, run):
+        passed, _, _, saved = run({"scores": {"m": 0.1}}, update_baselines=True)
+        assert passed is True
+        assert saved["fix"]["scores"] == {"m": 0.1}
+        assert saved["fix"]["model"] == "claude-sonnet-4-6"
+
+    def test_one_errored_skill_fails_the_run(self, run, capsys):
+        """A crash in one skill must not hide behind another skill's pass."""
+        assert run({"scores": {"m": 0.8}}, extra_skill="swarm")[0] is False
+        assert "NOT FULLY EVALUATED: swarm" in capsys.readouterr().err
+
+    def test_partly_failed_skill_does_not_pass(self, run, capsys):
+        """An average over the cases that happened to work is not a pass."""
+        assert run({"scores": {"m": 0.9}, "infra_failures": 2})[0] is False
+        assert "cases failed" in capsys.readouterr().err
+
+    @pytest.mark.parametrize("flag", [{"infra_error": True}, {"infra_failures": 1}])
+    def test_update_baselines_skips_infra_errors(self, run, flag):
+        saved = run({"scores": {"m": 0.0}} | flag, update_baselines=True)[3]
+        assert saved["fix"] == {"scores": {"m": 0.8}}
 
 
 # ── Group 2: load_eval_config ─────────────────────────────────────────────────
@@ -1064,41 +1339,35 @@ class TestNestedBaselinesFormat:
         assert result["quality-gate"]["anti_deferral"] == pytest.approx(0.85)
 
 
-# ── Group 12: Multi-trial averaging (VertexSonnetJudge) ───────────────────
+# ── Group 12: Multi-trial averaging (ClaudeJudge) ───────────────────
 
 
 class TestMultiTrialAveraging:
-    """Test multi-trial averaging logic in VertexSonnetJudge.generate().
+    """Test multi-trial averaging logic in ClaudeJudge.generate().
 
     These tests mock _single_generate to avoid real API calls, testing only
     the averaging and fallback logic.
     """
 
-    def _make_judge(self, k_samples=5, eval_temperature=0.7):
-        """Create a VertexSonnetJudge with mocked Vertex AI client."""
-        with (
-            patch("skill_eval.judge.anthropic.AnthropicVertex"),
-            patch("skill_eval.judge.instructor.from_anthropic"),
-        ):
-            from skill_eval.judge import VertexSonnetJudge
+    def _make_judge(self, k_samples=5):
+        """Create a ClaudeJudge with a mocked client."""
+        from skill_eval.judge import ClaudeJudge
+        from skill_eval.settings import EvalSettings
 
-            return VertexSonnetJudge(
-                k_samples=k_samples,
-                eval_temperature=eval_temperature,
-            )
+        with patch("skill_eval.judge._build_client"):
+            return ClaudeJudge(EvalSettings("anthropic", "claude-sonnet-4-6"), k_samples=k_samples)
 
-    def test_single_trial_uses_temp_0(self):
-        """k_samples=1 should call _single_generate with temperature=0."""
+    def test_single_trial_makes_one_call(self):
+        """k_samples=1 should call _single_generate once."""
         judge = self._make_judge(k_samples=1)
         mock_result = type("R", (), {"score": 7.0, "reason": "good"})()
         with patch.object(judge, "_single_generate", return_value=mock_result) as mock_sg:
             judge.generate("prompt", schema=type("S", (), {}))
             mock_sg.assert_called_once()
-            assert mock_sg.call_args[1]["temperature"] == 0
 
     def test_multi_trial_averages_scores(self):
         """k_samples=3 should average the scores from 3 calls."""
-        judge = self._make_judge(k_samples=3, eval_temperature=0.5)
+        judge = self._make_judge(k_samples=3)
 
         class FakeSchema:
             def __init__(self, score=0, reason=""):
@@ -1112,7 +1381,7 @@ class TestMultiTrialAveraging:
         ]
         call_count = {"n": 0}
 
-        def mock_single_gen(prompt, schema=None, temperature=0):
+        def mock_single_gen(prompt, schema=None):
             r = results[call_count["n"]]
             call_count["n"] += 1
             return r
@@ -1124,7 +1393,7 @@ class TestMultiTrialAveraging:
 
     def test_multi_trial_skips_failed_samples(self):
         """If some trials fail, average over the successful ones."""
-        judge = self._make_judge(k_samples=3, eval_temperature=0.5)
+        judge = self._make_judge(k_samples=3)
 
         class FakeSchema:
             def __init__(self, score=0, reason=""):
@@ -1133,7 +1402,7 @@ class TestMultiTrialAveraging:
 
         call_count = {"n": 0}
 
-        def mock_single_gen(prompt, schema=None, temperature=0):
+        def mock_single_gen(prompt, schema=None):
             call_count["n"] += 1
             if call_count["n"] == 2:
                 raise RuntimeError("API error")
@@ -1144,8 +1413,8 @@ class TestMultiTrialAveraging:
             assert result.score == pytest.approx(8.0)  # 2 successes, both 8.0
 
     def test_all_trials_fail_falls_back_to_single(self):
-        """If all K trials fail, fall back to single deterministic call."""
-        judge = self._make_judge(k_samples=3, eval_temperature=0.5)
+        """If all K trials fail, fall back to one more call."""
+        judge = self._make_judge(k_samples=3)
 
         class FakeSchema:
             def __init__(self, score=0, reason=""):
@@ -1154,9 +1423,9 @@ class TestMultiTrialAveraging:
 
         call_count = {"n": 0}
 
-        def mock_single_gen(prompt, schema=None, temperature=0):
+        def mock_single_gen(prompt, schema=None):
             call_count["n"] += 1
-            if temperature > 0:
+            if call_count["n"] <= 3:
                 raise RuntimeError("API error")
             return FakeSchema(score=5.0, reason="fallback")
 
@@ -1166,36 +1435,17 @@ class TestMultiTrialAveraging:
             assert result.reason == "fallback"
 
     def test_no_schema_always_single_shot(self):
-        """Skill execution (schema=None) should always use single call at temp=0."""
+        """Skill execution (schema=None) should always use a single call."""
         judge = self._make_judge(k_samples=5)
         with patch.object(judge, "_single_generate", return_value="output") as mock_sg:
             result = judge.generate("prompt", schema=None)
             assert result == "output"
             mock_sg.assert_called_once()
             assert mock_sg.call_args[1]["schema"] is None
-            assert mock_sg.call_args[1]["temperature"] == 0
-
-    def test_multi_trial_uses_eval_temperature(self):
-        """Multi-trial calls should use eval_temperature, not 0."""
-        judge = self._make_judge(k_samples=2, eval_temperature=0.7)
-
-        class FakeSchema:
-            def __init__(self, score=0, reason=""):
-                self.score = score
-                self.reason = reason
-
-        with patch.object(
-            judge,
-            "_single_generate",
-            return_value=FakeSchema(score=5.0, reason="r"),
-        ) as mock_sg:
-            judge.generate("prompt", schema=FakeSchema)
-            for call in mock_sg.call_args_list:
-                assert call[1]["temperature"] == 0.7
 
     def test_multi_trial_produces_continuous_scores(self):
         """With varied integer inputs, averaging should produce non-integer scores."""
-        judge = self._make_judge(k_samples=4, eval_temperature=0.5)
+        judge = self._make_judge(k_samples=4)
 
         class FakeSchema:
             def __init__(self, score=0, reason=""):
@@ -1205,7 +1455,7 @@ class TestMultiTrialAveraging:
         scores = [3.0, 5.0, 4.0, 6.0]
         call_count = {"n": 0}
 
-        def mock_single_gen(prompt, schema=None, temperature=0):
+        def mock_single_gen(prompt, schema=None):
             r = FakeSchema(score=scores[call_count["n"]], reason="r")
             call_count["n"] += 1
             return r
@@ -1216,47 +1466,6 @@ class TestMultiTrialAveraging:
             # 4.5 is not one of the 11 discrete values (0.0, 0.1, ..., 1.0)
             # demonstrating the continuous score benefit
 
-    def test_constructor_default_region_is_global(self):
-        """When CLOUD_ML_REGION is absent, AnthropicVertex is called with region='global'."""
-        import os
-
-        env = {k: v for k, v in os.environ.items() if k != "CLOUD_ML_REGION"}
-        env["ANTHROPIC_VERTEX_PROJECT_ID"] = "test-project"
-        with (
-            patch("skill_eval.judge.anthropic.AnthropicVertex") as mock_vertex,
-            patch("skill_eval.judge.instructor.from_anthropic"),
-            patch.dict("os.environ", env, clear=True),
-        ):
-            from skill_eval.judge import VertexSonnetJudge
-
-            VertexSonnetJudge()
-            mock_vertex.assert_called_once_with(
-                project_id="test-project",
-                region="global",
-                timeout=600.0,
-            )
-
-    def test_constructor_cloud_ml_region_override(self):
-        """When CLOUD_ML_REGION is set, AnthropicVertex receives that region."""
-        import os
-
-        env = {k: v for k, v in os.environ.items()}
-        env["CLOUD_ML_REGION"] = "us-central1"
-        env["ANTHROPIC_VERTEX_PROJECT_ID"] = "test-project"
-        with (
-            patch("skill_eval.judge.anthropic.AnthropicVertex") as mock_vertex,
-            patch("skill_eval.judge.instructor.from_anthropic"),
-            patch.dict("os.environ", env, clear=True),
-        ):
-            from skill_eval.judge import VertexSonnetJudge
-
-            VertexSonnetJudge()
-            mock_vertex.assert_called_once_with(
-                project_id="test-project",
-                region="us-central1",
-                timeout=600.0,
-            )
-
 
 # ── Group 13: Eval integrity guard (--locked) ─────────────────────────────
 
@@ -1264,51 +1473,51 @@ class TestMultiTrialAveraging:
 class TestVerifyEvalIntegrity:
     """_verify_eval_integrity checks for uncommitted changes in skill-eval/."""
 
-    def test_clean_repo_returns_true(self):
+    @pytest.fixture
+    def repo(self, tmp_path, monkeypatch):
+        from skill_eval import cli
+
+        repo = tmp_path / "repo"
+        (repo / "skill-eval" / "skill_eval").mkdir(parents=True)
+        (repo / "skill-eval" / "rubrics.py").write_text("a\n")
+        (repo / "other.txt").write_text("a\n")
+        for cmd in (["init"], ["add", "-A"], ["commit", "-m", "x"]):
+            subprocess.run(["git", *cmd], cwd=repo, check=True, capture_output=True)
+        monkeypatch.setattr(cli, "__file__", str(repo / "skill-eval" / "skill_eval" / "cli.py"))
+        # Every make target runs from skill-eval/, not from the repository root.
+        monkeypatch.chdir(repo / "skill-eval")
+        return repo.resolve()
+
+    def test_clean_repo_returns_true(self, repo):
         from skill_eval.cli import _verify_eval_integrity
 
-        # Use real repo root so relative_to() resolves correctly.
-        real_repo = Path(__file__).parent.parent.parent.resolve()
-        clean_result = type("R", (), {"stdout": "", "returncode": 0})()
-        with patch("skill_eval.cli.subprocess.run", return_value=clean_result):
-            clean, modified = _verify_eval_integrity(real_repo)
+        (repo / "other.txt").write_text("changed outside skill-eval\n")
+        assert _verify_eval_integrity(repo) == (True, [])
 
-        assert clean is True
-        assert modified == []
-
-    def test_modified_files_returns_false(self):
+    @pytest.mark.parametrize("staged", [False, True])
+    def test_modified_file_is_reported(self, repo, staged):
         from skill_eval.cli import _verify_eval_integrity
 
-        # Use the real repo root so Path(__file__).parent.parent resolves
-        # as relative_to(repo_root) correctly.
-        real_repo = Path(__file__).parent.parent.parent.resolve()
+        (repo / "skill-eval" / "rubrics.py").write_text("tampered\n")
+        if staged:
+            subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+        assert _verify_eval_integrity(repo) == (False, ["skill-eval/rubrics.py"])
 
-        call_count = {"n": 0}
+    def test_untracked_file_is_reported(self, repo):
+        from skill_eval.cli import _verify_eval_integrity
 
-        def mock_run(*args, **kwargs):
-            call_count["n"] += 1
-            if call_count["n"] == 1:
-                # Unstaged changes.
-                return type(
-                    "R",
-                    (),
-                    {"stdout": "skill-eval/test_cases/fix.json\n", "returncode": 0},
-                )()
-            # Staged changes.
-            return type(
-                "R",
-                (),
-                {"stdout": "skill-eval/skill_eval/rubrics.py\n", "returncode": 0},
-            )()
+        (repo / "skill-eval" / "conftest.py").write_text("x\n")
+        assert _verify_eval_integrity(repo) == (False, ["skill-eval/conftest.py"])
 
-        with patch("skill_eval.cli.subprocess.run", side_effect=mock_run):
-            clean, modified = _verify_eval_integrity(real_repo)
+    def test_git_failure_is_not_clean(self, repo):
+        from skill_eval.cli import _verify_eval_integrity
 
+        (repo / ".git").rename(repo / "not-git")
+        clean, reasons = _verify_eval_integrity(repo)
         assert clean is False
-        assert len(modified) == 2
+        assert "git status failed" in reasons[0]
 
 
-@pytest.mark.skip(reason="cli.main() disabled in 6453cefb (PR #169)")
 class TestLockedMode:
     """--locked flag blocks update-baselines and verifies integrity."""
 
@@ -2043,6 +2252,23 @@ class TestRunEvalInfraError:
 
         assert result["infra_error"] is True
 
+    def test_failed_metric_is_left_out_instead_of_scoring_zero(self, tmp_path):
+        from skill_eval.runner import run_eval
+
+        good, bad = MagicMock(score=0.9), MagicMock(score=None)
+        good.name, bad.name = "good", "bad"
+        bad.measure.side_effect = RuntimeError("judge down")
+        cases = [{"id": 1, "prompt": "p"}, {"id": 2, "prompt": "p"}, {"id": 3, "prompt": "p"}]
+        with (
+            patch("skill_eval.runner.execute_skill", return_value="r"),
+            patch("skill_eval.runner.build_metrics", side_effect=[[good], [good], [bad]]),
+        ):
+            result = run_eval("quality-gate", "b", cases, ["r"], MagicMock())
+
+        assert "bad" not in result["scores"]
+        assert result["infra_failures"] == 1
+        assert result["infra_error"] is False
+
     def test_no_failures_no_infra_error(self, tmp_path):
         """When no TCs fail, infra_error is False."""
         from skill_eval import runner
@@ -2063,3 +2289,19 @@ class TestRunEvalInfraError:
             )
 
         assert result["infra_error"] is False
+
+
+# ── Group 28: Implementer judgment rubric ────────────────────────────────────
+
+
+class TestImplementerJudgmentRubric:
+    def test_implementer_judgment_registered(self):
+        from deepeval.test_case import LLMTestCaseParams
+        from skill_eval.rubrics import RUBRIC_REGISTRY
+
+        assert "implementer_judgment" in RUBRIC_REGISTRY
+        assert RUBRIC_REGISTRY["implementer_judgment"]["evaluation_params"] == [
+            LLMTestCaseParams.INPUT,
+            LLMTestCaseParams.ACTUAL_OUTPUT,
+            LLMTestCaseParams.EXPECTED_OUTPUT,
+        ]

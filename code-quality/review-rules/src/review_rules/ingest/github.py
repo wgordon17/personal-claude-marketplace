@@ -25,6 +25,7 @@ from review_rules.ingest.common import (
     IngestStats,
     RepoResolver,
     ingest_event,
+    update_edited_text,
     upsert_thread_state,
 )
 from review_rules.redact import PRE_SLICE_LIMIT, normalize_hash_whitespace, redact_event
@@ -63,6 +64,7 @@ _DROP_FENCE_LANGS: frozenset[str] = frozenset({"suggestion", "diff"})
 _MAX_VAR_LEN = 256
 _MAX_PAGES = 200
 _SEARCH_LIMIT = 1000
+_SEARCH_ROLE_FLAGS: tuple[str, ...] = ("--author", "--commenter", "--reviewed-by")
 _MAX_RATE_LIMIT_WAIT_SECONDS = 900.0
 _MAX_GH_STDOUT_BYTES = 32 * 1024 * 1024
 _MAX_GH_STDERR_BYTES = 1 * 1024 * 1024
@@ -224,13 +226,16 @@ class GitHubIngestStats(IngestStats):
     rate_limit_waits: int = 0
     truncation_warnings: int = 0
     pr_errors: int = 0
+    search_errors: int = 0
+    all_repo_searches_failed: bool = False
 
     def format_summary(self) -> str:
         return (
             f"{self.source}, prs_scanned={self.prs_scanned}, threads={self.threads}, "
             f"comments_kept={self.comments_kept}, comments_skipped={self.comments_skipped}, "
             f"comments_dropped={self.comments_dropped}, rate_limit_waits={self.rate_limit_waits}, "
-            f"truncation_warnings={self.truncation_warnings}, pr_errors={self.pr_errors}"
+            f"truncation_warnings={self.truncation_warnings}, pr_errors={self.pr_errors}, "
+            f"search_errors={self.search_errors}"
         )
 
 
@@ -836,13 +841,16 @@ def _scan_thread_addressed_markers(
 def _extract_diff_hunk_anchor(diff_hunk: Any) -> str | None:
     if not isinstance(diff_hunk, str) or not diff_hunk:
         return None
-    last_added: str | None = None
-    for line in diff_hunk.splitlines():
-        if line.startswith("+") and not line.startswith("+++ ") and line[1:].strip():
-            last_added = line[1:]
-    if last_added is None:
+    # GitHub ends diffHunk at the commented line. A deleted line has no merged-file anchor.
+    lines = [line for line in diff_hunk.splitlines() if not line.startswith("\\")]
+    allowed = ("+", " ")
+    # A comment on a blank added line anchors to the added line directly above the blank run.
+    while lines and lines[-1].startswith("+") and not lines[-1][1:].strip():
+        lines.pop()
+        allowed = ("+",)
+    if not lines or not lines[-1].startswith(allowed) or not lines[-1][1:].strip():
         return None
-    red = redact_event(last_added)
+    red = redact_event(lines[-1][1:])
     if red.action == "drop":
         return None
     norm = normalize_hash_whitespace(red.text)
@@ -877,7 +885,7 @@ def _search_prs_for_target(
     found: list[_PrRef] = []
     had_error = False
 
-    for role_flag in ("--author", "--commenter", "--reviewed-by"):
+    for role_flag in _SEARCH_ROLE_FLAGS:
         cmd = [
             "search",
             "prs",
@@ -909,6 +917,7 @@ def _search_prs_for_target(
                 f"{res.error or res.stderr.strip()}",
                 file=sys.stderr,
             )
+            stats.search_errors += 1
             had_error = True
             continue
 
@@ -920,6 +929,7 @@ def _search_prs_for_target(
                 f"{exc}",
                 file=sys.stderr,
             )
+            stats.search_errors += 1
             had_error = True
             continue
 
@@ -929,6 +939,7 @@ def _search_prs_for_target(
                 f"({scope_flag} {scope_value} {role_flag})",
                 file=sys.stderr,
             )
+            stats.search_errors += 1
             had_error = True
             continue
 
@@ -941,6 +952,8 @@ def _search_prs_for_target(
                 file=sys.stderr,
             )
 
+        found_before = len(found)
+        rejected = False
         for item in items:
             if not isinstance(item, Mapping):
                 continue
@@ -956,7 +969,7 @@ def _search_prs_for_target(
                     f"[github] skipping search item with invalid PR number: {number!r}",
                     file=sys.stderr,
                 )
-                had_error = True
+                had_error = rejected = True
                 continue
             repo_slug: str | None = None
             if isinstance(repo_obj, Mapping):
@@ -974,9 +987,11 @@ def _search_prs_for_target(
                     f"[github] skipping search item with invalid repo slug: {repo_slug!r}",
                     file=sys.stderr,
                 )
-                had_error = True
+                had_error = rejected = True
                 continue
             found.append(_PrRef(url=url.strip(), owner=owner, name=name, number=pr_num))
+        if rejected and len(found) == found_before:
+            stats.search_errors += 1
 
     return found, had_error
 
@@ -1275,8 +1290,12 @@ def _preserve_existing_anchor_state(
         existing = json.loads(row["thread_state"])
     except json.JSONDecodeError:
         return new_thread_state_json
-    if isinstance(existing, dict) and isinstance(existing.get("anchor_gone_at_merge"), bool):
-        updated = json.loads(new_thread_state_json)
+    updated = json.loads(new_thread_state_json)
+    if (
+        isinstance(existing, dict)
+        and isinstance(existing.get("anchor_gone_at_merge"), bool)
+        and all(existing.get(k) == updated.get(k) for k in ("mergeCommit", "path", "anchor"))
+    ):
         updated["anchor_gone_at_merge"] = existing["anchor_gone_at_merge"]
         return json.dumps(updated, separators=(",", ":"))
     return new_thread_state_json
@@ -1494,14 +1513,16 @@ def _process_pr(
                     if prepared.anchor_fetch_err
                     else prepared.thread_state_json
                 )
-                if upsert_thread_state(conn, "github", comment_id, effective_state):
-                    stats.comments_skipped += 1
-                    continue
+                exists = upsert_thread_state(conn, "github", comment_id, effective_state)
                 raw_body = cmt.get("body")
                 if not isinstance(raw_body, str):
                     stats.comments_skipped += 1
                     continue
                 cleaned = clean_comment_body(raw_body)
+                if exists:
+                    outcome = update_edited_text(conn, "github", comment_id, cleaned, stats=stats)
+                    _record_ingest_outcome(stats, outcome)
+                    continue
                 if not cleaned:
                     stats.comments_skipped += 1
                     continue
@@ -1536,10 +1557,14 @@ def _process_pr(
             )
             author_class = _classify_author(author_map, author_assoc, me_lower)
             capped = raw_body[:PRE_SLICE_LIMIT]
-            if author_class in {"coderabbit", "bot"} and _is_walkthrough_comment(capped):
-                stats.comments_skipped += 1
+            is_walkthrough = author_class in {"coderabbit", "bot"} and _is_walkthrough_comment(
+                capped
+            )
+            cleaned = "" if is_walkthrough else clean_comment_body(capped)
+            outcome = update_edited_text(conn, "github", comment_id, cleaned, stats=stats)
+            if outcome != "duplicate":
+                _record_ingest_outcome(stats, outcome)
                 continue
-            cleaned = clean_comment_body(capped)
             if not cleaned:
                 stats.comments_skipped += 1
                 continue
@@ -1615,6 +1640,7 @@ def ingest_github(
     me = _get_authenticated_login()
     if me is None:
         stats.pr_errors += 1
+        stats.all_repo_searches_failed = bool(validated_repos)
         return stats
     me_lower = me.lower()
 
@@ -1637,6 +1663,9 @@ def ingest_github(
             )
             for pr_ref in found:
                 prs_by_url.setdefault(pr_ref.url, pr_ref)
+        stats.all_repo_searches_failed = stats.search_errors == len(validated_repos) * len(
+            _SEARCH_ROLE_FLAGS
+        )
     else:
         for org in validated_orgs:
             if validated_since is not None:

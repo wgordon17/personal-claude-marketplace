@@ -18,10 +18,10 @@ JIRA_WRITE_TOOL_SUFFIXES = frozenset(
     {
         "editJiraIssue",
         "createJiraIssue",
-        "addCommentToJiraIssue",
+        "addOrEditJiraIssueComment",
         "transitionJiraIssue",
-        "createIssueLink",
-        "addWorklogToJiraIssue",
+        "createJiraIssueLink",
+        "addOrEditJiraIssueWorklog",
     }
 )
 
@@ -31,14 +31,13 @@ JIRA_READ_ONLY_TOOLS = frozenset(
         "mcp__plugin_jira_mcp-atlassian-prod__getAccessibleAtlassianResources",
         "mcp__plugin_jira_mcp-atlassian-prod__searchJiraIssuesUsingJql",
         "mcp__plugin_jira_mcp-atlassian-prod__getJiraIssue",
-        "mcp__plugin_jira_mcp-atlassian-prod__getTransitionsForJiraIssue",
+        "mcp__plugin_jira_mcp-atlassian-prod__listJiraIssueTransitions",
         "mcp__plugin_jira_mcp-atlassian-prod__lookupJiraAccountId",
-        "mcp__plugin_jira_mcp-atlassian-prod__getJiraProjectIssueTypesMetadata",
+        "mcp__plugin_jira_mcp-atlassian-prod__listJiraProjectIssueTypesMetadata",
         "mcp__plugin_jira_mcp-atlassian-prod__getJiraIssueTypeMetaWithFields",
-        "mcp__plugin_jira_mcp-atlassian-prod__getIssueLinkTypes",
-        "mcp__plugin_jira_mcp-atlassian-prod__getVisibleJiraProjects",
-        "mcp__plugin_jira_mcp-atlassian-prod__getJiraIssueRemoteIssueLinks",
-        "mcp__plugin_jira_mcp-atlassian-prod__fetch",
+        "mcp__plugin_jira_mcp-atlassian-prod__listJiraIssueLinkTypes",
+        "mcp__plugin_jira_mcp-atlassian-prod__listJiraProjects",
+        "mcp__plugin_jira_mcp-atlassian-prod__listJiraIssueRemoteIssueLinks",
         "mcp__plugin_jira_mcp-atlassian-prod__search",
     }
 )
@@ -174,8 +173,8 @@ def test_commands_scope_bash_instead_of_allowing_it_unrestricted(cmd_name: str) 
 
 
 @pytest.mark.parametrize("cmd_name", ["standup.md", "standup-preview.md"])
-def test_commands_include_all_13_read_only_jira_mcp_tools(cmd_name: str) -> None:
-    """Both standup commands list all 13 read-only Atlassian MCP tools in allowed-tools."""
+def test_commands_include_all_12_read_only_jira_mcp_tools(cmd_name: str) -> None:
+    """Both standup commands list all 12 read-only Atlassian MCP tools in allowed-tools."""
     cmd_path = STANDUP_ROOT / "commands" / cmd_name
     fm = parse_frontmatter(cmd_path.read_text(encoding="utf-8"))
     tools = set(parse_allowed_tools(fm))
@@ -297,6 +296,24 @@ def test_commands_and_references_enforce_security_boundaries() -> None:
     assert "</jira-data>" in jira_ref
     assert "^[A-Z][A-Z0-9_]*-[0-9]+$" in jira_ref
     assert "AskUserQuestion" in jira_ref
+
+
+def test_jira_review_scopes_active_sprint_to_the_tickets_team() -> None:
+    """Teams sharing a project each run a sprint, so a project-wide pick can be the wrong one."""
+    text = (STANDUP_ROOT / "references" / "jira-review.md").read_text(encoding="utf-8")
+    discover = next(ln for ln in text.splitlines() if "Discover active sprint" in ln)
+    assert '"Team[Team]" = <team-id> AND sprint in openSprints()' in discover
+    assert "more than one active sprint" in discover
+
+
+def test_jira_review_does_not_close_bugs_fixed_by_the_user() -> None:
+    """Someone other than the fixer verifies and closes a Bug."""
+    text = (STANDUP_ROOT / "references" / "jira-review.md").read_text(encoding="utf-8")
+    closing = text.split("**Closing sequence", 1)[1].split("**Sprint operations", 1)[0]
+    assert "Never offer to close a Bug whose fix the user authored" in closing
+    for line in text.splitlines():
+        if "ready to close" in line or "merged PR tickets are closed" in line:
+            assert "except Bugs the user fixed" in line
 
 
 def test_helper_parsers_and_negative_detection_edge_cases() -> None:

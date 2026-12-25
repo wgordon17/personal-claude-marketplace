@@ -26,6 +26,9 @@ jobs:
       - run: git fetch origin main
       - run: uvx skillsaw@0.23.0 lint --strict --no-plugins
 
+      - name: ATLAS.md is up to date
+        run: uv run .claude/commands/generate-atlas.py --check
+
       - name: No README in skill directories
         run: |
           files=$(find . -path '*/skills/*/README.md' -not -path './.claude/*')

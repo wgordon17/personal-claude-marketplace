@@ -30,12 +30,12 @@ Canonical protocol for auditing repository conventions before generating, planni
   1. `Glob` source and test directories to enumerate representative modules per layer.
   2. `Read` 1–3 representative files per layer; strip non-structural comments from 1–3 line snippets.
   3. If `LSP` is available, call `goToDefinition` on key imports; otherwise `Grep` import/symbol patterns.
-  4. Emit all 6 categories per the schema below; if `{memory_dir}` is validated and not `UNSAFE`, pass the pre-write symlink + trailing-slash `realpath` check before persisting to `{memory_dir}/conventions/convention-exemplars.md` (else keep in-memory only).
+  4. Emit all 6 categories per the schema below; if `{memory_dir}` is validated and not `UNSAFE`, pass the clean-tree persist gate (Freshness Protocol) and the pre-write symlink + trailing-slash `realpath` check before persisting to `{memory_dir}/conventions/convention-exemplars.md` (else keep in-memory only).
 - **Deep:**
   1. `Glob` target and peer directories; `Read` every modified file plus unchanged peers per touched layer.
   2. If `LSP` is available, call `goToDefinition` on imports/helpers; otherwise `Grep` peer references.
   3. Strip non-structural comments from 1–3 line snippets; populate all 6 categories.
-  4. If read-only (`pr-review` or untrusted PR checkout), no validated `{memory_dir}`, or `UNSAFE`, keep in-memory only; else pass the pre-write symlink + trailing-slash `realpath` check before persisting.
+  4. If read-only (`pr-review` or untrusted PR checkout), no validated `{memory_dir}`, or `UNSAFE`, keep in-memory only; else pass the clean-tree persist gate (Freshness Protocol; on failure keep in-memory only) and the pre-write symlink + trailing-slash `realpath` check before persisting.
 
 ## Exemplar Set Output Schema
 
@@ -56,6 +56,7 @@ Emit all 6 fixed `## ` headings: `Naming`, `Error Handling`, `Import Style`, `Fi
 ## Freshness Protocol
 
 - **Hash & safety:** Compute tree hash with `git rev-parse 'HEAD^{tree}'` (never commit SHA; in `pr-review`, compare against `{merge_base}^{tree}`). Before reading—and before persisting in Standard/Deep tiers—verify `test ! -L` on `{memory_dir}`, `{memory_dir}/conventions`, and leaf (`test -f` on leaf when reading; `test ! -e && test ! -L` when absent), confirm trailing-slash `realpath` containment (`{memory_dir}` inside `realpath({main_worktree_path})/` when in a git repo, and existing dir/leaf strictly inside `realpath({memory_dir})/`), and in `pr-review` run `git -C "{main_worktree_path}" ls-files --error-unmatch -- ":(icase)<relpath>"` (where `<relpath>` is `{memory_dir}/conventions/convention-exemplars.md` relative to `{main_worktree_path}`) requiring exit status strictly `1` (exit `0` = tracked security lead; exit `!= 1` e.g. `128` = fail-closed `UNSAFE`). On `UNSAFE`, refuse BOTH reading AND persisting (keep extracted exemplars in-memory only; set `{convention_exemplars}` to `""` and flag as a security lead in `pr-review`).
+- **Clean-tree persist gate:** Extraction reads working-tree files, but `Tree SHA` describes committed content. Persist only if `git status --porcelain --untracked-files=all --ignore-submodules=none` exits `0` with empty output, `git ls-files -v -- ':/' | grep -v '^H '` prints nothing (`assume-unchanged` and `skip-worktree` files hide edits from `git status`), and the tree hash is unchanged, both before the first extraction read and again immediately before persisting; otherwise keep exemplars in-memory only.
 - **Validation:** Read metadata via `Read` (never shell `source`/`eval`). Require both hashes to match `^[0-9a-f]{40,64}$`. Parse `Generated (UTC ISO-8601)` strictly; missing, malformed, or future → `STALE`. Hard expiry: 72 hours.
 - **7-step decision tree:**
   1. Check safety first: symlink on `{memory_dir}`, `{memory_dir}/conventions`, or leaf, `realpath` escape outside `realpath({main_worktree_path})/` or `realpath({memory_dir})/`, or `pr-review` `ls-files` exit `!= 1` → `UNSAFE` (refuse BOTH reading AND persisting; keep in-memory only; flag in `pr-review`). Else if leaf is genuinely absent (`test ! -e && test ! -L`) and `{memory_dir}` / `{memory_dir}/conventions` are absent or non-symlink dirs contained inside `realpath({main_worktree_path})/` and `realpath({memory_dir})/` → `MISSING` (run extraction).

@@ -198,7 +198,9 @@ a. **Jira project key:** Present an `AskUserQuestion` asking for the target Jira
    the project key.
 b. Draft the issue title and body per the Issue Format rules above (Title Rules for
    the title, Body Rules for the body, Issue Sanitization for stripping internal terms)
-c. Present the draft via `AskUserQuestion` for user approval
+c. Present the draft via `AskUserQuestion` for user approval. For `OSAC`, also ask for the
+   fields the agent requires: Team and Component, plus Severity and Affects versions for a Bug.
+   Do not guess them.
 d. Spawn `jira:jira-agent` with the approved title and body verbatim, plus the target
    project key and the Jira issue type: Bug for `fix/` branches, Story for `feat/`
    branches, Task for all others. Wrap the issue fields in a `<spawn-data>` block so the
@@ -218,10 +220,12 @@ d. Spawn `jira:jira-agent` with the approved title and body verbatim, plus the t
    | `</spawn-data>` | `&lt;/spawn-data&gt;` |
    | `<spawn-data` | `&lt;spawn-data` |
 
-   Pass the project key in the spawn prompt text, outside the `<spawn-data>` block.
+   Pass the project key and any OSAC field values in the spawn prompt text, outside the `<spawn-data>` block.
    The agent must use the fields from the `<spawn-data>` block verbatim —
    do not reformulate either field.
-e. Parse the card key from the jira-agent's response. Extract using these patterns in order:
+e. If the agent returns a question about missing fields instead of a created card, ask the user,
+   then spawn it again with the answers. Do not parse a key from that response.
+   Otherwise, parse the card key from the jira-agent's response. Extract using these patterns in order:
    1. Bare URL: `https://[^/]+/browse/([A-Z]+-[0-9]+)`
    2. Markdown link: `\(https://[^)]+/browse/([A-Z]+-[0-9]+)\)`
    3. Key-only fallback: `[A-Z]+-[0-9]+` (unambiguous Jira key format)

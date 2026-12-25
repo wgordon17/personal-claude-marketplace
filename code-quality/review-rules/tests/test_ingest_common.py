@@ -664,6 +664,10 @@ def test_common_cross_source_prefix_fuzzy_merge_window_and_missing_ts(
                 )
                 == "kept"
             )
+            conn.execute(
+                "INSERT INTO event_labels (event_id, label, prompt_version, labeled_at) "
+                "SELECT event_id, 'noise', 'v1', '2026-11-20T10:00:01Z' FROM events"
+            )
             assert (
                 ingest_event(
                     conn,
@@ -683,6 +687,9 @@ def test_common_cross_source_prefix_fuzzy_merge_window_and_missing_ts(
         if expected_status == "merged":
             assert rows[0]["source"] == "claude_code"
             assert rows[0]["native_id"] == "cc-pfx-1"
+        # The merge replaced the text that the label described.
+        labels = conn.execute("SELECT COUNT(*) FROM event_labels").fetchone()[0]
+        assert labels == (0 if expected_status == "merged" else 1)
     finally:
         conn.close()
 

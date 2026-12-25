@@ -31,6 +31,9 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          # Later steps run a script with a PyPI dependency; keep the write token off disk.
+          persist-credentials: false
 
       - name: Verify upstream repository owner
         env:
@@ -147,9 +150,11 @@ jobs:
         if: steps.diff.outputs.changed == 'true'
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
 
-      - name: Bump patch version
+      - name: Bump patch version and regenerate ATLAS.md
         if: steps.diff.outputs.changed == 'true'
-        run: uv run --no-project python -I .github/scripts/skillsaw_custom_rules.py --bump-plugin drawio
+        run: |
+          uv run --no-project python -I .github/scripts/skillsaw_custom_rules.py --bump-plugin drawio
+          uv run .claude/commands/generate-atlas.py
 
       - name: Create branch and signed commit
         # Uses GitHub's GraphQL createCommitOnBranch mutation so the commit gets
@@ -174,6 +179,7 @@ jobs:
             --add drawio/.claude-plugin/plugin.json
             --add drawio/plugin.json
             --add .claude-plugin/marketplace.json
+            --add ATLAS.md
           )
           while IFS=: read -r src rel; do
             [[ -z "$src" ]] && continue
@@ -216,7 +222,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           RUN_URL="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
-          BODY="The weekly drawio skill sync workflow failed before it could open a PR -- no PR check exists to catch this. Likely causes: upstream moved or reworded the reference URL-instruction text that .github/scripts/patch-drawio-xml-reference.sh expects, find-shapes.js INDEX_URL format changed, a safety guard (Unicode/size ceiling) tripped, an upstream fetch failed, or version-bump/signed-commit/PR-creation failed.
+          BODY="The weekly drawio skill sync workflow failed before it could open a PR -- no PR check exists to catch this. Likely causes: upstream moved or reworded the reference URL-instruction text that .github/scripts/patch-drawio-xml-reference.sh expects, find-shapes.js INDEX_URL format changed, a safety guard (Unicode/size ceiling) tripped, an upstream fetch failed, or version-bump/ATLAS.md-regeneration/signed-commit/PR-creation failed.
 
           Failed run: $RUN_URL
 
