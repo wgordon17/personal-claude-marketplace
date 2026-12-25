@@ -4,7 +4,7 @@ description: Use when designing system architecture, evaluating technology choic
 model: opus
 color: blue
 tools: Read, Bash, LSP, WebSearch, WebFetch
-spawned-by: [swarm]
+spawned-by: [incremental-planning, swarm]
 ---
 
 <!-- OMP note: tools: uses Claude Code PascalCase names; OMP ignores plugin subagent tools: frontmatter. See dev-guard/OMP-COMPAT.md. -->

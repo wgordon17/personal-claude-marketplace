@@ -122,7 +122,14 @@ class Job:
     def label(self) -> str:
         if self.component is not None:
             return f"{type(self.component).__name__.lower()}: {self.path}"
-        return f"reference: {self.path} against {len(self.neighbours)} neighbour(s)"
+        return f"reference: {self.path} against {len(self.neighbours)} neighbour excerpt(s)"
+
+
+@dataclass
+class Compared:
+    path: str
+    text: str
+    is_excerpt: bool = False
 
 
 @dataclass
@@ -131,7 +138,7 @@ class Request:
 
     prompt: str
     quote_a_text: str
-    quote_b_texts: list[tuple[str, str]]  # (path, text); one entry for a drift check
+    quote_b_texts: list[Compared]  # The neighbours, or the component's own text for drift.
     notes: list[str]
 
 
@@ -260,15 +267,16 @@ def build_request(source: Source, job: Job, redact: Redactor) -> Request:
             description=fence("Description:", description.text),
             body=fence("Text:", main.text),
         )
-        return Request(prompt, description.text, [(job.path, main.text)], notes)
+        return Request(prompt, description.text, [Compared(job.path, main.text)], notes)
 
-    compared: list[tuple[str, str]] = []
+    compared: list[Compared] = []
     for path in job.neighbours:
         neighbour = redact(source.read(path))
         if neighbour is None:
             notes.append(f"{job.path} against {path}: redaction withheld the text")
         else:
-            compared.append((path, neighbour.text[:NEIGHBOUR_EXCERPT_CHARS]))
+            excerpt = neighbour.text[:NEIGHBOUR_EXCERPT_CHARS]
+            compared.append(Compared(path, excerpt, is_excerpt=excerpt != neighbour.text))
             if neighbour.shortened:
                 notes.append(f"part of {path}: long blocks were cut")
     if not compared:
@@ -276,8 +284,8 @@ def build_request(source: Source, job: Job, redact: Redactor) -> Request:
     prompt = DUPLICATION_PROMPT.format(
         main=fence(f"Main document {job.path}:", main.text),
         neighbours="\n\n".join(
-            fence(f"Neighbour {number}, {path}:", text)
-            for number, (path, text) in enumerate(compared, start=1)
+            fence(f"Neighbour {number}, {other.path}:", other.text)
+            for number, other in enumerate(compared, start=1)
         ),
     )
     return Request(prompt, main.text, compared, notes)
@@ -298,7 +306,11 @@ def _contains(quote: Any, text: str) -> bool:
 
 
 def parse_reply(reply: str, job: Job, request: Request) -> list[Finding]:
-    """Turn a model reply into findings. CRITICAL needs real quotes from both sides."""
+    """Turn a model reply into findings, noting any that cannot be used.
+
+    CRITICAL needs real quotes from both sides and never rests on an excerpt, because the part
+    that was cut could be what makes two documents different.
+    """
     text = re.sub(r"\A```(?:json)?\s*|\s*```\Z", "", reply.strip())
     try:
         data = json.loads(text)
@@ -309,19 +321,26 @@ def parse_reply(reply: str, job: Job, request: Request) -> list[Finding]:
         raise NotChecked("the reply had no findings list")
     findings: list[Finding] = []
     for item in items[:MAX_FINDINGS_PER_CALL]:
-        if not isinstance(item, dict) or item.get("severity") not in ("CRITICAL", "INFO"):
+        if not isinstance(item, dict):
             continue
+        claimed = str(item.get("severity", "")).upper()
         message = printable(str(item.get("message", "")))
-        number = item.get("neighbour", 1)
-        if not message or type(number) is not int or not 1 <= number <= len(request.quote_b_texts):
+        number = str(item.get("neighbour", 1))
+        in_range = number.isdecimal() and 1 <= int(number) <= len(request.quote_b_texts)
+        if claimed not in ("CRITICAL", "INFO") or not message or not in_range:
             continue
-        other_path, other_text = request.quote_b_texts[number - 1]
-        quoted = _contains(item.get("quote_a"), request.quote_a_text) and _contains(
-            item.get("quote_b"), other_text
+        other = request.quote_b_texts[int(number) - 1]
+        proven = (
+            not other.is_excerpt
+            and _contains(item.get("quote_a"), request.quote_a_text)
+            and _contains(item.get("quote_b"), other.text)
         )
-        severity = "CRITICAL" if item["severity"] == "CRITICAL" and quoted else "INFO"
-        subject = job.path if other_path == job.path else f"{job.path} and {other_path}"
+        severity = "CRITICAL" if claimed == "CRITICAL" and proven else "INFO"
+        subject = job.path if other.path == job.path else f"{job.path} and {other.path}"
         findings.append(Finding(severity, printable(subject), message))
+    unusable = len(items) - len(findings)
+    if unusable:
+        request.notes.append(f"{job.label}: {unusable} finding(s) in the reply were unusable")
     return findings
 
 

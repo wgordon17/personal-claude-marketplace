@@ -226,7 +226,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           RUN_URL="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
-          BODY="The weekly token-efficiency sync workflow failed before it could open a PR -- no PR check exists to catch this. Likely causes: upstream changed text that .github/scripts/patch-token-efficiency.sh's Rules 1-3 substitutions or safety assertions rejected, an earlier safety check (owner verification, SHA resolution, header format, Unicode bidi/zero-width guard, size ceiling) tripped, or version-bump/signed-commit/PR-creation failed.
+          BODY="The weekly token-efficiency sync workflow failed before it could open a PR -- no PR check exists to catch this. Likely causes: upstream changed text that .github/scripts/patch-token-efficiency.sh's Rules 1-3 substitutions or safety assertions rejected, an earlier safety check (owner verification, SHA resolution, header format, Unicode bidi/zero-width guard, size ceiling) tripped, or version-bump/ATLAS.md-regeneration/signed-commit/PR-creation failed.
 
           Failed run: $RUN_URL
 

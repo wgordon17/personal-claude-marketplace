@@ -4,7 +4,7 @@ description: Use when investigating performance issues, optimizing slow code, an
 model: sonnet
 color: yellow
 tools: Read, LSP, Bash, WebSearch
-spawned-by: [swarm]
+spawned-by: [quality-gate, swarm]
 ---
 
 <!-- OMP note: tools: uses Claude Code PascalCase names; OMP ignores plugin subagent tools: frontmatter. See dev-guard/OMP-COMPAT.md. -->

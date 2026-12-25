@@ -222,7 +222,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           RUN_URL="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
-          BODY="The weekly drawio skill sync workflow failed before it could open a PR -- no PR check exists to catch this. Likely causes: upstream moved or reworded the reference URL-instruction text that .github/scripts/patch-drawio-xml-reference.sh expects, find-shapes.js INDEX_URL format changed, a safety guard (Unicode/size ceiling) tripped, an upstream fetch failed, or version-bump/signed-commit/PR-creation failed.
+          BODY="The weekly drawio skill sync workflow failed before it could open a PR -- no PR check exists to catch this. Likely causes: upstream moved or reworded the reference URL-instruction text that .github/scripts/patch-drawio-xml-reference.sh expects, find-shapes.js INDEX_URL format changed, a safety guard (Unicode/size ceiling) tripped, an upstream fetch failed, or version-bump/ATLAS.md-regeneration/signed-commit/PR-creation failed.
 
           Failed run: $RUN_URL
 

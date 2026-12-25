@@ -71,7 +71,14 @@ class TestSplitFrontmatter:
         assert lib.split_frontmatter("# Title\n", "f.md") == ({}, "# Title\n")
 
     @pytest.mark.parametrize(
-        "text", ["---\nname: x\n", "---\r\nname: x\r\n", "---\na: [\n---\n", "---\n- a\n---\n"]
+        "text",
+        [
+            "---\nname: x\n",
+            "---\r\nname: x\r\n",
+            "---\na: [\n---\n",
+            "---\n- a\n---\n",
+            "---\nupdated: 2026-02-30\n---\n",
+        ],
     )
     def test_broken_names_the_file(self, text: str) -> None:
         with pytest.raises(lib.AtlasError, match=r"^f\.md: "):
@@ -185,6 +192,16 @@ class TestLoadPlugins:
         source = make_repo(tmp_path, {lib.MARKETPLACE: marketplace("alpha", source=bad)})
         with pytest.raises(lib.AtlasError, match="unsupported plugin source"):
             lib.load_plugins(source)
+
+    @pytest.mark.parametrize("entry", ["alpha", {"source": "./alpha"}])
+    def test_nameless_entry_is_an_error(self, tmp_path: Path, entry: object) -> None:
+        source = make_repo(tmp_path, {lib.MARKETPLACE: json.dumps({"plugins": [entry]})})
+        with pytest.raises(lib.AtlasError, match="without a name"):
+            lib.load_plugins(source)
+
+    def test_null_tags_are_fine(self, tmp_path: Path) -> None:
+        files = {lib.MARKETPLACE: marketplace("alpha", tags=None), "alpha/README.md": "x"}
+        assert lib.load_plugins(make_repo(tmp_path, files))[0].tags == []
 
     def test_bad_hook_file_is_an_error(self, tmp_path: Path) -> None:
         files = {lib.MARKETPLACE: marketplace("alpha"), "alpha/hooks/hooks.json": '{"hooks": []}'}

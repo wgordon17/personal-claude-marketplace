@@ -182,7 +182,7 @@ def split_frontmatter(text: str, path: str) -> tuple[dict[str, Any], str]:
         return {}, text
     try:
         data = yaml.safe_load(match.group(1))
-    except yaml.YAMLError as exc:
+    except (yaml.YAMLError, ValueError) as exc:  # ValueError: an impossible date
         raise AtlasError(f"{path}: invalid frontmatter: {exc}") from exc
     if data is None:
         data = {}
@@ -297,6 +297,8 @@ def load_plugins(source: Source) -> list[Plugin]:
     """Parse every registered plugin, in marketplace order."""
     plugins: list[Plugin] = []
     for entry in source.read_json(MARKETPLACE).get("plugins", []):
+        if not isinstance(entry, dict) or not entry.get("name"):
+            raise AtlasError(f"{MARKETPLACE}: plugin entry without a name: {entry!r}")
         match = _PLUGIN_SOURCE_RE.match(str(entry.get("source", "")))
         if match is None:
             raise AtlasError(f"{MARKETPLACE}: unsupported plugin source {entry.get('source')!r}")
@@ -308,7 +310,7 @@ def load_plugins(source: Source) -> list[Plugin]:
             version=str(entry.get("version", "")),
             description=_text(entry.get("description")),
             directory=directory,
-            tags=[str(tag) for tag in entry.get("tags", [])],
+            tags=[str(tag) for tag in entry.get("tags") or []],
         )
         for manifest in (f"{directory}/.claude-plugin/plugin.json", f"{directory}/plugin.json"):
             if manifest in source.files:

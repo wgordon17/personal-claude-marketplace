@@ -84,6 +84,8 @@ def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     git(tmp_path, "update-ref", "refs/remotes/origin/main", base)
     git(tmp_path, "switch", "-q", "-c", "topic")
     monkeypatch.chdir(tmp_path)
+    # FakeClient hands out replies in call order, so calls must not race.
+    monkeypatch.setattr(health, "PARALLEL_CALLS", 1)
     for name in (
         "PRE_COMMIT_FROM_REF",
         "PRE_COMMIT_TO_REF",
@@ -195,6 +197,23 @@ class TestRunJobs:
         found, _, _ = run_all(repo, FakeClient([CRITICAL | {"quote_b": quote}], [], []))
         assert [f.severity for f in found] == ["INFO"]
 
+    def test_near_miss_formats_are_still_read(self, repo: Path) -> None:
+        item = CRITICAL | {"severity": "critical", "neighbour": "1"}
+        found, notes, _ = run_all(repo, FakeClient([item], [], []))
+        assert [f.severity for f in found] == ["CRITICAL"] and notes == []
+
+    @pytest.mark.parametrize(
+        ("size", "severity"), [(health.NEIGHBOUR_EXCERPT_CHARS + 1, "INFO"), (100, "CRITICAL")]
+    )
+    def test_duplicate_blocks_only_when_seen_in_full(
+        self, repo: Path, size: int, severity: str
+    ) -> None:
+        text = "Rules for naming branches. ".ljust(size, "x")
+        commit(repo, {"alpha/references/b.md": text})
+        item = CRITICAL | {"quote_a": "Rules for naming", "quote_b": "Rules for naming"}
+        found, _, _ = run_all(repo, FakeClient([], [item], []))
+        assert [f.severity for f in found] == [severity]
+
     def test_later_failure_keeps_earlier_critical(self, repo: Path) -> None:
         found, notes, answered = run_all(
             repo, FakeClient([CRITICAL], RuntimeError("boom"), "not json")
@@ -260,8 +279,9 @@ class TestRunJobs:
             CRITICAL | {"neighbour": 9},
             CRITICAL | {"message": "red \x1b[31malert\x07‮"},
         ]
-        found, _, _ = run_all(repo, FakeClient(items, [], []))
+        found, notes, _ = run_all(repo, FakeClient(items, [], []))
         assert [f.message for f in found] == ["red [31malert"]
+        assert len(notes) == 1 and "3 finding(s) in the reply were unusable" in notes[0]
 
 
 class TestPrompt:

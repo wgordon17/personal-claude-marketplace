@@ -49,6 +49,7 @@ Spawn all 4 reviewers simultaneously:
 Reviewer 1 — Security (code-quality:security):
   Agent(
     description="Security domain review",
+    subagent_type="code-quality:security",
     model="sonnet",
     prompt=<see [{skill_dir}/references/subagent-prompts.md](./subagent-prompts.md), Domain Reviewer: Security>
   )
@@ -56,6 +57,7 @@ Reviewer 1 — Security (code-quality:security):
 Reviewer 2 — QA (code-quality:qa):
   Agent(
     description="QA domain review",
+    subagent_type="code-quality:qa",
     model="sonnet",
     prompt=<see [{skill_dir}/references/subagent-prompts.md](./subagent-prompts.md), Domain Reviewer: QA>
   )
@@ -63,6 +65,7 @@ Reviewer 2 — QA (code-quality:qa):
 Reviewer 3 — Performance (code-quality:performance):
   Agent(
     description="Performance domain review",
+    subagent_type="code-quality:performance",
     model="sonnet",
     prompt=<see [{skill_dir}/references/subagent-prompts.md](./subagent-prompts.md), Domain Reviewer: Performance>
   )
@@ -70,6 +73,7 @@ Reviewer 3 — Performance (code-quality:performance):
 Reviewer 4 — Code Review (code-quality:code-reviewer):
   Agent(
     description="Code style and maintainability review",
+    subagent_type="code-quality:code-reviewer",
     model="sonnet",
     prompt=<see [{skill_dir}/references/subagent-prompts.md](./subagent-prompts.md), Domain Reviewer: Code-Reviewer>
   )

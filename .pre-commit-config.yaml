@@ -21,7 +21,7 @@ repos:
       - id: atlas
         name: regenerate ATLAS.md
         language: system
-        entry: uv run .claude/commands/generate-atlas.py
+        entry: uv run .claude/commands/generate-atlas.py --keep-version-lag
         pass_filenames: false
         # A files filter would miss commits that only delete components.
         always_run: true

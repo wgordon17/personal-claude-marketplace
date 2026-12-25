@@ -104,12 +104,22 @@ def collect_spawners(source: Source, plugins: list[Plugin]) -> list[Spawner]:
     return spawners
 
 
-def build_spawn_graph(spawners: list[Spawner]) -> dict[str, list[str]]:
-    """Map each spawned `plugin:agent` name to the skills and commands that spawn it."""
+def build_spawn_graph(
+    spawners: list[Spawner], plugins: list[Plugin], mentions: dict[str, list[str]]
+) -> dict[str, list[str]]:
+    """Map each spawned `plugin:agent` name to the skills and commands that spawn it.
+
+    A typed `Agent(...)` call counts by itself. Prose cannot be told from a passing mention,
+    so a skill that only names an agent counts when the agent's `spawned-by` confirms it.
+    """
     graph: dict[str, set[str]] = {}
     for spawner in spawners:
-        for agent in _SUBAGENT_RE.findall(spawner.text):
-            graph.setdefault(agent, set()).add(spawner.name)
+        for name in _SUBAGENT_RE.findall(spawner.text):
+            graph.setdefault(name, set()).add(spawner.name)
+    for agent in (agent for plugin in plugins for agent in plugin.agents):
+        confirmed = set(agent.spawned_by) & set(mentions[agent.qualified])
+        if confirmed:
+            graph.setdefault(agent.qualified, set()).update(confirmed)
     return {agent: sorted(names) for agent, names in graph.items()}
 
 
@@ -321,7 +331,10 @@ def check_health(
         if not mentions[qualified]:
             message = "no skill or command spawns or names this agent"
             findings.append(Finding("INFO", "orphan-agent", message, agent.path))
-        if declared and declared != spawned_by:
+        if spawned_by and not declared:
+            message = f"has no spawned-by; found {', '.join(sorted(spawned_by))}"
+            findings.append(Finding("INFO", "spawned-by-missing", message, agent.path))
+        elif declared != spawned_by:
             message = (
                 f"spawned-by lists {', '.join(sorted(declared))}; "
                 f"found {', '.join(sorted(spawned_by)) or 'none'}"
@@ -472,8 +485,8 @@ def include_workflow(source: Source) -> list[str]:
 def render(source: Source) -> str:
     plugins = load_plugins(source)
     spawners = collect_spawners(source, plugins)
-    spawn_graph = build_spawn_graph(spawners)
     mentions = build_mentions(spawners, plugins)
+    spawn_graph = build_spawn_graph(spawners, plugins, mentions)
     reference_graph = build_reference_graph(source, plugins)
     texts = {spawner.path: spawner.text for spawner in spawners}
     findings = check_health(plugins, spawners, texts, spawn_graph, mentions, reference_graph)
@@ -485,7 +498,8 @@ def render(source: Source) -> str:
         "",
         "Versions are those at the last regeneration; `.claude-plugin/marketplace.json` is "
         "authoritative. MCP tools are shown as `server:function`. The Spawns columns list literal "
-        "`Agent(...)` calls; agents that a skill only describes in prose are not in them.",
+        "`Agent(...)` calls only. Spawned by also counts prose that an agent's `spawned-by` "
+        "confirms.",
         "",
         *include_workflow(source),
         "## Plugin Inventory",
@@ -557,6 +571,11 @@ def check(expected: str, atlas_path: Path) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=f"Generate or check {ATLAS}.")
     parser.add_argument("--check", action="store_true", help=f"exit 1 if {ATLAS} is out of date")
+    parser.add_argument(
+        "--keep-version-lag",
+        action="store_true",
+        help="do not rewrite the page when only version numbers differ (used by the commit hook)",
+    )
     parser.add_argument("--repo-root", type=Path, help="repository root (default: from git)")
     args = parser.parse_args(argv)
     try:
@@ -567,7 +586,9 @@ def main(argv: list[str] | None = None) -> int:
         content = render(Source(root))
         if args.check:
             return check(content, atlas_path)
-        if not atlas_path.is_file() or atlas_path.read_text(encoding="utf-8") != content:
+        actual = atlas_path.read_text(encoding="utf-8") if atlas_path.is_file() else ""
+        only_lags = mask_versions(actual) == mask_versions(content)
+        if actual != content and not (only_lags and args.keep_version_lag):
             atlas_path.write_text(content, encoding="utf-8")
             print(f"{ATLAS} updated")
     except AtlasError as exc:

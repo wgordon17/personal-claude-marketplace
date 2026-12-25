@@ -33,7 +33,7 @@ Python 3.13+. Ruff line-length 100, select `E,W,F,I,UP,B,SIM`. Tests live in per
 
 1. **Develop and test locally** — Run `make all` before committing.
 2. **Branch, commit, push, PR** — Branch from `origin/main`. Conventional commits. Show the PR link to the user.
-3. **Wait for CI** — `gh pr checks <number> --watch`. Do not merge on red. Three CI workflows run on every PR to `main`, with no path filters because their jobs are meant to be required checks: `ci.yml` (`make all`), `plugin-lint.yml` (`uvx skillsaw@0.23.0 lint --strict --no-plugins`, ShellCheck, actionlint, link check, plus the advisory Skill Eval Coverage Check), and `secrets-scan.yml` (Gitleaks, also on `push` to `main`).
+3. **Wait for CI** — `gh pr checks <number> --watch`. Do not merge on red. Three CI workflows run on every PR to `main`, with no path filters because their jobs are meant to be required checks: `ci.yml` (`make all`), `plugin-lint.yml` (`uvx skillsaw@0.23.0 lint --strict --no-plugins`, `ATLAS.md` staleness, ShellCheck, actionlint, link check, plus the advisory Skill Eval Coverage Check), and `secrets-scan.yml` (Gitleaks, also on `push` to `main`).
 4. **Wait for user to merge** — Do NOT merge automatically. Tell the user the PR is ready for review and wait for them to confirm the merge. Only proceed to step 5 after the user says it's merged.
 5. **Update local plugin** — After merge, run these commands (do not hand them to the user).
    Claude Code blocks nested `claude` CLI invocations (since v2.1.39). Prefix with `CLAUDECODE=""` to bypass:
@@ -63,15 +63,15 @@ Personal Claude Code plugin marketplace with 16 plugins. Master registry: `.clau
 
 Each plugin ships dual manifests: `.claude-plugin/plugin.json` (Claude Code) and root `plugin.json` (Agent Plugins v1), registered in `.claude-plugin/marketplace.json` and `.agents/plugins/marketplace.json`. Hooks register in `hooks/hooks.json`. Skills live in `skills/*/SKILL.md`.
 
-**Agent spawn convention:** spawn plugin agents with their full name, `subagent_type="plugin:agent-name"`. When an agent declares `spawned-by: [skill, /command]` in its frontmatter, keep it in step with the skills and commands that spawn it. The ATLAS health report flags mismatches.
+**Agent spawn convention:** spawn plugin agents with their full name, `subagent_type="plugin:agent-name"`. List the skills and commands that spawn an agent in its frontmatter as `spawned-by: [skill, /command]`, including any that do so in prose. The ATLAS health report flags mismatches.
 
 ## ATLAS.md
 
 `ATLAS.md` is a generated inventory of every plugin, with a spawn graph, reference users and a health report. Never edit it by hand.
 
-- **Regenerate:** `uv run .claude/commands/generate-atlas.py` (reads tracked files only, so `git add` new files first). The pre-commit hook does this too. CI fails when the page is out of date, except for version numbers, which Renovate bumps without regenerating.
+- **Regenerate:** `uv run .claude/commands/generate-atlas.py` (reads tracked files only, so `git add` new files first). The pre-commit hook does this too, and CI fails when the page is out of date. Version numbers alone may lag, because Renovate bumps them without regenerating: CI accepts that, and the hook leaves it for the next real change.
 - **Workflow guide:** `docs/WORKFLOW.md` is written by hand and included at the top. Use no relative links in it.
-- **Semantic check:** the pre-push hook asks Claude on Vertex AI whether changed skills and agents contradict their descriptions and whether changed references repeat a neighbour. It needs `ANTHROPIC_VERTEX_PROJECT_ID` and is skipped without it. Only a critical finding with real quotes blocks a push; `SKIP=atlas-health git push` overrides it. `--all` checks everything, `--dry-run` lists the calls.
+- **Semantic check:** the pre-push hook asks Claude on Vertex AI whether changed skills and agents contradict their descriptions and whether changed references repeat a neighbour. It needs `ANTHROPIC_VERTEX_PROJECT_ID` and is skipped without it. Only a critical finding with real quotes, from texts the model saw uncut, blocks a push; `SKIP=atlas-health git push` overrides it. `--all` checks everything, `--dry-run` lists the calls.
 - **Hooks:** `make prek-install` installs both.
 
 ## CI

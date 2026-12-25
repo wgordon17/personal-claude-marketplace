@@ -4,7 +4,7 @@ description: Use when simplifying and refining recently modified code for clarit
 model: sonnet
 color: magenta
 tools: Read, Bash, LSP, Edit, Write
-spawned-by: [swarm]
+spawned-by: [quality-gate, swarm]
 ---
 
 <!-- OMP note: tools: uses Claude Code PascalCase names; OMP ignores plugin subagent tools: frontmatter. See dev-guard/OMP-COMPAT.md. -->

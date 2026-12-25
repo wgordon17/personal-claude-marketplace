@@ -79,12 +79,13 @@ def findings(root: Path) -> set[tuple[str, str]]:
     source = lib.Source(root)
     plugins = lib.load_plugins(source)
     spawners = atlas.collect_spawners(source, plugins)
+    mentions = atlas.build_mentions(spawners, plugins)
     found = atlas.check_health(
         plugins,
         spawners,
         {spawner.path: spawner.text for spawner in spawners},
-        atlas.build_spawn_graph(spawners),
-        atlas.build_mentions(spawners, plugins),
+        atlas.build_spawn_graph(spawners, plugins, mentions),
+        mentions,
         atlas.build_reference_graph(source, plugins),
     )
     return {(finding.category, finding.path) for finding in found}
@@ -272,6 +273,23 @@ class TestHealth:
         )
         assert findings(tmp_path) == set()
 
+    def test_prose_spawn_counts_when_the_agent_confirms_it(self, tmp_path: Path) -> None:
+        make_repo(
+            tmp_path,
+            base_files()
+            | {
+                "beta/agents/idle.md": AGENT.format(name="idle", by="/go"),
+                "beta/commands/go.md": "---\ndescription: d\n---\nStart **beta:idle** now",
+            },
+        )
+        assert findings(tmp_path) == set()
+        assert "| beta:idle | /go | /go |" in atlas.render(lib.Source(tmp_path))
+
+    def test_undeclared_spawner_is_a_hint(self, tmp_path: Path) -> None:
+        agent = "---\nname: worker\ndescription: d\n---\n"
+        make_repo(tmp_path, base_files() | {"alpha/agents/worker.md": agent})
+        assert findings(tmp_path) == {("spawned-by-missing", "alpha/agents/worker.md")}
+
 
 class TestCommandLine:
     def run(self, root: Path, *args: str) -> int:
@@ -292,6 +310,18 @@ class TestCommandLine:
         write(tmp_path, {lib.MARKETPLACE: bumped})
         assert self.run(tmp_path, "--check") == 0
         assert "older plugin versions" in capsys.readouterr().out
+        page = (tmp_path / "ATLAS.md").read_text(encoding="utf-8")
+        assert self.run(tmp_path, "--keep-version-lag") == 0
+        assert (tmp_path / "ATLAS.md").read_text(encoding="utf-8") == page
+        assert self.run(tmp_path) == 0
+        assert "(v1.2.4)" in (tmp_path / "ATLAS.md").read_text(encoding="utf-8")
+
+    def test_hook_mode_still_writes_real_changes(self, tmp_path: Path) -> None:
+        make_repo(tmp_path, base_files())
+        assert self.run(tmp_path, "--keep-version-lag") == 0
+        write(tmp_path, {"beta/commands/go.md": "---\ndescription: Stops\n---\nBody\n"})
+        assert self.run(tmp_path, "--keep-version-lag") == 0
+        assert "| /go | Stops |" in (tmp_path / "ATLAS.md").read_text(encoding="utf-8")
 
     def test_any_other_change_fails_with_a_diff(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]

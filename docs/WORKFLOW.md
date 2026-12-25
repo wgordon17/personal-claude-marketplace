@@ -29,3 +29,4 @@ roadmap (several plans) ──► swarm ──► pr-review ──► fix ──
 - `speculative`: build competing versions in separate worktrees and pick the best
 - `file-audit`: audit code quality across a codebase
 - `map-reduce`: split a job over 20 or more files between agents
+- `feature-delivery`: take a Jira feature from plan to merged PRs across several T3 Code threads
