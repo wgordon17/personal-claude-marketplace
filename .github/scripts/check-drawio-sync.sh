@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # check-drawio-sync.sh — Safety and diff helpers for sync-drawio-skill.yml:
-#   check-unicode <file>                Reject Unicode bidi-control, zero-width, and tag chars
+#   check-unicode <file>                Reject Unicode bidi-control, zero-width, and tag chars;
+#                                       fail closed on input that is not NUL-free UTF-8
 #   check-size <local-file> <new-file>  Reject >2x byte growth relative to existing vendored file
 #   diff-find-shapes <upstream> <local> Exit 0 if identical ignoring pinned 40-hex SHA, 1 if changed
 
@@ -35,6 +36,11 @@ case "$CMD" in
           exit 2;
         }
         $raw = "";
+      }
+      # UTF-16 without a byte-order mark can be valid UTF-8, but its ASCII text contains NULs.
+      if ($raw =~ /\x00/) {
+        warn "NUL byte in $ARGV[0]\n";
+        exit 2;
       }
       my $text = eval { decode("UTF-8", $raw, FB_CROAK) };
       if ($@) {
