@@ -1,7 +1,7 @@
 {
   "name": "code-quality",
   "description": "Code quality agents, development utilities, learned review rules (review-rules CLI, UserPromptSubmit prompt capture hook, local history and GitHub review thread ingest, and batch classifier), and orchestration skills: architecture, security, QA, performance, test execution, code review, code simplification, plan adherence, LSP navigation, uv-python, incremental planning (with issue tracking and PR boundary markers), roadmap lifecycle management, session management, deep-research (with Bridged mode), business-panel (multi-agent deliberation), file-audit, bug-investigation, unfuck, swarm, quality-gate, pr-review, plan-review, map-reduce, speculative, reflect, fix, index-repo, summarize, and test-plan",
-  "version": "3.39.5",
+  "version": "3.39.6",
   "author": {
     "name": "wgordon17"
   }

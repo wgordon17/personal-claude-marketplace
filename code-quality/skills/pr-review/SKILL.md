@@ -242,7 +242,7 @@ Skip when `{run_id}` is null (runs even on the "Verification failed — all unve
 
 ### Filter
 
-First remove findings with verdict `false_positive` or `suppressed: true` (counting `{suppressed_count}`). Then collapse surviving entries sharing the same `finding_key` (including `duplicate: true` from `RR_CLI record`) by keeping the highest-verdict entry (`verified > needs_context > unverified`, matching `record.py`) before Phase 3.5 `AskUserQuestion`. Treat `unverified` as `needs_context` for output.
+First remove findings with verdict `false_positive` or `suppressed: true` (counting `{suppressed_count}`). Then collapse surviving entries sharing both the same `finding_key` (including `duplicate: true` from `RR_CLI record`) and the same `description` by keeping the highest-verdict entry (`verified > needs_context > unverified`, matching `record.py`) before Phase 3.5 `AskUserQuestion`. A shared `finding_key` alone never drops a finding: two defects on one line can share a key, so keep every distinct description. Treat `unverified` as `needs_context` for output.
 
 ---
 
