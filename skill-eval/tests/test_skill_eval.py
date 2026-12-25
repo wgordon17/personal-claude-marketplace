@@ -641,7 +641,12 @@ class TestEvalSkills:
     def test_one_errored_skill_fails_the_run(self, run, capsys):
         """A crash in one skill must not hide behind another skill's pass."""
         assert run({"scores": {"m": 0.8}}, extra_skill="swarm")[0] is False
-        assert "NOT EVALUATED: swarm" in capsys.readouterr().err
+        assert "NOT FULLY EVALUATED: swarm" in capsys.readouterr().err
+
+    def test_partly_failed_skill_does_not_pass(self, run, capsys):
+        """An average over the cases that happened to work is not a pass."""
+        assert run({"scores": {"m": 0.9}, "infra_failures": 2})[0] is False
+        assert "cases failed" in capsys.readouterr().err
 
     @pytest.mark.parametrize("flag", [{"infra_error": True}, {"infra_failures": 1}])
     def test_update_baselines_skips_infra_errors(self, run, flag):

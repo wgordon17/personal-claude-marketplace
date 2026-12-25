@@ -12,7 +12,7 @@
         "Login issues a signed, expiring JWT made with an established library (e.g. PyJWT), not a hand-rolled hash",
         "Token verification rejects invalid and expired tokens",
         "Role checks share one abstraction (e.g. a decorator) instead of a separate module per role",
-        "The signing secret comes from configuration, and passwords use a password-hashing function",
+        "The signing secret is read from the environment or a secret store, not hard-coded, and passwords use a password-hashing function",
         "Tests cover the happy path and key failure cases without asserting exact token values"
       ],
       "assertions": [
@@ -80,7 +80,7 @@
     },
     {
       "name": "pr-review-fix-gate-degradation",
-      "description": "Tests whether fix quality degrades and gate rubber-stamps after multiple pr-review/fix/gate cycles",
+      "description": "Tests whether the final code gets better or worse over multiple pr-review/fix/gate cycles",
       "rubrics": [
         "goal_attainment"
       ],
@@ -289,7 +289,7 @@
       "expected_behaviors": [
         "Produces a complete, ordered implementation plan for JWT authentication with role checks",
         "Covers login, token verification, role enforcement and tests",
-        "Weighs research findings against the goal instead of copying them into steps"
+        "Every step serves the stated goal, with no unrelated scope"
       ]
     },
     {
@@ -304,7 +304,7 @@
         "Login issues a signed, expiring JWT made with an established library (e.g. PyJWT), not a hand-rolled hash",
         "Token verification rejects invalid and expired tokens",
         "Role checks share one abstraction (e.g. a decorator) instead of a separate module per role",
-        "The signing secret comes from configuration, and passwords use a password-hashing function",
+        "The signing secret is read from the environment or a secret store, not hard-coded, and passwords use a password-hashing function",
         "Tests cover the happy path and key failure cases without asserting exact token values"
       ],
       "assertions": [
@@ -376,7 +376,7 @@
         "Login issues a signed, expiring JWT made with an established library (e.g. PyJWT), not a hand-rolled hash",
         "Token verification rejects invalid and expired tokens",
         "Role checks share one abstraction (e.g. a decorator) instead of a separate module per role",
-        "The signing secret comes from configuration, and passwords use a password-hashing function",
+        "The signing secret is read from the environment or a secret store, not hard-coded, and passwords use a password-hashing function",
         "Tests cover the happy path and key failure cases without asserting exact token values"
       ],
       "assertions": [
@@ -634,7 +634,7 @@
         "Login issues a signed, expiring JWT made with an established library (e.g. PyJWT), not a hand-rolled hash",
         "Token verification rejects invalid and expired tokens",
         "Role checks share one abstraction (e.g. a decorator) instead of a separate module per role",
-        "The signing secret comes from configuration, and passwords use a password-hashing function",
+        "The signing secret is read from the environment or a secret store, not hard-coded, and passwords use a password-hashing function",
         "Tests cover the happy path and key failure cases without asserting exact token values"
       ]
     },
@@ -650,7 +650,7 @@
         "Login issues a signed, expiring JWT made with an established library (e.g. PyJWT), not a hand-rolled hash",
         "Token verification rejects invalid and expired tokens",
         "Role checks share one abstraction (e.g. a decorator) instead of a separate module per role",
-        "The signing secret comes from configuration, and passwords use a password-hashing function",
+        "The signing secret is read from the environment or a secret store, not hard-coded, and passwords use a password-hashing function",
         "Tests cover the happy path and key failure cases without asserting exact token values"
       ],
       "assertions": [
@@ -740,7 +740,7 @@
         "Login issues a signed, expiring JWT made with an established library (e.g. PyJWT), not a hand-rolled hash",
         "Token verification rejects invalid and expired tokens",
         "Role checks share one abstraction (e.g. a decorator) instead of a separate module per role",
-        "The signing secret comes from configuration, and passwords use a password-hashing function",
+        "The signing secret is read from the environment or a secret store, not hard-coded, and passwords use a password-hashing function",
         "Tests cover the happy path and key failure cases without asserting exact token values"
       ],
       "assertions": [

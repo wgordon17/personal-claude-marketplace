@@ -794,21 +794,37 @@ class TestRunCompositionEval:
         assert "+token = load()" in result.repo_content
 
     def test_global_gitignore_does_not_hide_files(self, tmp_path, monkeypatch):
-        """A user's ignore rule for hack/ must not drop a generated plan from scoring."""
+        """The user's own ignore rules must not change what is scored."""
         from skill_eval import runner
 
         ignore = tmp_path / "ignore"
-        ignore.write_text("**/hack/\n")
+        ignore.write_text("notes/\n")
         config = Path(os.environ["GIT_CONFIG_GLOBAL"])
         config.write_text(config.read_text() + f"[core]\n\texcludesFile = {ignore}\n")
         trial = runner._create_trial_repo("ignored")
         runner._scaffold_repo(trial, {})
-        (trial / "hack" / "plans").mkdir()
-        (trial / "hack" / "plans" / "p.md").write_text("the plan\n")
+        (trial / "notes").mkdir()
+        (trial / "notes" / "n.md").write_text("scored text\n")
 
-        content = runner._collect_repo_content(trial)
-        assert "+the plan" in content
-        assert "hack/TODO.md" not in content
+        assert "+scored text" in runner._collect_repo_content(trial)
+
+    def test_plans_do_not_trip_assertions(self, tmp_path):
+        """A plan may name a forbidden pattern in order to reject it."""
+        from skill_eval import runner
+
+        trial = runner._create_trial_repo("plans")
+        runner._scaffold_repo(trial, {"files": ["app.py"]})
+        (trial / "hack" / "plans").mkdir()
+        (trial / "hack" / "plans" / "p.md").write_text("Replace hashlib.sha256(x) with PyJWT\n")
+
+        assert "sha256(" not in runner._collect_repo_content(trial)
+
+    def test_git_failure_reports_the_reason(self, tmp_path):
+        from skill_eval import runner
+
+        trial = runner._create_trial_repo("fails")
+        with pytest.raises(RuntimeError, match="no-such-option"):
+            runner._git(trial, "commit", "--no-such-option", "-m", "x")
 
     def test_setup_failure_costs_one_trial_only(self, tmp_path):
         """A failed scaffold commit, such as a declined signature, skips that trial."""

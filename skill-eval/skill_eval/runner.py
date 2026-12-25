@@ -1114,9 +1114,8 @@ _REPO_EXCLUDES = (
     "**/node_modules/**",
     "**/.venv/**",
     ".pre-commit-config.yaml",
-    "hack/*.md",
-    "hack/research/**",
-    "hack/swarm/**",
+    # Plans and reports. They may quote a forbidden pattern in order to reject it.
+    "hack/**",
 )
 
 _WRAPPER_TAG_RE = re.compile(r"</?prior-step-output[^>]*>|<!-- END OF PRIOR STEP OUTPUT", re.I)
@@ -1268,17 +1267,20 @@ def _git(trial_root: Path, *args: str, stdin: str | None = None) -> str:
     """
     env = _subprocess_env()
     env.update({k: os.environ[k] for k in _GIT_CONFIG_VARS if k in os.environ})
-    return subprocess.run(
+    proc = subprocess.run(
         ["git", *args],
         cwd=trial_root,
-        check=True,
         capture_output=True,
         encoding="utf-8",
         errors="replace",
         input=stdin,
         env=env,
         timeout=_GIT_TIMEOUT_SECONDS,
-    ).stdout
+    )
+    if proc.returncode != 0:
+        detail = _redact(proc.stderr.strip())[-300:]
+        raise RuntimeError(f"git {args[0]} failed (exit {proc.returncode}): {detail}")
+    return proc.stdout
 
 
 def _collect_repo_content(trial_root: Path) -> str:

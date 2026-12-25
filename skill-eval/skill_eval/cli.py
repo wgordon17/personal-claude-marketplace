@@ -263,6 +263,10 @@ def _eval_skills(
                 _print_result_table(results, passed)
                 if not passed:
                     regressions.append(report)
+                elif results.get("infra_failures"):
+                    # The average covers only the cases that worked.
+                    n_failed = results["infra_failures"]
+                    errored.append(f"{skill_name} ({n_failed}/{len(test_cases)} cases failed)")
         except Exception as exc:
             print(f"  [error] {skill_name}: unexpected error — {exc}", file=sys.stderr)
             errored.append(skill_name)
@@ -305,7 +309,7 @@ def _eval_skills(
         for r in regressions:
             print(r, file=sys.stderr)
     if errored:
-        print(f"\nNOT EVALUATED: {', '.join(errored)}", file=sys.stderr)
+        print(f"\nNOT FULLY EVALUATED: {', '.join(errored)}", file=sys.stderr)
     if regressions or errored:
         return False
 
