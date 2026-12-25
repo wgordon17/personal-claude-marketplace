@@ -30,6 +30,10 @@ DEFAULT_GATEWAY_URL = "http://127.0.0.1:8080/anthropic"
 ANTHROPIC_URL = "https://api.anthropic.com"
 DEFAULT_STEP_BUDGET_USD = 5.0
 
+# Context size at which a chain step compacts. swarm's instructions take about 190,000
+# tokens, so a 200,000 window makes it compact on every turn until the CLI gives up.
+AUTO_COMPACT_WINDOW = 400_000
+
 # The gateway holds the provider keys. Sending it a real key would only expose the key.
 GATEWAY_PLACEHOLDER_KEY = "skill-eval-local"
 
@@ -86,6 +90,8 @@ class EvalSettings:
             for alias in ("FABLE", "OPUS", "SONNET", "HAIKU")
         }
         env["CLAUDE_CODE_SUBAGENT_MODEL"] = self.model
+        # Overrides the user's per-model windows, which can match a route name by accident.
+        env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = str(AUTO_COMPACT_WINDOW)
         # Blank the switches that would select another provider or credential.
         for name in ("BEDROCK", "FOUNDRY", "VERTEX"):
             env[f"CLAUDE_CODE_USE_{name}"] = ""

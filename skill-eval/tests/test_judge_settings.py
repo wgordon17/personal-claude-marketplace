@@ -182,6 +182,8 @@ class TestClaudeCliEnv:
         assert gateway["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:8080/anthropic"
         assert gateway["ANTHROPIC_DEFAULT_OPUS_MODEL"] == "direct-200-claude-sonnet-4-6"
         assert gateway["CLAUDE_CODE_USE_VERTEX"] == ""
+        # Room for swarm, whose instructions alone take about 190,000 tokens.
+        assert int(gateway["CLAUDE_CODE_AUTO_COMPACT_WINDOW"]) >= 400_000
         direct = json.loads(EvalSettings("anthropic", DEFAULT_MODEL).claude_cli_settings())["env"]
         assert direct["ANTHROPIC_BASE_URL"] == "https://api.anthropic.com"
         assert "ANTHROPIC_API_KEY" not in direct

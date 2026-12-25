@@ -56,9 +56,11 @@ results, to show whether chaining skills makes them worse. The rubrics score the
 together with the files left in the trial repository. The `contains:` and `not-contains:` assertions
 check only the files, and a failed assertion fails the run even when every chain shares it.
 
-**The scores are not calibrated yet.** Nobody has confirmed that `implementer_judgment` separates a
-terse plan from an over-specified one, or that every skill works fully under `claude --print`. Treat
-a reported degradation as a lead, above all with a single trial.
+**The chains are only partly calibrated.** With `claude-sonnet-5-6` as judge, both rubrics separated two
+hand-written answers to the over-specified auth plan: a literal copy scored 0.20 and 0.02, and one that
+used judgment scored 0.90 and 1.00. `plan-review` also ran its reviewer agents under `claude --print`.
+No chain ending in `swarm` has finished yet, and the variation between runs has not been measured.
+Treat a reported degradation as a lead, above all with a single trial.
 
 Each step is a real `claude` session that can take up to an hour. The command first prints the number
 of sessions, their total cap and the number of judge calls, which have no cap. It saves each config's
