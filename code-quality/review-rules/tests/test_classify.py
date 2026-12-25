@@ -32,7 +32,7 @@ from anthropic.types.messages.message_batch_request_counts import MessageBatchRe
 from anthropic.types.shared import APIErrorObject, ErrorResponse
 
 from review_rules import classify, cli, db, ingest, lifecycle, record, rules
-from review_rules.ingest.common import ingest_event
+from review_rules.ingest.common import ingest_event, update_edited_text
 from tests.conftest import RulesRepo
 
 _FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures" / "classify"
@@ -2434,6 +2434,338 @@ class TestStageBCoverageAndGuards:
         finally:
             conn.close()
 
+    @pytest.mark.parametrize("stop_reason", ["end_turn", "refusal"])
+    @pytest.mark.parametrize("changed_during", ["submit", "in_flight", "stream"])
+    def test_redecision_in_flight_discards_stale_label_results(
+        self,
+        changed_during: str,
+        stop_reason: Literal["end_turn", "refusal"],
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        rules_repo: RulesRepo,
+    ) -> None:
+        _set_env(monkeypatch, tmp_path, rules_repo, config_text=_priced_config())
+        now_dt = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+        conn = db.connect()
+
+        def _decide(native_id: str, text: str, ts: str) -> None:
+            with db.transaction(conn):
+                outcome = ingest_event(
+                    conn,
+                    {
+                        "source": "dev_guard",
+                        "native_id": native_id,
+                        "session_id": "sess-stale",
+                        "ts": ts,
+                        "repo": "example-org/alpha-app",
+                        "author_class": "owner",
+                        "kind": "decision",
+                        "text": text,
+                    },
+                    allow_redecision=True,
+                )
+            assert outcome == "kept"
+
+        try:
+            _decide("dg-changed", "Defer", "2026-12-10T10:00:00Z")
+            _decide("dg-same", "Always validate inputs", "2026-12-10T10:00:00Z")
+            ids = {
+                str(r["native_id"]): str(r["event_id"])
+                for r in conn.execute("SELECT native_id, event_id FROM events").fetchall()
+            }
+            changed, same = ids["dg-changed"], ids["dg-same"]
+            fake_client = _FakeAnthropicClient()
+            plan = classify.prepare_label_requests(conn)
+            assert len(plan.requests) == 1
+            req, eids = plan.requests[0]
+            assert set(eids) == {changed, same}
+            create = fake_client.messages.batches.create
+
+            def _create(**kwargs: Any) -> MessageBatch:
+                created = create(**kwargs)
+                if changed_during == "submit":
+                    _decide("dg-changed", "Fix", "2026-12-11T10:00:00Z")
+                return created
+
+            monkeypatch.setattr(fake_client.messages.batches, "create", _create)
+            (bid,) = classify._submit_batches(
+                conn, fake_client, plan, classify.STAGE_A_PROMPT_VERSION
+            )
+            response = _build_individual_response(
+                req["custom_id"],
+                stop_reason=stop_reason,
+                blocks=[
+                    {
+                        "type": "text",
+                        "payload": {
+                            "labels": [
+                                {
+                                    "event_id": eid,
+                                    "label": "correction",
+                                    "lesson": "Lesson from submitted text",
+                                    "languages": [],
+                                    "paths": [],
+                                    "confidence": 0.9,
+                                }
+                                for eid in eids
+                            ]
+                        },
+                    }
+                ],
+            )
+
+            def _stream(_batch_id: str) -> Iterator[MessageBatchIndividualResponse]:
+                if changed_during == "stream":
+                    _decide("dg-changed", "Fix", "2026-12-11T10:00:00Z")
+                yield response
+
+            if changed_during == "in_flight":
+                _decide("dg-changed", "Fix", "2026-12-11T10:00:00Z")
+            fake_client.messages.batches.batches[bid] = _make_batch(bid, created_at=now_dt)
+            monkeypatch.setattr(fake_client.messages.batches, "results", _stream)
+            summary = classify.collect_batches(
+                conn, repo_path=rules_repo.path, client=fake_client, now_fn=lambda: now_dt
+            )
+            assert summary.batches_collected == 1
+
+            labelled = {
+                str(r["event_id"]): str(r["label"])
+                for r in conn.execute("SELECT event_id, label FROM event_labels").fetchall()
+            }
+            assert labelled == {same: "correction" if stop_reason == "end_turn" else "skipped"}
+            next_plan = classify.prepare_label_requests(conn)
+            assert [eid for _req, eids in next_plan.requests for eid in eids] == [changed]
+        finally:
+            conn.close()
+
+    @pytest.mark.parametrize("changed_during", ["submit", "in_flight", "stream"])
+    def test_edited_comment_is_not_cited_by_in_flight_synthesis(
+        self,
+        changed_during: str,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        rules_repo: RulesRepo,
+    ) -> None:
+        _set_env(monkeypatch, tmp_path, rules_repo, config_text=_priced_config())
+        now_dt = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+        edited, same = "ev-9900000000000001", "ev-9900000000000002"
+        fake_client = _FakeAnthropicClient()
+        conn = db.connect()
+
+        def _edit_and_relabel() -> None:
+            with db.transaction(conn):
+                outcome = update_edited_text(conn, "github", f"nat-{edited}", "Prefer pathlib")
+            assert outcome == "kept"
+            _insert_label(
+                conn, event_id=edited, lesson="Prefer pathlib", labeled_at="2026-12-20T11:00:00Z"
+            )
+
+        try:
+            for idx, eid in enumerate((edited, same), start=1):
+                _insert_event(
+                    conn,
+                    event_id=eid,
+                    source="github",
+                    kind="review_comment",
+                    pr_url=f"https://github.com/example-org/alpha-app/pull/{idx}",
+                )
+                _insert_label(conn, event_id=eid)
+            plan = classify.prepare_synthesize_requests(
+                conn, repo_path=rules_repo.path, now_fn=lambda: now_dt
+            )
+            ((req, eids),) = plan.requests
+            assert set(eids) == {edited, same}
+            create = fake_client.messages.batches.create
+
+            def _create(**kwargs: Any) -> MessageBatch:
+                created = create(**kwargs)
+                if changed_during == "submit":
+                    _edit_and_relabel()
+                return created
+
+            def _stream(_batch_id: str) -> Iterator[MessageBatchIndividualResponse]:
+                if changed_during == "stream":
+                    _edit_and_relabel()
+                payload = _synth_rule_payload("Always validate inputs before use", [edited, same])
+                yield _build_individual_response(
+                    req["custom_id"], blocks=[{"type": "text", "payload": {"rules": [payload]}}]
+                )
+
+            monkeypatch.setattr(fake_client.messages.batches, "create", _create)
+            monkeypatch.setattr(fake_client.messages.batches, "results", _stream)
+            (bid,) = classify._submit_batches(
+                conn, fake_client, plan, classify.STAGE_B_PROMPT_VERSION
+            )
+            if changed_during == "in_flight":
+                _edit_and_relabel()
+            fake_client.messages.batches.batches[bid] = _make_batch(bid, created_at=now_dt)
+            summary = classify.collect_batches(
+                conn, repo_path=rules_repo.path, client=fake_client, now_fn=lambda: now_dt
+            )
+
+            assert summary.batches_collected == 1
+            assert (summary.candidates_committed, summary.proposals_dropped) == (0, 1)
+            next_plan = classify.prepare_synthesize_requests(
+                conn, repo_path=rules_repo.path, now_fn=lambda: now_dt
+            )
+            ((next_req, next_eids),) = next_plan.requests
+            assert set(next_eids) == {edited, same}
+            assert "Prefer pathlib" in json.dumps(next_req["params"])
+        finally:
+            conn.close()
+
+    @pytest.mark.parametrize("edited_during", ["commit", "after_commit"])
+    def test_edited_comment_stops_counting_for_rule_citing_old_text(
+        self,
+        edited_during: str,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        rules_repo: RulesRepo,
+    ) -> None:
+        _set_env(monkeypatch, tmp_path, rules_repo, config_text=_priced_config())
+        now_dt = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+        edited, same = "ev-9910000000000001", "ev-9910000000000002"
+        fake_client = _FakeAnthropicClient()
+        conn = db.connect()
+
+        def _edit(text: str) -> None:
+            with db.transaction(conn):
+                assert update_edited_text(conn, "github", f"nat-{edited}", text) == "kept"
+
+        def _synthesize(statement: str) -> str:
+            """Submit and collect one batch whose rule cites both events."""
+            plan = classify.prepare_synthesize_requests(
+                conn, repo_path=rules_repo.path, now_fn=lambda: now_dt
+            )
+            ((req, eids),) = plan.requests
+            assert set(eids) == {edited, same}
+            (bid,) = classify._submit_batches(
+                conn, fake_client, plan, classify.STAGE_B_PROMPT_VERSION
+            )
+            fake_client.messages.batches.batches[bid] = _make_batch(bid, created_at=now_dt)
+            payload = _synth_rule_payload(statement, eids)
+            fake_client.messages.batches.results_map[bid] = [
+                _build_individual_response(
+                    req["custom_id"], blocks=[{"type": "text", "payload": {"rules": [payload]}}]
+                )
+            ]
+            summary = classify.collect_batches(
+                conn, repo_path=rules_repo.path, client=fake_client, now_fn=lambda: now_dt
+            )
+            assert summary.candidates_committed == 1
+            return str(classify._make_rule_id(statement, set()))
+
+        def _evidence() -> dict[str, tuple[int, int]]:
+            """Return {rule_id: (current, stale)} evidence counts."""
+            return {
+                c["id"]: (c["evidence_count"], c["stale_evidence"])
+                for c in lifecycle.get_candidates(repo_path=rules_repo.path)
+            }
+
+        try:
+            for idx, eid in enumerate((edited, same), start=1):
+                _insert_event(
+                    conn,
+                    event_id=eid,
+                    source="github",
+                    kind="review_comment",
+                    pr_url=f"https://github.com/example-org/alpha-app/pull/{idx}",
+                )
+                _insert_label(conn, event_id=eid)
+
+            commit = lifecycle.commit_rule_changes
+
+            def _commit(*args: Any, **kwargs: Any) -> Any:
+                if edited_during == "commit":
+                    _edit("Prefer pathlib")
+                return commit(*args, **kwargs)
+
+            with monkeypatch.context() as patched:
+                patched.setattr(lifecycle, "commit_rule_changes", _commit)
+                first = _synthesize("Always validate inputs before use")
+            if edited_during == "after_commit":
+                assert _evidence() == {first: (2, 0)}
+                _edit("Prefer pathlib")
+            assert _evidence() == {first: (1, 1)}
+
+            # The new lesson is free for synthesis; a second comment gives it enough support.
+            _insert_label(conn, event_id=edited, labeled_at="2026-12-20T11:00:00Z")
+            _insert_event(
+                conn,
+                event_id="ev-9910000000000003",
+                source="github",
+                kind="review_comment",
+                pr_url="https://github.com/example-org/alpha-app/pull/3",
+            )
+            _insert_label(conn, event_id="ev-9910000000000003")
+            same = "ev-9910000000000003"
+            second = _synthesize("Always prefer pathlib over string paths")
+            assert _evidence() == {first: (1, 1), second: (2, 0)}
+
+            # Another edit outdates the second rule's citation as well.
+            _edit("Use type hints")
+            assert _evidence() == {first: (1, 1), second: (1, 1)}
+            shown = lifecycle.show_rule(second, repo_path=rules_repo.path)
+            assert shown["stale_evidence_ids"] == [edited]
+
+            # Restoring a cited text makes the citation of that text count again.
+            _edit("Prefer pathlib")
+            assert _evidence() == {first: (1, 1), second: (2, 0)}
+        finally:
+            conn.close()
+
+    @pytest.mark.parametrize("with_submittable", [False, True])
+    @pytest.mark.parametrize("entrypoint", ["label", "refresh"])
+    def test_blank_comment_restored_after_snapshot_is_not_skipped(
+        self,
+        entrypoint: str,
+        with_submittable: bool,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        rules_repo: RulesRepo,
+    ) -> None:
+        _set_env(monkeypatch, tmp_path, rules_repo, config_text=_priced_config())
+        monkeypatch.setattr(ingest, "run_ingest", lambda *_a, **_k: 0)
+        monkeypatch.setattr(record, "merge_check", lambda *_a, **_k: 0)
+        restored, blank, usable = (f"ev-980000000000000{i}" for i in (1, 2, 3))
+        fake_client = _FakeAnthropicClient()
+        prepare = classify.prepare_label_requests
+        conn = db.connect()
+        try:
+            for eid in (restored, blank):
+                _insert_event(conn, event_id=eid, source="github", kind="review_comment", text="")
+            if with_submittable:
+                _insert_event(conn, event_id=usable)
+
+            def _prepare_then_restore(plan_conn: sqlite3.Connection) -> classify.PreparedPlan:
+                plan = prepare(plan_conn)
+                assert set(plan.dropped_redaction_ids) == {restored, blank}
+                with db.transaction(conn):
+                    outcome = update_edited_text(
+                        conn, "github", f"nat-{restored}", "Always validate inputs"
+                    )
+                assert outcome == "kept"
+                return plan
+
+            monkeypatch.setattr(classify, "prepare_label_requests", _prepare_then_restore)
+            if entrypoint == "label":
+                rc = classify.run_label(yes=True, client=fake_client)
+            else:
+                rc = classify.refresh(
+                    confirm="label" if with_submittable else None,
+                    repo_path=rules_repo.path,
+                    client=fake_client,
+                )
+            assert rc == 0
+
+            assert len(fake_client.messages.batches.created_requests) == int(with_submittable)
+            labels = conn.execute("SELECT event_id, label FROM event_labels").fetchall()
+            assert [tuple(r) for r in labels] == [(blank, "skipped")]
+            next_plan = prepare(conn)
+            assert [eid for _req, eids in next_plan.requests for eid in eids] == [restored]
+        finally:
+            conn.close()
+
     @pytest.mark.parametrize("stop_reason", ["refusal", "max_tokens"])
     def test_stage_b_rejected_succeeded_response_marked_collected_no_rebill(
         self,
@@ -2609,6 +2941,79 @@ class TestStageBCoverageAndGuards:
             )
             queued_eids = {eid for _req, eids in next_plan.requests for eid in eids}
             assert queued_eids == {"ev-9400000000000003", "ev-9400000000000004"}
+        finally:
+            conn.close()
+
+    @pytest.mark.parametrize("legacy_ids", [False, True])
+    @pytest.mark.parametrize("result_type", ["canceled", "expired", "errored"])
+    def test_stage_b_failed_bucket_retries_when_sibling_bucket_shares_events(
+        self,
+        legacy_ids: bool,
+        result_type: str,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        rules_repo: RulesRepo,
+    ) -> None:
+        _set_env(monkeypatch, tmp_path, rules_repo, config_text=_priced_config())
+        now_dt = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+        fake_client = _FakeAnthropicClient()
+        conn = db.connect()
+
+        def _prepare() -> dict[str, str]:
+            """Return {bucket language: custom_id} for the next plan."""
+            plan = classify.prepare_synthesize_requests(
+                conn, repo_path=rules_repo.path, now_fn=lambda: now_dt
+            )
+            if plan.requests:
+                classify._submit_batches(conn, fake_client, plan, classify.STAGE_B_PROMPT_VERSION)
+            by_lang: dict[str, str] = {}
+            for req, _eids in plan.requests:
+                match = re.search(r"bucket=\S+:(\w+)>>>", json.dumps(req["params"]))
+                assert match is not None
+                by_lang[match.group(1)] = req["custom_id"]
+            return by_lang
+
+        def _collect(outcomes: dict[str, str]) -> None:
+            (bid,) = classify._in_flight_batch_ids(conn, "synthesize")
+            fake_client.messages.batches.batches[bid] = _make_batch(bid, created_at=now_dt)
+            fake_client.messages.batches.results_map[bid] = [
+                _build_individual_response(
+                    cid,
+                    result_type=outcome,
+                    blocks=[{"type": "text", "payload": {"rules": []}}],
+                )
+                for cid, outcome in outcomes.items()
+            ]
+            summary = classify.collect_batches(
+                conn, repo_path=rules_repo.path, client=fake_client, now_fn=lambda: now_dt
+            )
+            assert summary.batches_collected == 1
+
+        try:
+            for idx in (1, 2):
+                eid = f"ev-970000000000000{idx}"
+                _insert_event(conn, event_id=eid, session_id=f"sess-shared-{idx}")
+                _insert_label(conn, event_id=eid, languages=["python", "go"])
+
+            first = _prepare()
+            assert set(first) == {"python", "go"}
+            if legacy_ids:
+                # Batch submitted before custom_id carried the bucket key.
+                with db.transaction(conn):
+                    for lang, cid in first.items():
+                        conn.execute(
+                            "UPDATE classify_requests SET custom_id = ? WHERE custom_id = ?",
+                            (f"s-legacy-{lang}", cid),
+                        )
+                first = {lang: f"s-legacy-{lang}" for lang in first}
+            _collect({first["python"]: "succeeded", first["go"]: result_type})
+
+            retry = _prepare()
+            # Legacy rows cannot say which bucket failed, so both sharing buckets retry once.
+            assert set(retry) == ({"python", "go"} if legacy_ids else {"go"})
+            _collect(dict.fromkeys(retry.values(), "succeeded"))
+
+            assert _prepare() == {}
         finally:
             conn.close()
 
@@ -3062,7 +3467,7 @@ class TestStageBCoverageAndGuards:
             stamp.unlink()
         idx_fetched = classify._load_existing_rule_index(rules_repo.path, fetch=True)
         assert "r-remote-only" in idx_fetched.existing_ids
-        assert "ev-9700000000000001" in idx_fetched.cited_event_ids
+        assert "ev-9700000000000001" in {eid for _rule_id, eid in idx_fetched.citations}
         assert idx_fetched.candidate_count == 1
 
     def test_refresh_persists_skipped_labels_when_all_events_dropped_by_redaction(

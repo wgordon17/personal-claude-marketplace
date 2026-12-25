@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import os
+import sqlite3
 import stat
 import sys
 import time
@@ -24,6 +26,8 @@ from review_rules.ingest.github import (
     _REVIEWS_PAGE_QUERY,
     _THREAD_COMMENTS_PAGE_QUERY,
     _THREADS_PAGE_QUERY,
+    _WALKTHROUGH_MARKERS,
+    GitHubIngestStats,
     _compute_header_wait,
     _extract_diff_hunk_anchor,
     _lookup_persisted_anchor_state,
@@ -1760,7 +1764,7 @@ def test_store_entropy_dropped_diff_hunk_anchor_stores_null(
     assert rest_calls == []
 
 
-def test_store_reingest_updates_only_thread_state(
+def test_store_reingest_updates_edited_text_and_thread_state(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _setup_store(tmp_path, monkeypatch)
@@ -1791,7 +1795,7 @@ def test_store_reingest_updates_only_thread_state(
     thread_node = pr_node["reviewThreads"]["nodes"][0]
     thread_node["isResolved"] = True
     thread_node["resolvedBy"] = {"__typename": "User", "login": "bob-member"}
-    thread_node["comments"]["nodes"][0]["body"] = "Modified body that must NOT overwrite."
+    thread_node["comments"]["nodes"][0]["body"] = "Edited feedback body."
     pr_node["reviews"]["nodes"] = [
         {"author": {"__typename": "User", "login": "bob-member"}, "authorAssociation": "MEMBER"}
     ]
@@ -1840,13 +1844,237 @@ def test_store_reingest_updates_only_thread_state(
 
     assert len(rows) == 1
     after = dict(rows[0])
-    assert after["text"] == before["text"]
+    assert before["text"] == "Original feedback body."
+    assert after["text"] == "Edited feedback body."
     assert after["ingested_at"] == before["ingested_at"]
     after_state = json.loads(after["thread_state"])
     assert after_state["isResolved"] is True
     assert after_state["resolved_by_class"] == "human"
     assert after_state["merged"] is True
     assert after_state["anchor_gone_at_merge"] is True
+
+
+def _seed_label_and_batches(conn: sqlite3.Connection, event_id: str) -> None:
+    """Label the event and reference it from in-flight and collected batches."""
+    with db.transaction(conn):
+        conn.execute(
+            "INSERT INTO event_labels (event_id, label, prompt_version, labeled_at) "
+            "VALUES (?, 'correction', 'v1', '2026-11-19T11:00:00Z')",
+            (event_id,),
+        )
+        for batch_id, stage, status in (
+            ("b-live", "label", "submitted"),
+            ("b-ended", "label", "ended"),
+            ("b-synth", "synthesize", "submitted"),
+            ("b-done", "label", "collected"),
+        ):
+            conn.execute(
+                "INSERT INTO classify_batches "
+                "(batch_id, stage, model, prompt_version, submitted_at, status) "
+                "VALUES (?, ?, 'm', 'v1', '2026-11-19T11:00:00Z', ?)",
+                (batch_id, stage, status),
+            )
+            conn.execute(
+                "INSERT INTO classify_requests (batch_id, custom_id, item_ids) VALUES (?, 'r', ?)",
+                (batch_id, json.dumps([event_id, "ev-other"])),
+            )
+
+
+def _reingest_with_body(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    conn: sqlite3.Connection,
+    *,
+    in_thread: bool,
+    body: str,
+    is_resolved: bool = False,
+) -> GitHubIngestStats:
+    comment = _make_comment(
+        "c_edit", body, author={"__typename": "Bot", "login": "coderabbitai[bot]"}
+    )
+    pr = _make_pr_payload(
+        number=26,
+        threads=[_make_thread("PRRT_edit", [comment], is_resolved=is_resolved)]
+        if in_thread
+        else [],
+        pr_comments=[] if in_thread else [comment],
+    )
+    _install_fake_gh(
+        tmp_path,
+        monkeypatch,
+        {
+            "searches": {
+                "acme-org|--author": {"stdout": [_search_item("acme-org/widget-api", 26)]},
+            },
+            "graphql": {"initial|acme-org/widget-api#26": {"stdout": pr}},
+        },
+    )
+    return ingest_github(
+        conn,
+        config={"github_orgs": ["acme-org"]},
+        now_fn=lambda: _FIXED_NOW,
+        sleep_fn=lambda _s: None,
+    )
+
+
+def _label_state(conn: sqlite3.Connection) -> tuple[int, dict[str, list[str]]]:
+    labels = conn.execute("SELECT COUNT(*) FROM event_labels").fetchone()[0]
+    rows = conn.execute("SELECT batch_id, item_ids FROM classify_requests").fetchall()
+    return labels, {r["batch_id"]: json.loads(r["item_ids"]) for r in rows}
+
+
+@pytest.mark.parametrize("in_thread", [True, False])
+@pytest.mark.parametrize(
+    ("case", "expected_text", "counter"),
+    [
+        ("edited", "Edited feedback.", "comments_kept"),
+        ("empty", "", "comments_dropped"),
+        ("html_only", "", "comments_dropped"),
+        ("redaction_drop", "", "comments_dropped"),
+    ],
+)
+def test_store_reingest_edited_comment_replaces_text_and_discards_labels(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    in_thread: bool,
+    case: str,
+    expected_text: str,
+    counter: str,
+) -> None:
+    _setup_store(tmp_path, monkeypatch)
+    body = {
+        "edited": "Edited feedback.",
+        "empty": "",
+        "html_only": "<!-- nothing left -->",
+        "redaction_drop": _build_runtime_high_entropy_token(),
+    }[case]
+    conn = db.connect()
+    try:
+        _reingest_with_body(
+            tmp_path, monkeypatch, conn, in_thread=in_thread, body="Original feedback."
+        )
+        before = dict(conn.execute("SELECT * FROM events").fetchone())
+        event_id = before["event_id"]
+        _seed_label_and_batches(conn, event_id)
+
+        stats = _reingest_with_body(tmp_path, monkeypatch, conn, in_thread=in_thread, body=body)
+
+        (row,) = conn.execute("SELECT * FROM events").fetchall()
+        assert row["text"] == expected_text
+        assert row["text_sha256"] == hashlib.sha256(expected_text.encode()).hexdigest()
+        assert row["ts"] == before["ts"]
+        assert getattr(stats, counter) == 1
+        assert stats.dropped_by_redaction == int(case == "redaction_drop")
+        assert _label_state(conn) == (
+            0,
+            {
+                "b-live": ["ev-other"],
+                "b-ended": ["ev-other"],
+                "b-synth": ["ev-other"],
+                "b-done": [event_id, "ev-other"],
+            },
+        )
+
+        # The edit is applied once: another run with the same body changes nothing.
+        with db.transaction(conn):
+            conn.execute(
+                "INSERT INTO event_labels (event_id, label, prompt_version, labeled_at) "
+                "VALUES (?, 'noise', 'v1', '2026-11-20T11:00:00Z')",
+                (event_id,),
+            )
+        _reingest_with_body(tmp_path, monkeypatch, conn, in_thread=in_thread, body=body)
+        assert _label_state(conn)[0] == 1
+    finally:
+        conn.close()
+
+
+def test_store_reingest_comment_edited_into_walkthrough_clears_text(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _setup_store(tmp_path, monkeypatch)
+    walkthrough = f"{_WALKTHROUGH_MARKERS[0]}\nGenerated summary."
+    conn = db.connect()
+    try:
+        for body in ("Original feedback.", walkthrough):
+            _reingest_with_body(tmp_path, monkeypatch, conn, in_thread=False, body=body)
+        assert [r["text"] for r in conn.execute("SELECT text FROM events")] == [""]
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("in_thread", [True, False])
+def test_store_reingest_unchanged_text_keeps_labels(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, in_thread: bool
+) -> None:
+    _setup_store(tmp_path, monkeypatch)
+    conn = db.connect()
+    try:
+        _reingest_with_body(
+            tmp_path, monkeypatch, conn, in_thread=in_thread, body="Original feedback."
+        )
+        event_id = conn.execute("SELECT event_id FROM events").fetchone()[0]
+        _seed_label_and_batches(conn, event_id)
+        # A whitespace-only difference has the same text_sha256.
+        stats = _reingest_with_body(
+            tmp_path,
+            monkeypatch,
+            conn,
+            in_thread=in_thread,
+            body="Original  feedback.",
+            is_resolved=True,
+        )
+        row = conn.execute("SELECT text, thread_state FROM events").fetchone()
+        assert row["text"] == "Original feedback."
+        assert stats.comments_skipped == 1
+        labels, batches = _label_state(conn)
+        assert labels == 1
+        assert batches["b-live"] == [event_id, "ev-other"]
+        if in_thread:
+            assert json.loads(row["thread_state"])["isResolved"] is True
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("in_thread", [True, False])
+@pytest.mark.parametrize("body", ["Edited GitHub copy.", ""])
+def test_store_reingest_edited_alias_keeps_other_source_text(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, in_thread: bool, body: str
+) -> None:
+    _setup_store(tmp_path, monkeypatch)
+    conn = db.connect()
+    try:
+        with db.transaction(conn):
+            ingest_event(
+                conn,
+                {
+                    "source": "claude_code",
+                    "native_id": "cc-26",
+                    "author_class": "owner",
+                    "kind": "prompt",
+                    "text": "Session copy.",
+                },
+            )
+            event_id = conn.execute("SELECT event_id FROM events").fetchone()[0]
+            conn.execute(
+                "INSERT INTO event_aliases (source, native_id, event_id) "
+                "VALUES ('github', 'c_edit', ?)",
+                (event_id,),
+            )
+        _seed_label_and_batches(conn, event_id)
+
+        _reingest_with_body(
+            tmp_path, monkeypatch, conn, in_thread=in_thread, body=body, is_resolved=True
+        )
+
+        (row,) = conn.execute("SELECT source, text, thread_state FROM events").fetchall()
+        assert (row["source"], row["text"]) == ("claude_code", "Session copy.")
+        labels, batches = _label_state(conn)
+        assert labels == 1
+        assert batches["b-live"] == [event_id, "ev-other"]
+        if in_thread:
+            assert json.loads(row["thread_state"])["isResolved"] is True
+    finally:
+        conn.close()
 
 
 def test_store_github_events_never_merged_with_other_sources(
@@ -2237,7 +2465,7 @@ def test_transient_anchor_error_blocks_watermark_and_preserves_verified_state(
                 conn,
                 "github",
                 "c_anchor_err",
-                json.dumps({"anchor_gone_at_merge": None}, separators=(",", ":")),
+                json.dumps({**st3, "anchor_gone_at_merge": None}, separators=(",", ":")),
             )
         )
         assert preserved["anchor_gone_at_merge"] is True
@@ -2692,6 +2920,238 @@ def test_store_reingest_merged_pr_reuses_false_anchor_without_fetch(
 def test_extract_diff_hunk_anchor_skips_trailing_blank_added_line() -> None:
     hunk = "@@ -1,2 +1,4 @@\n def f():\n+    return compute()\n+   \n+"
     assert _extract_diff_hunk_anchor(hunk) == "return compute()"
+
+
+@pytest.mark.parametrize(
+    ("hunk", "expected"),
+    [
+        ("@@ -1,2 +1,3 @@\n+    unrelated()\n     return target()", "return target()"),
+        ("@@ -1,1 +1,2 @@\n     keep()\n+    added()", "added()"),
+        # A deleted line has no counterpart in the merged file, so it cannot be an anchor.
+        ("@@ -1,2 +1,2 @@\n+    unrelated()\n-    deleted()", None),
+        # A blank context line has no usable anchor; never borrow a neighbouring line.
+        ("@@ -1,1 +1,2 @@\n+    unrelated()\n ", None),
+        ("@@ -1,1 +1,3 @@\n+    unrelated()\n \n+", None),
+        ("@@ -1,1 +1,2 @@\n     keep()\n+", None),
+        ("@@ -1,1 +1,1 @@\n+    added()\n\\ No newline at end of file", "added()"),
+    ],
+)
+def test_extract_diff_hunk_anchor_uses_commented_line(hunk: str, expected: str | None) -> None:
+    assert _extract_diff_hunk_anchor(hunk) == expected
+
+
+def test_store_context_line_comment_survives_unrelated_added_line_removal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _setup_store(tmp_path, monkeypatch)
+    pr = _make_pr_payload(
+        number=57,
+        merged=True,
+        merge_commit=_MERGE_SHA_1,
+        threads=[
+            _make_thread(
+                "PRRT_context",
+                [
+                    _make_comment(
+                        "c_context",
+                        "This return value is wrong.",
+                        author={"__typename": "Bot", "login": "coderabbitai[bot]"},
+                        diff_hunk="@@ -1,2 +1,3 @@\n+    unrelated()\n     return target()",
+                    )
+                ],
+                path="src/widgets/context.py",
+            )
+        ],
+    )
+    endpoint = f"repos/acme-org/widget-api/contents/src/widgets/context.py?ref={_MERGE_SHA_1}"
+    _install_fake_gh(
+        tmp_path,
+        monkeypatch,
+        {
+            "searches": {
+                "acme-org|--author": {"stdout": [_search_item("acme-org/widget-api", 57)]},
+            },
+            "graphql": {"initial|acme-org/widget-api#57": {"stdout": pr}},
+            "rest": {endpoint: _http_response(200, "OK", "def f():\n    return target()\n")},
+        },
+    )
+    conn = db.connect()
+    try:
+        ingest_github(conn, config={"github_orgs": ["acme-org"]}, now_fn=lambda: _FIXED_NOW)
+        state = json.loads(conn.execute("SELECT thread_state FROM events").fetchone()[0])
+    finally:
+        conn.close()
+
+    assert state["anchor"] == "return target()"
+    assert state["anchor_gone_at_merge"] is False
+
+
+def test_transient_error_does_not_copy_result_from_different_anchor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _setup_store(tmp_path, monkeypatch)
+    pr = _make_pr_payload(
+        number=59,
+        merged=True,
+        merge_commit=_MERGE_SHA_1,
+        threads=[
+            _make_thread(
+                "PRRT_upgrade",
+                [
+                    _make_comment(
+                        "c_upgrade",
+                        "This return value is wrong.",
+                        author={"__typename": "Bot", "login": "coderabbitai[bot]"},
+                        diff_hunk="@@ -1,2 +1,3 @@\n+    unrelated()\n     return target()",
+                    )
+                ],
+                path="src/widgets/up.py",
+            )
+        ],
+    )
+    endpoint = f"repos/acme-org/widget-api/contents/src/widgets/up.py?ref={_MERGE_SHA_1}"
+    _install_fake_gh(
+        tmp_path,
+        monkeypatch,
+        {
+            "searches": {
+                "acme-org|--author": {"stdout": [_search_item("acme-org/widget-api", 59)]},
+            },
+            "graphql": {"initial|acme-org/widget-api#59": {"stdout": pr}},
+            "rest": {
+                endpoint: [
+                    _http_response(500, "Internal Server Error", "transient"),
+                    _http_response(200, "OK", "def f():\n    return target()\n"),
+                ]
+            },
+        },
+    )
+    old_state = {
+        "path": "src/widgets/up.py",
+        "anchor": "unrelated()",
+        "merged": True,
+        "mergeCommit": _MERGE_SHA_1,
+        "anchor_gone_at_merge": True,
+    }
+    results: list[bool | None] = []
+    conn = db.connect()
+    try:
+        with db.transaction(conn):
+            ingest_event(
+                conn,
+                {
+                    "source": "github",
+                    "native_id": "c_upgrade",
+                    "kind": "review_comment",
+                    "text": "This return value is wrong.",
+                    "thread_state": json.dumps(old_state),
+                },
+            )
+        for _ in range(2):
+            ingest_github(conn, config={"github_orgs": ["acme-org"]}, now_fn=lambda: _FIXED_NOW)
+            row = conn.execute("SELECT thread_state FROM events").fetchone()
+            results.append(json.loads(row["thread_state"])["anchor_gone_at_merge"])
+    finally:
+        conn.close()
+
+    assert results == [None, False]
+
+
+@pytest.mark.parametrize(
+    ("bad_items", "expected_code", "expected_errors"),
+    [
+        ([_search_item("acme-org/widget-api", 0)], 1, 3),
+        ([_search_item("bad slug", 1)], 1, 3),
+        ([_search_item("acme-org/widget-api", 0), _search_item("acme-org/widget-api", 60)], 0, 0),
+    ],
+)
+def test_find_cli_explicit_repo_rejected_results(
+    bad_items: list[dict[str, Any]],
+    expected_code: int,
+    expected_errors: int,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _setup_store(tmp_path, monkeypatch)
+    _install_fake_gh(
+        tmp_path,
+        monkeypatch,
+        {
+            "searches": {"acme-org/widget-api": {"stdout": bad_items}},
+            "graphql": {"initial": {"stdout": _make_pr_payload(number=60)}},
+        },
+    )
+    code = cli.main(["ingest", "github", "--repo", "acme-org/widget-api"])
+
+    assert code == expected_code
+    assert f"search_errors={expected_errors}" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("ok_searches", "expected_code", "expected_errors"),
+    [
+        ((), 1, 6),
+        (("acme-org/widget-api|--author",), 0, 5),
+        (("acme-org/other|--reviewed-by",), 0, 5),
+    ],
+)
+def test_find_cli_explicit_repo_search_failures(
+    ok_searches: tuple[str, ...],
+    expected_code: int,
+    expected_errors: int,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _setup_store(tmp_path, monkeypatch)
+    failure = {"returncode": 1, "stderr": "HTTP 502"}
+    _install_fake_gh(
+        tmp_path,
+        monkeypatch,
+        {
+            "searches": {
+                "acme-org/widget-api": failure,
+                "acme-org/other": failure,
+                **{key: {"stdout": []} for key in ok_searches},
+            },
+        },
+    )
+
+    code = cli.main(
+        ["ingest", "github", "--repo", "acme-org/widget-api", "--repo", "acme-org/other"]
+    )
+
+    captured = capsys.readouterr()
+    assert code == expected_code
+    assert f"search_errors={expected_errors}" in captured.out
+    assert ("no GitHub search succeeded" in captured.err) is (expected_code == 1)
+
+
+@pytest.mark.parametrize(
+    ("gh_config", "target", "expected_code"),
+    [
+        ({"searches": {"acme-org/widget-api": {"stdout": "not json"}}}, "--repo", 1),
+        ({"searches": {"acme-org/widget-api": {"stdout": {}}}}, "--repo", 1),
+        ({"login": {"returncode": 1, "stderr": "authentication required"}}, "--repo", 1),
+        ({"searches": {"acme-org": {"returncode": 1, "stderr": "HTTP 502"}}}, "--org", 0),
+    ],
+    ids=["invalid-json", "non-list-json", "login-failed", "org-scope"],
+)
+def test_find_cli_exit_code_when_no_search_succeeds(
+    gh_config: dict[str, Any],
+    target: str,
+    expected_code: int,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _setup_store(tmp_path, monkeypatch)
+    _install_fake_gh(tmp_path, monkeypatch, gh_config)
+    value = "acme-org/widget-api" if target == "--repo" else "acme-org"
+
+    assert cli.main(["ingest", "github", target, value]) == expected_code
+    assert ("no GitHub search succeeded" in capsys.readouterr().err) is (expected_code == 1)
 
 
 def test_search_prs_rate_limit_waits_and_retries_once(

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import errno
+import hashlib
 import json
 import math
 import os
@@ -16,7 +17,7 @@ import sys
 import time
 import unicodedata
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
@@ -83,6 +84,7 @@ STAGE_B_CHUNK_SIZE = 150
 STAGE_B_WINDOW_DAYS = 180
 
 CUSTOM_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
+_SYNTH_CUSTOM_ID_RE = re.compile(r"s-([0-9a-f]{16})-[0-9a-f]{12}")
 VALID_LANGUAGES: tuple[str, ...] = tuple(
     sorted(set(select.LANGUAGE_EXTENSIONS.values()) | {"docker", "make"})
 )
@@ -211,6 +213,8 @@ class PreparedPlan:
     est_output_tokens: int
     dropped_redaction_ids: tuple[str, ...] = ()
     bucket_count: int = 0
+    # event_id -> (ts, text) each planned or dropped event was read with.
+    event_versions: Mapping[str, tuple[Any, Any]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -230,7 +234,7 @@ class CollectSummary:
 
 @dataclass(frozen=True)
 class _ExistingRuleIndex:
-    cited_event_ids: frozenset[str]
+    citations: frozenset[tuple[str, str]]  # (rule_id, event_id)
     existing_statements: frozenset[str]
     existing_statements_for_prompt: tuple[str, ...]
     existing_ids: frozenset[str]
@@ -624,6 +628,7 @@ def prepare_label_requests(
         ).fetchall()
 
     dropped_ids: list[str] = []
+    event_versions: dict[str, tuple[Any, Any]] = {}
     partitions: dict[tuple[str, str], list[tuple[Mapping[str, Any], str]]] = {}
 
     for row in rows:
@@ -634,6 +639,7 @@ def prepare_label_requests(
         countable, _strong = lifecycle.classify_evidence_event(row_dict, require_label=False)
         if not countable:
             continue
+        event_versions[event_id] = (row_dict["ts"], row_dict["text"])
         red = redact.redact_event(str(row_dict["text"]))
         if red.action == "drop" or not red.text.strip():
             dropped_ids.append(event_id)
@@ -696,6 +702,7 @@ def prepare_label_requests(
         est_input_tokens=est_in,
         est_output_tokens=est_out,
         dropped_redaction_ids=tuple(dropped_ids),
+        event_versions=event_versions,
     )
 
 
@@ -795,6 +802,40 @@ def _batch_expiry_reason(batch: MessageBatch | Any, now: datetime) -> str | None
     return None
 
 
+def _changed_event_ids(
+    conn: sqlite3.Connection, plan: PreparedPlan, event_ids: Sequence[str]
+) -> set[str]:
+    """Return which of these planned events were re-ingested since the plan was prepared."""
+    rows = conn.execute(
+        "SELECT event_id, ts, text FROM events WHERE event_id IN (SELECT value FROM json_each(?))",
+        (json.dumps(event_ids),),
+    ).fetchall()
+    return {
+        str(r["event_id"])
+        for r in rows
+        if (r["ts"], r["text"]) != plan.event_versions[str(r["event_id"])]
+    }
+
+
+def _write_dropped_event_labels(
+    conn: sqlite3.Connection,
+    plan: PreparedPlan,
+    *,
+    labeled_at: str,
+) -> None:
+    """Mark the plan's unusable events as skipped, except those re-ingested since."""
+    if not plan.dropped_redaction_ids:
+        return
+    with db.transaction(conn):
+        changed = _changed_event_ids(conn, plan, plan.dropped_redaction_ids)
+        _write_skipped_labels(
+            conn,
+            [eid for eid in plan.dropped_redaction_ids if eid not in changed],
+            prompt_version=STAGE_A_PROMPT_VERSION,
+            labeled_at=labeled_at,
+        )
+
+
 def _submit_batches(
     conn: sqlite3.Connection,
     api_client: Any,
@@ -804,19 +845,27 @@ def _submit_batches(
     batch_ids: list[str] = []
     for batch_items in plan.batches:
         reqs = [req for req, _ in batch_items]
+        batch_event_ids = list({eid for _, item_ids in batch_items for eid in item_ids})
         created = api_client.messages.batches.create(requests=reqs)
         batch_id = str(created.id)
         created_dt = _batch_created_at_dt(created)
         submitted_at = (
             created_dt.strftime("%Y-%m-%dT%H:%M:%SZ") if created_dt is not None else utc_now_iso()
         )
-        req_rows = [
-            (batch_id, req["custom_id"], json.dumps(item_ids)) for req, item_ids in batch_items
-        ]
         try:
             for attempt in range(len(_DB_RETRY_BACKOFFS) + 1):
                 try:
                     with db.transaction(conn):
+                        # Re-ingest before this row exists cannot detach the event itself.
+                        changed = _changed_event_ids(conn, plan, batch_event_ids)
+                        req_rows = [
+                            (
+                                batch_id,
+                                req["custom_id"],
+                                json.dumps([eid for eid in item_ids if eid not in changed]),
+                            )
+                            for req, item_ids in batch_items
+                        ]
                         conn.execute(
                             """
                             INSERT INTO classify_batches (
@@ -1085,6 +1134,11 @@ def _collect_label_batch(
         if upd.rowcount == 0:
             return 0, 0, 0, 0, 0, False
 
+        # Re-ingest may have detached events whose text changed while results were streaming.
+        current_ids = {eid for eids in _load_request_map(conn, batch_id).values() for eid in eids}
+        label_rows = [row_vals for row_vals in label_rows if row_vals[0] in current_ids]
+        skipped_ids = [eid for eid in skipped_ids if eid in current_ids]
+
         for row_vals in label_rows:
             cur = conn.execute(
                 """
@@ -1110,7 +1164,7 @@ def _collect_label_batch(
 
 
 def _load_existing_rule_index(repo_path: Path, *, fetch: bool = True) -> _ExistingRuleIndex:
-    cited: set[str] = set()
+    citations: set[tuple[str, str]] = set()
     statements: set[str] = set()
     prompt_statements: list[str] = []
     seen_prompt_norm: set[str] = set()
@@ -1133,7 +1187,7 @@ def _load_existing_rule_index(repo_path: Path, *, fetch: bool = True) -> _Existi
                     seen_prompt_norm.add(norm)
                     prompt_statements.append(r.statement)
                 for ev in r.evidence:
-                    cited.add(ev.event_id)
+                    citations.add((r.id, ev.event_id))
         for rej in res.rejected:
             stem = Path(rej.path).stem
             if stem:
@@ -1159,7 +1213,7 @@ def _load_existing_rule_index(repo_path: Path, *, fetch: bool = True) -> _Existi
                     rule_ids.add(Path(entry.name).stem)
 
     return _ExistingRuleIndex(
-        cited_event_ids=frozenset(cited),
+        citations=frozenset(citations),
         existing_statements=frozenset(statements),
         existing_statements_for_prompt=tuple(prompt_statements),
         existing_ids=frozenset(rule_ids),
@@ -1167,17 +1221,31 @@ def _load_existing_rule_index(repo_path: Path, *, fetch: bool = True) -> _Existi
     )
 
 
-def _load_max_collected_synth_submitted(conn: sqlite3.Connection) -> dict[str, datetime]:
+def _synth_bucket_key(bucket_label: str) -> str:
+    return hashlib.sha256(bucket_label.encode("utf-8")).hexdigest()[:16]
+
+
+def _load_max_collected_synth_submitted(
+    conn: sqlite3.Connection,
+) -> dict[tuple[str | None, str], datetime]:
+    """Map (bucket key, event_id) to its latest collected submission.
+
+    The bucket key is None for requests submitted before custom_id carried it; those
+    count for every bucket so that upgrading does not re-bill collected lessons (events
+    shared with a failed request are removed from them at collection).
+    """
     rows = conn.execute(
         """
-        SELECT cb.submitted_at, cr.item_ids
+        SELECT cb.submitted_at, cr.custom_id, cr.item_ids
         FROM classify_batches cb
         JOIN classify_requests cr ON cr.batch_id = cb.batch_id
         WHERE cb.stage = 'synthesize' AND cb.status = 'collected'
         """
     ).fetchall()
-    out: dict[str, datetime] = {}
+    out: dict[tuple[str | None, str], datetime] = {}
     for row in rows:
+        match = _SYNTH_CUSTOM_ID_RE.fullmatch(str(row["custom_id"]))
+        bucket_key = match.group(1) if match is not None else None
         dt = parse_utc_timestamp(str(row["submitted_at"]))
         if dt is None:
             continue
@@ -1190,10 +1258,22 @@ def _load_max_collected_synth_submitted(conn: sqlite3.Connection) -> dict[str, d
         for eid in parsed:
             if not isinstance(eid, str):
                 continue
-            prev = out.get(eid)
+            prev = out.get((bucket_key, eid))
             if prev is None or dt > prev:
-                out[eid] = dt
+                out[(bucket_key, eid)] = dt
     return out
+
+
+def _is_new_or_relabeled(
+    row: Mapping[str, Any],
+    bucket_key: str,
+    max_prev_submitted: Mapping[tuple[str | None, str], datetime],
+) -> bool:
+    eid = str(row["event_id"])
+    prev = [
+        dt for key in (bucket_key, None) if (dt := max_prev_submitted.get((key, eid))) is not None
+    ]
+    return not prev or (row["_labeled_dt"] is not None and row["_labeled_dt"] > max(prev))
 
 
 def _render_stage_b_user_text(
@@ -1327,7 +1407,7 @@ def _build_bucket_requests(
     bucket_requests: list[tuple[Request, list[str]]] = []
     for chunk in qualifying_chunks:
         nonce = secrets.token_hex(6)
-        custom_id = f"s-{secrets.token_hex(6)}"
+        custom_id = f"s-{_synth_bucket_key(bucket_label)}-{secrets.token_hex(6)}"
         user_text = _render_stage_b_user_text(
             bucket_label,
             chunk,
@@ -1363,6 +1443,7 @@ def prepare_synthesize_requests(
     with _read_snapshot(conn):
         in_flight = _in_flight_item_ids(conn, "synthesize")
         max_prev_submitted = _load_max_collected_synth_submitted(conn)
+        is_stale = lifecycle.load_stale_citation_check(conn)
         rows = conn.execute(
             """
             WITH latest_labels AS (
@@ -1375,7 +1456,7 @@ def prepare_synthesize_requests(
                 FROM event_labels el
             )
             SELECT e.event_id, e.source, e.kind, e.repo, e.author_class, e.ts,
-                   e.session_id, e.pr_url, e.thread_state,
+                   e.session_id, e.pr_url, e.text, e.thread_state,
                    ll.label, ll.lesson, ll.languages, ll.paths, ll.confidence, ll.labeled_at
             FROM events e
             JOIN latest_labels ll ON ll.event_id = e.event_id AND ll.rn = 1
@@ -1386,7 +1467,9 @@ def prepare_synthesize_requests(
 
     all_buckets = _load_uncited_synth_buckets(
         rows,
-        cited_event_ids=rule_index.cited_event_ids,
+        cited_event_ids=frozenset(
+            eid for rule_id, eid in rule_index.citations if not is_stale(rule_id, eid)
+        ),
         in_flight=in_flight,
         cutoff=cutoff,
     )
@@ -1401,6 +1484,7 @@ def prepare_synthesize_requests(
 
     system = _load_prompt(STAGE_B_PROMPT_VERSION)
     requests: list[tuple[Request, list[str]]] = []
+    event_versions: dict[str, tuple[Any, Any]] = {}
     qualifying_buckets = 0
     total_lessons = 0
     epoch = datetime(1970, 1, 1, tzinfo=UTC)
@@ -1427,23 +1511,29 @@ def prepare_synthesize_requests(
         if not qualifying_chunks:
             continue
 
-        submittable = [r for chunk in qualifying_chunks for r in chunk]
+        bucket_label = f"{repo_key}:{lang}"
+        bucket_key = _synth_bucket_key(bucket_label)
         has_new_or_relabeled = any(
-            (eid := str(r["event_id"])) not in max_prev_submitted
-            or (r["_labeled_dt"] is not None and r["_labeled_dt"] > max_prev_submitted[eid])
-            for r in submittable
+            _is_new_or_relabeled(r, bucket_key, max_prev_submitted)
+            for chunk in qualifying_chunks
+            for r in chunk
         )
         if not has_new_or_relabeled:
             continue
 
         bucket_reqs = _build_bucket_requests(
-            f"{repo_key}:{lang}",
+            bucket_label,
             qualifying_chunks,
             system=system,
             existing_lines=existing_lines,
         )
         if bucket_reqs:
             requests.extend(bucket_reqs)
+            event_versions.update(
+                (str(r["event_id"]), (r["ts"], r["text"]))
+                for chunk in qualifying_chunks
+                for r in chunk
+            )
             total_lessons += sum(len(eids) for _req, eids in bucket_reqs)
             qualifying_buckets += 1
 
@@ -1461,6 +1551,7 @@ def prepare_synthesize_requests(
         est_input_tokens=est_in,
         est_output_tokens=est_out,
         bucket_count=qualifying_buckets,
+        event_versions=event_versions,
     )
 
 
@@ -1720,6 +1811,26 @@ def _validate_stage_b_proposal(
     )
 
 
+def _record_citations(
+    conn: sqlite3.Connection,
+    kept: Sequence[_CandidateProposal],
+    event_meta: Mapping[str, dict[str, Any]],
+) -> None:
+    """Record the hash of the event text that each candidate rule was derived from."""
+    if not kept:
+        return
+    with db.transaction(conn):
+        conn.executemany(
+            "INSERT OR REPLACE INTO rule_citations (rule_id, event_id, text_sha256) "
+            "VALUES (?, ?, ?)",
+            [
+                (cand.rule_id, ev["event_id"], event_meta[ev["event_id"]]["text_sha256"])
+                for cand in kept
+                for ev in cand.rule_dict["evidence"]
+            ],
+        )
+
+
 def _commit_candidate_rules(
     repo_path: Path,
     batch_id: str,
@@ -1759,7 +1870,6 @@ def _finalize_synthesize_batch(
     final_status: str,
     total_in: int,
     total_out: int,
-    request_map: Mapping[str, list[str]],
     succeeded_cids: set[str],
 ) -> bool:
     with db.transaction(conn):
@@ -1774,6 +1884,7 @@ def _finalize_synthesize_batch(
         if upd.rowcount == 0:
             return False
         if final_status == "collected":
+            request_map = _load_request_map(conn, batch_id)
             failed_cids = [cid for cid in request_map if cid not in succeeded_cids]
             for start in range(0, len(failed_cids), 500):
                 chunk = failed_cids[start : start + 500]
@@ -1783,6 +1894,24 @@ def _finalize_synthesize_batch(
                     f"WHERE batch_id = ? AND custom_id IN ({placeholders})",
                     (batch_id, *chunk),
                 )
+            # Requests without a bucket key count for every bucket, so a succeeded one must
+            # not cover events it shares with a failed one: the failed bucket is unknown.
+            failed_ids = {
+                eid
+                for cid in failed_cids
+                if _SYNTH_CUSTOM_ID_RE.fullmatch(cid) is None
+                for eid in request_map[cid]
+            }
+            for cid in succeeded_cids:
+                if _SYNTH_CUSTOM_ID_RE.fullmatch(cid) is None and not failed_ids.isdisjoint(
+                    request_map[cid]
+                ):
+                    kept_ids = [eid for eid in request_map[cid] if eid not in failed_ids]
+                    conn.execute(
+                        "UPDATE classify_requests SET item_ids = ? "
+                        "WHERE batch_id = ? AND custom_id = ?",
+                        (json.dumps(kept_ids), batch_id, cid),
+                    )
     return True
 
 
@@ -1797,10 +1926,13 @@ def _collect_synthesize_batch(
     model: str = MODEL,
 ) -> _SynthesizeBatchResult:
     """Process Stage B results and commit surviving candidates in one atomic commit."""
-    request_map = _load_request_map(conn, batch_id)
     rule_index = _load_existing_rule_index(repo_path)
-    all_ids = [eid for eids in request_map.values() for eid in eids]
-    event_meta = _fetch_event_rows_map(conn, all_ids)
+    # Re-ingest detaches events whose text changed, so read the requests after streaming.
+    entries = list(stream)
+    with _read_snapshot(conn):
+        request_map = _load_request_map(conn, batch_id)
+        all_ids = [eid for eids in request_map.values() for eid in eids]
+        event_meta = _fetch_event_rows_map(conn, all_ids)
     batch_model = model or MODEL
 
     total_in = 0
@@ -1811,7 +1943,7 @@ def _collect_synthesize_batch(
     seen_statements = set(rule_index.existing_statements)
     candidates: list[_CandidateProposal] = []
 
-    for entry in stream:
+    for entry in entries:
         cid = str(getattr(entry, "custom_id", ""))
         item_ids = request_map.get(cid)
         if item_ids is None:
@@ -1873,6 +2005,8 @@ def _collect_synthesize_batch(
             dropped += 1
             print(f"dropped proposal ({cand.rule_id}): exceeds max_candidates_per_run={max_cap}")
 
+    # Recorded before the commit, so an edit that lands while it runs makes the citation stale.
+    _record_citations(conn, kept, event_meta)
     committed_count, pushed, commit_ok = _commit_candidate_rules(repo_path, batch_id, kept)
     if not commit_ok:
         return _SynthesizeBatchResult(total_in, total_out, 0, dropped, pushed, "uncommitted")
@@ -1884,7 +2018,6 @@ def _collect_synthesize_batch(
         final_status=final_status,
         total_in=total_in,
         total_out=total_out,
-        request_map=request_map,
         succeeded_cids=succeeded_cids,
     )
     if not updated:
@@ -2142,26 +2275,12 @@ def run_label(
             plan = prepare_label_requests(conn)
             _print_estimate(plan, config, max_cost)
             if not plan.requests:
-                if plan.dropped_redaction_ids:
-                    with db.transaction(conn):
-                        _write_skipped_labels(
-                            conn,
-                            plan.dropped_redaction_ids,
-                            prompt_version=STAGE_A_PROMPT_VERSION,
-                            labeled_at=now_iso,
-                        )
+                _write_dropped_event_labels(conn, plan, labeled_at=now_iso)
                 print("label: no eligible events to submit")
                 return 0
             _check_budget_or_raise(plan, config, max_cost)
             api_client = _make_client(client=client, client_factory=client_factory)
-            if plan.dropped_redaction_ids:
-                with db.transaction(conn):
-                    _write_skipped_labels(
-                        conn,
-                        plan.dropped_redaction_ids,
-                        prompt_version=STAGE_A_PROMPT_VERSION,
-                        labeled_at=now_iso,
-                    )
+            _write_dropped_event_labels(conn, plan, labeled_at=now_iso)
             _submit_batches(conn, api_client, plan, STAGE_A_PROMPT_VERSION)
         finally:
             conn.close()
@@ -2250,14 +2369,7 @@ def refresh(
                 _print_estimate(label_plan, config, max_cost)
                 print("label pending — confirm with --confirm label")
                 return 0
-            if label_plan.dropped_redaction_ids:
-                with db.transaction(conn):
-                    _write_skipped_labels(
-                        conn,
-                        label_plan.dropped_redaction_ids,
-                        prompt_version=STAGE_A_PROMPT_VERSION,
-                        labeled_at=now_iso,
-                    )
+            _write_dropped_event_labels(conn, label_plan, labeled_at=now_iso)
 
             synth_in_flight = _in_flight_batch_ids(conn, "synthesize")
             if synth_in_flight:
@@ -2305,14 +2417,7 @@ def refresh(
                 _print_estimate(label_plan, config, max_cost)
                 _check_budget_or_raise(label_plan, config, max_cost)
                 api_client = _make_client(client=client, client_factory=client_factory)
-                if label_plan.dropped_redaction_ids:
-                    with db.transaction(conn):
-                        _write_skipped_labels(
-                            conn,
-                            label_plan.dropped_redaction_ids,
-                            prompt_version=STAGE_A_PROMPT_VERSION,
-                            labeled_at=now_iso,
-                        )
+                _write_dropped_event_labels(conn, label_plan, labeled_at=now_iso)
                 _submit_batches(conn, api_client, label_plan, STAGE_A_PROMPT_VERSION)
                 print("re-run /rules-refresh later to collect and advance")
                 return 0

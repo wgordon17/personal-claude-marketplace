@@ -48,6 +48,7 @@ __all__ = [
     "evaluate_auto_activate_candidate",
     "event_cluster_key",
     "fetch_events_with_latest_label",
+    "load_stale_citation_check",
     "find_unredacted_rule_field",
     "get_candidates",
     "get_recent_auto",
@@ -739,12 +740,18 @@ def show_rule(
     repo_path: Path | None = None,
     fetch: bool = True,
 ) -> dict[str, Any]:
-    """Return a rule's fields and current on-disk sha256."""
+    """Return a rule's fields, current on-disk sha256, and outdated evidence event IDs."""
     _validate_rule_id(rule_id)
     target_repo = Path(repo_path) if repo_path is not None else get_repo_path()
     with _locked_read_repo(target_repo, fetch=fetch) as resolved_repo:
         _rel_path, data, sha256 = _read_and_validate_worktree_rule(resolved_repo, rule_id)
-        return {**data, "sha256": sha256}
+    conn = db.connect()
+    try:
+        is_stale = load_stale_citation_check(conn)
+    finally:
+        conn.close()
+    stale_ids = [ev["event_id"] for ev in data["evidence"] if is_stale(rule_id, ev["event_id"])]
+    return {**data, "sha256": sha256, "stale_evidence_ids": stale_ids}
 
 
 def get_recent_auto(
@@ -867,6 +874,7 @@ def get_candidates(
             for row in rows:
                 by_id[str(row["event_id"])] = row
 
+        is_stale = load_stale_citation_check(conn)
         items: list[dict[str, Any]] = []
         for data, sha256, ev_count, ev_ids in candidate_ev_ids:
             sessions: set[str] = set()
@@ -874,8 +882,12 @@ def get_candidates(
             days: set[str] = set()
             excerpts: list[str] = []
             resolved_events = 0
+            stale_count = 0
 
             for eid in ev_ids:
+                if is_stale(str(data["id"]), eid):
+                    stale_count += 1
+                    continue
                 row = by_id.get(eid)
                 if row is None:
                     continue
@@ -901,7 +913,8 @@ def get_candidates(
                     "statement": data["statement"],
                     "scope": data["scope"],
                     "provenance": data["provenance"],
-                    "evidence_count": ev_count,
+                    "evidence_count": ev_count - stale_count,
+                    "stale_evidence": stale_count,
                     "events": resolved_events,
                     "sessions": len(sessions),
                     "prs": len(prs),
@@ -1513,6 +1526,7 @@ def fetch_events_with_latest_label(
                 e.pr_url,
                 e.author_class,
                 e.kind,
+                e.text_sha256,
                 e.thread_state,
                 (
                     SELECT el.label
@@ -1529,6 +1543,39 @@ def fetch_events_with_latest_label(
         for row in rows:
             by_id[str(row["event_id"])] = row
     return by_id
+
+
+def load_stale_citation_check(conn: sqlite3.Connection) -> Callable[[str, str], bool]:
+    """Return is_stale(rule_id, event_id): whether the event's text changed since it was cited.
+
+    A citation without a rule_citations row counts as made from the event's original text.
+    """
+    changed_events = {
+        str(r["event_id"])
+        for r in conn.execute(
+            """
+            SELECT e.event_id
+            FROM event_original_text o
+            JOIN events e ON e.event_id = o.event_id
+            WHERE e.text_sha256 != o.text_sha256
+            """
+        )
+    }
+    recorded = {
+        (str(r["rule_id"]), str(r["event_id"])): bool(r["stale"])
+        for r in conn.execute(
+            """
+            SELECT rc.rule_id, rc.event_id, rc.text_sha256 != e.text_sha256 AS stale
+            FROM rule_citations rc
+            JOIN events e ON e.event_id = rc.event_id
+            """
+        )
+    }
+
+    def _is_stale(rule_id: str, event_id: str) -> bool:
+        return recorded.get((rule_id, event_id), event_id in changed_events)
+
+    return _is_stale
 
 
 def _fetch_evidence_rows(conn: sqlite3.Connection, event_ids: Sequence[str]) -> list[sqlite3.Row]:
@@ -1608,12 +1655,17 @@ def auto_activate_rules(
             try:
                 all_rows = _fetch_evidence_rows(conn, all_ev_ids)
                 rows_by_id: dict[str, sqlite3.Row] = {str(row["event_id"]): row for row in all_rows}
+                is_stale = load_stale_citation_check(conn)
             finally:
                 conn.close()
 
             for rel_path, data, sha256, ev_ids in candidate_entries:
                 rid = str(data["id"])
-                ev_rows = [rows_by_id[eid] for eid in ev_ids if eid in rows_by_id]
+                ev_rows = [
+                    rows_by_id[eid]
+                    for eid in ev_ids
+                    if eid in rows_by_id and not is_stale(rid, eid)
+                ]
                 ok, reason = evaluate_auto_activate_candidate(data, ev_rows, active_statements)
                 if not ok:
                     skipped.append((rid, reason or "threshold not met"))
@@ -1747,7 +1799,8 @@ def _cmd_candidates(args: argparse.Namespace) -> int:
             for item in items:
                 print(
                     f"{item['id']}  sha256={item['sha256'][:12]}  "
-                    f"evidence={item['evidence_count']} (events={item['events']}, "
+                    f"evidence={item['evidence_count']} stale={item['stale_evidence']} "
+                    f"(events={item['events']}, "
                     f"sessions={item['sessions']}, prs={item['prs']}, days={item['days']})"
                 )
                 print(f"  statement: {item['statement']}")

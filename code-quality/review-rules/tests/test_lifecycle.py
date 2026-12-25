@@ -17,6 +17,7 @@ import yaml
 
 from review_rules import db, lifecycle, paths
 from review_rules.cli import main
+from review_rules.ingest.common import update_edited_text
 from review_rules.lifecycle import (
     LifecycleError,
     PushFailedError,
@@ -1177,6 +1178,59 @@ class TestAutoActivateGate:
         _set_env(monkeypatch, tmp_path, rules_repo, auto_activate=False)
         assert main(["auto-activate"]) == 0
         assert "auto-activation disabled (config auto_activate = false)" in capsys.readouterr().out
+
+    @pytest.mark.parametrize("edited", [False, True])
+    def test_auto_activate_ignores_evidence_edited_after_citation(
+        self,
+        edited: bool,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        rules_repo: RulesRepo,
+    ) -> None:
+        _set_env(monkeypatch, tmp_path, rules_repo, auto_activate=True)
+        eids = [f"ev-f00000000000000{i}" for i in (1, 2, 3)]
+        conn = db.connect()
+        try:
+            for i, eid in enumerate(eids, start=1):
+                _insert_event(
+                    conn,
+                    event_id=eid,
+                    source="github",
+                    kind="review_comment",
+                    session_id=f"s{i}",
+                    ts=f"2026-12-0{i}T10:00:00Z",
+                    pr_url=f"https://github.com/osac-project/demo/pull/{i}",
+                    branch=f"b{i}",
+                    thread_state={"resolved_by_class": "human"},
+                )
+            if edited:
+                with db.transaction(conn):
+                    update_edited_text(conn, "github", f"nat-{eids[0]}", "Prefer pathlib")
+                    # Relabelled, so only the outdated citation can exclude it.
+                    conn.execute(
+                        "INSERT INTO event_labels (event_id, label, prompt_version, labeled_at) "
+                        "VALUES (?, 'correction', 'v1', '2026-12-10T12:00:00Z')",
+                        (eids[0],),
+                    )
+        finally:
+            conn.close()
+        rule = _make_rule_dict(
+            evidence=[
+                {
+                    "event_id": eid,
+                    "kind": "review-thread",
+                    "strength": "strong",
+                    "author_class": "owner",
+                }
+                for eid in eids
+            ]
+        )
+        rules_repo.commit_file("rules/r-test-rule.yaml", _dump_yaml(rule))
+
+        res = lifecycle.auto_activate_rules(dry_run=True)
+
+        assert res["activated"] == ([] if edited else ["r-test-rule"])
+        assert res["skipped"] == ([("r-test-rule", "clusters 2 < 3")] if edited else [])
 
     def test_auto_activate_thresholds_and_edge_cases(
         self,
