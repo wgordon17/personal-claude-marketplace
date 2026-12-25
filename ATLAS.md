@@ -146,7 +146,7 @@ Code quality agents, development utilities, learned review rules (review-rules C
 
 | Reference | Used by |
 |---|---|
-| `references/anti-deferral-rules.md` | — |
+| `references/anti-deferral-rules.md` | map-reduce, quality-gate, speculative, swarm |
 | `references/codebase-audit-prerequisite.md` | architect (agent), bug-investigation, business-panel, code-reviewer (agent), code-simplifier (agent), file-audit, fix, incremental-planning, map-reduce, performance (agent), plan-adherence (agent), pr-review, qa (agent), quality-gate, roadmap, security (agent), speculative, swarm, test-plan, test-runner (agent), unfuck |
 | `references/dependency-evaluation.md` | architect (agent), code-simplifier (agent), deep-research, quality-gate, simplification-checklist.md, swarm |
 | `references/documentation-taxonomy.md` | incremental-planning, quality-gate, swarm, unfuck |
@@ -442,7 +442,6 @@ Scheduled personal tech radar: new features you could use, compromises, lifecycl
 
 | Severity | Category | Finding | File |
 |---|---|---|---|
-| WARN | orphan-reference | no skill, agent, command or hook mentions this reference | `code-quality/references/anti-deferral-rules.md` |
 | WARN | orphan-reference | no skill, agent, command or hook mentions this reference | `dev-guard/references/fetchaller-domain-rules.md` |
 
 <details>

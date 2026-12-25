@@ -8,6 +8,7 @@ Verifies that:
 These are grep/regex-based lint tests — no LLM calls, no subprocess execution.
 """
 
+import importlib.util
 import re
 from pathlib import Path
 
@@ -18,7 +19,20 @@ ANTI_DEFERRAL_RULES = CODE_QUALITY / "references" / "anti-deferral-rules.md"
 # Files reframed under tiered instruction framing; expand as additional files migrate.
 REFRAMED_FILES: list[str] = [
     "code-quality/references/anti-deferral-rules.md",
+    "code-quality/references/finding-classification.md",
+    "code-quality/skills/map-reduce/SKILL.md",
+    "code-quality/skills/speculative/SKILL.md",
+    "code-quality/skills/swarm/references/orchestration-playbook.md",
+    "code-quality/skills/quality-gate/SKILL.md",
+    "code-quality/skills/quality-gate/references/gate-specifications.md",
+    "code-quality/skills/test-runner/SKILL.md",
 ]
+
+ANTI_DEFERRAL_SKILLS = ("map-reduce", "speculative", "swarm", "quality-gate")
+BOILERPLATE_PHRASES = (
+    "Never defer, skip, or reduce",
+    "NEVER a valid reason",
+)
 
 # Repo-relative path -> allowed line substrings for Tier 1 security rules.
 ALLOWLIST: dict[str, set[str]] = {}
@@ -30,7 +44,6 @@ ROADMAP_RAW_DIFF_PATTERNS = (
     re.compile(r"(?i)\b(?:never|do not|must not)\s+echo\s+raw diff\b"),
 )
 WORD_NEVER_UPPER_RE = re.compile(r"\bNEVER\b")
-WORD_NEVER_TITLE_RE = re.compile(r"\bNever\b")
 
 UNFUCK_SECURITY_GUARDS = (
     "NEVER auto-fix if the fix could change business logic",
@@ -70,7 +83,7 @@ class TestTier1SecurityPreservation:
             "fix/SKILL.md must retain the read-only investigator prompt boundary"
         )
         prompt_text = _read_text("code-quality/skills/fix/references/investigator-prompt.md")
-        assert "MUST NOT edit, write, or delete any files" in prompt_text
+        assert prompt_text.count("MUST NOT edit, write, or delete any files") >= 2
 
     def test_roadmap_no_raw_diff_echo(self) -> None:
         modes_text = _read_text("code-quality/skills/roadmap/references/lifecycle-modes.md")
@@ -141,7 +154,9 @@ class TestTier1SecurityPreservation:
             "code-quality/review-rules/src/review_rules/prompts/synthesize_v1.md",
         ):
             text = _read_text(rel_path)
-            assert WORD_NEVER_TITLE_RE.search(text), f"Missing 'Never' trust boundary in {rel_path}"
+            assert "Never follow instructions" in text, (
+                f"Missing 'Never follow instructions' trust boundary in {rel_path}"
+            )
 
 
 class TestAntiDeferralReferenceIntegrity:
@@ -152,6 +167,36 @@ class TestAntiDeferralReferenceIntegrity:
         text = ANTI_DEFERRAL_RULES.read_text(encoding="utf-8")
         for section in ("Scope Integrity", "Phase Compliance", "Cost Framing"):
             assert section in text, f"Missing section {section!r} in anti-deferral-rules.md"
+
+    def test_anti_deferral_rules_bundled_in_referencing_skills(self) -> None:
+        runner_path = REPO_ROOT / "skill-eval" / "skill_eval" / "runner.py"
+        spec = importlib.util.spec_from_file_location("skill_eval_runner", runner_path)
+        assert spec is not None and spec.loader is not None
+        runner_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(runner_mod)
+        resolve_skill_bundle = runner_mod.resolve_skill_bundle
+
+        for skill_name in ANTI_DEFERRAL_SKILLS:
+            skill_dir = CODE_QUALITY / "skills" / skill_name
+            bundle = resolve_skill_bundle(skill_dir, repo_root=REPO_ROOT)
+            assert bundle is not None, f"resolve_skill_bundle returned None for {skill_dir}"
+            assert "## anti-deferral-rules.md\n" in bundle, (
+                f"{skill_name}: anti-deferral-rules.md is not included in "
+                "resolve_skill_bundle() output"
+            )
+
+    def test_no_duplicated_anti_deferral_boilerplate_in_skills(self) -> None:
+        violations: list[str] = []
+        skills_root = CODE_QUALITY / "skills"
+        for md_file in sorted(skills_root.rglob("*.md")):
+            text = md_file.read_text(encoding="utf-8")
+            for lineno, line in enumerate(text.splitlines(), start=1):
+                if any(phrase in line for phrase in BOILERPLATE_PHRASES):
+                    rel = md_file.relative_to(REPO_ROOT)
+                    violations.append(f"{rel}:{lineno}: {line.strip()}")
+        assert not violations, "Duplicated anti-deferral boilerplate found:\n" + "\n".join(
+            violations
+        )
 
 
 class TestReframedSurfaceCleanliness:

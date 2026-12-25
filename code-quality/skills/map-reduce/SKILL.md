@@ -210,13 +210,7 @@ Match the tool to the task scope:
 
 ### Work Completion Principle
 
-Never defer, skip, or reduce the scope of work to save tokens or reduce agent count.
-If the task requires a mapper, spawn the mapper. If a finding needs fixing, fix it.
-The only valid reasons to skip work are: (1) the user explicitly opted out,
-(2) the work is genuinely out of scope, or (3) the task shape genuinely doesn't match
-map-reduce (see table above).
-
-"It would be expensive" is NEVER a valid reason to skip work or reduce mapper count.
+> Scope integrity, phase compliance, and cost framing rules: see `[{skill_dir}/../../references/anti-deferral-rules.md](../../references/anti-deferral-rules.md)`.
 
 ---
 

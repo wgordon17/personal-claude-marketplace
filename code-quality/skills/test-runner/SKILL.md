@@ -15,7 +15,7 @@ This skill provides comprehensive guidance for running tests efficiently. Use th
 
 ### 1. Sequential Execution, Never Parallel
 
-**CRITICAL**: Run test commands ONE AT A TIME, observe output completely before proceeding.
+Run test commands one at a time and observe complete output before running the next — because parallel execution interleaves output and masks which test caused which failure.
 
 ```bash
 # ✅ CORRECT: Sequential execution
@@ -24,14 +24,14 @@ uv run pre-commit run --all-files 2>&1
 uv run pytest --tb=short -v 2>&1
 
 # ❌ WRONG: Parallel execution
-uv run pre-commit run --all-files & uv run pytest  # NEVER DO THIS
+uv run pre-commit run --all-files & uv run pytest  # interleaves output and hides root failures
 ```
 
 **Why**: Parallel execution means you can't observe failures immediately, leading to wasted time running subsequent commands that may be invalidated by earlier failures.
 
-### 2. Targeted Re-runs, Never Full Suite
+### 2. Start With Targeted Re-runs
 
-After fixing a failure, re-run ONLY the tests that failed, not the entire test suite.
+Start with the smallest failing scope (single test → single file → directory) and widen only when needed — because full-suite runs waste time and obscure the failure signal.
 
 ```bash
 # ✅ CORRECT: Targeted re-run
@@ -225,7 +225,7 @@ uv run pytest --tb=short -v 2>&1
 
 # [Analyze output, fix any issues, re-run specific tests if needed]
 
-# ❌ NEVER run in parallel:
+# ❌ Avoid running in parallel (interleaves output and hides root failures):
 # uv run pre-commit run --all-files & uv run pytest  # WRONG!
 ```
 
@@ -300,8 +300,8 @@ uv run pytest
 uv run pre-commit run --all-files
 
 # ❌ Wrong: Direct execution (bypasses project environment)
-pytest  # NEVER
-pre-commit run  # NEVER
+pytest  # Bypassing uv skips the managed environment — use uv run instead
+pre-commit run  # Bypassing uv skips the managed environment — use uv run instead
 
 # ✅ Alternative: Ephemeral execution for tools
 uvx pytest  # if not in a project context

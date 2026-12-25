@@ -2499,7 +2499,7 @@ After escalation, wait for user input before proceeding.
 | Phase 5.5: Plan Reconciliation | No incremental plan file found in `{memory_dir}/plans/` matching the feature branch. Also skipped at non-final PR boundary stops during incremental workflow (runs only at final completion). |
 | Phase 6: Docs | Purely internal refactor with no public API or documented behavior changes |
 | /unfuck sweep | Fewer than 20 files modified and not an architectural change |
-| NEVER SKIP | Phases 0, 1, 2, core Phase 3 (Implementer + Reviewer), Phase 4, Phase 4.5, Phase 7 (Verifier) |
+| Required phases (always execute) | Phases 0, 1, 2, core Phase 3 (Implementer + Reviewer), Phase 4, Phase 4.5, Phase 7 (Verifier) |
 
 ---
 
@@ -2533,14 +2533,9 @@ prefer opus — one strong pass beats multiple weaker passes.
 
 ### Work Completion Principle
 
-Never defer, skip, or reduce the scope of work to save tokens or reduce agent count.
-If the task requires an agent, spawn the agent. If a finding needs fixing, fix it.
-If tests need writing, write them. The only valid reasons to skip work are:
-(1) the user explicitly opted out, (2) the skip condition in the phase table applies,
-or (3) the work is genuinely out of scope for the current task.
+> Scope integrity, phase compliance, and cost framing rules: see `[{skill_dir}/../../references/anti-deferral-rules.md](../../../references/anti-deferral-rules.md)`.
 
-"It would be expensive" is NEVER a valid reason to skip work. Prefer spawning one opus
-agent that does the job right over multiple sonnet agents that require rework.
+Prefer spawning one opus agent that does the job right over multiple sonnet agents that require rework.
 
 ---
 
