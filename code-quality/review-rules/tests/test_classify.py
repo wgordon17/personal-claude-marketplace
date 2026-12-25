@@ -2705,6 +2705,12 @@ class TestStageBCoverageAndGuards:
             # Another edit outdates the second rule's citation as well.
             _edit("Use type hints")
             assert _evidence() == {first: (1, 1), second: (1, 1)}
+            shown = lifecycle.show_rule(second, repo_path=rules_repo.path)
+            assert shown["stale_evidence_ids"] == [edited]
+
+            # Restoring a cited text makes the citation of that text count again.
+            _edit("Prefer pathlib")
+            assert _evidence() == {first: (1, 1), second: (2, 0)}
         finally:
             conn.close()
 

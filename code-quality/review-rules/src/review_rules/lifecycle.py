@@ -740,12 +740,18 @@ def show_rule(
     repo_path: Path | None = None,
     fetch: bool = True,
 ) -> dict[str, Any]:
-    """Return a rule's fields and current on-disk sha256."""
+    """Return a rule's fields, current on-disk sha256, and outdated evidence event IDs."""
     _validate_rule_id(rule_id)
     target_repo = Path(repo_path) if repo_path is not None else get_repo_path()
     with _locked_read_repo(target_repo, fetch=fetch) as resolved_repo:
         _rel_path, data, sha256 = _read_and_validate_worktree_rule(resolved_repo, rule_id)
-        return {**data, "sha256": sha256}
+    conn = db.connect()
+    try:
+        is_stale = load_stale_citation_check(conn)
+    finally:
+        conn.close()
+    stale_ids = [ev["event_id"] for ev in data["evidence"] if is_stale(rule_id, ev["event_id"])]
+    return {**data, "sha256": sha256, "stale_evidence_ids": stale_ids}
 
 
 def get_recent_auto(
@@ -1542,34 +1548,32 @@ def fetch_events_with_latest_label(
 def load_stale_citation_check(conn: sqlite3.Connection) -> Callable[[str, str], bool]:
     """Return is_stale(rule_id, event_id): whether the event's text changed since it was cited.
 
-    A citation without a rule_citations row was made from the event's original text.
+    A citation without a rule_citations row counts as made from the event's original text.
     """
-    original_and_current = {
-        str(r["event_id"]): (str(r["original"]), str(r["current"]))
+    changed_events = {
+        str(r["event_id"])
         for r in conn.execute(
             """
-            SELECT o.event_id, o.text_sha256 AS original, e.text_sha256 AS current
+            SELECT e.event_id
             FROM event_original_text o
             JOIN events e ON e.event_id = o.event_id
+            WHERE e.text_sha256 != o.text_sha256
             """
         )
     }
-    cited = {
-        (str(r["rule_id"]), str(r["event_id"])): str(r["text_sha256"])
+    recorded = {
+        (str(r["rule_id"]), str(r["event_id"])): bool(r["stale"])
         for r in conn.execute(
             """
-            SELECT rc.rule_id, rc.event_id, rc.text_sha256
+            SELECT rc.rule_id, rc.event_id, rc.text_sha256 != e.text_sha256 AS stale
             FROM rule_citations rc
-            JOIN event_original_text o ON o.event_id = rc.event_id
+            JOIN events e ON e.event_id = rc.event_id
             """
         )
     }
 
     def _is_stale(rule_id: str, event_id: str) -> bool:
-        if event_id not in original_and_current:
-            return False
-        original, current = original_and_current[event_id]
-        return cited.get((rule_id, event_id), original) != current
+        return recorded.get((rule_id, event_id), event_id in changed_events)
 
     return _is_stale
 
