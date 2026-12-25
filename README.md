@@ -19,6 +19,8 @@ All 16 plugins also ship dual manifests: Claude Code manifests in `<plugin>/.cla
 
 ## Plugins
 
+[ATLAS.md](ATLAS.md) is a generated inventory of every skill, agent, command, hook and reference, with the recommended skill workflow and a health report.
+
 ### LSP Plugins
 
 | Plugin | Description | Execution | Docs |

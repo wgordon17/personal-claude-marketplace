@@ -146,7 +146,12 @@ def _consumer_files(source: Source, plugins: list[Plugin]) -> Iterator[tuple[str
 def _resolve_reference(
     prefix: str, name: str, consumer: str, plugin: Plugin, known: set[str]
 ) -> str | None:
-    """Find which reference a mention points at, preferring the exact path it spells out."""
+    """Find which reference a mention points at.
+
+    The path as written is tried first, relative to the file, its skill, its plugin and the
+    repository. A bare name or `references/name` then falls back to the skill's own copy and
+    last to the plugin's, so equal names in different skills stay apart.
+    """
     parts: tuple[str, ...] = PurePosixPath(consumer).relative_to(plugin.directory).parts
     skill_dir = f"{plugin.directory}/skills/{parts[1]}" if parts[0] == "skills" else ""
     expanded = prefix.replace("{skill_dir}", skill_dir).replace(
@@ -185,7 +190,10 @@ def build_reference_graph(source: Source, plugins: list[Plugin]) -> dict[str, li
 
 
 def iter_agent_calls(text: str) -> Iterator[str]:
-    """Yield the arguments of each `Agent(...)` call, honouring nesting and quotes."""
+    """Yield the arguments of each `Agent(...)` call, honouring nesting and quotes.
+
+    A single quote opens a string only where a value can start, so apostrophes in prose do not.
+    """
     for match in _AGENT_CALL_RE.finditer(text):
         depth, quote, index = 1, "", match.end()
         while index < len(text) and depth:
@@ -231,12 +239,17 @@ def generic_roles(text: str) -> dict[str, list[str]]:
 
 
 def _is_used(tool: str, text: str) -> bool:
-    """True unless every line naming the tool says not to use it."""
+    """True when some line names the tool without saying not to use it."""
     lines = [line for line in text.splitlines() if re.search(rf"\b{tool}\b", line)]
-    return not all(re.search(rf"\b(?:not|never)\b.*\b{tool}\b", line, re.I) for line in lines)
+    return any(not re.search(rf"\b(?:not|never)\b.*\b{tool}\b", line, re.I) for line in lines)
 
 
 def _tool_findings(skill: Skill, text: str) -> Iterator[Finding]:
+    """Compare allowed-tools with a skill's text.
+
+    References often hold prompts for spawned agents, which have their own tools, so only
+    SKILL.md itself counts when looking for tools the skill uses without allowing them.
+    """
     declared = {tool.split("(", 1)[0] for tool in skill.tools}
     if not declared:
         return
@@ -244,7 +257,9 @@ def _tool_findings(skill: Skill, text: str) -> Iterator[Finding]:
     calls_agent = any(map(is_spawn_call, iter_agent_calls(text)))
     if calls_agent:
         used.add("Agent")
-    undeclared = sorted(tool for tool in used - declared if tool == "Agent" or _is_used(tool, text))
+    undeclared = sorted(
+        tool for tool in used - declared if tool == "Agent" or _is_used(tool, skill.body)
+    )
     unmentioned = sorted((declared & set(DISTINCTIVE_TOOLS)) - used)
     problems = []
     if undeclared:
@@ -261,13 +276,13 @@ def _tool_findings(skill: Skill, text: str) -> Iterator[Finding]:
 def check_health(
     plugins: list[Plugin],
     spawners: list[Spawner],
+    texts: dict[str, str],
     spawn_graph: dict[str, list[str]],
     mentions: dict[str, list[str]],
     reference_graph: dict[str, list[str]],
 ) -> list[Finding]:
     findings: list[Finding] = []
     agents = {agent.qualified: agent for plugin in plugins for agent in plugin.agents}
-    texts = {spawner.path: spawner.text for spawner in spawners}
 
     for plugin in plugins:
         for manifest, version in plugin.manifest_versions.items():
@@ -460,8 +475,8 @@ def render(source: Source) -> str:
     spawn_graph = build_spawn_graph(spawners)
     mentions = build_mentions(spawners, plugins)
     reference_graph = build_reference_graph(source, plugins)
-    findings = check_health(plugins, spawners, spawn_graph, mentions, reference_graph)
     texts = {spawner.path: spawner.text for spawner in spawners}
+    findings = check_health(plugins, spawners, texts, spawn_graph, mentions, reference_graph)
 
     lines = [
         "# ATLAS: Plugin Inventory and Health Report",
@@ -496,11 +511,14 @@ def render(source: Source) -> str:
     lines += ["## Agent Spawn Graph", "", *table(("Agent", "Spawned by", "Named in"), spawn_rows)]
 
     lines += ["## Health Report", ""]
-    if findings:
-        rows = [(f.severity, f.category, cell(f.message), code(f.path)) for f in findings]
-        lines += table(("Severity", "Category", "Finding", "File"), rows)
-    else:
-        lines += ["No structural findings.", ""]
+    headers = ("Severity", "Category", "Finding", "File")
+    rows = [(f.severity, f.category, cell(f.message), code(f.path)) for f in findings]
+    warnings = [row for row in rows if row[0] == "WARN"]
+    hints = [row for row in rows if row[0] != "WARN"]
+    lines += table(headers, warnings) if warnings else ["No warnings.", ""]
+    if hints:
+        summary = f"<summary>{len(hints)} hints that may be fine as they are</summary>"
+        lines += ["<details>", summary, "", *table(headers, hints), "</details>", ""]
     return "\n".join(lines)
 
 

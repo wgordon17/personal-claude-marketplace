@@ -104,6 +104,15 @@ class TestSource:
             with pytest.raises(lib.AtlasError, match="not a tracked regular file"):
                 source.read(path)
 
+    def test_ignores_symlinks_in_a_commit(self, tmp_path: Path) -> None:
+        make_repo(tmp_path, {"kept.md": "kept"})
+        (tmp_path / "link.md").symlink_to("kept.md")
+        lib.run_git(tmp_path, "add", "-A")
+        tree = lib.run_git(tmp_path, "write-tree").strip()
+        assert lib.Source(tmp_path, tree).files == {"kept.md"}
+        with pytest.raises(lib.AtlasError, match="not a tracked regular file"):
+            lib.Source(tmp_path, tree).read("link.md")
+
     def test_ignores_files_below_a_symlinked_directory(self, tmp_path: Path) -> None:
         root = tmp_path / "repo"
         root.mkdir()

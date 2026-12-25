@@ -130,8 +130,8 @@ class Request:
     """A prompt, plus the texts a finding may quote."""
 
     prompt: str
-    main_text: str
-    compared: list[tuple[str, str]]
+    quote_a_text: str
+    quote_b_texts: list[tuple[str, str]]  # (path, text); one entry for a drift check
     notes: list[str]
 
 
@@ -269,6 +269,8 @@ def build_request(source: Source, job: Job, redact: Redactor) -> Request:
             notes.append(f"{job.path} against {path}: redaction withheld the text")
         else:
             compared.append((path, neighbour.text[:NEIGHBOUR_EXCERPT_CHARS]))
+            if neighbour.shortened:
+                notes.append(f"part of {path}: long blocks were cut")
     if not compared:
         raise NotChecked("redaction withheld every neighbour")
     prompt = DUPLICATION_PROMPT.format(
@@ -311,10 +313,10 @@ def parse_reply(reply: str, job: Job, request: Request) -> list[Finding]:
             continue
         message = printable(str(item.get("message", "")))
         number = item.get("neighbour", 1)
-        if not message or type(number) is not int or not 1 <= number <= len(request.compared):
+        if not message or type(number) is not int or not 1 <= number <= len(request.quote_b_texts):
             continue
-        other_path, other_text = request.compared[number - 1]
-        quoted = _contains(item.get("quote_a"), request.main_text) and _contains(
+        other_path, other_text = request.quote_b_texts[number - 1]
+        quoted = _contains(item.get("quote_a"), request.quote_a_text) and _contains(
             item.get("quote_b"), other_text
         )
         severity = "CRITICAL" if item["severity"] == "CRITICAL" and quoted else "INFO"
@@ -323,13 +325,14 @@ def parse_reply(reply: str, job: Job, request: Request) -> list[Finding]:
     return findings
 
 
-def ask(client: Any, model: str, prompt: str) -> str:
+def ask(client: Any, model: str, prompt: str, timeout: float) -> str:
     try:
         message = client.messages.create(
             model=model,
             max_tokens=MAX_TOKENS,
             system=SYSTEM_PROMPT,
             output_config={"effort": "low"},
+            timeout=timeout,
             messages=[{"role": "user", "content": prompt}],
         )
     except Exception as exc:
@@ -361,10 +364,13 @@ def run_jobs(
 
     def check(item: tuple[Job, Request]) -> list[Finding] | str:
         job, request = item
-        if deadline is not None and time.monotonic() >= deadline:
+        timeout = CALL_TIMEOUT_SECONDS
+        if deadline is not None:
+            timeout = min(timeout, deadline - time.monotonic())
+        if timeout <= 0:
             return f"{job.label}: out of time"
         try:
-            return parse_reply(ask(client, model, request.prompt), job, request)
+            return parse_reply(ask(client, model, request.prompt, timeout), job, request)
         except NotChecked as exc:
             return f"{job.label}: {exc}"
 
@@ -377,15 +383,13 @@ def run_jobs(
             answered += 1
             findings += outcome
             notes += request.notes
-    return findings, notes, answered
+    return findings, list(dict.fromkeys(notes)), answered
 
 
 def make_client(project: str, region: str) -> Any:
     from anthropic import AnthropicVertex  # pyright: ignore[reportMissingImports]
 
-    return AnthropicVertex(
-        project_id=project, region=region, timeout=CALL_TIMEOUT_SECONDS, max_retries=0
-    )
+    return AnthropicVertex(project_id=project, region=region, max_retries=0)
 
 
 # --- Command line -----------------------------------------------------------------------

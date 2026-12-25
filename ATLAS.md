@@ -441,16 +441,21 @@ Scheduled personal tech radar: new features you could use, compromises, lifecycl
 | Severity | Category | Finding | File |
 |---|---|---|---|
 | WARN | orphan-reference | no skill, agent, command or hook mentions this reference | `dev-guard/references/fetchaller-domain-rules.md` |
+
+<details>
+<summary>20 hints that may be fine as they are</summary>
+
+| Severity | Category | Finding | File |
+|---|---|---|---|
 | INFO | allowed-tools | allows tools its text never names: AskUserQuestion | `code-quality/skills/bug-investigation/SKILL.md` |
 | INFO | allowed-tools | allows tools its text never names: AskUserQuestion | `code-quality/skills/business-panel/SKILL.md` |
 | INFO | allowed-tools | allows tools its text never names: ToolSearch | `code-quality/skills/incremental-planning/SKILL.md` |
 | INFO | allowed-tools | allows tools its text never names: TaskGet, TaskUpdate | `code-quality/skills/map-reduce/SKILL.md` |
 | INFO | allowed-tools | allows tools its text never names: ToolSearch | `code-quality/skills/roadmap/SKILL.md` |
 | INFO | allowed-tools | allows tools its text never names: TaskGet, TaskUpdate | `code-quality/skills/speculative/SKILL.md` |
-| INFO | allowed-tools | text names tools it does not allow: WebSearch; allows tools its text never names: TaskGet, TaskUpdate | `code-quality/skills/swarm/SKILL.md` |
+| INFO | allowed-tools | allows tools its text never names: TaskGet, TaskUpdate | `code-quality/skills/swarm/SKILL.md` |
 | INFO | allowed-tools | text names tools it does not allow: Agent, TaskCreate, TaskUpdate | `code-quality/skills/test-runner/SKILL.md` |
 | INFO | allowed-tools | allows tools its text never names: TaskGet | `code-quality/skills/unfuck/SKILL.md` |
-| INFO | allowed-tools | text names tools it does not allow: WebFetch | `git-tools/skills/git-history/SKILL.md` |
 | INFO | allowed-tools | allows tools its text never names: AskUserQuestion | `jira/skills/jira/SKILL.md` |
 | INFO | allowed-tools | allows tools its text never names: ToolSearch | `tech-radar/skills/radar/SKILL.md` |
 | INFO | prose-agent | allows Agent but has no Agent(...) call, only prose | `code-quality/skills/deep-research/SKILL.md` |
@@ -462,3 +467,5 @@ Scheduled personal tech radar: new features you could use, compromises, lifecycl
 | INFO | prose-agent | allows Agent but has no Agent(...) call, only prose | `jira/skills/jira/SKILL.md` |
 | INFO | unnamed-agent | 1 Agent(...) call(s) have neither name nor description | `code-quality/skills/file-audit/SKILL.md` |
 | INFO | unnamed-agent | 1 Agent(...) call(s) have neither name nor description | `code-quality/skills/test-runner/SKILL.md` |
+
+</details>

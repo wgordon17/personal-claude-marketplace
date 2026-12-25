@@ -231,7 +231,13 @@ class TestRunJobs:
     def test_shortened_text_is_reported_as_partly_checked(self, repo: Path) -> None:
         shorten = lambda text: health.Redaction(text, shortened=True)  # noqa: E731
         _, notes, answered = run_all(repo, FakeClient([], [], []), redact=shorten)
-        assert answered == 3 and len(notes) == 3
+        assert answered == 3
+        assert {note.split(":")[0] for note in notes} == {
+            "part of alpha/skills/run/SKILL.md",
+            "part of alpha/references/a.md",
+            "part of alpha/references/b.md",
+            "part of alpha/references/c.md",
+        }
         assert all("long blocks were cut" in note for note in notes)
 
     def test_request_settings(self, repo: Path) -> None:
@@ -240,6 +246,12 @@ class TestRunJobs:
         for call in client.calls:
             assert call["max_tokens"] == 8192
             assert call["output_config"] == {"effort": "low"}
+            assert call["timeout"] == 45.0
+
+    def test_calls_never_outlast_the_push_budget(self, repo: Path) -> None:
+        client = FakeClient([], [], [])
+        run_all(repo, client, budget=30)
+        assert all(0 < call["timeout"] <= 30 for call in client.calls)
 
     def test_control_characters_and_bad_items_are_dropped(self, repo: Path) -> None:
         items = [
@@ -305,6 +317,15 @@ class TestMain:
         assert health.main([]) == health.EXIT_BLOCKED
         assert "Push blocked" in capsys.readouterr().out
 
+    def test_bad_target_ref_falls_back_to_head(
+        self, repo: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        commit(repo, {"alpha/references/a.md": "new"})
+        monkeypatch.setenv("PRE_COMMIT_TO_REF", "gone")
+        assert health.main(["--dry-run"]) == 0
+        output = capsys.readouterr().out
+        assert "checking HEAD instead" in output and "alpha/references/a.md" in output
+
     def test_own_failure_never_blocks(
         self, repo: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -324,7 +345,6 @@ class TestMain:
         assert health.make_client("project", "global") == {
             "project_id": "project",
             "region": "global",
-            "timeout": 45.0,
             "max_retries": 0,
         }
 

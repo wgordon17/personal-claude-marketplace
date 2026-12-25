@@ -82,6 +82,7 @@ def findings(root: Path) -> set[tuple[str, str]]:
     found = atlas.check_health(
         plugins,
         spawners,
+        {spawner.path: spawner.text for spawner in spawners},
         atlas.build_spawn_graph(spawners),
         atlas.build_mentions(spawners, plugins),
         atlas.build_reference_graph(source, plugins),
@@ -101,7 +102,7 @@ class TestRender:
         assert "| `skills/run/references/guide.md` | run |" in page
         assert "| /go | Goes \\| fast &lt;b&gt; |" in page
         assert "| alpha:worker | run | run |" in page
-        assert "No structural findings." in page
+        assert "No warnings." in page and "<details>" not in page
 
     def test_is_deterministic(self, tmp_path: Path) -> None:
         make_repo(tmp_path, base_files())
@@ -237,6 +238,23 @@ class TestHealth:
         make_repo(tmp_path, base_files() | {"beta/skills/s/SKILL.md": skill})
         assert findings(tmp_path) == set()
 
+    def test_tools_named_only_in_a_reference_belong_to_the_spawned_agent(
+        self, tmp_path: Path
+    ) -> None:
+        files = base_files() | {"alpha/skills/run/references/guide.md": "You have WebSearch"}
+        make_repo(tmp_path, files)
+        assert findings(tmp_path) == set()
+
+    def test_hints_are_folded_and_warnings_are_not(self, tmp_path: Path) -> None:
+        skill = SKILL.format(name="s", tools="Agent", body="Start an agent")
+        make_repo(
+            tmp_path,
+            base_files() | {"beta/skills/s/SKILL.md": skill, "beta/references/x.md": "X"},
+        )
+        shown, folded = atlas.render(lib.Source(tmp_path)).split("<details>")
+        assert "orphan-reference" in shown and "prose-agent" not in shown
+        assert "1 hints" in folded and "prose-agent" in folded
+
     def test_empty_plugin(self, tmp_path: Path) -> None:
         files = base_files()
         del files["beta/commands/go.md"]
@@ -294,6 +312,10 @@ class TestCommandLine:
         (root / "ATLAS.md").symlink_to(outside)
         assert self.run(root) == 1
         assert outside.read_text(encoding="utf-8") == "untouched"
+
+
+def test_committed_page_is_current() -> None:
+    assert atlas.main(["--repo-root", str(REPO_ROOT), "--check"]) == 0
 
 
 def test_live_repo_renders_without_warnings_about_agents() -> None:
