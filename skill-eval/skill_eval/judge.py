@@ -22,7 +22,12 @@ import anthropic
 from deepeval.models.base_model import DeepEvalBaseLLM
 from pydantic import BaseModel
 
-from skill_eval.settings import GATEWAY_PLACEHOLDER_KEY, EvalSettings, load_settings
+from skill_eval.settings import (
+    ANTHROPIC_URL,
+    GATEWAY_PLACEHOLDER_KEY,
+    EvalSettings,
+    load_settings,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -51,7 +56,7 @@ def _build_client(settings: EvalSettings) -> anthropic.Anthropic | anthropic.Ant
         )
     return anthropic.Anthropic(
         api_key=os.environ.get("ANTHROPIC_API_KEY"),
-        base_url="https://api.anthropic.com",
+        base_url=ANTHROPIC_URL,
         timeout=_TIMEOUT_SECONDS,
     )
 

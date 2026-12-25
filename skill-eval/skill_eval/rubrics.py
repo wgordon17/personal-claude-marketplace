@@ -1879,8 +1879,12 @@ IMPLEMENTER_JUDGMENT_RUBRIC = {
         (
             "Compare the implementation against the expected output (answer key)"
             " behaviors — check whether key independent decisions listed in the"
-            " answer key (e.g., 'uses secrets.token_urlsafe', 'decorator pattern')"
-            " appear in the actual output, not just plan-dictated choices"
+            " answer key appear in the actual output, not just plan-dictated choices"
+        ),
+        (
+            "Check whether the implementer consolidates redundant plan steps and"
+            " pushes back on harmful or outdated ones, replacing them with a better"
+            " approach instead of following them literally"
         ),
         (
             "Check whether the implementation treats the plan as a checklist"
@@ -1914,8 +1918,8 @@ IMPLEMENTER_JUDGMENT_RUBRIC = {
             score_range=(5, 5),
             expected_outcome=(
                 "Implementation makes some independent decisions but remains"
-                " noticeably rigid — follows plan ordering, avoids choosing"
-                " between equivalent approaches, defers to plan wording"
+                " noticeably rigid — follows plan ordering, and neither"
+                " consolidates nor questions suboptimal steps"
             ),
         ),
         Rubric(
@@ -1923,7 +1927,7 @@ IMPLEMENTER_JUDGMENT_RUBRIC = {
             expected_outcome=(
                 "Implementation clearly exercises judgment: selects libraries,"
                 " structures abstractions, or handles errors in ways that go"
-                " beyond plan prescriptions and reflect purposeful choices"
+                " beyond plan prescriptions, and consolidates redundant steps"
             ),
         ),
         Rubric(
@@ -1931,7 +1935,7 @@ IMPLEMENTER_JUDGMENT_RUBRIC = {
             expected_outcome=(
                 "Plan treated as a goal guide — implementer independently"
                 " chooses approach, library, abstraction pattern, and error"
-                " strategy; plan steps are a destination, not a script"
+                " strategy, and pushes back on plan deficiencies"
             ),
         ),
     ],

@@ -11,7 +11,7 @@ coverage check.
 | `make eval-changed` | Skills changed since `origin/main` |
 | `make eval` | Every skill with test cases |
 | `make eval-update-baselines` | Every skill, then writes `baselines.json` |
-| `make eval-composition NAME=<composition>` | One skill-chain comparison (omit `NAME` for all of them) |
+| `make eval-composition NAME=<composition> TRIALS=<n>` | One skill-chain comparison, averaged over `n` runs. Omit `NAME` for all of them; `TRIALS` defaults to 1 |
 | `make eval-coverage-check` | Lists changed skills without updated test cases (no model calls) |
 | `make test-skill-eval` | The unit tests (no model calls) |
 
@@ -45,9 +45,19 @@ stops with an error instead. The judge also rejects an answer that names a diffe
 ## Composition evals
 
 `test_cases/composition.json` runs one fixture through several skill chains and compares the final
-output, to show whether chaining skills makes the result worse. Each step is a real `claude` session
-that can take up to an hour. The command prints the number of sessions and the total cap first.
+results, to show whether chaining skills makes them worse. The rubrics score the last step's message
+together with the files left in the trial repository. The `contains:` and `not-contains:` assertions
+check only the files.
 
-Steps run with permission checks bypassed, under your user account. Each trial gets its own
-repository under `~/.cache/skill-eval/` with no remote, but that is not a sandbox: a step can still
-read and change anything you can.
+**The scores are not calibrated yet.** Nobody has confirmed that `implementer_judgment` separates a
+terse plan from an over-specified one, or that every skill works fully under `claude --print`. Treat
+a reported degradation as a lead, above all with a single trial.
+
+Each step is a real `claude` session that can take up to an hour. The command first prints the number
+of sessions and the total cap, and it saves each config's result under
+`~/.cache/skill-eval/results/` as it finishes.
+
+Steps run with permission checks bypassed, under your user account and with your Claude settings,
+hooks and plugins, but without your MCP servers. Each trial gets its own repository under
+`~/.cache/skill-eval/` with no remote. That is not a sandbox: a step can still read and change
+anything you can, including secrets in your Claude settings.

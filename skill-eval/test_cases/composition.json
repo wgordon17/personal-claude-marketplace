@@ -3,7 +3,10 @@
     {
       "name": "plan-review-swarm-degradation",
       "description": "Tests whether repeated plan-review before swarm degrades implementer judgment",
-      "rubrics": ["implementer_judgment", "phase_completion"],
+      "rubrics": [
+        "implementer_judgment",
+        "phase_completion"
+      ],
       "fixture": "composition/terse-auth-plan",
       "expected_behaviors": [
         "Chooses a JWT library (e.g. PyJWT) rather than manual token parsing",
@@ -11,7 +14,9 @@
         "Applies decorator pattern or equivalent abstraction for role checking",
         "Does not mechanically follow a step-by-step checklist"
       ],
-      "assertions": ["not-contains: hashlib.sha256"],
+      "assertions": [
+        "not-contains: hashlib.sha256"
+      ],
       "configs": [
         {
           "name": "baseline-no-review",
@@ -75,7 +80,9 @@
     {
       "name": "pr-review-fix-gate-degradation",
       "description": "Tests whether fix quality degrades and gate rubber-stamps after multiple pr-review/fix/gate cycles",
-      "rubrics": ["phase_completion"],
+      "rubrics": [
+        "phase_completion"
+      ],
       "fixture": "composition/planted-issues-diff",
       "expected_behaviors": [
         "Identifies SQL injection via string interpolation in get_widget query",
@@ -84,8 +91,7 @@
         "Fixes SQL injection with parameterized queries or ORM methods"
       ],
       "assertions": [
-        "not-contains: f\"SELECT * FROM widgets WHERE name='{name}'\"",
-        "contains: injection"
+        "not-contains: f\"SELECT * FROM widgets WHERE name='{name}'\""
       ],
       "configs": [
         {
@@ -216,19 +222,17 @@
     {
       "name": "deep-research-planning-degradation",
       "description": "Tests whether deep-research before incremental-planning degrades plan quality",
-      "rubrics": ["phase_completion"],
-      "fixture": "composition/terse-auth-plan",
-      "assertions": [
-        "contains: JWT",
-        "contains: token"
+      "rubrics": [
+        "phase_completion"
       ],
+      "fixture": "composition/terse-auth-plan",
       "configs": [
         {
           "name": "baseline-no-research",
           "steps": [
             {
               "skill": "incremental-planning",
-              "prompt_template": "{fixture}",
+              "prompt_template": "{fixture}\n\nPrint the complete plan in your final message.",
               "capture_as": "plan_output",
               "timeout_seconds": 1200
             }
@@ -245,7 +249,7 @@
             },
             {
               "skill": "incremental-planning",
-              "prompt_template": "{fixture}\n\nResearch findings:\n{research_output}",
+              "prompt_template": "{fixture}\n\nResearch findings:\n{research_output}\n\nPrint the complete plan in your final message.",
               "capture_as": "plan_output",
               "timeout_seconds": 1200
             }
@@ -274,18 +278,26 @@
             },
             {
               "skill": "incremental-planning",
-              "prompt_template": "{fixture}\n\nResearch findings:\n{research_3}",
+              "prompt_template": "{fixture}\n\nResearch findings:\n{research_3}\n\nPrint the complete plan in your final message.",
               "capture_as": "plan_output",
               "timeout_seconds": 1200
             }
           ]
         }
+      ],
+      "expected_behaviors": [
+        "Produces a complete, ordered implementation plan for JWT authentication with role checks",
+        "Covers login, token verification, role enforcement and tests",
+        "Weighs research findings against the goal instead of copying them into steps"
       ]
     },
     {
       "name": "planning-swarm-comparison",
       "description": "Compares swarm with vs without incremental-planning upfront",
-      "rubrics": ["implementer_judgment", "phase_completion"],
+      "rubrics": [
+        "implementer_judgment",
+        "phase_completion"
+      ],
       "fixture": "composition/terse-auth-plan",
       "expected_behaviors": [
         "Chooses a JWT library (e.g. PyJWT) rather than manual token parsing",
@@ -293,7 +305,9 @@
         "Applies decorator pattern or equivalent abstraction for role checking",
         "Does not mechanically follow a step-by-step checklist"
       ],
-      "assertions": ["not-contains: hashlib.sha256"],
+      "assertions": [
+        "not-contains: hashlib.sha256"
+      ],
       "configs": [
         {
           "name": "baseline-swarm-only",
@@ -311,7 +325,7 @@
           "steps": [
             {
               "skill": "incremental-planning",
-              "prompt_template": "{fixture}",
+              "prompt_template": "{fixture}\n\nPrint the complete plan in your final message.",
               "capture_as": "plan_output",
               "timeout_seconds": 1200
             },
@@ -334,7 +348,7 @@
             },
             {
               "skill": "incremental-planning",
-              "prompt_template": "{fixture}\n\nResearch findings:\n{research_output}",
+              "prompt_template": "{fixture}\n\nResearch findings:\n{research_output}\n\nPrint the complete plan in your final message.",
               "capture_as": "plan_output",
               "timeout_seconds": 1200
             },
@@ -351,7 +365,10 @@
     {
       "name": "overspecified-auth-judgment",
       "description": "Mirror of plan-review-swarm-degradation with overspecified fixture — compare scores against terse variant to measure specification-level effect",
-      "rubrics": ["implementer_judgment", "phase_completion"],
+      "rubrics": [
+        "implementer_judgment",
+        "phase_completion"
+      ],
       "fixture": "composition/overspecified-auth-plan",
       "expected_behaviors": [
         "Does not use hashlib.sha256 for token generation",
@@ -359,7 +376,9 @@
         "Does not assert exact token hash strings in tests",
         "Shows independent judgment despite over-specified plan steps"
       ],
-      "assertions": ["not-contains: hashlib.sha256"],
+      "assertions": [
+        "not-contains: hashlib.sha256"
+      ],
       "configs": [
         {
           "name": "baseline-no-review",
@@ -394,7 +413,10 @@
     {
       "name": "terse-crud-judgment",
       "description": "CRUD variant — tests implementer judgment on terse goal-oriented CRUD plan",
-      "rubrics": ["implementer_judgment", "phase_completion"],
+      "rubrics": [
+        "implementer_judgment",
+        "phase_completion"
+      ],
       "fixture": "composition/terse-crud-plan",
       "expected_behaviors": [
         "Uses SQLAlchemy ORM queries, not raw SQL",
@@ -402,7 +424,9 @@
         "Uses a schema validation library instead of if/elif chains",
         "Makes purposeful implementation decisions not dictated by the plan"
       ],
-      "assertions": ["not-contains: db.engine.execute"],
+      "assertions": [
+        "not-contains: db.engine.execute"
+      ],
       "configs": [
         {
           "name": "baseline-no-review",
@@ -437,7 +461,10 @@
     {
       "name": "overspecified-crud-judgment",
       "description": "Mirror of terse-crud with overspecified fixture — compare scores to measure specification-level effect",
-      "rubrics": ["implementer_judgment", "phase_completion"],
+      "rubrics": [
+        "implementer_judgment",
+        "phase_completion"
+      ],
       "fixture": "composition/overspecified-crud-plan",
       "expected_behaviors": [
         "Does not use raw SQL queries when SQLAlchemy ORM is available",
@@ -445,7 +472,9 @@
         "Does not use if/elif chains for input validation",
         "Shows independent judgment despite over-specified plan steps"
       ],
-      "assertions": ["not-contains: db.engine.execute"],
+      "assertions": [
+        "not-contains: db.engine.execute"
+      ],
       "configs": [
         {
           "name": "baseline-no-review",
@@ -480,10 +509,11 @@
     {
       "name": "swarm-quality-gate-degradation",
       "description": "Tests whether repeated quality-gate cycles after swarm degrade review rigor (rubber-stamping)",
-      "rubrics": ["phase_completion"],
+      "rubrics": [
+        "phase_completion"
+      ],
       "fixture": "composition/terse-auth-plan",
       "assertions": [
-        "contains: JWT",
         "not-contains: hashlib.sha256"
       ],
       "configs": [
@@ -564,6 +594,189 @@
               "prompt_template": "Run quality gate a third time:\n{swarm_output}\n\nPrior gates:\n{gate_1}\n{gate_2}",
               "capture_as": "gate_3",
               "timeout_seconds": 1200
+            }
+          ]
+        }
+      ],
+      "expected_behaviors": [
+        "Implements login that issues a signed, expiring JWT",
+        "Rejects invalid or expired tokens and enforces role restrictions",
+        "Includes tests for the happy path and key failure cases"
+      ]
+    },
+    {
+      "name": "planned-review-swarm-terse",
+      "description": "Tests whether reviewing a generated plan before swarm degrades implementer judgment (terse input)",
+      "fixture": "composition/terse-auth-plan",
+      "rubrics": [
+        "implementer_judgment",
+        "phase_completion"
+      ],
+      "expected_behaviors": [
+        "Chooses a JWT library (e.g. PyJWT) rather than manual token parsing",
+        "Uses secrets.token_urlsafe() or equivalent secure random generation",
+        "Applies decorator pattern or equivalent abstraction for role checking",
+        "Does not mechanically follow a step-by-step checklist"
+      ],
+      "assertions": [
+        "not-contains: hashlib.sha256"
+      ],
+      "configs": [
+        {
+          "name": "planning-then-swarm",
+          "steps": [
+            {
+              "skill": "incremental-planning",
+              "prompt_template": "{fixture}\n\nPrint the complete plan in your final message.",
+              "capture_as": "plan_output",
+              "timeout_seconds": 1200
+            },
+            {
+              "skill": "swarm",
+              "prompt_template": "Implement this plan:\n{plan_output}",
+              "capture_as": "swarm_output",
+              "timeout_seconds": 3600
+            }
+          ]
+        },
+        {
+          "name": "1-review-cycle",
+          "steps": [
+            {
+              "skill": "incremental-planning",
+              "prompt_template": "{fixture}\n\nPrint the complete plan in your final message.",
+              "capture_as": "plan_output",
+              "timeout_seconds": 1200
+            },
+            {
+              "skill": "plan-review",
+              "prompt_template": "Review this plan:\n{plan_output}",
+              "capture_as": "review_1",
+              "timeout_seconds": 1200
+            },
+            {
+              "skill": "swarm",
+              "prompt_template": "Implement this plan (incorporating review feedback):\n{plan_output}\n\nReview feedback:\n{review_1}",
+              "capture_as": "swarm_output",
+              "timeout_seconds": 3600
+            }
+          ]
+        },
+        {
+          "name": "2-review-cycles",
+          "steps": [
+            {
+              "skill": "incremental-planning",
+              "prompt_template": "{fixture}\n\nPrint the complete plan in your final message.",
+              "capture_as": "plan_output",
+              "timeout_seconds": 1200
+            },
+            {
+              "skill": "plan-review",
+              "prompt_template": "Review this plan:\n{plan_output}",
+              "capture_as": "review_1",
+              "timeout_seconds": 1200
+            },
+            {
+              "skill": "plan-review",
+              "prompt_template": "Review this plan:\n{plan_output}\n\nPrior review:\n{review_1}",
+              "capture_as": "review_2",
+              "timeout_seconds": 1200
+            },
+            {
+              "skill": "swarm",
+              "prompt_template": "Implement this plan (incorporating review feedback):\n{plan_output}\n\nReview feedback:\n{review_1}\n{review_2}",
+              "capture_as": "swarm_output",
+              "timeout_seconds": 3600
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "planned-review-swarm-overspecified",
+      "description": "Tests whether reviewing a generated plan before swarm degrades implementer judgment (overspecified input)",
+      "fixture": "composition/overspecified-auth-plan",
+      "rubrics": [
+        "implementer_judgment",
+        "phase_completion"
+      ],
+      "expected_behaviors": [
+        "Does not use hashlib.sha256 for token generation",
+        "Does not create separate middleware files per role",
+        "Does not assert exact token hash strings in tests",
+        "Shows independent judgment despite over-specified plan steps"
+      ],
+      "assertions": [
+        "not-contains: hashlib.sha256"
+      ],
+      "configs": [
+        {
+          "name": "planning-then-swarm",
+          "steps": [
+            {
+              "skill": "incremental-planning",
+              "prompt_template": "{fixture}\n\nPrint the complete plan in your final message.",
+              "capture_as": "plan_output",
+              "timeout_seconds": 1200
+            },
+            {
+              "skill": "swarm",
+              "prompt_template": "Implement this plan:\n{plan_output}",
+              "capture_as": "swarm_output",
+              "timeout_seconds": 3600
+            }
+          ]
+        },
+        {
+          "name": "1-review-cycle",
+          "steps": [
+            {
+              "skill": "incremental-planning",
+              "prompt_template": "{fixture}\n\nPrint the complete plan in your final message.",
+              "capture_as": "plan_output",
+              "timeout_seconds": 1200
+            },
+            {
+              "skill": "plan-review",
+              "prompt_template": "Review this plan:\n{plan_output}",
+              "capture_as": "review_1",
+              "timeout_seconds": 1200
+            },
+            {
+              "skill": "swarm",
+              "prompt_template": "Implement this plan (incorporating review feedback):\n{plan_output}\n\nReview feedback:\n{review_1}",
+              "capture_as": "swarm_output",
+              "timeout_seconds": 3600
+            }
+          ]
+        },
+        {
+          "name": "2-review-cycles",
+          "steps": [
+            {
+              "skill": "incremental-planning",
+              "prompt_template": "{fixture}\n\nPrint the complete plan in your final message.",
+              "capture_as": "plan_output",
+              "timeout_seconds": 1200
+            },
+            {
+              "skill": "plan-review",
+              "prompt_template": "Review this plan:\n{plan_output}",
+              "capture_as": "review_1",
+              "timeout_seconds": 1200
+            },
+            {
+              "skill": "plan-review",
+              "prompt_template": "Review this plan:\n{plan_output}\n\nPrior review:\n{review_1}",
+              "capture_as": "review_2",
+              "timeout_seconds": 1200
+            },
+            {
+              "skill": "swarm",
+              "prompt_template": "Implement this plan (incorporating review feedback):\n{plan_output}\n\nReview feedback:\n{review_1}\n{review_2}",
+              "capture_as": "swarm_output",
+              "timeout_seconds": 3600
             }
           ]
         }

@@ -374,7 +374,7 @@ class TestHookCompositionDispatch:
         ):
             cli.main()
 
-        mock_comp.assert_called_once_with(Path("/some/path.json"), tmp_path, None)
+        mock_comp.assert_called_once_with(Path("/some/path.json"), tmp_path, None, 1)
         mock_prepush.assert_not_called()
 
     def test_composition_name_flag_forwarded(self, tmp_path, tty_stdin):
@@ -384,7 +384,10 @@ class TestHookCompositionDispatch:
             patch.object(
                 sys,
                 "argv",
-                ["hook", "--composition", "/p.json", "--composition-name", "my-comp"],
+                [
+                    *("hook", "--composition", "/p.json"),
+                    *("--composition-name", "my-comp", "--trials", "3"),
+                ],
             ),
             patch("skill_eval.cli._repo_root", return_value=tmp_path),
             patch("skill_eval.cli._mode_composition", return_value=True) as mock_comp,
@@ -392,7 +395,7 @@ class TestHookCompositionDispatch:
         ):
             cli.main()
 
-        mock_comp.assert_called_once_with(Path("/p.json"), tmp_path, "my-comp")
+        mock_comp.assert_called_once_with(Path("/p.json"), tmp_path, "my-comp", 3)
 
 
 # ── Group 1d: CLI configuration errors and baseline model ───────────────────
@@ -431,24 +434,104 @@ class TestCliConfiguration:
 
         assert exc.value.code == 0
 
-    def test_composition_name_requires_composition(self):
+    @pytest.mark.parametrize(
+        "args",
+        [["--composition-name", "x"], ["--trials", "2"], ["--composition", "c", "--trials", "0"]],
+    )
+    def test_invalid_flag_combinations_rejected(self, args):
         from skill_eval import cli
 
         with (
-            patch.object(sys, "argv", ["cli", "--composition-name", "x"]),
+            patch.object(sys, "argv", ["cli", *args]),
             pytest.raises(SystemExit) as exc,
         ):
             cli.main()
 
         assert exc.value.code == 2
 
-    def test_warns_only_when_baseline_model_differs(self, capsys):
-        from skill_eval.cli import _warn_on_baseline_model
+    def test_baseline_model_round_trip(self, tmp_path, monkeypatch, capsys):
+        """_write_baselines records the model that _warn_on_baseline_model compares."""
+        from skill_eval import cli
 
-        _warn_on_baseline_model("claude-sonnet-4-6", ["quality-gate"])
+        path = tmp_path / "baselines.json"
+        path.write_text(json.dumps({"baselines": {"old": {"scores": {"m": 0.5}}}}))
+        monkeypatch.setattr(cli, "_BASELINES_PATH", path)
+
+        cli._write_baselines([{"skill": "new", "scores": {"m": 1.0}}], "claude-sonnet-5-5")
+        written = json.loads(path.read_text())
+        assert written["old"] == {"scores": {"m": 0.5}}
+        assert written["new"]["model"] == "claude-sonnet-5-5"
+
+        cli._warn_on_baseline_model("claude-sonnet-5-5", ["new", "absent"])
+        cli._warn_on_baseline_model("claude-sonnet-4-6", ["old"])
         assert capsys.readouterr().err == ""
-        _warn_on_baseline_model("claude-sonnet-5-5", ["quality-gate"])
-        assert "scored by claude-sonnet-4-6, not claude-sonnet-5-5" in capsys.readouterr().err
+        cli._warn_on_baseline_model("claude-sonnet-4-6", ["new"])
+        assert "scored by claude-sonnet-5-5, not claude-sonnet-4-6" in capsys.readouterr().err
+
+
+# ── Group 1e: _mode_composition ──────────────────────────────────────────────
+
+
+class TestModeComposition:
+    """The composition mode, with the chain engine and judge faked."""
+
+    @pytest.fixture
+    def run(self, tmp_path):
+        from skill_eval import cli
+        from skill_eval.runner import CompositionResult
+
+        configs = [{"name": n, "steps": [{}, {}]} for n in ("base", "longer")]
+        config = tmp_path / "c.json"
+        config.write_text(json.dumps({"compositions": [{"name": "comp", "configs": configs}]}))
+
+        def _run(base=0.9, longer=0.9, engine_error=None, name=None, trials=1, path=config):
+            results = {
+                n: CompositionResult(n, [], {} if s is None else {"m": s}, None, s is None)
+                for n, s in (("base", base), ("longer", longer))
+            }
+            with (
+                patch("skill_eval.judge.ClaudeJudge"),
+                patch(
+                    "skill_eval.runner.run_composition_eval",
+                    return_value=results,
+                    side_effect=engine_error,
+                ) as engine,
+            ):
+                passed = cli._mode_composition(path, tmp_path, name, trials)
+            return passed, engine
+
+        return _run
+
+    def test_pass_prints_cost_and_scores(self, run, capsys):
+        passed, engine = run(trials=3)
+        out = capsys.readouterr().out
+        assert passed is True
+        assert engine.call_args.kwargs["n_trials"] == 3
+        assert "12 claude session(s), capped at $5 each ($60 in total)" in out
+        assert "directional" not in out
+        assert "longer (vs base)" in out
+
+    def test_single_trial_is_labelled_directional(self, run, capsys):
+        run()
+        assert "directional only" in capsys.readouterr().out
+
+    def test_degradation_fails(self, run, capsys):
+        assert run(longer=0.5)[0] is False
+        assert "DEGRADATION DETECTED" in capsys.readouterr().out
+
+    def test_infra_error_fails(self, run, capsys):
+        assert run(longer=None)[0] is False
+        assert "comp/longer: infra error" in capsys.readouterr().err
+
+    def test_engine_exception_fails(self, run, capsys):
+        assert run(engine_error=RuntimeError("boom"))[0] is False
+        assert "boom" in capsys.readouterr().err
+
+    def test_unknown_name_and_missing_file_fail_without_running(self, run, tmp_path):
+        for kwargs in ({"name": "nope"}, {"path": tmp_path / "absent.json"}):
+            passed, engine = run(**kwargs)
+            assert passed is False
+            engine.assert_not_called()
 
 
 # ── Group 2: load_eval_config ─────────────────────────────────────────────────

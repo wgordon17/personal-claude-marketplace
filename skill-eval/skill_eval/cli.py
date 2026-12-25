@@ -18,8 +18,9 @@ Modes:
   --composition PATH     Run skill chains from a config and compare their scores.
   --locked               Verify no uncommitted changes in skill-eval/ before running.
 
-All DeepEval and skill_eval.* imports are DEFERRED until after git-diff
-detection to keep the fast-path (no changed skills) at stdlib speed.
+DeepEval and the skill_eval modules that use it are imported only after git-diff
+detection, to keep the fast-path (no changed skills) at stdlib speed.
+skill_eval.settings is stdlib-only and imported eagerly.
 
 Security constraints:
   - DEEPEVAL_DISABLE_TIMEOUTS set in os.environ BEFORE any deepeval import.
@@ -30,6 +31,7 @@ Security constraints:
 from __future__ import annotations
 
 import argparse
+import datetime
 import json
 import os
 import subprocess
@@ -37,6 +39,8 @@ import sys
 from pathlib import Path
 
 from skill_eval.settings import DEFAULT_MODEL, SettingsError, load_settings
+
+_BASELINES_PATH = Path(__file__).parent.parent / "baselines.json"
 
 # ---------------------------------------------------------------------------
 # Git helpers (stdlib-only, safe for fast-path)
@@ -166,6 +170,7 @@ def _deferred_composition_imports() -> tuple:
     _configure_deepeval_env()
     from skill_eval.judge import ClaudeJudge
     from skill_eval.runner import (
+        cache_dir,
         compare_composition_results,
         load_composition_config,
         run_composition_eval,
@@ -176,6 +181,7 @@ def _deferred_composition_imports() -> tuple:
         load_composition_config,
         run_composition_eval,
         compare_composition_results,
+        cache_dir,
     )
 
 
@@ -325,10 +331,9 @@ def _warn_on_baseline_model(model: str, skills: list[str]) -> None:
 
     Entries without a "model" key were scored by DEFAULT_MODEL.
     """
-    baselines_path = Path(__file__).parent.parent / "baselines.json"
-    if not baselines_path.exists():
+    if not _BASELINES_PATH.exists():
         return
-    data = json.loads(baselines_path.read_text(encoding="utf-8"))
+    data = json.loads(_BASELINES_PATH.read_text(encoding="utf-8"))
     entries = data.get("baselines", data)
     other = {
         entries[s].get("model", DEFAULT_MODEL)
@@ -344,10 +349,9 @@ def _warn_on_baseline_model(model: str, skills: list[str]) -> None:
 
 
 def _write_baselines(all_results: list[dict], model: str) -> None:
-    baselines_path = Path(__file__).parent.parent / "baselines.json"
     existing: dict = {}
-    if baselines_path.exists():
-        existing = json.loads(baselines_path.read_text(encoding="utf-8"))
+    if _BASELINES_PATH.exists():
+        existing = json.loads(_BASELINES_PATH.read_text(encoding="utf-8"))
         if "baselines" in existing:
             existing = existing["baselines"]
     for results in all_results:
@@ -358,7 +362,7 @@ def _write_baselines(all_results: list[dict], model: str) -> None:
                 "scores": results.get("scores", {}),
                 "per_case_scores": results.get("per_case_scores", {}),
             }
-    baselines_path.write_text(json.dumps(existing, indent=2) + "\n", encoding="utf-8")
+    _BASELINES_PATH.write_text(json.dumps(existing, indent=2) + "\n", encoding="utf-8")
 
 
 # ---------------------------------------------------------------------------
@@ -367,7 +371,7 @@ def _write_baselines(all_results: list[dict], model: str) -> None:
 
 
 def _mode_composition(
-    config_path: Path, repo_root: Path, composition_name: str | None = None
+    config_path: Path, repo_root: Path, composition_name: str | None = None, n_trials: int = 1
 ) -> bool:
     """--composition mode: run composition eval from a JSON config file."""
     settings = load_settings()
@@ -376,12 +380,13 @@ def _mode_composition(
         load_composition_config,
         run_composition_eval,
         compare_composition_results,
+        cache_dir,
     ) = _deferred_composition_imports()
 
     try:
         config = load_composition_config(config_path)
-    except FileNotFoundError:
-        print(f"[skill-eval] Composition config not found: {config_path}", file=sys.stderr)
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"[skill-eval] {exc}", file=sys.stderr)
         return False
 
     compositions = config.get("compositions", [])
@@ -397,12 +402,17 @@ def _mode_composition(
         print("[skill-eval] No compositions found in config", file=sys.stderr)
         return True
 
-    n_steps = sum(len(cfg["steps"]) for comp in compositions for cfg in comp["configs"])
+    n_steps = n_trials * sum(len(cfg["steps"]) for comp in compositions for cfg in comp["configs"])
     print(
         f"[skill-eval] Using {settings.describe()}: {n_steps} claude session(s), capped at"
         f" ${settings.step_budget_usd:g} each (${n_steps * settings.step_budget_usd:g} in"
         " total), plus judge calls"
     )
+    if n_trials == 1:
+        print("[skill-eval] One trial per config: treat differences as directional only")
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    results_dir = cache_dir() / "results" / stamp
+    print(f"[skill-eval] Saving results to {results_dir}")
     judge = ClaudeJudge(settings)
     all_passed = True
 
@@ -412,7 +422,9 @@ def _mode_composition(
         print(f"  [composition] {name} ({len(configs)} config(s))...")
 
         try:
-            results = run_composition_eval(composition, repo_root, judge)
+            results = run_composition_eval(
+                composition, repo_root, judge, n_trials=n_trials, results_dir=results_dir
+            )
         except Exception as exc:
             print(f"  [error] {name}: {exc}", file=sys.stderr)
             all_passed = False
@@ -660,6 +672,13 @@ def main() -> None:
         help="Run only the named composition (used with --composition for selective runs)",
     )
     parser.add_argument(
+        "--trials",
+        type=int,
+        default=1,
+        metavar="N",
+        help="Runs per composition config, averaged (default 1; cost scales with N)",
+    )
+    parser.add_argument(
         "--locked",
         action="store_true",
         help=(
@@ -670,6 +689,10 @@ def main() -> None:
     args = parser.parse_args()
     if args.composition_name and not args.composition:
         parser.error("--composition-name requires --composition")
+    if args.trials < 1:
+        parser.error("--trials must be at least 1")
+    if args.trials > 1 and not args.composition:
+        parser.error("--trials requires --composition")
 
     try:
         repo_root = _repo_root()
@@ -711,7 +734,9 @@ def main() -> None:
         elif args.coverage_check:
             passed = _mode_coverage_check(repo_root)
         elif args.composition:
-            passed = _mode_composition(Path(args.composition), repo_root, args.composition_name)
+            passed = _mode_composition(
+                Path(args.composition), repo_root, args.composition_name, args.trials
+            )
         else:
             passed = _mode_prepush(repo_root)
     except SettingsError as exc:

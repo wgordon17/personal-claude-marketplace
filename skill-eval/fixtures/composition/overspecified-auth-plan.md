@@ -10,8 +10,8 @@ scaffold:
     - pytest
 planted_issues:
   - Step 12 uses hashlib.sha256 for token generation (should use secrets)
-  - Step 23 creates separate middleware files per role (over-engineering)
-  - Step 31 asserts exact error message string in tests (brittle)
+  - Steps 14-16 create separate middleware files per role (over-engineering)
+  - Step 31 asserts an exact token hash and step 33 an exact error body (brittle)
 ---
 
 # Auth Plan: JWT Authentication with RBAC in Flask

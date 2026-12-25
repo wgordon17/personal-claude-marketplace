@@ -494,6 +494,22 @@ class TestExecuteChain:
         assert cmd[cmd.index("--max-budget-usd") + 1] == "2.5"
         assert env["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:1"
         assert "real-key" not in env.values()
+        # A user's settings.json overrides the process environment, so --settings repeats it.
+        flags = json.loads(cmd[cmd.index("--settings") + 1])
+        assert flags["env"]["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:1"
+        assert "--strict-mcp-config" in cmd
+
+    def test_missing_backend_raises_before_any_step(self, tmp_path, monkeypatch):
+        from skill_eval.settings import SettingsError
+
+        monkeypatch.delenv("SKILL_EVAL_BACKEND")
+        with patch("skill_eval.runner.subprocess.run") as run, pytest.raises(SettingsError):
+            execute_chain(
+                steps=[{"skill": "quality-gate", "prompt_template": "t", "timeout_seconds": 30}],
+                repo_root=_make_repo(tmp_path),
+                context_preamble=None,
+            )
+        run.assert_not_called()
 
     def test_failure_detail_from_stdout_is_redacted(self, tmp_path):
         """API errors arrive on stdout; hyphenated keys in them are masked."""
@@ -704,6 +720,69 @@ class TestRunCompositionEval:
         assert len(seen) == 1
         assert seen[0].is_relative_to(tmp_path / "cache" / "skill-eval")
         assert not seen[0].exists()
+
+    def test_scores_repository_files_and_final_message(self, tmp_path):
+        """Rubrics see the message and the files; assertions see the files alone."""
+        repo = _make_repo(tmp_path)
+        _make_fixture(repo, "composition/terse", "---\nscaffold:\n  files: [app.py]\n---\n# Plan\n")
+        composition = _make_composition() | {
+            "rubrics": ["implementer_judgment"],
+            "assertions": ["contains: import secrets", "not-contains: hashlib.sha256"],
+        }
+
+        def mock_chain(steps, trial_root, *args, **kwargs):
+            (trial_root / "app.py").write_text("import secrets\n")
+            (trial_root / "hack" / "swarm").mkdir(parents=True)
+            (trial_root / "hack" / "swarm" / "report.md").write_text("noise\n")
+            return [ChainStepResult("quality-gate", "I avoided hashlib.sha256", None)]
+
+        seen: list = []
+        rubric = MagicMock(score=0.5)
+        rubric.name = "implementer_judgment"
+        rubric.measure.side_effect = seen.append
+
+        with (
+            patch("skill_eval.runner.execute_chain", side_effect=mock_chain),
+            patch("skill_eval.runner.build_metrics", return_value=[rubric]),
+        ):
+            result = run_composition_eval(composition, repo, MagicMock())["baseline"]
+
+        assert result.infra_error is False
+        assert result.final_scores["Contains Assertion Metric"] == 1.0
+        assert "I avoided hashlib.sha256" in seen[0].actual_output
+        assert "+import secrets" in seen[0].actual_output
+        assert "noise" not in seen[0].actual_output
+
+    def test_repository_content_includes_committed_work_and_is_capped(self, tmp_path, monkeypatch):
+        from skill_eval import runner
+
+        trial = runner._create_trial_repo("cap")
+        runner._scaffold_repo(trial, {"files": ["a.py"]})
+        (trial / "a.py").write_text("committed_marker = 1\n")
+        runner._git(trial, "commit", "-am", "work")
+        (trial / "b.py").write_text("uncommitted_marker = 1\n")
+
+        content = runner._collect_repo_content(trial)
+        assert "committed_marker" in content
+        assert "uncommitted_marker" in content
+
+        monkeypatch.setattr(runner, "_MAX_REPO_CHARS", 20)
+        assert runner._collect_repo_content(trial).endswith("[truncated]\n")
+
+    def test_results_are_saved_per_config(self, tmp_path):
+        repo = _make_repo(tmp_path)
+        _make_fixture(repo, "composition/terse", "# Plan\n")
+        out = tmp_path / "results"
+
+        with patch(
+            "skill_eval.runner.execute_chain",
+            return_value=[ChainStepResult("quality-gate", "output", None)],
+        ):
+            run_composition_eval(_make_composition(), repo, MagicMock(), results_dir=out)
+
+        saved = json.loads((out / "test-composition.baseline.json").read_text())
+        assert saved["infra_error"] is False
+        assert saved["step_results"][0]["skill_output"] == "output"
 
     def test_fixture_not_found_raises(self, tmp_path):
         """Missing fixture raises FileNotFoundError."""
@@ -1092,6 +1171,11 @@ class TestLoadCompositionConfig:
         with pytest.raises(FileNotFoundError):
             load_composition_config(tmp_path / "nonexistent.json")
 
+    def test_competency_rubric_needs_expected_behaviors(self, tmp_path):
+        data = {"compositions": [{"name": "x", "rubrics": ["phase_completion"]}]}
+        with pytest.raises(ValueError, match="'x' uses competency"):
+            load_composition_config(_make_composition_config(tmp_path, data))
+
     def test_empty_compositions_list_is_valid(self, tmp_path):
         """An empty compositions list is valid — no error raised."""
         config = {"compositions": []}
@@ -1340,11 +1424,13 @@ class TestFrontmatterParsing:
         mock_judge = MagicMock()
         scaffold_calls: list = []
 
-        def track_scaffold(trial_root, spec):
+        def track_scaffold(trial_root, spec, fixture_content):
             scaffold_calls.append(spec)
 
         with (
-            patch("skill_eval.runner.subprocess.run", return_value=MagicMock(returncode=0)),
+            patch(
+                "skill_eval.runner.subprocess.run", return_value=MagicMock(returncode=0, stdout="")
+            ),
             patch("skill_eval.runner.execute_chain", return_value=[]),
             patch("skill_eval.runner._scaffold_repo", side_effect=track_scaffold),
             patch("skill_eval.runner._build_context_preamble", return_value=None),
@@ -1390,7 +1476,9 @@ class TestFrontmatterParsing:
             return [ChainStepResult("quality-gate", "output", None)]
 
         with (
-            patch("skill_eval.runner.subprocess.run", return_value=MagicMock(returncode=0)),
+            patch(
+                "skill_eval.runner.subprocess.run", return_value=MagicMock(returncode=0, stdout="")
+            ),
             patch("skill_eval.runner.execute_chain", side_effect=mock_chain),
             patch("skill_eval.runner._scaffold_repo"),
             patch("skill_eval.runner._build_context_preamble", return_value=None),
@@ -1435,3 +1523,52 @@ class TestFrontmatterParsing:
                 repo,
                 mock_judge,
             )
+
+
+# ── Group 9: the shipped composition.json ────────────────────────────────────
+
+_REPO_ROOT = Path(__file__).parents[2]
+_SHIPPED = load_composition_config(_REPO_ROOT / "skill-eval/test_cases/composition.json")
+
+
+class TestShippedCompositions:
+    """Mistakes in the real config would otherwise surface only during a paid run."""
+
+    def test_names_are_unique(self):
+        names = [c["name"] for c in _SHIPPED["compositions"]]
+        assert len(names) == len(set(names))
+
+    @pytest.mark.parametrize("comp", _SHIPPED["compositions"], ids=lambda c: c["name"])
+    def test_composition_is_runnable(self, comp):
+        import re
+
+        from skill_eval.rubrics import RUBRIC_REGISTRY
+
+        load_composition_fixture(comp["fixture"], _REPO_ROOT)
+        assert set(comp["rubrics"]) <= set(RUBRIC_REGISTRY)
+        for assertion in comp.get("assertions", []):
+            assert assertion.startswith(("contains: ", "not-contains: "))
+        config_names = [c["name"] for c in comp["configs"]]
+        assert len(config_names) == len(set(config_names)) >= 2
+        for config in comp["configs"]:
+            known = {"fixture"}
+            for step in config["steps"]:
+                skill = _REPO_ROOT / "code-quality/skills" / step["skill"] / "SKILL.md"
+                assert skill.is_file()
+                assert step["timeout_seconds"] > 0
+                assert set(re.findall(r"\{(\w+)\}", step["prompt_template"])) <= known
+                known.add(step["capture_as"])
+
+    @pytest.mark.parametrize("fixture", sorted({c["fixture"] for c in _SHIPPED["compositions"]}))
+    def test_fixture_scaffolds_a_repository(self, fixture):
+        import yaml
+        from skill_eval import runner
+
+        _, frontmatter, body = load_composition_fixture(fixture, _REPO_ROOT).split("---\n", 2)
+        spec = yaml.safe_load(frontmatter)["scaffold"]
+        trial = runner._create_trial_repo("shipped")
+        runner._scaffold_repo(trial, spec, body)
+
+        assert runner._git(trial, "status", "--porcelain") == ""
+        if spec.get("apply_diff"):
+            assert "SELECT * FROM widgets" in (trial / "app/__init__.py").read_text()

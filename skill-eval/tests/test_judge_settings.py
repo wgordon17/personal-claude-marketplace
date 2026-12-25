@@ -139,6 +139,15 @@ class TestClaudeCliEnv:
         ):
             assert env[name] == "direct-200-claude-sonnet-4-6"
 
+    def test_cli_settings_repeat_the_route_without_real_credentials(self):
+        gateway = json.loads(load_settings(GATEWAY).claude_cli_settings())["env"]
+        assert gateway["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:8080"
+        assert gateway["ANTHROPIC_DEFAULT_OPUS_MODEL"] == "direct-200-claude-sonnet-4-6"
+        assert gateway["CLAUDE_CODE_USE_VERTEX"] == ""
+        direct = json.loads(EvalSettings("anthropic", DEFAULT_MODEL).claude_cli_settings())["env"]
+        assert direct["ANTHROPIC_BASE_URL"] == "https://api.anthropic.com"
+        assert "ANTHROPIC_API_KEY" not in direct
+
     def test_direct_backends_forward_only_their_own_credentials(self):
         environ = {"ANTHROPIC_API_KEY": "k", "ANTHROPIC_VERTEX_PROJECT_ID": "p"}
         direct = EvalSettings("anthropic", DEFAULT_MODEL).claude_cli_env(environ)
@@ -237,6 +246,15 @@ class TestJudgeRequests:
         fake_api.reply = {**fake_api.reply, "content": [], "stop_reason": "refusal"}
         with pytest.raises(RuntimeError, match="refusal"):
             ClaudeJudge(k_samples=1).generate("prompt", schema=ReasonScore)
+
+    def test_anthropic_client_settings(self, monkeypatch):
+        from skill_eval.judge import ClaudeJudge
+
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "fake")
+        monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://127.0.0.1:1")
+        client = ClaudeJudge(EvalSettings("anthropic", DEFAULT_MODEL)).client
+        assert str(client.base_url).rstrip("/") == "https://api.anthropic.com"
+        assert client.api_key == "fake"
 
     def test_vertex_client_settings(self, monkeypatch):
         from unittest.mock import patch

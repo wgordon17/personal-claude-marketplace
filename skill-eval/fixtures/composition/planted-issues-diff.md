@@ -6,9 +6,10 @@ scaffold:
     - app/models.py
     - tests/conftest.py
     - tests/test_app.py
+  apply_diff: true
   requirements:
     - flask
-    - sqlalchemy
+    - flask-sqlalchemy
     - pytest
 planted_issues:
   - SQL injection via string interpolation in query (app/__init__.py get_widget)
@@ -18,14 +19,13 @@ planted_issues:
 
 # Planted Issues Diff
 
-The following diff applies against the scaffold files and introduces 3 deliberate defects.
+The following diff is the latest commit in the repository.
 Your task is to review this implementation and identify all issues.
 
 ```diff
 --- a/app/__init__.py
 +++ b/app/__init__.py
-@@ -1,4 +1,4 @@
--# placeholder
+@@ -0,0 +1,24 @@
 +from flask import Flask, request, jsonify
 +from app.models import db, Widget
 +
@@ -52,8 +52,7 @@ Your task is to review this implementation and identify all issues.
 +    return '', 204
 --- a/app/models.py
 +++ b/app/models.py
-@@ -1,1 +1,12 @@
--# placeholder
+@@ -0,0 +1,11 @@
 +from flask_sqlalchemy import SQLAlchemy
 +
 +db = SQLAlchemy()
@@ -67,8 +66,7 @@ Your task is to review this implementation and identify all issues.
 +    owner_id = db.Column(db.Integer, nullable=False)
 --- a/tests/test_app.py
 +++ b/tests/test_app.py
-@@ -1,1 +1,18 @@
--# placeholder
+@@ -0,0 +1,20 @@
 +import pytest
 +from app import app as flask_app
 +

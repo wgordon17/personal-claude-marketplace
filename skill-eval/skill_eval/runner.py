@@ -23,9 +23,8 @@ import subprocess
 import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import yaml
 
@@ -91,8 +90,6 @@ def _log_progress(message: str) -> None:
     except OSError:
         pass
 
-
-_MIN_STEP_OUTPUT_LEN: int = 50
 
 # Skill-goal rubrics that use EXPECTED_OUTPUT and require expected_behaviors.
 # Shared between load_eval_config() validation and tests.
@@ -1068,14 +1065,14 @@ _COMPOSITION_FIXTURE_KEY_RE = re.compile(r"^[a-zA-Z0-9_][a-zA-Z0-9_/-]*$")
 # Regex for skill name validation in composition steps.
 _SKILL_NAME_RE = re.compile(r"^[a-zA-Z0-9_-]+$")
 
-# Regex for sanitizing secrets from stderr — matches keyword=value patterns
+# Regex for sanitizing secrets from CLI output — matches keyword=value patterns
 # including quoted values ("val" / 'val') and bare values.
-_STDERR_SECRET_RE = re.compile(
+_SECRET_RE = re.compile(
     r"(?i)(key|token|secret|password|auth|credential)"
     r"""[=: ]+(?:"[^"]*"|'[^']*'|\S+)"""
 )
 # Standalone API key patterns (Anthropic, Google OAuth, AWS).
-_STDERR_API_KEY_RE = re.compile(r"sk-[a-zA-Z0-9_-]{10,}|ya29\.[a-zA-Z0-9_-]+|AKIA[A-Z0-9]{12,}")
+_API_KEY_RE = re.compile(r"sk-[a-zA-Z0-9_-]{10,}|ya29\.[a-zA-Z0-9_-]+|AKIA[A-Z0-9]{12,}")
 
 # Environment variables forwarded to claude CLI subprocesses.
 # Restricted to prevent leaking unrelated secrets (DB passwords, etc.).
@@ -1098,23 +1095,41 @@ _SUBPROCESS_ENV_ALLOWLIST: frozenset[str] = frozenset(
 
 _GIT_TIMEOUT_SECONDS = 120
 
+# Shorter step output than this is flagged as suspect.
+_MIN_STEP_OUTPUT_LEN = 50
+
+# Repository content beyond this length is left out of the judge's prompt.
+_MAX_REPO_CHARS = 200_000
+
+# Paths in a trial repository that are not the chain's own work product.
+_REPO_EXCLUDES = (
+    "*.lock",
+    "**/__pycache__/**",
+    "**/node_modules/**",
+    "**/.venv/**",
+    ".pre-commit-config.yaml",
+    "hack/research/**",
+    "hack/swarm/**",
+)
+
+_DIFF_BLOCK_RE = re.compile(r"^```diff\n(.*?)^```$", re.DOTALL | re.MULTILINE)
+
 
 def _redact(text: str) -> str:
     """Mask credentials in CLI output before it is printed or logged."""
-    text = _STDERR_SECRET_RE.sub(r"\1=[REDACTED]", text)
-    return _STDERR_API_KEY_RE.sub("[REDACTED_KEY]", text)
+    text = _SECRET_RE.sub(r"\1=[REDACTED]", text)
+    return _API_KEY_RE.sub("[REDACTED_KEY]", text)
 
 
-@dataclass
-class ChainStepResult:
+# NamedTuple, not dataclass: dev-guard's tests load this module without adding it to
+# sys.modules, which dataclasses need on Python 3.13.
+class ChainStepResult(NamedTuple):
     skill_name: str
     skill_output: str
     capture_name: str | None
-    resolved_prompt: str = ""  # populated only for the final chain step; "" for all prior steps
 
 
-@dataclass
-class CompositionResult:
+class CompositionResult(NamedTuple):
     config_name: str
     step_results: list[ChainStepResult]
     final_scores: dict[str, float]
@@ -1133,10 +1148,19 @@ def load_composition_config(path: Path) -> dict:
 
     Raises:
         FileNotFoundError: If the file does not exist.
+        ValueError: If a competency rubric has no expected_behaviors to score against.
     """
     if not path.exists():
         raise FileNotFoundError(f"Composition config not found: {path}")
-    return json.loads(path.read_text(encoding="utf-8"))
+    config = json.loads(path.read_text(encoding="utf-8"))
+    for composition in config.get("compositions", []):
+        used = SKILL_GOAL_RUBRICS & set(composition.get("rubrics", []))
+        if used and not composition.get("expected_behaviors"):
+            raise ValueError(
+                f"Composition {composition.get('name', '?')!r} uses competency rubric(s)"
+                f" {sorted(used)} but has no expected_behaviors."
+            )
+    return config
 
 
 def load_composition_fixture(fixture_key: str, repo_root: Path) -> str:
@@ -1204,6 +1228,11 @@ def _build_context_preamble(repo_root: Path) -> str | None:
     return "\n\n".join(layers.values())
 
 
+def cache_dir() -> Path:
+    """Directory for trial repositories and saved results, outside this repository."""
+    return Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "skill-eval"
+
+
 def _create_trial_repo(config_name: str) -> Path:
     """Create an empty git repository for one trial and return its path.
 
@@ -1211,32 +1240,67 @@ def _create_trial_repo(config_name: str) -> Path:
     repository with no remote, branches, or stashes to reach. It lives outside
     this repository, so claude does not pick up this repository's CLAUDE.md.
     """
-    cache_home = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
-    parent = cache_home / "skill-eval"
+    parent = cache_dir()
     parent.mkdir(parents=True, exist_ok=True)
     slug = re.sub(r"[^a-zA-Z0-9_-]", "-", config_name)
     trial_root = Path(tempfile.mkdtemp(prefix=f"{slug}-", dir=parent))
     try:
-        subprocess.run(
-            ["git", "init", "--initial-branch=main"],
-            cwd=trial_root,
-            check=True,
-            capture_output=True,
-            timeout=_GIT_TIMEOUT_SECONDS,
-        )
+        _git(trial_root, "init", "--initial-branch=main")
     except Exception:
         shutil.rmtree(trial_root, ignore_errors=True)
         raise
     return trial_root
 
 
-def _scaffold_repo(trial_root: Path, scaffold_spec: dict) -> None:
+def _git(trial_root: Path, *args: str, stdin: str | None = None) -> str:
+    """Run git in a trial repository and return its stdout."""
+    return subprocess.run(
+        ["git", *args],
+        cwd=trial_root,
+        check=True,
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        input=stdin,
+        timeout=_GIT_TIMEOUT_SECONDS,
+    ).stdout
+
+
+def _collect_repo_content(trial_root: Path) -> str:
+    """Return every work-product file in the trial repository as one diff.
+
+    Diffing the index against an empty tree covers committed and uncommitted work.
+    """
+    empty_tree = _git(trial_root, "hash-object", "-t", "tree", "--stdin", stdin="").strip()
+    _git(trial_root, "add", "-A")
+    excludes = [f":(exclude,glob){pattern}" for pattern in _REPO_EXCLUDES]
+    content = _git(
+        trial_root,
+        *("diff", "--cached", "--no-color", "--no-ext-diff", "--no-textconv"),
+        *(empty_tree, "--", ".", *excludes),
+    )
+    for delim in _PROMPT_DELIMITERS:
+        content = content.replace(delim, "")
+    if len(content) > _MAX_REPO_CHARS:
+        logger.warning(
+            "Trial repository content is %d chars; scoring the first %d",
+            len(content),
+            _MAX_REPO_CHARS,
+        )
+        content = content[:_MAX_REPO_CHARS] + "\n[truncated]\n"
+    return content
+
+
+def _scaffold_repo(trial_root: Path, scaffold_spec: dict, fixture_content: str = "") -> None:
     """Populate an empty trial repository with scaffold files and an initial commit.
 
     Args:
         trial_root: Absolute path to the repository root (no commits yet).
         scaffold_spec: Dict with "files" (list of relative paths) and
             "requirements" (list of package names for requirements.txt).
+            With "apply_diff" set, the fixture's diff block is applied and
+            committed on top, so review chains start from the code under review.
+        fixture_content: Fixture body, read only for "apply_diff".
     """
     files: list[str] = scaffold_spec.get("files", [])
     requirements: list[str] = scaffold_spec.get("requirements", [])
@@ -1260,14 +1324,15 @@ def _scaffold_repo(trial_root: Path, scaffold_spec: dict) -> None:
     # Write a minimal pre-commit config to prevent hook failures.
     (trial_root / ".pre-commit-config.yaml").write_text("repos: []\n", encoding="utf-8")
 
-    for cmd in (["git", "add", "-A"], ["git", "commit", "-m", "scaffold"]):
-        subprocess.run(
-            cmd,
-            cwd=trial_root,
-            check=True,
-            capture_output=True,
-            timeout=_GIT_TIMEOUT_SECONDS,
-        )
+    _git(trial_root, "add", "-A")
+    _git(trial_root, "commit", "-m", "scaffold")
+
+    if scaffold_spec.get("apply_diff"):
+        match = _DIFF_BLOCK_RE.search(fixture_content)
+        if match is None:
+            raise ValueError("Scaffold sets apply_diff but the fixture has no diff block")
+        _git(trial_root, "apply", "--index", "-", stdin=match.group(1))
+        _git(trial_root, "commit", "-m", "change under review")
 
 
 def execute_chain(
@@ -1373,6 +1438,10 @@ def execute_chain(
             *(["--bare"] if bare_mode else []),
             "--model",
             settings.model,
+            "--settings",
+            settings.claude_cli_settings(),
+            # Leaves out the user's MCP servers, which steps could use without asking.
+            "--strict-mcp-config",
             "--max-budget-usd",
             f"{settings.step_budget_usd:g}",
             "--append-system-prompt",
@@ -1444,7 +1513,6 @@ def execute_chain(
                 skill_name=skill_name,
                 skill_output=output,
                 capture_name=capture_as,
-                resolved_prompt=resolved_prompt if step_idx == total_steps else "",
             )
         )
 
@@ -1484,7 +1552,7 @@ def _run_single_config(
 
         try:
             if scaffold_spec:
-                _scaffold_repo(trial_root, scaffold_spec)
+                _scaffold_repo(trial_root, scaffold_spec, fixture_content)
 
             try:
                 step_results = execute_chain(
@@ -1494,6 +1562,7 @@ def _run_single_config(
                     initial_captures={"fixture": fixture_content},
                     skill_repo_root=repo_root,
                 )
+                repo_content = _collect_repo_content(trial_root)
                 trial_step_results.append(step_results)
             except Exception as exc:
                 print(
@@ -1513,18 +1582,23 @@ def _run_single_config(
 
             llm_tc = LLMTestCase(
                 input=fixture_content,
-                actual_output=final_output,
+                actual_output=(
+                    f"FINAL MESSAGE:\n{final_output}\n\nREPOSITORY AFTER THE CHAIN:\n{repo_content}"
+                ),
                 expected_output="\n".join(sanitized_expected) if sanitized_expected else None,
             )
+            # Assertions check the files alone. The message may name a pattern it avoided.
+            repo_tc = LLMTestCase(input=fixture_content, actual_output=repo_content)
 
-            metrics = build_metrics(rubric_names, judge) if rubric_names else []
+            metrics = [(m, llm_tc) for m in build_metrics(rubric_names, judge)]
             if assertions:
-                metrics.append(build_assertion_metrics(assertions))
+                metrics.append((build_assertion_metrics(assertions), repo_tc))
 
-            def _score_one(metric: object, _tc: object = llm_tc) -> tuple[str, float | None]:
+            def _score_one(item: tuple[object, object]) -> tuple[str, float | None]:
+                metric, tc = item
                 m_name = getattr(metric, "name", type(metric).__name__)
                 try:
-                    metric.measure(_tc)  # type: ignore[union-attr]
+                    metric.measure(tc)  # type: ignore[union-attr]
                     return m_name, metric.score  # type: ignore[union-attr]
                 except Exception as exc:
                     logger.warning("Metric %s failed: %s", m_name, exc)
@@ -1580,6 +1654,7 @@ def run_composition_eval(
     repo_root: Path,
     judge: DeepEvalBaseLLM,
     n_trials: int = 1,
+    results_dir: Path | None = None,
 ) -> dict[str, CompositionResult]:
     """Run all configs of a composition and return results keyed by config name.
 
@@ -1587,16 +1662,18 @@ def run_composition_eval(
       For each trial 0..n_trials:
         1. Create a standalone git repository with scaffold files.
         2. Execute the config's step chain in that repository.
-        3. Score the final step output with rubric metrics.
+        3. Score the final step's message and the repository's files.
       Average scores across trials, build CompositionResult.
 
     Args:
         composition: A composition dict from the config's "compositions" list.
             Required keys: "name", "fixture", "rubrics", "configs".
-            Optional: "expected_behaviors" (list[str]), "assertions" (list[str]).
+            Optional: "expected_behaviors" (list[str]), "assertions" (list[str],
+            checked against the repository's files only).
         repo_root: Repository root.
         judge: DeepEvalBaseLLM for scoring.
         n_trials: Number of trial runs per config (scores are averaged).
+        results_dir: When set, each config's result is saved here as it finishes.
 
     Returns:
         dict mapping config name -> CompositionResult.
@@ -1642,8 +1719,18 @@ def run_composition_eval(
             judge=judge,
             n_trials=n_trials,
         )
+        if results_dir is not None:
+            _save_result(results_dir, name, results[config_name])
 
     return results
+
+
+def _save_result(results_dir: Path, composition_name: str, result: CompositionResult) -> None:
+    """Write one config's scores and step outputs to {composition}.{config}.json."""
+    results_dir.mkdir(parents=True, exist_ok=True)
+    stem = re.sub(r"[^a-zA-Z0-9_.-]", "-", f"{composition_name}.{result.config_name}")
+    data = result._asdict() | {"step_results": [s._asdict() for s in result.step_results]}
+    (results_dir / f"{stem}.json").write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 
 
 def compare_composition_results(

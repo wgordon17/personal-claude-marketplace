@@ -14,6 +14,7 @@ Stdlib-only, so the CLI can reject a bad configuration before importing DeepEval
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import re
@@ -23,6 +24,7 @@ from urllib.parse import urlsplit
 
 DEFAULT_MODEL = "claude-sonnet-4-6"
 DEFAULT_GATEWAY_URL = "http://127.0.0.1:8080"
+ANTHROPIC_URL = "https://api.anthropic.com"
 DEFAULT_STEP_BUDGET_USD = 5.0
 
 # The gateway holds the provider keys. Sending it a real key would only expose the key.
@@ -66,28 +68,39 @@ class EvalSettings:
             re.fullmatch(re.escape(self.base_model) + r"[-@]\d{8}", served)
         )
 
-    def claude_cli_env(self, environ: Mapping[str, str] | None = None) -> dict[str, str]:
-        """Endpoint, credential and model variables for a `claude` subprocess.
+    def _route_env(self) -> dict[str, str]:
+        """Endpoint and model variables for a `claude` subprocess. Holds no real credential.
 
         Every model alias points at the configured model. Subagents that ask for
         "opus" or "haiku" would otherwise leave the pinned route.
         """
-        environ = os.environ if environ is None else environ
         env = {
             f"ANTHROPIC_DEFAULT_{alias}_MODEL": self.model
             for alias in ("FABLE", "OPUS", "SONNET", "HAIKU")
         }
         env["CLAUDE_CODE_SUBAGENT_MODEL"] = self.model
+        # Blank the switches that would select another provider or credential.
+        for name in ("BEDROCK", "FOUNDRY", "VERTEX"):
+            env[f"CLAUDE_CODE_USE_{name}"] = ""
+        env["ANTHROPIC_AUTH_TOKEN"] = ""
         if self.backend == "gateway":
-            assert self.base_url is not None
-            env["ANTHROPIC_BASE_URL"] = self.base_url
+            env["ANTHROPIC_BASE_URL"] = self.base_url or DEFAULT_GATEWAY_URL
             env["ANTHROPIC_API_KEY"] = GATEWAY_PLACEHOLDER_KEY
             env["NO_PROXY"] = env["no_proxy"] = "127.0.0.1,localhost,::1"
-            return env
-        if self.backend == "anthropic":
-            forwarded = ("ANTHROPIC_API_KEY",)
+        elif self.backend == "anthropic":
+            env["ANTHROPIC_BASE_URL"] = ANTHROPIC_URL
         else:
             env["CLAUDE_CODE_USE_VERTEX"] = "1"
+        return env
+
+    def claude_cli_env(self, environ: Mapping[str, str] | None = None) -> dict[str, str]:
+        """Process environment for a `claude` subprocess, with the backend's credentials."""
+        environ = os.environ if environ is None else environ
+        env = self._route_env()
+        forwarded: tuple[str, ...] = ()
+        if self.backend == "anthropic":
+            forwarded = ("ANTHROPIC_API_KEY",)
+        elif self.backend == "vertex":
             env["CLOUD_ML_REGION"] = "global"
             forwarded = (
                 "ANTHROPIC_VERTEX_PROJECT_ID",
@@ -98,6 +111,14 @@ class EvalSettings:
             )
         env.update({key: environ[key] for key in forwarded if environ.get(key)})
         return env
+
+    def claude_cli_settings(self) -> str:
+        """JSON for `claude --settings`.
+
+        An `env` block in the user's settings.json overrides the process environment,
+        so the route is repeated here, where it takes precedence.
+        """
+        return json.dumps({"env": self._route_env()})
 
 
 def load_settings(environ: Mapping[str, str] | None = None) -> EvalSettings:
