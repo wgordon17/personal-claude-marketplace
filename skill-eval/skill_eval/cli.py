@@ -16,6 +16,7 @@ Modes:
                          file wasn't also updated. No AI credentials needed —
                          safe for CI.
   --composition PATH     Run skill chains from a config and compare their scores.
+                         --composition-name picks one; --trials N averages N runs.
   --locked               Verify no uncommitted changes in skill-eval/ before running.
 
 DeepEval and the skill_eval modules that use it are imported only after git-diff
@@ -185,6 +186,16 @@ def _deferred_composition_imports() -> tuple:
     )
 
 
+def _preflight(judge) -> bool:
+    """Check that the judge answers. Prints the reason and returns False if it does not."""
+    try:
+        judge.preflight()
+    except RuntimeError as exc:
+        print(f"[skill-eval] The judge is not usable: {exc}", file=sys.stderr)
+        return False
+    return True
+
+
 def _eval_skills(
     skill_dirs: list[Path],
     repo_root: Path,
@@ -209,6 +220,8 @@ def _eval_skills(
 
     reset_progress_log()
     judge = ClaudeJudge(settings)
+    if not _preflight(judge):
+        return False
     baselines = load_baselines()
     all_results: list[dict] = []
     regressions: list[str] = []
@@ -405,8 +418,7 @@ def _mode_composition(
     n_steps = n_trials * sum(len(cfg["steps"]) for comp in compositions for cfg in comp["configs"])
     print(
         f"[skill-eval] Using {settings.describe()}: {n_steps} claude session(s), capped at"
-        f" ${settings.step_budget_usd:g} each (${n_steps * settings.step_budget_usd:g} in"
-        " total), plus judge calls"
+        f" ${settings.step_budget_usd:g} each (${n_steps * settings.step_budget_usd:g} in total)"
     )
     if n_trials == 1:
         print("[skill-eval] One trial per config: treat differences as directional only")
@@ -414,6 +426,13 @@ def _mode_composition(
     results_dir = cache_dir() / "results" / stamp
     print(f"[skill-eval] Saving results to {results_dir}")
     judge = ClaudeJudge(settings)
+    n_scores = n_trials * sum(len(c.get("rubrics", [])) * len(c["configs"]) for c in compositions)
+    print(
+        f"[skill-eval] Plus about {n_scores * judge.k_samples} judge calls, each with up to"
+        " 200,000 characters of code. No cap applies to these"
+    )
+    if not _preflight(judge):
+        return False
     all_passed = True
 
     for composition in compositions:

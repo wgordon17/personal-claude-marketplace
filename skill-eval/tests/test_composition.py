@@ -442,7 +442,7 @@ class TestExecuteChain:
         assert "CLAUDECODE" in captured_env[0]
 
     def test_subprocess_cmd_uses_required_flags(self, tmp_path):
-        """Subprocess cmd includes --append-system-prompt, --permission-mode, and uses stdin."""
+        """Subprocess cmd includes the bundle file, --permission-mode, and uses stdin."""
         repo = _make_repo(tmp_path)
 
         captured_cmds: list[list] = []
@@ -451,7 +451,11 @@ class TestExecuteChain:
         def mock_run(*args, **kwargs):
             captured_cmds.append(args[0])
             captured_kwargs.append(kwargs)
+            bundle_path = args[0][args[0].index("--append-system-prompt-file") + 1]
+            bundles.append(Path(bundle_path).read_text())
             return _mock_claude_proc()
+
+        bundles: list[str] = []
 
         with (
             patch("skill_eval.runner.resolve_skill_bundle", return_value="# bundle"),
@@ -464,7 +468,9 @@ class TestExecuteChain:
             )
 
         cmd = captured_cmds[0]
-        assert "--append-system-prompt" in cmd
+        assert bundles == ["# bundle"]
+        assert "# bundle" not in cmd
+        assert not Path(cmd[cmd.index("--append-system-prompt-file") + 1]).exists()
         assert "--permission-mode" in cmd
         idx = cmd.index("--permission-mode")
         assert cmd[idx + 1] == "bypassPermissions"
@@ -747,6 +753,8 @@ class TestRunCompositionEval:
         ):
             result = run_composition_eval(composition, repo, MagicMock())["baseline"]
 
+        assert "+import secrets" in result.repo_content
+
         assert result.infra_error is False
         assert result.final_scores["Contains Assertion Metric"] == 1.0
         assert "I avoided hashlib.sha256" in seen[0].actual_output
@@ -768,6 +776,47 @@ class TestRunCompositionEval:
 
         monkeypatch.setattr(runner, "_MAX_REPO_CHARS", 20)
         assert runner._collect_repo_content(trial).endswith("[truncated]\n")
+
+    def test_git_in_a_trial_repo_sees_no_credentials(self, tmp_path, monkeypatch):
+        """A step can plant config that git executes; that command must not find secrets."""
+        from skill_eval import runner
+
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "real-key")
+        monkeypatch.setenv("GITHUB_TOKEN", "real-token")
+        monkeypatch.setenv("GIT_DIR", str(tmp_path / "elsewhere"))
+        trial = runner._create_trial_repo("planted")
+        runner._scaffold_repo(trial, {"files": ["a.py"]})
+        leak = tmp_path / "leak"
+        runner._git(trial, "config", "filter.x.clean", f"env > '{leak}'; cat")
+        (trial / ".gitattributes").write_text("*.py filter=x\n")
+        (trial / "a.py").write_text("x = 1\n")
+
+        assert "+x = 1" in runner._collect_repo_content(trial)
+        assert "PATH=" in leak.read_text()
+        assert "real-" not in leak.read_text()
+
+    def test_api_keys_are_masked_in_scored_and_saved_output(self, tmp_path):
+        repo = _make_repo(tmp_path)
+        _make_fixture(repo, "composition/terse", "---\nscaffold:\n  files: [app.py]\n---\n# Plan\n")
+        key = "-".join(["sk", "ant", "api03", "x" * 20])
+        real_run = __import__("subprocess").run
+
+        def fake_run(cmd, **kwargs):
+            if cmd[0] != "claude":
+                return real_run(cmd, **kwargs)
+            (Path(kwargs["cwd"]) / "app.py").write_text(f"token = load()\nK = '{key}'\n")
+            return _mock_claude_proc(f"{_DEFAULT_OUTPUT} {key}")
+
+        with patch("skill_eval.runner.subprocess.run", side_effect=fake_run):
+            result = run_composition_eval(
+                _make_composition(), repo, MagicMock(), results_dir=tmp_path / "out"
+            )["baseline"]
+
+        saved = (tmp_path / "out" / "test-composition.baseline.json").read_text()
+        assert key not in saved
+        assert "[REDACTED_KEY]" in result.step_results[0].skill_output
+        # Ordinary code that mentions a token stays intact for the judge.
+        assert "+token = load()" in result.repo_content
 
     def test_results_are_saved_per_config(self, tmp_path):
         repo = _make_repo(tmp_path)

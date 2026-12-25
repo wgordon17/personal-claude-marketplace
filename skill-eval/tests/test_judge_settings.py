@@ -77,6 +77,9 @@ class TestLoadSettings:
             "ftp://127.0.0.1",
             "127.0.0.1:8080",
             "http://127.0.0.1:notaport",
+            "http://127.0.0.1:0",
+            "http://127.0.0.1:8080/?x=1",
+            "http://127.0.0.1:8080/#x",
         ],
     )
     def test_gateway_url_must_be_loopback(self, url):
@@ -97,6 +100,17 @@ class TestLoadSettings:
             load_settings({**env, "SKILL_EVAL_BASE_URL": "http://127.0.0.1:8080"})
         with pytest.raises(SettingsError, match="claude-"):
             load_settings({**env, "SKILL_EVAL_MODEL": "gpt-6-luna"})
+
+    @pytest.mark.parametrize(
+        ("url", "expected"),
+        [
+            ("http://localhost:8080/", "http://localhost:8080"),
+            ("https://127.0.0.1", "https://127.0.0.1"),
+            ("http://[::1]:8080", "http://[::1]:8080"),
+        ],
+    )
+    def test_loopback_urls_accepted(self, url, expected):
+        assert load_settings({**GATEWAY, "SKILL_EVAL_BASE_URL": url}).base_url == expected
 
     @pytest.mark.parametrize("budget", ["0", "-1", "nan", "inf", "five"])
     def test_bad_budget_rejected(self, budget):
@@ -166,6 +180,7 @@ def fake_api(monkeypatch):
 
     class Fake:
         requests: list[dict] = []
+        status = 200
         reply = {
             "id": "msg_1",
             "type": "message",
@@ -186,9 +201,11 @@ def fake_api(monkeypatch):
 
         def do_POST(self):
             body = self.rfile.read(int(self.headers["Content-Length"]))
-            fake.requests.append({"path": self.path, "body": json.loads(body)})
+            fake.requests.append(
+                {"path": self.path, "body": json.loads(body), "headers": str(self.headers)}
+            )
             payload = json.dumps(fake.reply).encode()
-            self.send_response(200)
+            self.send_response(fake.status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(payload)))
             self.end_headers()
@@ -219,6 +236,50 @@ class TestJudgeRequests:
         # Current models reject both of these.
         assert "temperature" not in request["body"]
         assert "tool_choice" not in request["body"]
+
+    def test_gateway_never_receives_real_credentials(self, fake_api, monkeypatch):
+        from skill_eval.judge import ClaudeJudge
+
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "real-key")
+        monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "real-token")
+        ClaudeJudge(k_samples=1).generate("prompt", schema=ReasonScore)
+
+        headers = fake_api.requests[0]["headers"]
+        assert GATEWAY_PLACEHOLDER_KEY in headers
+        assert "real-" not in headers
+
+    def test_preflight_makes_one_call(self, fake_api):
+        from skill_eval.judge import ClaudeJudge
+
+        fake_api.reply = {**fake_api.reply, "content": [{"type": "text", "text": '{"ok": true}'}]}
+        ClaudeJudge().preflight()
+        assert len(fake_api.requests) == 1
+
+    def test_api_error_is_reported(self, fake_api):
+        from skill_eval.judge import ClaudeJudge
+
+        fake_api.status = 400
+        fake_api.reply = {
+            "type": "error",
+            "error": {"type": "invalid_request_error", "message": "credit balance is too low"},
+        }
+        with pytest.raises(RuntimeError, match="Judge call failed.*credit balance"):
+            ClaudeJudge().preflight()
+
+    def test_wrong_model_stops_all_later_calls(self, fake_api):
+        """One bad answer must not be retried or averaged around at the user's expense."""
+        from skill_eval.judge import ClaudeJudge, WrongModelError
+
+        fake_api.reply = {**fake_api.reply, "model": "gemini-helium"}
+        judge = ClaudeJudge(k_samples=3)
+        with pytest.raises(WrongModelError):
+            judge.generate("prompt", schema=ReasonScore)
+        billed = len(fake_api.requests)
+        assert billed <= 3
+
+        with pytest.raises(WrongModelError):
+            judge.generate("prompt", schema=ReasonScore)
+        assert len(fake_api.requests) == billed
 
     def test_execution_returns_text(self, fake_api):
         from skill_eval.judge import ClaudeJudge

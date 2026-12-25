@@ -1094,6 +1094,7 @@ _SUBPROCESS_ENV_ALLOWLIST: frozenset[str] = frozenset(
 )
 
 _GIT_TIMEOUT_SECONDS = 120
+_GIT_CONFIG_VARS = ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM")
 
 # Shorter step output than this is flagged as suspect.
 _MIN_STEP_OUTPUT_LEN = 50
@@ -1103,7 +1104,10 @@ _MAX_REPO_CHARS = 200_000
 
 # Paths in a trial repository that are not the chain's own work product.
 _REPO_EXCLUDES = (
-    "*.lock",
+    "**/*.lock",
+    "**/package-lock.json",
+    "**/pnpm-lock.yaml",
+    "**/dist/**",
     "**/__pycache__/**",
     "**/node_modules/**",
     "**/.venv/**",
@@ -1115,10 +1119,19 @@ _REPO_EXCLUDES = (
 _DIFF_BLOCK_RE = re.compile(r"^```diff\n(.*?)^```$", re.DOTALL | re.MULTILINE)
 
 
+def _subprocess_env() -> dict[str, str]:
+    """The allowlisted part of this process's environment."""
+    return {k: v for k, v in os.environ.items() if k in _SUBPROCESS_ENV_ALLOWLIST}
+
+
+def _redact_keys(text: str) -> str:
+    """Mask API keys. Safe for source code, which _redact would garble."""
+    return _API_KEY_RE.sub("[REDACTED_KEY]", text)
+
+
 def _redact(text: str) -> str:
     """Mask credentials in CLI output before it is printed or logged."""
-    text = _SECRET_RE.sub(r"\1=[REDACTED]", text)
-    return _API_KEY_RE.sub("[REDACTED_KEY]", text)
+    return _redact_keys(_SECRET_RE.sub(r"\1=[REDACTED]", text))
 
 
 # NamedTuple, not dataclass: dev-guard's tests load this module without adding it to
@@ -1135,6 +1148,7 @@ class CompositionResult(NamedTuple):
     final_scores: dict[str, float]
     trial_scores: list[dict[str, float]] | None
     infra_error: bool = False
+    repo_content: str = ""  # files of the last successful trial
 
 
 def load_composition_config(path: Path) -> dict:
@@ -1253,7 +1267,14 @@ def _create_trial_repo(config_name: str) -> Path:
 
 
 def _git(trial_root: Path, *args: str, stdin: str | None = None) -> str:
-    """Run git in a trial repository and return its stdout."""
+    """Run git in a trial repository and return its stdout.
+
+    Git can run commands that the repository's own config names, and a chain step may
+    have written that config. The environment therefore holds no credentials. It also
+    holds no GIT_DIR, which would point git at another repository.
+    """
+    env = _subprocess_env()
+    env.update({k: os.environ[k] for k in _GIT_CONFIG_VARS if k in os.environ})
     return subprocess.run(
         ["git", *args],
         cwd=trial_root,
@@ -1262,6 +1283,7 @@ def _git(trial_root: Path, *args: str, stdin: str | None = None) -> str:
         encoding="utf-8",
         errors="replace",
         input=stdin,
+        env=env,
         timeout=_GIT_TIMEOUT_SECONDS,
     ).stdout
 
@@ -1279,6 +1301,7 @@ def _collect_repo_content(trial_root: Path) -> str:
         *("diff", "--cached", "--no-color", "--no-ext-diff", "--no-textconv"),
         *(empty_tree, "--", ".", *excludes),
     )
+    content = _redact_keys(content)
     for delim in _PROMPT_DELIMITERS:
         content = content.replace(delim, "")
     if len(content) > _MAX_REPO_CHARS:
@@ -1344,7 +1367,7 @@ def execute_chain(
 ) -> list[ChainStepResult]:
     """Execute a chain of skill steps sequentially, threading outputs between steps.
 
-    Each step invokes ``claude`` CLI with the skill bundle as --append-system-prompt.
+    Each step invokes ``claude`` CLI with the skill bundle as an appended system prompt.
     Step prompts may reference outputs of prior steps via ``{capture_name}``
     and can reference initial captures via their key names.
 
@@ -1429,7 +1452,6 @@ def execute_chain(
         else:
             task_input = resolved_prompt
 
-        # Invoke claude CLI. Bundle goes via --append-system-prompt; task via stdin.
         cmd = [
             "claude",
             "--print",
@@ -1444,12 +1466,10 @@ def execute_chain(
             "--strict-mcp-config",
             "--max-budget-usd",
             f"{settings.step_budget_usd:g}",
-            "--append-system-prompt",
-            bundle,
             "--permission-mode",
             "bypassPermissions",
         ]
-        env = {k: v for k, v in os.environ.items() if k in _SUBPROCESS_ENV_ALLOWLIST}
+        env = _subprocess_env()
         env.update(settings.claude_cli_env())
         env["CLAUDECODE"] = ""
 
@@ -1459,19 +1479,23 @@ def execute_chain(
             flush=True,
         )
 
-        try:
-            proc = subprocess.run(
-                cmd,
-                input=task_input,
-                capture_output=True,
-                text=True,
-                timeout=timeout_seconds,
-                env=env,
-                cwd=str(repo_root),
-            )
-        except subprocess.TimeoutExpired:
-            print(f"    step {step_idx}/{total_steps}: {skill_name} TIMED OUT", flush=True)
-            raise
+        # A bundle can exceed the size limit for one argument, so it goes through a file.
+        with tempfile.NamedTemporaryFile("w", suffix=".md", encoding="utf-8") as bundle_file:
+            bundle_file.write(bundle)
+            bundle_file.flush()
+            try:
+                proc = subprocess.run(
+                    [*cmd, "--append-system-prompt-file", bundle_file.name],
+                    input=task_input,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout_seconds,
+                    env=env,
+                    cwd=str(repo_root),
+                )
+            except subprocess.TimeoutExpired:
+                print(f"    step {step_idx}/{total_steps}: {skill_name} TIMED OUT", flush=True)
+                raise
 
         if proc.returncode != 0:
             # claude --print reports some failures, such as API errors, on stdout.
@@ -1489,7 +1513,7 @@ def execute_chain(
             flush=True,
         )
 
-        output = proc.stdout.strip()
+        output = _redact_keys(proc.stdout.strip())
 
         if not output:
             logger.warning("Step %r produced empty output", skill_name)
@@ -1540,7 +1564,8 @@ def _run_single_config(
 
     sanitized_expected = _sanitize_expected_behaviors(expected_behaviors)
     trial_scores: list[dict[str, float]] = []
-    trial_step_results: list[list[ChainStepResult]] = []
+    last_step_results: list[ChainStepResult] = []
+    last_repo_content = ""
     metric_names: set[str] = set()
 
     for trial_idx in range(n_trials):
@@ -1563,7 +1588,7 @@ def _run_single_config(
                     skill_repo_root=repo_root,
                 )
                 repo_content = _collect_repo_content(trial_root)
-                trial_step_results.append(step_results)
+                last_step_results, last_repo_content = step_results, repo_content
             except Exception as exc:
                 print(
                     f"  trial {trial_idx + 1}/{n_trials} ({config_name}): FAILED — {exc}",
@@ -1623,8 +1648,6 @@ def _run_single_config(
         finally:
             shutil.rmtree(trial_root, ignore_errors=True)
 
-    last_step_results = trial_step_results[-1] if trial_step_results else []
-
     if not trial_scores:
         return CompositionResult(
             config_name=config_name,
@@ -1646,6 +1669,7 @@ def _run_single_config(
         final_scores=final_scores,
         trial_scores=trial_scores,
         infra_error=len(final_scores) < len(metric_names),
+        repo_content=last_repo_content,
     )
 
 
@@ -1726,8 +1750,8 @@ def run_composition_eval(
 
 
 def _save_result(results_dir: Path, composition_name: str, result: CompositionResult) -> None:
-    """Write one config's scores and step outputs to {composition}.{config}.json."""
-    results_dir.mkdir(parents=True, exist_ok=True)
+    """Write one config's scores, step outputs and files to {composition}.{config}.json."""
+    results_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     stem = re.sub(r"[^a-zA-Z0-9_.-]", "-", f"{composition_name}.{result.config_name}")
     data = result._asdict() | {"step_results": [s._asdict() for s in result.step_results]}
     (results_dir / f"{stem}.json").write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")

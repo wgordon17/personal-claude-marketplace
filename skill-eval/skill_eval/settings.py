@@ -37,7 +37,7 @@ _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 # claude name is unsafe for a judge: the gateway serves bare `claude-*` from Gemini,
 # and `direct-claude-*` moves on to other accounts once a spending cap is reached.
 _PINNED_ROUTE_RE = re.compile(
-    r"^(?:direct-(?:200|40)-|anthropic-(?:200|40)/)(claude-[a-z0-9][a-z0-9.-]*)$"
+    r"(?:direct-(?:200|40)-|anthropic-(?:200|40)/)(claude-[a-z0-9][a-z0-9.-]*)"
 )
 
 
@@ -55,7 +55,7 @@ class EvalSettings:
     @property
     def base_model(self) -> str:
         """Model name without the gateway route prefix."""
-        match = _PINNED_ROUTE_RE.match(self.model)
+        match = _PINNED_ROUTE_RE.fullmatch(self.model)
         return match.group(1) if match else self.model
 
     def describe(self) -> str:
@@ -144,7 +144,7 @@ def load_settings(environ: Mapping[str, str] | None = None) -> EvalSettings:
     budget = _parse_budget(get("SKILL_EVAL_STEP_BUDGET_USD"))
 
     if backend == "gateway":
-        if not _PINNED_ROUTE_RE.match(model):
+        if not _PINNED_ROUTE_RE.fullmatch(model):
             raise SettingsError(
                 f"The gateway backend needs a pinned route in SKILL_EVAL_MODEL, such as"
                 f" direct-200-{DEFAULT_MODEL} (got {model!r}). Other names can be served"

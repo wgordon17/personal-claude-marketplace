@@ -32,11 +32,20 @@ from skill_eval.settings import (
 logger = logging.getLogger(__name__)
 
 _MAX_TOKENS_EXECUTE = 128000  # Set high to avoid truncation; API caps at model's actual limit.
-_MAX_TOKENS_SCORE = 16384  # ReasonScore JSON is small, but thinking counts toward the limit.
+# ReasonScore JSON is small, but models that think by default spend this budget on it too.
+_MAX_TOKENS_SCORE = 16384
 _TIMEOUT_SECONDS = 600.0
 
 # Default for multi-trial averaging.
 _DEFAULT_K_SAMPLES = 5
+
+
+class WrongModelError(RuntimeError):
+    """A model other than the configured one answered."""
+
+
+class _Ping(BaseModel):
+    ok: bool
 
 
 def _build_client(settings: EvalSettings) -> anthropic.Anthropic | anthropic.AnthropicVertex:
@@ -77,7 +86,8 @@ class ClaudeJudge(DeepEvalBaseLLM):
         k_samples: int = _DEFAULT_K_SAMPLES,
     ) -> None:
         self.settings = settings or load_settings()
-        self._k_samples = k_samples
+        self.k_samples = k_samples
+        self._wrong_model: WrongModelError | None = None
         try:
             self.client = _build_client(self.settings)
         except Exception as e:
@@ -91,12 +101,21 @@ class ClaudeJudge(DeepEvalBaseLLM):
         return self
 
     def _check_served_model(self, served: str) -> None:
-        """Reject answers from a model other than the configured one."""
+        """Reject an answer from another model, and refuse every later call."""
         if not self.settings.is_expected_model(served):
-            raise RuntimeError(
+            self._wrong_model = WrongModelError(
                 f"Requested {self.settings.model} but {served} answered; its scores"
                 " would not be comparable"
             )
+            raise self._wrong_model
+
+    def preflight(self) -> None:
+        """Make one tiny call, so a bad endpoint fails before any expensive work.
+
+        Raises:
+            RuntimeError: If the endpoint, credential, credit or model is not usable.
+        """
+        self._single_generate("Reply with ok set to true.", schema=_Ping)
 
     def _single_generate(
         self,
@@ -104,6 +123,8 @@ class ClaudeJudge(DeepEvalBaseLLM):
         schema: type[BaseModel] | None = None,
     ) -> str | BaseModel:
         """Single LLM call — the building block for both direct and multi-trial modes."""
+        if self._wrong_model is not None:
+            raise self._wrong_model
         messages = [{"role": "user", "content": prompt}]
         try:
             if schema is None:
@@ -155,7 +176,7 @@ class ClaudeJudge(DeepEvalBaseLLM):
             str when schema is None; BaseModel instance when schema is provided.
         """
         # Skill execution (no schema) and single-trial scoring use one call.
-        if schema is None or self._k_samples <= 1:
+        if schema is None or self.k_samples <= 1:
             return self._single_generate(prompt, schema=schema)
 
         # Multi-trial averaging: run K times concurrently.
@@ -166,17 +187,19 @@ class ClaudeJudge(DeepEvalBaseLLM):
         def _run_trial(trial_idx: int) -> BaseModel | None:
             try:
                 return self._single_generate(prompt, schema=schema)
+            except WrongModelError:
+                raise
             except Exception as e:
                 logger.warning(
                     "Multi-trial sample %d/%d failed — skipping: %s",
                     trial_idx + 1,
-                    self._k_samples,
+                    self.k_samples,
                     e,
                 )
                 return None
 
-        with ThreadPoolExecutor(max_workers=self._k_samples) as pool:
-            futures = [pool.submit(_run_trial, i) for i in range(self._k_samples)]
+        with ThreadPoolExecutor(max_workers=self.k_samples) as pool:
+            futures = [pool.submit(_run_trial, i) for i in range(self.k_samples)]
             for future in as_completed(futures):
                 result = future.result()
                 if result is not None and hasattr(result, "score"):
@@ -190,7 +213,7 @@ class ClaudeJudge(DeepEvalBaseLLM):
             # All trials failed — fall back to a single call.
             logger.warning(
                 "All %d multi-trial samples failed — falling back to single call",
-                self._k_samples,
+                self.k_samples,
             )
             return self._single_generate(prompt, schema=schema)
 
@@ -198,7 +221,7 @@ class ClaudeJudge(DeepEvalBaseLLM):
         logger.debug(
             "Multi-trial scores (%d/%d succeeded): %s → avg=%.3f",
             len(scores),
-            self._k_samples,
+            self.k_samples,
             [f"{s:.1f}" for s in scores],
             avg_score,
         )

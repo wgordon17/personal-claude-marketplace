@@ -132,7 +132,7 @@ class TestHookNoChangedSkills:
         assert exc.value.code == 0
 
 
-class TestHookPassingBaseline:
+class TestExitCodeOnPass:
     """_eval_skills returns True → exit 0."""
 
     def test_passing_exits_0(self, tmp_path, tty_stdin):
@@ -153,7 +153,7 @@ class TestHookPassingBaseline:
         assert exc.value.code == 0
 
 
-class TestHookRegression:
+class TestExitCodeOnFailure:
     """_eval_skills returns False → exit 1."""
 
     def test_regression_exits_1(self, tmp_path, tty_stdin):
@@ -481,22 +481,33 @@ class TestModeComposition:
         from skill_eval.runner import CompositionResult
 
         configs = [{"name": n, "steps": [{}, {}]} for n in ("base", "longer")]
+        comp = {"name": "comp", "configs": configs, "rubrics": ["r1", "r2"]}
         config = tmp_path / "c.json"
-        config.write_text(json.dumps({"compositions": [{"name": "comp", "configs": configs}]}))
+        config.write_text(json.dumps({"compositions": [comp]}))
 
-        def _run(base=0.9, longer=0.9, engine_error=None, name=None, trials=1, path=config):
+        def _run(
+            base=0.9,
+            longer=0.9,
+            engine_error=None,
+            judge_error=None,
+            name=None,
+            trials=1,
+            path=config,
+        ):
             results = {
                 n: CompositionResult(n, [], {} if s is None else {"m": s}, None, s is None)
                 for n, s in (("base", base), ("longer", longer))
             }
             with (
-                patch("skill_eval.judge.ClaudeJudge"),
+                patch("skill_eval.judge.ClaudeJudge") as judge,
                 patch(
                     "skill_eval.runner.run_composition_eval",
                     return_value=results,
                     side_effect=engine_error,
                 ) as engine,
             ):
+                judge.return_value.k_samples = 5
+                judge.return_value.preflight.side_effect = judge_error
                 passed = cli._mode_composition(path, tmp_path, name, trials)
             return passed, engine
 
@@ -508,12 +519,24 @@ class TestModeComposition:
         assert passed is True
         assert engine.call_args.kwargs["n_trials"] == 3
         assert "12 claude session(s), capped at $5 each ($60 in total)" in out
+        assert "about 60 judge calls" in out
         assert "directional" not in out
         assert "longer (vs base)" in out
 
     def test_single_trial_is_labelled_directional(self, run, capsys):
         run()
         assert "directional only" in capsys.readouterr().out
+
+    def test_unusable_judge_stops_before_any_chain(self, run, capsys):
+        passed, engine = run(judge_error=RuntimeError("credit balance is too low"))
+        assert passed is False
+        engine.assert_not_called()
+        assert "credit balance" in capsys.readouterr().err
+
+    def test_no_compositions_passes(self, run, tmp_path):
+        empty = tmp_path / "empty.json"
+        empty.write_text('{"compositions": []}')
+        assert run(path=empty)[0] is True
 
     def test_degradation_fails(self, run, capsys):
         assert run(longer=0.5)[0] is False
@@ -532,6 +555,70 @@ class TestModeComposition:
             passed, engine = run(**kwargs)
             assert passed is False
             engine.assert_not_called()
+
+
+# ── Group 1f: _eval_skills ───────────────────────────────────────────────────
+
+
+class TestEvalSkills:
+    """The main eval loop, with the judge and run_eval faked."""
+
+    @pytest.fixture
+    def run(self, tmp_path, monkeypatch):
+        from skill_eval import cli
+
+        path = tmp_path / "baselines.json"
+        path.write_text(json.dumps({"fix": {"scores": {"m": 0.8}}}))
+        monkeypatch.setattr(cli, "_BASELINES_PATH", path)
+
+        def _run(result, judge_error=None, **kwargs):
+            def fake_eval(skill, bundle, cases, rubrics, judge):
+                if isinstance(result, Exception):
+                    raise result
+                return {"skill": skill, "per_case_scores": {}, "pass_rate": 1.0} | result
+
+            with (
+                patch("skill_eval.judge.ClaudeJudge") as judge,
+                patch("skill_eval.runner.resolve_skill_bundle", return_value="# bundle"),
+                patch("skill_eval.runner.load_baselines", return_value={"fix": {"m": 0.8}}),
+                patch("skill_eval.runner.reset_progress_log"),
+                patch("skill_eval.runner.run_eval", side_effect=fake_eval) as evaluate,
+            ):
+                judge.return_value.preflight.side_effect = judge_error
+                passed = cli._eval_skills([tmp_path / "fix"], tmp_path, **kwargs)
+            return passed, judge, evaluate, json.loads(path.read_text())
+
+        return _run
+
+    def test_matching_baseline_passes_with_configured_judge(self, run):
+        passed, judge, evaluate, _ = run({"scores": {"m": 0.8}})
+        assert passed is True
+        assert judge.call_args.args[0].model == "direct-200-claude-sonnet-4-6"
+        assert evaluate.call_args.args[4] is judge.return_value
+
+    def test_regression_fails(self, run, capsys):
+        assert run({"scores": {"m": 0.1}})[0] is False
+        assert "REGRESSIONS DETECTED" in capsys.readouterr().err
+
+    def test_all_errors_fail_instead_of_passing(self, run, capsys):
+        assert run(RuntimeError("boom"))[0] is False
+        assert "All evaluations failed" in capsys.readouterr().err
+
+    def test_unusable_judge_stops_before_any_eval(self, run, capsys):
+        passed, _, evaluate, _ = run({"scores": {}}, judge_error=RuntimeError("no credit"))
+        assert passed is False
+        evaluate.assert_not_called()
+        assert "no credit" in capsys.readouterr().err
+
+    def test_update_baselines_records_scores_and_model(self, run):
+        passed, _, _, saved = run({"scores": {"m": 0.1}}, update_baselines=True)
+        assert passed is True
+        assert saved["fix"]["scores"] == {"m": 0.1}
+        assert saved["fix"]["model"] == "claude-sonnet-4-6"
+
+    def test_update_baselines_skips_infra_errors(self, run):
+        saved = run({"scores": {"m": 0.0}, "infra_error": True}, update_baselines=True)[3]
+        assert saved["fix"] == {"scores": {"m": 0.8}}
 
 
 # ── Group 2: load_eval_config ─────────────────────────────────────────────────
