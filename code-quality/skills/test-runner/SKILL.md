@@ -225,7 +225,7 @@ uv run pytest --tb=short -v 2>&1
 
 # [Analyze output, fix any issues, re-run specific tests if needed]
 
-# ❌ Avoid running in parallel (interleaves output and hides root failures):
+# ❌ Do not run in parallel (interleaves output and hides root failures):
 # uv run pre-commit run --all-files & uv run pytest  # WRONG!
 ```
 

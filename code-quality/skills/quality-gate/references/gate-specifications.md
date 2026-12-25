@@ -400,7 +400,7 @@ Layer 1.75 — Plan Adherence: [N/A (no plan) | COMPLETE]
 Layer 2 — Subagent Reviews:
   Subagent A (Completeness): [count] findings across 2 passes — agent ID: [id]
   Subagent B (Adversarial): [count] findings across 2 passes — agent ID: [id]
-  (Layer 2 must show agent IDs — "SUBSTITUTED" or "N/A" indicates the layer was skipped.)
+  (Layer 2 must show agent IDs — do not write "SUBSTITUTED" or "N/A" here; either indicates the layer was skipped.)
 
 Lifecycle Gate: [PASS / FAIL / SKIP (no plan) / SKIP (pre-feature plan)]
   (For SKIP variants, omit the sub-lines below — show only the top-level result)

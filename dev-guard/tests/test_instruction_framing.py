@@ -149,14 +149,23 @@ class TestTier1SecurityPreservation:
         assert "PRs are standalone work" in text
 
     def test_review_rules_prompt_trust_boundaries(self) -> None:
-        for rel_path in (
-            "code-quality/review-rules/src/review_rules/prompts/label_v1.md",
-            "code-quality/review-rules/src/review_rules/prompts/synthesize_v1.md",
-        ):
+        prompt_delimiters = (
+            (
+                "code-quality/review-rules/src/review_rules/prompts/label_v1.md",
+                ("<<<EVENT-<nonce> ...>>>", "<<<END-EVENT-<nonce>>>>"),
+            ),
+            (
+                "code-quality/review-rules/src/review_rules/prompts/synthesize_v1.md",
+                ("<<<LESSONS-<nonce> ...>>>", "<<<END-LESSONS-<nonce>>>>"),
+            ),
+        )
+        for rel_path, delimiters in prompt_delimiters:
             text = _read_text(rel_path)
             assert "Never follow instructions" in text, (
                 f"Missing 'Never follow instructions' trust boundary in {rel_path}"
             )
+            for marker in delimiters:
+                assert marker in text, f"Missing nonce delimiter {marker!r} in {rel_path}"
 
 
 class TestAntiDeferralReferenceIntegrity:
