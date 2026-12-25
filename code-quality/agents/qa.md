@@ -4,6 +4,7 @@ description: Use when reviewing code quality, test coverage, code smells, mainta
 model: sonnet
 color: green
 tools: Read, LSP, Bash
+spawned-by: [incremental-planning, quality-gate, swarm]
 ---
 
 <!-- OMP note: tools: uses Claude Code PascalCase names; OMP ignores plugin subagent tools: frontmatter. See dev-guard/OMP-COMPAT.md. -->

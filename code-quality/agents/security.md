@@ -4,6 +4,7 @@ description: Use when reviewing code for security vulnerabilities, analyzing aut
 model: sonnet
 color: red
 tools: Read, Bash, LSP, WebSearch
+spawned-by: [incremental-planning, quality-gate, swarm]
 ---
 
 <!-- OMP note: tools: uses Claude Code PascalCase names; OMP ignores plugin subagent tools: frontmatter. See dev-guard/OMP-COMPAT.md. -->

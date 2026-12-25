@@ -4,6 +4,7 @@ description: "Use when verifying an implementation against plan file tasks. Read
 model: opus
 color: orange
 tools: Read, Bash, LSP, AskUserQuestion, SendMessage
+spawned-by: [quality-gate, swarm]
 ---
 
 <!-- OMP note: tools: uses Claude Code PascalCase names; OMP ignores plugin subagent tools: frontmatter. See dev-guard/OMP-COMPAT.md. -->

@@ -22,6 +22,9 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          # Later steps run a script with a PyPI dependency; keep the write token off disk.
+          persist-credentials: false
 
       - name: Verify upstream repository owner
         env:
@@ -126,6 +129,7 @@ jobs:
           ' dev-guard/UPSTREAM.md
 
           uv run --no-project python -I .github/scripts/skillsaw_custom_rules.py --bump-plugin dev-guard
+          uv run .claude/commands/generate-atlas.py
 
       - name: Construct PR body
         if: steps.diff.outputs.changed == 'true'
@@ -192,7 +196,8 @@ jobs:
             --add dev-guard/UPSTREAM.md \
             --add dev-guard/.claude-plugin/plugin.json \
             --add dev-guard/plugin.json \
-            --add .claude-plugin/marketplace.json
+            --add .claude-plugin/marketplace.json \
+            --add ATLAS.md
 
       - name: Create draft PR
         if: steps.diff.outputs.changed == 'true'
@@ -221,7 +226,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           RUN_URL="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
-          BODY="The weekly token-efficiency sync workflow failed before it could open a PR -- no PR check exists to catch this. Likely causes: upstream changed text that .github/scripts/patch-token-efficiency.sh's Rules 1-3 substitutions or safety assertions rejected, an earlier safety check (owner verification, SHA resolution, header format, Unicode bidi/zero-width guard, size ceiling) tripped, or version-bump/signed-commit/PR-creation failed.
+          BODY="The weekly token-efficiency sync workflow failed before it could open a PR -- no PR check exists to catch this. Likely causes: upstream changed text that .github/scripts/patch-token-efficiency.sh's Rules 1-3 substitutions or safety assertions rejected, an earlier safety check (owner verification, SHA resolution, header format, Unicode bidi/zero-width guard, size ceiling) tripped, or version-bump/ATLAS.md-regeneration/signed-commit/PR-creation failed.
 
           Failed run: $RUN_URL
 

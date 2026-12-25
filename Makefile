@@ -46,8 +46,8 @@ typecheck-standup:  ## Pyright typecheck for standup plugin
 prek:  ## Run pre-commit on all files
 	uvx prek run --all-files
 
-prek-install:  ## Install pre-commit hooks
-	uvx prek install --install-hooks --hook-type pre-commit
+prek-install:  ## Install pre-commit and pre-push hooks
+	uvx prek install --install-hooks --hook-type pre-commit --hook-type pre-push
 
 eval-changed:  ## On-demand: eval only changed skills (run before opening/merging a PR)
 	cd skill-eval && uv run python -m skill_eval.cli

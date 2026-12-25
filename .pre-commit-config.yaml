@@ -1,3 +1,6 @@
+# Without this, every hook would also run (and edit files) at push time.
+default_stages: [pre-commit]
+
 repos:
   - repo: https://github.com/astral-sh/ruff-pre-commit
     rev: v0.17.6
@@ -14,6 +17,24 @@ repos:
         entry: uvx skillsaw@0.23.0 lint --strict --no-plugins
         pass_filenames: false
         files: \.(json|md|yaml|yml|py|sh|ts)$
+
+      - id: atlas
+        name: regenerate ATLAS.md
+        language: system
+        entry: uv run .claude/commands/generate-atlas.py --keep-version-lag
+        pass_filenames: false
+        # A files filter would miss commits that only delete components.
+        always_run: true
+
+      - id: atlas-health
+        name: ATLAS semantic health (Vertex AI)
+        language: system
+        # Only exit code 3 is a finding; a failed install or network must not stop a push.
+        entry: bash -c 'uv run .claude/commands/atlas-health-llm.py; test $? -ne 3'
+        pass_filenames: false
+        always_run: true
+        verbose: true
+        stages: [pre-push]
 
   - repo: https://github.com/lycheeverse/lychee
     rev: v0.15.1
