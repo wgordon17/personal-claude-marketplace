@@ -234,7 +234,7 @@ class CollectSummary:
 
 @dataclass(frozen=True)
 class _ExistingRuleIndex:
-    cited_event_ids: frozenset[str]
+    citations: frozenset[tuple[str, str]]  # (rule_id, event_id)
     existing_statements: frozenset[str]
     existing_statements_for_prompt: tuple[str, ...]
     existing_ids: frozenset[str]
@@ -1164,7 +1164,7 @@ def _collect_label_batch(
 
 
 def _load_existing_rule_index(repo_path: Path, *, fetch: bool = True) -> _ExistingRuleIndex:
-    cited: set[str] = set()
+    citations: set[tuple[str, str]] = set()
     statements: set[str] = set()
     prompt_statements: list[str] = []
     seen_prompt_norm: set[str] = set()
@@ -1187,7 +1187,7 @@ def _load_existing_rule_index(repo_path: Path, *, fetch: bool = True) -> _Existi
                     seen_prompt_norm.add(norm)
                     prompt_statements.append(r.statement)
                 for ev in r.evidence:
-                    cited.add(ev.event_id)
+                    citations.add((r.id, ev.event_id))
         for rej in res.rejected:
             stem = Path(rej.path).stem
             if stem:
@@ -1213,7 +1213,7 @@ def _load_existing_rule_index(repo_path: Path, *, fetch: bool = True) -> _Existi
                     rule_ids.add(Path(entry.name).stem)
 
     return _ExistingRuleIndex(
-        cited_event_ids=frozenset(cited),
+        citations=frozenset(citations),
         existing_statements=frozenset(statements),
         existing_statements_for_prompt=tuple(prompt_statements),
         existing_ids=frozenset(rule_ids),
@@ -1443,6 +1443,7 @@ def prepare_synthesize_requests(
     with _read_snapshot(conn):
         in_flight = _in_flight_item_ids(conn, "synthesize")
         max_prev_submitted = _load_max_collected_synth_submitted(conn)
+        is_stale = lifecycle.load_stale_citation_check(conn)
         rows = conn.execute(
             """
             WITH latest_labels AS (
@@ -1466,7 +1467,9 @@ def prepare_synthesize_requests(
 
     all_buckets = _load_uncited_synth_buckets(
         rows,
-        cited_event_ids=rule_index.cited_event_ids,
+        cited_event_ids=frozenset(
+            eid for rule_id, eid in rule_index.citations if not is_stale(rule_id, eid)
+        ),
         in_flight=in_flight,
         cutoff=cutoff,
     )
@@ -1808,6 +1811,26 @@ def _validate_stage_b_proposal(
     )
 
 
+def _record_citations(
+    conn: sqlite3.Connection,
+    kept: Sequence[_CandidateProposal],
+    event_meta: Mapping[str, dict[str, Any]],
+) -> None:
+    """Record the hash of the event text that each candidate rule was derived from."""
+    if not kept:
+        return
+    with db.transaction(conn):
+        conn.executemany(
+            "INSERT OR REPLACE INTO rule_citations (rule_id, event_id, text_sha256) "
+            "VALUES (?, ?, ?)",
+            [
+                (cand.rule_id, ev["event_id"], event_meta[ev["event_id"]]["text_sha256"])
+                for cand in kept
+                for ev in cand.rule_dict["evidence"]
+            ],
+        )
+
+
 def _commit_candidate_rules(
     repo_path: Path,
     batch_id: str,
@@ -1847,7 +1870,6 @@ def _finalize_synthesize_batch(
     final_status: str,
     total_in: int,
     total_out: int,
-    request_map: Mapping[str, list[str]],
     succeeded_cids: set[str],
 ) -> bool:
     with db.transaction(conn):
@@ -1862,6 +1884,7 @@ def _finalize_synthesize_batch(
         if upd.rowcount == 0:
             return False
         if final_status == "collected":
+            request_map = _load_request_map(conn, batch_id)
             failed_cids = [cid for cid in request_map if cid not in succeeded_cids]
             for start in range(0, len(failed_cids), 500):
                 chunk = failed_cids[start : start + 500]
@@ -1906,9 +1929,10 @@ def _collect_synthesize_batch(
     rule_index = _load_existing_rule_index(repo_path)
     # Re-ingest detaches events whose text changed, so read the requests after streaming.
     entries = list(stream)
-    request_map = _load_request_map(conn, batch_id)
-    all_ids = [eid for eids in request_map.values() for eid in eids]
-    event_meta = _fetch_event_rows_map(conn, all_ids)
+    with _read_snapshot(conn):
+        request_map = _load_request_map(conn, batch_id)
+        all_ids = [eid for eids in request_map.values() for eid in eids]
+        event_meta = _fetch_event_rows_map(conn, all_ids)
     batch_model = model or MODEL
 
     total_in = 0
@@ -1981,6 +2005,8 @@ def _collect_synthesize_batch(
             dropped += 1
             print(f"dropped proposal ({cand.rule_id}): exceeds max_candidates_per_run={max_cap}")
 
+    # Recorded before the commit, so an edit that lands while it runs makes the citation stale.
+    _record_citations(conn, kept, event_meta)
     committed_count, pushed, commit_ok = _commit_candidate_rules(repo_path, batch_id, kept)
     if not commit_ok:
         return _SynthesizeBatchResult(total_in, total_out, 0, dropped, pushed, "uncommitted")
@@ -1992,7 +2018,6 @@ def _collect_synthesize_batch(
         final_status=final_status,
         total_in=total_in,
         total_out=total_out,
-        request_map=request_map,
         succeeded_cids=succeeded_cids,
     )
     if not updated:

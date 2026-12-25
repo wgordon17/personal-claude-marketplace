@@ -31,6 +31,27 @@ __all__ = [
 
 SCHEMA_VERSION = 1
 
+# Created on every connect without a schema_version bump: older installed plugin versions
+# refuse to open a store whose version is newer than theirs.
+_CITATION_TABLE_STATEMENTS: tuple[str, ...] = (
+    # Hash of the text each changed event had before its first change.
+    """
+    CREATE TABLE IF NOT EXISTS event_original_text (
+        event_id TEXT PRIMARY KEY REFERENCES events(event_id),
+        text_sha256 TEXT NOT NULL
+    )
+    """,
+    # Hash of the event text each synthesized rule was derived from.
+    """
+    CREATE TABLE IF NOT EXISTS rule_citations (
+        rule_id TEXT NOT NULL,
+        event_id TEXT NOT NULL REFERENCES events(event_id),
+        text_sha256 TEXT NOT NULL,
+        PRIMARY KEY (rule_id, event_id)
+    )
+    """,
+)
+
 SCHEMA_V1_STATEMENTS: tuple[str, ...] = (
     """
     CREATE TABLE IF NOT EXISTS meta (
@@ -458,6 +479,8 @@ def connect(
                 "CREATE INDEX IF NOT EXISTS idx_events_source_kind_sha "
                 "ON events(source, kind, text_sha256)"
             )
+            for stmt in _CITATION_TABLE_STATEMENTS:
+                conn.execute(stmt)
         if (
             conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'event_aliases'"

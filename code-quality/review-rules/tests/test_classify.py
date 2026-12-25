@@ -2614,6 +2614,100 @@ class TestStageBCoverageAndGuards:
         finally:
             conn.close()
 
+    @pytest.mark.parametrize("edited_during", ["commit", "after_commit"])
+    def test_edited_comment_stops_counting_for_rule_citing_old_text(
+        self,
+        edited_during: str,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        rules_repo: RulesRepo,
+    ) -> None:
+        _set_env(monkeypatch, tmp_path, rules_repo, config_text=_priced_config())
+        now_dt = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+        edited, same = "ev-9910000000000001", "ev-9910000000000002"
+        fake_client = _FakeAnthropicClient()
+        conn = db.connect()
+
+        def _edit(text: str) -> None:
+            with db.transaction(conn):
+                assert update_edited_text(conn, "github", f"nat-{edited}", text) == "kept"
+
+        def _synthesize(statement: str) -> str:
+            """Submit and collect one batch whose rule cites both events."""
+            plan = classify.prepare_synthesize_requests(
+                conn, repo_path=rules_repo.path, now_fn=lambda: now_dt
+            )
+            ((req, eids),) = plan.requests
+            assert set(eids) == {edited, same}
+            (bid,) = classify._submit_batches(
+                conn, fake_client, plan, classify.STAGE_B_PROMPT_VERSION
+            )
+            fake_client.messages.batches.batches[bid] = _make_batch(bid, created_at=now_dt)
+            payload = _synth_rule_payload(statement, eids)
+            fake_client.messages.batches.results_map[bid] = [
+                _build_individual_response(
+                    req["custom_id"], blocks=[{"type": "text", "payload": {"rules": [payload]}}]
+                )
+            ]
+            summary = classify.collect_batches(
+                conn, repo_path=rules_repo.path, client=fake_client, now_fn=lambda: now_dt
+            )
+            assert summary.candidates_committed == 1
+            return str(classify._make_rule_id(statement, set()))
+
+        def _evidence() -> dict[str, tuple[int, int]]:
+            """Return {rule_id: (current, stale)} evidence counts."""
+            return {
+                c["id"]: (c["evidence_count"], c["stale_evidence"])
+                for c in lifecycle.get_candidates(repo_path=rules_repo.path)
+            }
+
+        try:
+            for idx, eid in enumerate((edited, same), start=1):
+                _insert_event(
+                    conn,
+                    event_id=eid,
+                    source="github",
+                    kind="review_comment",
+                    pr_url=f"https://github.com/example-org/alpha-app/pull/{idx}",
+                )
+                _insert_label(conn, event_id=eid)
+
+            commit = lifecycle.commit_rule_changes
+
+            def _commit(*args: Any, **kwargs: Any) -> Any:
+                if edited_during == "commit":
+                    _edit("Prefer pathlib")
+                return commit(*args, **kwargs)
+
+            with monkeypatch.context() as patched:
+                patched.setattr(lifecycle, "commit_rule_changes", _commit)
+                first = _synthesize("Always validate inputs before use")
+            if edited_during == "after_commit":
+                assert _evidence() == {first: (2, 0)}
+                _edit("Prefer pathlib")
+            assert _evidence() == {first: (1, 1)}
+
+            # The new lesson is free for synthesis; a second comment gives it enough support.
+            _insert_label(conn, event_id=edited, labeled_at="2026-12-20T11:00:00Z")
+            _insert_event(
+                conn,
+                event_id="ev-9910000000000003",
+                source="github",
+                kind="review_comment",
+                pr_url="https://github.com/example-org/alpha-app/pull/3",
+            )
+            _insert_label(conn, event_id="ev-9910000000000003")
+            same = "ev-9910000000000003"
+            second = _synthesize("Always prefer pathlib over string paths")
+            assert _evidence() == {first: (1, 1), second: (2, 0)}
+
+            # Another edit outdates the second rule's citation as well.
+            _edit("Use type hints")
+            assert _evidence() == {first: (1, 1), second: (1, 1)}
+        finally:
+            conn.close()
+
     @pytest.mark.parametrize("with_submittable", [False, True])
     @pytest.mark.parametrize("entrypoint", ["label", "refresh"])
     def test_blank_comment_restored_after_snapshot_is_not_skipped(
@@ -3367,7 +3461,7 @@ class TestStageBCoverageAndGuards:
             stamp.unlink()
         idx_fetched = classify._load_existing_rule_index(rules_repo.path, fetch=True)
         assert "r-remote-only" in idx_fetched.existing_ids
-        assert "ev-9700000000000001" in idx_fetched.cited_event_ids
+        assert "ev-9700000000000001" in {eid for _rule_id, eid in idx_fetched.citations}
         assert idx_fetched.candidate_count == 1
 
     def test_refresh_persists_skipped_labels_when_all_events_dropped_by_redaction(

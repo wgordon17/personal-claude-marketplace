@@ -632,10 +632,19 @@ def _lookup_existing_event_id(conn: sqlite3.Connection, source: str, native_id: 
     return str(alias_row["event_id"]) if alias_row is not None else None
 
 
-def _discard_event_labels(conn: sqlite3.Connection, event_id: str) -> None:
-    """Drop labels derived from an event's previous text, including in-flight ones."""
+def _detach_previous_text(conn: sqlite3.Connection, event_id: str) -> None:
+    """Drop labels derived from an event's current text, including in-flight ones.
+
+    Call before replacing the text: its hash is kept so that rules citing it can be told
+    apart from rules citing the new text.
+    """
+    conn.execute(
+        "INSERT OR IGNORE INTO event_original_text (event_id, text_sha256) "
+        "SELECT event_id, text_sha256 FROM events WHERE event_id = ?",
+        (event_id,),
+    )
     conn.execute("DELETE FROM event_labels WHERE event_id = ?", (event_id,))
-    # In-flight label and synthesis results describe the old text: detach the event so
+    # In-flight label and synthesis results describe the previous text: detach the event so
     # they cannot label it or cite it, and it stays eligible for both stages.
     conn.execute(
         """
@@ -668,6 +677,7 @@ def _apply_redecision_update(
     inc_dt = parse_utc_timestamp(ev.ts)
     ex_dt = parse_utc_timestamp(target["ts"])
     if inc_dt is not None and (ex_dt is None or inc_dt > ex_dt):
+        _detach_previous_text(conn, target_id)
         if str(target["source"]) != ev.source:
             conn.execute(
                 "INSERT OR IGNORE INTO event_aliases (source, native_id, event_id) "
@@ -704,7 +714,6 @@ def _apply_redecision_update(
                 """,
                 (ev.text, ev.text_sha256, ev.thread_state, ev.ts, target_id),
             )
-        _discard_event_labels(conn, target_id)
         if stats is not None:
             stats.kept += 1
         return "kept"
@@ -757,6 +766,8 @@ def _merge_into_candidate(
     )
 
     if inc_prio > cand_prio:
+        if ev.text_sha256 != cand["text_sha256"]:
+            _detach_previous_text(conn, cand_id)
         conn.execute(
             "INSERT OR IGNORE INTO event_aliases (source, native_id, event_id) VALUES (?, ?, ?)",
             (cand_source, cand_native_id, cand_id),
@@ -931,7 +942,9 @@ def update_edited_text(
     *,
     stats: IngestStats | None = None,
 ) -> Literal["kept", "duplicate", "dropped"]:
-    """Store the new text of an edited event and discard labels derived from the old text.
+    """Store the new text of an edited event and detach it from the old text.
+
+    Labels, in-flight batches, and rule citations derived from the old text stop counting.
 
     Returns "duplicate" when nothing changed or when (source, native_id) does not own the
     event row: an event merged through event_aliases keeps the other source's text. An edit
@@ -950,11 +963,11 @@ def update_edited_text(
     if text_sha256 == row["text_sha256"]:
         return "duplicate"
     event_id = str(row["event_id"])
+    _detach_previous_text(conn, event_id)
     conn.execute(
         "UPDATE events SET text = ?, text_sha256 = ? WHERE event_id = ?",
         (text, text_sha256, event_id),
     )
-    _discard_event_labels(conn, event_id)
     if text:
         if stats is not None:
             stats.kept += 1

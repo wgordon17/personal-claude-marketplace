@@ -738,6 +738,28 @@ class TestRuleCounters:
             conn.close()
 
 
+def test_citation_tables_added_to_existing_store_without_version_bump(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("REVIEW_RULES_DB", str(tmp_path / "store" / "review.db"))
+    tables = {"event_original_text", "rule_citations"}
+    conn = connect()
+    try:
+        for table in tables:
+            conn.execute(f"DROP TABLE {table}")
+    finally:
+        conn.close()
+
+    conn = connect()
+    try:
+        names = {r["name"] for r in conn.execute("SELECT name FROM sqlite_master").fetchall()}
+        assert tables <= names
+        ver = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()[0]
+        assert ver == "1"
+    finally:
+        conn.close()
+
+
 def test_events_indexes_created_and_used_in_query_plan(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
