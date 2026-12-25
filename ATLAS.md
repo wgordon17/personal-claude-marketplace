@@ -49,7 +49,7 @@ roadmap (several plans) ──► swarm ──► pr-review ──► fix ──
 | vscode-html-css-npx | 1.0.1 | HTML/CSS language servers (via npx - always latest) |
 | rust-analyzer-rustup | 1.0.1 | Rust language server (requires rust-analyzer via rustup) |
 
-### dev-guard (v1.74.3)
+### dev-guard (v1.74.4)
 
 Development environment policy enforcement: tool selection guard, commit validation, URL fetch guard, trust management, oc/kubectl introspection, subagent…
 
@@ -204,7 +204,7 @@ Code quality agents, development utilities, learned review rules (review-rules C
 | `skills/uv-python/references/command-mappings.md` | uv-python |
 | `skills/uv-python/references/pep723-examples.md` | uv-python |
 
-### git-tools (v2.8.4)
+### git-tools (v2.8.5)
 
 Git workflow tools: dynamic SessionStart git instructions, history manipulation, commit review, and CONTRIBUTING.md generation
 
@@ -249,7 +249,7 @@ GitHub MCP server with full toolsets for repository management, code security, a
 |---|---|---|
 | `github` | http | `https://api.githubcopilot.com/mcp/` |
 
-### jira (v1.4.4)
+### jira (v1.5.1)
 
 Jira integration for issue tracking, querying, and management — OSAC defaults with full redhat.atlassian.net support
 
@@ -257,19 +257,19 @@ Jira integration for issue tracking, querying, and management — OSAC defaults 
 
 | Skill | Tools | Spawns |
 |---|---|---|
-| jira | <small>Read, Bash, Agent,<br>AskUserQuestion, mcp-atlassian-prod:atlassianUserInfo, mcp-atlassian-prod:getAccessibleAtlassianResources,<br>mcp-atlassian-prod:searchJiraIssuesUsingJql, mcp-atlassian-prod:getJiraIssue, mcp-atlassian-prod:editJiraIssue,<br>mcp-atlassian-prod:createJiraIssue, mcp-atlassian-prod:addCommentToJiraIssue, mcp-atlassian-prod:transitionJiraIssue,<br>mcp-atlassian-prod:getTransitionsForJiraIssue, mcp-atlassian-prod:lookupJiraAccountId, mcp-atlassian-prod:getJiraProjectIssueTypesMetadata,<br>mcp-atlassian-prod:getJiraIssueTypeMetaWithFields, mcp-atlassian-prod:createIssueLink, mcp-atlassian-prod:getIssueLinkTypes,<br>mcp-atlassian-prod:addWorklogToJiraIssue, mcp-atlassian-prod:getVisibleJiraProjects, mcp-atlassian-prod:getJiraIssueRemoteIssueLinks,<br>mcp-atlassian-prod:fetch, mcp-atlassian-prod:search</small> | — |
+| jira | <small>Read, Bash, Agent,<br>AskUserQuestion, mcp-atlassian-prod:atlassianUserInfo, mcp-atlassian-prod:getAccessibleAtlassianResources,<br>mcp-atlassian-prod:searchJiraIssuesUsingJql, mcp-atlassian-prod:getJiraIssue, mcp-atlassian-prod:listJiraIssueComments,<br>mcp-atlassian-prod:editJiraIssue, mcp-atlassian-prod:createJiraIssue, mcp-atlassian-prod:addOrEditJiraIssueComment,<br>mcp-atlassian-prod:transitionJiraIssue, mcp-atlassian-prod:listJiraIssueTransitions, mcp-atlassian-prod:lookupJiraAccountId,<br>mcp-atlassian-prod:listJiraProjects, mcp-atlassian-prod:listJiraProjectIssueTypesMetadata, mcp-atlassian-prod:getJiraIssueTypeMetaWithFields,<br>mcp-atlassian-prod:listJiraProjectComponents, mcp-atlassian-prod:getJiraProjectVersions, mcp-atlassian-prod:listJiraBoardSprints,<br>mcp-atlassian-prod:createJiraIssueLink, mcp-atlassian-prod:listJiraIssueLinkTypes, mcp-atlassian-prod:addOrEditJiraIssueWorklog,<br>mcp-atlassian-prod:listJiraIssueRemoteIssueLinks, mcp-atlassian-prod:search</small> | — |
 
 **Agents (1)**
 
 | Agent | Model | Tools | Spawned by |
 |---|---|---|---|
-| jira-agent | sonnet | <small>Read, Bash, mcp-atlassian-prod:atlassianUserInfo,<br>mcp-atlassian-prod:getAccessibleAtlassianResources, mcp-atlassian-prod:searchJiraIssuesUsingJql, mcp-atlassian-prod:getJiraIssue,<br>mcp-atlassian-prod:editJiraIssue, mcp-atlassian-prod:createJiraIssue, mcp-atlassian-prod:addCommentToJiraIssue,<br>mcp-atlassian-prod:transitionJiraIssue, mcp-atlassian-prod:getTransitionsForJiraIssue, mcp-atlassian-prod:lookupJiraAccountId,<br>mcp-atlassian-prod:getJiraProjectIssueTypesMetadata, mcp-atlassian-prod:getJiraIssueTypeMetaWithFields, mcp-atlassian-prod:createIssueLink,<br>mcp-atlassian-prod:getIssueLinkTypes, mcp-atlassian-prod:addWorklogToJiraIssue, mcp-atlassian-prod:getVisibleJiraProjects,<br>mcp-atlassian-prod:getJiraIssueRemoteIssueLinks, mcp-atlassian-prod:fetch, mcp-atlassian-prod:search</small> | — |
+| jira-agent | sonnet | <small>Read, Bash, mcp-atlassian-prod:atlassianUserInfo,<br>mcp-atlassian-prod:getAccessibleAtlassianResources, mcp-atlassian-prod:searchJiraIssuesUsingJql, mcp-atlassian-prod:getJiraIssue,<br>mcp-atlassian-prod:listJiraIssueComments, mcp-atlassian-prod:editJiraIssue, mcp-atlassian-prod:createJiraIssue,<br>mcp-atlassian-prod:addOrEditJiraIssueComment, mcp-atlassian-prod:transitionJiraIssue, mcp-atlassian-prod:listJiraIssueTransitions,<br>mcp-atlassian-prod:lookupJiraAccountId, mcp-atlassian-prod:listJiraProjects, mcp-atlassian-prod:listJiraProjectIssueTypesMetadata,<br>mcp-atlassian-prod:getJiraIssueTypeMetaWithFields, mcp-atlassian-prod:listJiraProjectComponents, mcp-atlassian-prod:getJiraProjectVersions,<br>mcp-atlassian-prod:listJiraBoardSprints, mcp-atlassian-prod:createJiraIssueLink, mcp-atlassian-prod:listJiraIssueLinkTypes,<br>mcp-atlassian-prod:addOrEditJiraIssueWorklog, mcp-atlassian-prod:listJiraIssueRemoteIssueLinks, mcp-atlassian-prod:search</small> | incremental-planning, swarm |
 
 **MCP servers (1)**
 
 | Server | Transport | Endpoint |
 |---|---|---|
-| `mcp-atlassian-prod` | http | `https://mcp.atlassian.com/v1/mcp` |
+| `mcp-atlassian-prod` | http | `https://mcp.atlassian.com/v2/mcp` |
 
 **References (3)**
 
@@ -328,7 +328,7 @@ Advisory SessionStart nudge (for OSAC repos) and unrestricted /chai-bot command 
 |---|---|
 | `references/chai-guidance.md` | /chai-bot, session-start.sh |
 
-### standup (v0.1.1)
+### standup (v0.1.2)
 
 Daily standup digest from git, PRs, Jira, Slack, Google Workspace, and project memory, with config-driven collectors and a Slack-ready draft
 
@@ -431,7 +431,7 @@ Scheduled personal tech radar: new features you could use, compromises, lifecycl
 | code-quality:qa | incremental-planning, quality-gate, swarm | incremental-planning, quality-gate, swarm, unfuck |
 | code-quality:security | incremental-planning, quality-gate, swarm | incremental-planning, map-reduce, quality-gate, swarm, unfuck |
 | code-quality:test-runner | swarm, test-runner, unfuck | swarm, test-runner, unfuck |
-| jira:jira-agent | — | incremental-planning, swarm |
+| jira:jira-agent | incremental-planning, swarm | incremental-planning, swarm |
 | standup:standup-draft | /standup | /standup, /standup-preview |
 | standup:standup-pr-review | /standup | /standup, /standup-preview |
 | standup:standup-priorities | /standup, /standup-preview | /standup, /standup-preview |
@@ -444,7 +444,7 @@ Scheduled personal tech radar: new features you could use, compromises, lifecycl
 | WARN | orphan-reference | no skill, agent, command or hook mentions this reference | `dev-guard/references/fetchaller-domain-rules.md` |
 
 <details>
-<summary>25 hints that may be fine as they are</summary>
+<summary>24 hints that may be fine as they are</summary>
 
 | Severity | Category | Finding | File |
 |---|---|---|---|
@@ -466,7 +466,6 @@ Scheduled personal tech radar: new features you could use, compromises, lifecycl
 | INFO | prose-agent | allows Agent but has no Agent(...) call, only prose | `code-quality/skills/test-plan/SKILL.md` |
 | INFO | prose-agent | allows Agent but has no Agent(...) call, only prose | `feature-delivery/skills/feature-delivery/SKILL.md` |
 | INFO | prose-agent | allows Agent but has no Agent(...) call, only prose | `jira/skills/jira/SKILL.md` |
-| INFO | spawned-by-missing | add spawned-by if these spawn it: incremental-planning, swarm | `jira/agents/jira-agent.md` |
 | INFO | spawned-by-missing | has no spawned-by; found /standup | `standup/agents/standup-draft.md` |
 | INFO | spawned-by-missing | has no spawned-by; found /standup | `standup/agents/standup-pr-review.md` |
 | INFO | spawned-by-missing | has no spawned-by; found /standup, /standup-preview | `standup/agents/standup-priorities.md` |

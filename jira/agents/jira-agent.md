@@ -7,6 +7,7 @@ description: |
   Jira access. Carries OSAC conventions for OSAC project work.
 model: sonnet
 color: blue
+spawned-by: [incremental-planning, swarm]
 tools: Read, Bash,
   mcp__plugin_jira_mcp-atlassian-prod__atlassianUserInfo,
   mcp__plugin_jira_mcp-atlassian-prod__getAccessibleAtlassianResources,
