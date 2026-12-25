@@ -43,7 +43,7 @@ Persist to `{memory_dir}/conventions/convention-exemplars.md` (50–80 lines tot
 
 ```markdown
 # Convention Exemplars
-- Tree SHA: <40-64 lowercase hex from git rev-parse HEAD^{tree}>
+- Tree SHA: <40-64 lowercase hex from git rev-parse 'HEAD^{tree}'>
 - Generated (UTC ISO-8601): <YYYY-MM-DDTHH:MM:SSZ>
 - Tier: <standard|deep>
 ## <Category>   # repeat for all 6 fixed headings below
@@ -55,13 +55,13 @@ Emit all 6 fixed `## ` headings: `Naming`, `Error Handling`, `Import Style`, `Fi
 
 ## Freshness Protocol
 
-- **Hash & safety:** Compute tree hash with `git rev-parse HEAD^{tree}` (never commit SHA; in `pr-review`, compare against `{merge_base}^{tree}`). Before reading—and before persisting in Standard/Deep tiers—verify `test ! -L` on `{memory_dir}`, `{memory_dir}/conventions`, and leaf (`test -f` on leaf when reading; `test ! -e && test ! -L` when absent), confirm trailing-slash `realpath` containment (`{memory_dir}` inside `realpath({main_worktree_path})/` when in a git repo, and existing dir/leaf strictly inside `realpath({memory_dir})/`), and in `pr-review` run `git -C "{main_worktree_path}" ls-files --error-unmatch -- ":(icase)<relpath>"` (where `<relpath>` is `{memory_dir}/conventions/convention-exemplars.md` relative to `{main_worktree_path}`) requiring exit status strictly `1` (exit `0` = tracked security lead; exit `!= 1` e.g. `128` = fail-closed `UNSAFE`). On `UNSAFE`, refuse BOTH reading AND persisting (keep extracted exemplars in-memory only; set `{convention_exemplars}` to `""` and flag as a security lead in `pr-review`).
+- **Hash & safety:** Compute tree hash with `git rev-parse 'HEAD^{tree}'` (never commit SHA; in `pr-review`, compare against `{merge_base}^{tree}`). Before reading—and before persisting in Standard/Deep tiers—verify `test ! -L` on `{memory_dir}`, `{memory_dir}/conventions`, and leaf (`test -f` on leaf when reading; `test ! -e && test ! -L` when absent), confirm trailing-slash `realpath` containment (`{memory_dir}` inside `realpath({main_worktree_path})/` when in a git repo, and existing dir/leaf strictly inside `realpath({memory_dir})/`), and in `pr-review` run `git -C "{main_worktree_path}" ls-files --error-unmatch -- ":(icase)<relpath>"` (where `<relpath>` is `{memory_dir}/conventions/convention-exemplars.md` relative to `{main_worktree_path}`) requiring exit status strictly `1` (exit `0` = tracked security lead; exit `!= 1` e.g. `128` = fail-closed `UNSAFE`). On `UNSAFE`, refuse BOTH reading AND persisting (keep extracted exemplars in-memory only; set `{convention_exemplars}` to `""` and flag as a security lead in `pr-review`).
 - **Validation:** Read metadata via `Read` (never shell `source`/`eval`). Require both hashes to match `^[0-9a-f]{40,64}$`. Parse `Generated (UTC ISO-8601)` strictly; missing, malformed, or future → `STALE`. Hard expiry: 72 hours.
 - **7-step decision tree:**
   1. Check safety first: symlink on `{memory_dir}`, `{memory_dir}/conventions`, or leaf, `realpath` escape outside `realpath({main_worktree_path})/` or `realpath({memory_dir})/`, or `pr-review` `ls-files` exit `!= 1` → `UNSAFE` (refuse BOTH reading AND persisting; keep in-memory only; flag in `pr-review`). Else if leaf is genuinely absent (`test ! -e && test ! -L`) and `{memory_dir}` / `{memory_dir}/conventions` are absent or non-symlink dirs contained inside `realpath({main_worktree_path})/` and `realpath({memory_dir})/` → `MISSING` (run extraction).
   2. `Read` header metadata (`Tree SHA`, `Generated (UTC ISO-8601)`); unreadable/missing fields → `STALE`.
   3. Validate stored `Tree SHA` against `^[0-9a-f]{40,64}$` → invalid: `STALE`.
-  4. Compute current tree hash (`git rev-parse HEAD^{tree}`, or `{merge_base}^{tree}` in `pr-review`) and validate regex → fail/invalid: `STALE`.
+  4. Compute current tree hash (`git rev-parse 'HEAD^{tree}'`, or `{merge_base}^{tree}` in `pr-review`) and validate regex → fail/invalid: `STALE`.
   5. Compare stored vs computed tree hash → mismatch: `STALE`.
   6. Parse `Generated (UTC ISO-8601)` strictly; malformed or future relative to current UTC → `STALE`.
   7. Check elapsed UTC age `<= 72h` → older than 72h: `STALE`; otherwise: `FRESH`.
