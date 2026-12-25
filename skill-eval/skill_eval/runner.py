@@ -1166,7 +1166,8 @@ def load_composition_config(path: Path) -> dict:
 
     Raises:
         FileNotFoundError: If the file does not exist.
-        ValueError: If a competency rubric has no expected_behaviors to score against.
+        ValueError: If a competency rubric has no expected_behaviors to score against,
+            or there is nothing to run.
     """
     if not path.exists():
         raise FileNotFoundError(f"Composition config not found: {path}")
@@ -1177,6 +1178,12 @@ def load_composition_config(path: Path) -> dict:
             raise ValueError(
                 f"Composition {composition.get('name', '?')!r} uses competency rubric(s)"
                 f" {sorted(used)} but has no expected_behaviors."
+            )
+        configs = composition.get("configs")
+        if not configs or not all(cfg.get("steps") for cfg in configs):
+            raise ValueError(
+                f"Composition {composition.get('name', '?')!r} needs at least one config,"
+                " and every config needs at least one step."
             )
     return config
 
@@ -1234,11 +1241,6 @@ def _sanitize_expected_behaviors(behaviors: list[str]) -> list[str]:
     return result
 
 
-def cache_dir() -> Path:
-    """Directory for trial repositories and saved results, outside this repository."""
-    return Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "skill-eval"
-
-
 def _create_trial_repo(config_name: str) -> Path:
     """Create an empty git repository for one trial and return its path.
 
@@ -1246,7 +1248,9 @@ def _create_trial_repo(config_name: str) -> Path:
     repository with no remote, branches, or stashes to reach. It lives outside
     this repository, so claude does not pick up this repository's CLAUDE.md.
     """
-    parent = cache_dir()
+    from skill_eval.settings import work_dir
+
+    parent = work_dir()
     parent.mkdir(parents=True, exist_ok=True)
     slug = re.sub(r"[^a-zA-Z0-9_-]", "-", config_name)
     trial_root = Path(tempfile.mkdtemp(prefix=f"{slug}-", dir=parent))

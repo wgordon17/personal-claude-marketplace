@@ -119,6 +119,29 @@ class TestLoadSettings:
             load_settings({**GATEWAY, "SKILL_EVAL_STEP_BUDGET_USD": budget})
 
 
+class TestWorkDir:
+    def test_default_and_override(self, tmp_path):
+        from skill_eval.settings import work_dir
+
+        assert work_dir({"XDG_CACHE_HOME": str(tmp_path)}) == (tmp_path / "skill-eval").resolve()
+        override = {"XDG_CACHE_HOME": "/unused", "SKILL_EVAL_WORK_DIR": str(tmp_path / "w")}
+        assert work_dir(override) == (tmp_path / "w").resolve()
+
+    def test_relative_path_rejected(self):
+        from skill_eval.settings import work_dir
+
+        with pytest.raises(SettingsError, match="absolute"):
+            work_dir({"SKILL_EVAL_WORK_DIR": "hack"})
+
+    def test_folder_below_a_claude_md_rejected(self, tmp_path):
+        """claude loads CLAUDE.md from every parent folder, which would skew all trials."""
+        from skill_eval.settings import work_dir
+
+        (tmp_path / "CLAUDE.md").write_text("# rules\n")
+        with pytest.raises(SettingsError, match="loaded into every trial"):
+            work_dir({"SKILL_EVAL_WORK_DIR": str(tmp_path / "a" / "b")})
+
+
 class TestExpectedModel:
     @pytest.mark.parametrize(
         ("served", "expected"),

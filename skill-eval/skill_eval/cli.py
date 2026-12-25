@@ -39,7 +39,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from skill_eval.settings import SettingsError, WrongModelError, load_settings
+from skill_eval.settings import SettingsError, WrongModelError, load_settings, work_dir
 
 _BASELINES_PATH = Path(__file__).parent.parent / "baselines.json"
 # The model behind baseline entries that name none.
@@ -171,7 +171,6 @@ def _deferred_composition_imports() -> tuple:
     _configure_deepeval_env()
     from skill_eval.judge import ClaudeJudge
     from skill_eval.runner import (
-        cache_dir,
         compare_composition_results,
         load_composition_config,
         run_composition_eval,
@@ -182,7 +181,6 @@ def _deferred_composition_imports() -> tuple:
         load_composition_config,
         run_composition_eval,
         compare_composition_results,
-        cache_dir,
     )
 
 
@@ -412,7 +410,6 @@ def _mode_composition(
         load_composition_config,
         run_composition_eval,
         compare_composition_results,
-        cache_dir,
     ) = _deferred_composition_imports()
 
     try:
@@ -442,7 +439,7 @@ def _mode_composition(
     if n_trials == 1:
         print("[skill-eval] One trial per config: treat differences as directional only")
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-    results_dir = cache_dir() / "results" / stamp
+    results_dir = work_dir() / "results" / stamp
     print(f"[skill-eval] Saving results to {results_dir}")
     judge = ClaudeJudge(settings)
     n_scores = n_trials * sum(len(c.get("rubrics", [])) * len(c["configs"]) for c in compositions)

@@ -1258,7 +1258,8 @@ class TestLoadCompositionConfig:
 
     def test_loads_valid_config(self, tmp_path):
         """A valid composition config is loaded as a dict."""
-        config = {"compositions": [{"name": "test", "steps": []}]}
+        configs = [{"name": "a", "steps": [{"skill": "fix"}]}]
+        config = {"compositions": [{"name": "test", "configs": configs}]}
         path = _make_composition_config(tmp_path, config)
 
         result = load_composition_config(path)
@@ -1273,6 +1274,12 @@ class TestLoadCompositionConfig:
     def test_competency_rubric_needs_expected_behaviors(self, tmp_path):
         data = {"compositions": [{"name": "x", "rubrics": ["phase_completion"]}]}
         with pytest.raises(ValueError, match="'x' uses competency"):
+            load_composition_config(_make_composition_config(tmp_path, data))
+
+    @pytest.mark.parametrize("configs", [None, [], [{"name": "a", "steps": []}], [{"name": "a"}]])
+    def test_composition_that_runs_nothing_is_rejected(self, tmp_path, configs):
+        data = {"compositions": [{"name": "x", "rubrics": [], "configs": configs}]}
+        with pytest.raises(ValueError, match="at least one step"):
             load_composition_config(_make_composition_config(tmp_path, data))
 
     def test_empty_compositions_list_is_valid(self, tmp_path):

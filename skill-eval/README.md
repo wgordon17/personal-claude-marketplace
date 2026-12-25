@@ -25,6 +25,7 @@ There is no default, so nothing is billed until you pick one.
 | `SKILL_EVAL_MODEL` | Model for the judge and every chain step. Default `claude-sonnet-5-6`; required for `gateway` |
 | `SKILL_EVAL_BASE_URL` | `gateway` only; loopback addresses only. Default `http://127.0.0.1:8080/anthropic` |
 | `SKILL_EVAL_STEP_BUDGET_USD` | Spend cap for one chain step, checked after each request, so the last one can overshoot. A capped step fails its trial. Default `5` |
+| `SKILL_EVAL_WORK_DIR` | Folder for trial repositories and saved results. Default `~/.cache/skill-eval` |
 
 `anthropic` also needs `ANTHROPIC_API_KEY`, and `vertex` needs `ANTHROPIC_VERTEX_PROJECT_ID`.
 
@@ -61,9 +62,13 @@ a reported degradation as a lead, above all with a single trial.
 
 Each step is a real `claude` session that can take up to an hour. The command first prints the number
 of sessions, their total cap and the number of judge calls, which have no cap. It saves each config's
-result under `~/.cache/skill-eval/results/` as it finishes.
+result under `results/` in the work folder as it finishes.
 
 Steps run with permission checks bypassed, under your user account and with your Claude settings,
-hooks and plugins, but without your MCP servers. Each trial gets its own repository under
-`~/.cache/skill-eval/` with no remote. That is not a sandbox: a step can still read and change
-anything you can, including secrets in your Claude settings.
+hooks and plugins, but without your MCP servers. Each trial gets its own repository in the
+work folder, with no remote. That is not a sandbox: a step can still read and change anything you
+can, including secrets in your Claude settings.
+
+Your hooks apply inside the trials. If dev-guard's `git_trusted_dirs` is set, point
+`SKILL_EVAL_WORK_DIR` at a trusted folder, or its hook blocks git in every step. The folder must not
+have a `CLAUDE.md` in it or above it, because `claude` would load that into every trial.

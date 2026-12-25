@@ -10,6 +10,8 @@ Stdlib-only, so the CLI can reject a bad configuration before importing DeepEval
                               Defaults to claude-sonnet-5-6; required for gateway.
   SKILL_EVAL_BASE_URL         gateway only. Defaults to http://127.0.0.1:8080/anthropic.
   SKILL_EVAL_STEP_BUDGET_USD  Spend cap for one chain step. Defaults to 5.
+  SKILL_EVAL_WORK_DIR         Holds trial repositories and saved results.
+                              Defaults to ~/.cache/skill-eval.
 """
 
 from __future__ import annotations
@@ -20,6 +22,7 @@ import os
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from urllib.parse import urlsplit
 
 DEFAULT_MODEL = "claude-sonnet-5-6"
@@ -167,6 +170,31 @@ def load_settings(environ: Mapping[str, str] | None = None) -> EvalSettings:
     if not get(required):
         raise SettingsError(f"The {backend} backend needs {required}.")
     return EvalSettings(backend, model, None, budget)
+
+
+def work_dir(environ: Mapping[str, str] | None = None) -> Path:
+    """Folder for trial repositories and saved results.
+
+    Raises:
+        SettingsError: If the path is relative, or claude would load a CLAUDE.md from
+            it or a folder above it into every trial.
+    """
+    environ = os.environ if environ is None else environ
+    raw = environ.get("SKILL_EVAL_WORK_DIR", "").strip()
+    if raw:
+        path = Path(raw).expanduser()
+        if not path.is_absolute():
+            raise SettingsError(f"SKILL_EVAL_WORK_DIR must be an absolute path (got {raw!r}).")
+    else:
+        path = Path(environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "skill-eval"
+    path = path.resolve()
+    for folder in (path, *path.parents):
+        if (folder / "CLAUDE.md").exists():
+            raise SettingsError(
+                f"{folder}/CLAUDE.md would be loaded into every trial. Set"
+                " SKILL_EVAL_WORK_DIR to a folder without one in it or above it."
+            )
+    return path
 
 
 def _parse_gateway_url(raw: str) -> str:
