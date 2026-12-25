@@ -1640,6 +1640,7 @@ def ingest_github(
     me = _get_authenticated_login()
     if me is None:
         stats.pr_errors += 1
+        stats.all_repo_searches_failed = bool(validated_repos)
         return stats
     me_lower = me.lower()
 

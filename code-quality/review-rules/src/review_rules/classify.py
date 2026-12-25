@@ -213,7 +213,7 @@ class PreparedPlan:
     est_output_tokens: int
     dropped_redaction_ids: tuple[str, ...] = ()
     bucket_count: int = 0
-    # Label stage: event_id -> (ts, text) each planned or dropped event was read with.
+    # event_id -> (ts, text) each planned or dropped event was read with.
     event_versions: Mapping[str, tuple[Any, Any]] = field(default_factory=dict)
 
 
@@ -802,13 +802,13 @@ def _batch_expiry_reason(batch: MessageBatch | Any, now: datetime) -> str | None
     return None
 
 
-def _changed_event_ids(conn: sqlite3.Connection, plan: PreparedPlan) -> set[str]:
-    """Return planned label events that were re-ingested since the plan was prepared."""
-    if not plan.event_versions:
-        return set()
+def _changed_event_ids(
+    conn: sqlite3.Connection, plan: PreparedPlan, event_ids: Sequence[str]
+) -> set[str]:
+    """Return which of these planned events were re-ingested since the plan was prepared."""
     rows = conn.execute(
         "SELECT event_id, ts, text FROM events WHERE event_id IN (SELECT value FROM json_each(?))",
-        (json.dumps(list(plan.event_versions)),),
+        (json.dumps(event_ids),),
     ).fetchall()
     return {
         str(r["event_id"])
@@ -827,7 +827,7 @@ def _write_dropped_event_labels(
     if not plan.dropped_redaction_ids:
         return
     with db.transaction(conn):
-        changed = _changed_event_ids(conn, plan)
+        changed = _changed_event_ids(conn, plan, plan.dropped_redaction_ids)
         _write_skipped_labels(
             conn,
             [eid for eid in plan.dropped_redaction_ids if eid not in changed],
@@ -845,6 +845,7 @@ def _submit_batches(
     batch_ids: list[str] = []
     for batch_items in plan.batches:
         reqs = [req for req, _ in batch_items]
+        batch_event_ids = list({eid for _, item_ids in batch_items for eid in item_ids})
         created = api_client.messages.batches.create(requests=reqs)
         batch_id = str(created.id)
         created_dt = _batch_created_at_dt(created)
@@ -856,7 +857,7 @@ def _submit_batches(
                 try:
                     with db.transaction(conn):
                         # Re-ingest before this row exists cannot detach the event itself.
-                        changed = _changed_event_ids(conn, plan)
+                        changed = _changed_event_ids(conn, plan, batch_event_ids)
                         req_rows = [
                             (
                                 batch_id,
@@ -1454,7 +1455,7 @@ def prepare_synthesize_requests(
                 FROM event_labels el
             )
             SELECT e.event_id, e.source, e.kind, e.repo, e.author_class, e.ts,
-                   e.session_id, e.pr_url, e.thread_state,
+                   e.session_id, e.pr_url, e.text, e.thread_state,
                    ll.label, ll.lesson, ll.languages, ll.paths, ll.confidence, ll.labeled_at
             FROM events e
             JOIN latest_labels ll ON ll.event_id = e.event_id AND ll.rn = 1
@@ -1480,6 +1481,7 @@ def prepare_synthesize_requests(
 
     system = _load_prompt(STAGE_B_PROMPT_VERSION)
     requests: list[tuple[Request, list[str]]] = []
+    event_versions: dict[str, tuple[Any, Any]] = {}
     qualifying_buckets = 0
     total_lessons = 0
     epoch = datetime(1970, 1, 1, tzinfo=UTC)
@@ -1524,6 +1526,11 @@ def prepare_synthesize_requests(
         )
         if bucket_reqs:
             requests.extend(bucket_reqs)
+            event_versions.update(
+                (str(r["event_id"]), (r["ts"], r["text"]))
+                for chunk in qualifying_chunks
+                for r in chunk
+            )
             total_lessons += sum(len(eids) for _req, eids in bucket_reqs)
             qualifying_buckets += 1
 
@@ -1541,6 +1548,7 @@ def prepare_synthesize_requests(
         est_input_tokens=est_in,
         est_output_tokens=est_out,
         bucket_count=qualifying_buckets,
+        event_versions=event_versions,
     )
 
 
@@ -1895,8 +1903,10 @@ def _collect_synthesize_batch(
     model: str = MODEL,
 ) -> _SynthesizeBatchResult:
     """Process Stage B results and commit surviving candidates in one atomic commit."""
-    request_map = _load_request_map(conn, batch_id)
     rule_index = _load_existing_rule_index(repo_path)
+    # Re-ingest detaches events whose text changed, so read the requests after streaming.
+    entries = list(stream)
+    request_map = _load_request_map(conn, batch_id)
     all_ids = [eid for eids in request_map.values() for eid in eids]
     event_meta = _fetch_event_rows_map(conn, all_ids)
     batch_model = model or MODEL
@@ -1909,7 +1919,7 @@ def _collect_synthesize_batch(
     seen_statements = set(rule_index.existing_statements)
     candidates: list[_CandidateProposal] = []
 
-    for entry in stream:
+    for entry in entries:
         cid = str(getattr(entry, "custom_id", ""))
         item_ids = request_map.get(cid)
         if item_ids is None:

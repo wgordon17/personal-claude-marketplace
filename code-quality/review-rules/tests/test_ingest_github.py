@@ -1855,19 +1855,24 @@ def test_store_reingest_updates_edited_text_and_thread_state(
 
 
 def _seed_label_and_batches(conn: sqlite3.Connection, event_id: str) -> None:
-    """Label the event and reference it from one in-flight and one collected label batch."""
+    """Label the event and reference it from in-flight and collected batches."""
     with db.transaction(conn):
         conn.execute(
             "INSERT INTO event_labels (event_id, label, prompt_version, labeled_at) "
             "VALUES (?, 'correction', 'v1', '2026-11-19T11:00:00Z')",
             (event_id,),
         )
-        for batch_id, status in (("b-live", "submitted"), ("b-done", "collected")):
+        for batch_id, stage, status in (
+            ("b-live", "label", "submitted"),
+            ("b-ended", "label", "ended"),
+            ("b-synth", "synthesize", "submitted"),
+            ("b-done", "label", "collected"),
+        ):
             conn.execute(
                 "INSERT INTO classify_batches "
                 "(batch_id, stage, model, prompt_version, submitted_at, status) "
-                "VALUES (?, 'label', 'm', 'v1', '2026-11-19T11:00:00Z', ?)",
-                (batch_id, status),
+                "VALUES (?, ?, 'm', 'v1', '2026-11-19T11:00:00Z', ?)",
+                (batch_id, stage, status),
             )
             conn.execute(
                 "INSERT INTO classify_requests (batch_id, custom_id, item_ids) VALUES (?, 'r', ?)",
@@ -1959,9 +1964,15 @@ def test_store_reingest_edited_comment_replaces_text_and_discards_labels(
         assert row["text_sha256"] == hashlib.sha256(expected_text.encode()).hexdigest()
         assert row["ts"] == before["ts"]
         assert getattr(stats, counter) == 1
+        assert stats.dropped_by_redaction == int(case == "redaction_drop")
         assert _label_state(conn) == (
             0,
-            {"b-live": ["ev-other"], "b-done": [event_id, "ev-other"]},
+            {
+                "b-live": ["ev-other"],
+                "b-ended": ["ev-other"],
+                "b-synth": ["ev-other"],
+                "b-done": [event_id, "ev-other"],
+            },
         )
 
         # The edit is applied once: another run with the same body changes nothing.
@@ -3054,7 +3065,7 @@ def test_transient_error_does_not_copy_result_from_different_anchor(
         ([_search_item("acme-org/widget-api", 0), _search_item("acme-org/widget-api", 60)], 0, 0),
     ],
 )
-def test_find_cli_explicit_repo_all_results_rejected(
+def test_find_cli_explicit_repo_rejected_results(
     bad_items: list[dict[str, Any]],
     expected_code: int,
     expected_errors: int,
@@ -3114,7 +3125,33 @@ def test_find_cli_explicit_repo_search_failures(
     captured = capsys.readouterr()
     assert code == expected_code
     assert f"search_errors={expected_errors}" in captured.out
-    assert ("all GitHub searches failed" in captured.err) is (expected_code == 1)
+    assert ("no GitHub search succeeded" in captured.err) is (expected_code == 1)
+
+
+@pytest.mark.parametrize(
+    ("gh_config", "target", "expected_code"),
+    [
+        ({"searches": {"acme-org/widget-api": {"stdout": "not json"}}}, "--repo", 1),
+        ({"searches": {"acme-org/widget-api": {"stdout": {}}}}, "--repo", 1),
+        ({"login": {"returncode": 1, "stderr": "authentication required"}}, "--repo", 1),
+        ({"searches": {"acme-org": {"returncode": 1, "stderr": "HTTP 502"}}}, "--org", 0),
+    ],
+    ids=["invalid-json", "non-list-json", "login-failed", "org-scope"],
+)
+def test_find_cli_exit_code_when_no_search_succeeds(
+    gh_config: dict[str, Any],
+    target: str,
+    expected_code: int,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _setup_store(tmp_path, monkeypatch)
+    _install_fake_gh(tmp_path, monkeypatch, gh_config)
+    value = "acme-org/widget-api" if target == "--repo" else "acme-org"
+
+    assert cli.main(["ingest", "github", target, value]) == expected_code
+    assert ("no GitHub search succeeded" in capsys.readouterr().err) is (expected_code == 1)
 
 
 def test_search_prs_rate_limit_waits_and_retries_once(

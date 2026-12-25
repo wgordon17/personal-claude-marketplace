@@ -635,8 +635,8 @@ def _lookup_existing_event_id(conn: sqlite3.Connection, source: str, native_id: 
 def _discard_event_labels(conn: sqlite3.Connection, event_id: str) -> None:
     """Drop labels derived from an event's previous text, including in-flight ones."""
     conn.execute("DELETE FROM event_labels WHERE event_id = ?", (event_id,))
-    # In-flight label results describe the old text: detach the event so they are
-    # discarded at collection and the event is immediately eligible for labelling.
+    # In-flight label and synthesis results describe the old text: detach the event so
+    # they cannot label it or cite it, and it stays eligible for both stages.
     conn.execute(
         """
         UPDATE classify_requests
@@ -646,7 +646,7 @@ def _discard_event_labels(conn: sqlite3.Connection, event_id: str) -> None:
         WHERE json_valid(item_ids) AND instr(item_ids, ?) > 0
           AND batch_id IN (
               SELECT batch_id FROM classify_batches
-              WHERE stage = 'label' AND status IN ('submitted', 'ended')
+              WHERE status IN ('submitted', 'ended')
           )
         """,
         (event_id, event_id),

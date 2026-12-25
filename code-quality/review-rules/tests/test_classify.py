@@ -2538,6 +2538,82 @@ class TestStageBCoverageAndGuards:
         finally:
             conn.close()
 
+    @pytest.mark.parametrize("changed_during", ["submit", "in_flight", "stream"])
+    def test_edited_comment_is_not_cited_by_in_flight_synthesis(
+        self,
+        changed_during: str,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        rules_repo: RulesRepo,
+    ) -> None:
+        _set_env(monkeypatch, tmp_path, rules_repo, config_text=_priced_config())
+        now_dt = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+        edited, same = "ev-9900000000000001", "ev-9900000000000002"
+        fake_client = _FakeAnthropicClient()
+        conn = db.connect()
+
+        def _edit_and_relabel() -> None:
+            with db.transaction(conn):
+                outcome = update_edited_text(conn, "github", f"nat-{edited}", "Prefer pathlib")
+            assert outcome == "kept"
+            _insert_label(
+                conn, event_id=edited, lesson="Prefer pathlib", labeled_at="2026-12-20T11:00:00Z"
+            )
+
+        try:
+            for idx, eid in enumerate((edited, same), start=1):
+                _insert_event(
+                    conn,
+                    event_id=eid,
+                    source="github",
+                    kind="review_comment",
+                    pr_url=f"https://github.com/example-org/alpha-app/pull/{idx}",
+                )
+                _insert_label(conn, event_id=eid)
+            plan = classify.prepare_synthesize_requests(
+                conn, repo_path=rules_repo.path, now_fn=lambda: now_dt
+            )
+            ((req, eids),) = plan.requests
+            assert set(eids) == {edited, same}
+            create = fake_client.messages.batches.create
+
+            def _create(**kwargs: Any) -> MessageBatch:
+                created = create(**kwargs)
+                if changed_during == "submit":
+                    _edit_and_relabel()
+                return created
+
+            def _stream(_batch_id: str) -> Iterator[MessageBatchIndividualResponse]:
+                if changed_during == "stream":
+                    _edit_and_relabel()
+                payload = _synth_rule_payload("Always validate inputs before use", [edited, same])
+                yield _build_individual_response(
+                    req["custom_id"], blocks=[{"type": "text", "payload": {"rules": [payload]}}]
+                )
+
+            monkeypatch.setattr(fake_client.messages.batches, "create", _create)
+            monkeypatch.setattr(fake_client.messages.batches, "results", _stream)
+            (bid,) = classify._submit_batches(
+                conn, fake_client, plan, classify.STAGE_B_PROMPT_VERSION
+            )
+            if changed_during == "in_flight":
+                _edit_and_relabel()
+            fake_client.messages.batches.batches[bid] = _make_batch(bid, created_at=now_dt)
+            summary = classify.collect_batches(
+                conn, repo_path=rules_repo.path, client=fake_client, now_fn=lambda: now_dt
+            )
+
+            assert summary.batches_collected == 1
+            assert (summary.candidates_committed, summary.proposals_dropped) == (0, 1)
+            next_plan = classify.prepare_synthesize_requests(
+                conn, repo_path=rules_repo.path, now_fn=lambda: now_dt
+            )
+            ((next_req, next_eids),) = next_plan.requests
+            assert set(next_eids) == {edited, same}
+            assert "Prefer pathlib" in json.dumps(next_req["params"])
+        finally:
+            conn.close()
+
     @pytest.mark.parametrize("with_submittable", [False, True])
     @pytest.mark.parametrize("entrypoint", ["label", "refresh"])
     def test_blank_comment_restored_after_snapshot_is_not_skipped(

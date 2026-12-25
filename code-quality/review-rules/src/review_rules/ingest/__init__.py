@@ -130,7 +130,7 @@ def _cmd_ingest(args: argparse.Namespace) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     if any(isinstance(s, GitHubIngestStats) and s.all_repo_searches_failed for s in results):
-        print("error: all GitHub searches failed for the requested repos", file=sys.stderr)
+        print("error: no GitHub search succeeded for the requested repos", file=sys.stderr)
         return 1
     return 0
 
