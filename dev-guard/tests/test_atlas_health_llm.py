@@ -214,6 +214,19 @@ class TestRunJobs:
         found, _, _ = run_all(repo, FakeClient([], [item], []))
         assert [f.severity for f in found] == [severity]
 
+    @pytest.mark.parametrize("cut", ["no agents", "Rules for naming branches.", "again"])
+    def test_shortened_text_never_blocks(self, repo: Path, cut: str) -> None:
+        """The skill body, the main document and the neighbour are each shortened in turn."""
+
+        def redact(text: str) -> Any:
+            return health.Redaction(text, shortened=cut in text)
+
+        duplicate = CRITICAL | {"quote_a": "Rules for naming", "quote_b": "Rules for naming"}
+        drift, _, _ = run_all(repo, FakeClient([CRITICAL], [], []), redact=redact)
+        pair, _, _ = run_all(repo, FakeClient([], [duplicate], []), redact=redact)
+        assert drift[0].severity == ("INFO" if cut == "no agents" else "CRITICAL")
+        assert pair[0].severity == ("CRITICAL" if cut == "no agents" else "INFO")
+
     def test_later_failure_keeps_earlier_critical(self, repo: Path) -> None:
         found, notes, answered = run_all(
             repo, FakeClient([CRITICAL], RuntimeError("boom"), "not json")

@@ -262,7 +262,7 @@ class TestHealth:
         make_repo(tmp_path, files | {"beta/README.md": "x"})
         assert findings(tmp_path) == {("empty-plugin", "beta")}
 
-    def test_agent_named_only_in_prose_is_not_an_orphan(self, tmp_path: Path) -> None:
+    def test_agent_named_only_in_prose_is_a_hint_not_an_orphan(self, tmp_path: Path) -> None:
         make_repo(
             tmp_path,
             base_files()
@@ -271,7 +271,7 @@ class TestHealth:
                 "beta/commands/go.md": "---\ndescription: d\n---\nStart **beta:idle** now",
             },
         )
-        assert findings(tmp_path) == set()
+        assert findings(tmp_path) == {("spawned-by-missing", "beta/agents/idle.md")}
 
     def test_prose_spawn_counts_when_the_agent_confirms_it(self, tmp_path: Path) -> None:
         make_repo(

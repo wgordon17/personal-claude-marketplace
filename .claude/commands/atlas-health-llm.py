@@ -129,7 +129,7 @@ class Job:
 class Compared:
     path: str
     text: str
-    is_excerpt: bool = False
+    is_cut: bool  # True when any text behind this comparison was shortened.
 
 
 @dataclass
@@ -267,7 +267,9 @@ def build_request(source: Source, job: Job, redact: Redactor) -> Request:
             description=fence("Description:", description.text),
             body=fence("Text:", main.text),
         )
-        return Request(prompt, description.text, [Compared(job.path, main.text)], notes)
+        return Request(
+            prompt, description.text, [Compared(job.path, main.text, main.shortened)], notes
+        )
 
     compared: list[Compared] = []
     for path in job.neighbours:
@@ -276,7 +278,8 @@ def build_request(source: Source, job: Job, redact: Redactor) -> Request:
             notes.append(f"{job.path} against {path}: redaction withheld the text")
         else:
             excerpt = neighbour.text[:NEIGHBOUR_EXCERPT_CHARS]
-            compared.append(Compared(path, excerpt, is_excerpt=excerpt != neighbour.text))
+            is_cut = main.shortened or neighbour.shortened or excerpt != neighbour.text
+            compared.append(Compared(path, excerpt, is_cut))
             if neighbour.shortened:
                 notes.append(f"part of {path}: long blocks were cut")
     if not compared:
@@ -308,8 +311,8 @@ def _contains(quote: Any, text: str) -> bool:
 def parse_reply(reply: str, job: Job, request: Request) -> list[Finding]:
     """Turn a model reply into findings, noting any that cannot be used.
 
-    CRITICAL needs real quotes from both sides and never rests on an excerpt, because the part
-    that was cut could be what makes two documents different.
+    CRITICAL needs real quotes from both sides and never rests on shortened text, because the
+    part that was cut could explain the finding away.
     """
     text = re.sub(r"\A```(?:json)?\s*|\s*```\Z", "", reply.strip())
     try:
@@ -331,7 +334,7 @@ def parse_reply(reply: str, job: Job, request: Request) -> list[Finding]:
             continue
         other = request.quote_b_texts[int(number) - 1]
         proven = (
-            not other.is_excerpt
+            not other.is_cut
             and _contains(item.get("quote_a"), request.quote_a_text)
             and _contains(item.get("quote_b"), other.text)
         )

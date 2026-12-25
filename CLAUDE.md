@@ -63,7 +63,7 @@ Personal Claude Code plugin marketplace with 16 plugins. Master registry: `.clau
 
 Each plugin ships dual manifests: `.claude-plugin/plugin.json` (Claude Code) and root `plugin.json` (Agent Plugins v1), registered in `.claude-plugin/marketplace.json` and `.agents/plugins/marketplace.json`. Hooks register in `hooks/hooks.json`. Skills live in `skills/*/SKILL.md`.
 
-**Agent spawn convention:** spawn plugin agents with their full name, `subagent_type="plugin:agent-name"`. List the skills and commands that spawn an agent in its frontmatter as `spawned-by: [skill, /command]`, including any that do so in prose. The ATLAS health report flags mismatches.
+**Agent spawn convention:** spawn plugin agents with their full name, `subagent_type="plugin:agent-name"`. List the skills and commands that spawn an agent in its frontmatter as `spawned-by: [skill, /command]`, including any that do so in prose. The ATLAS health report flags mismatches, but it cannot tell a prose spawn from a mention: one that `spawned-by` leaves out shows only under "Named in".
 
 ## ATLAS.md
 

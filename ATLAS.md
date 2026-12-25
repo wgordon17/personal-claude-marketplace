@@ -444,7 +444,7 @@ Scheduled personal tech radar: new features you could use, compromises, lifecycl
 | WARN | orphan-reference | no skill, agent, command or hook mentions this reference | `dev-guard/references/fetchaller-domain-rules.md` |
 
 <details>
-<summary>24 hints that may be fine as they are</summary>
+<summary>25 hints that may be fine as they are</summary>
 
 | Severity | Category | Finding | File |
 |---|---|---|---|
@@ -466,6 +466,7 @@ Scheduled personal tech radar: new features you could use, compromises, lifecycl
 | INFO | prose-agent | allows Agent but has no Agent(...) call, only prose | `code-quality/skills/test-plan/SKILL.md` |
 | INFO | prose-agent | allows Agent but has no Agent(...) call, only prose | `feature-delivery/skills/feature-delivery/SKILL.md` |
 | INFO | prose-agent | allows Agent but has no Agent(...) call, only prose | `jira/skills/jira/SKILL.md` |
+| INFO | spawned-by-missing | add spawned-by if these spawn it: incremental-planning, swarm | `jira/agents/jira-agent.md` |
 | INFO | spawned-by-missing | has no spawned-by; found /standup | `standup/agents/standup-draft.md` |
 | INFO | spawned-by-missing | has no spawned-by; found /standup | `standup/agents/standup-pr-review.md` |
 | INFO | spawned-by-missing | has no spawned-by; found /standup, /standup-preview | `standup/agents/standup-priorities.md` |

@@ -334,6 +334,9 @@ def check_health(
         if spawned_by and not declared:
             message = f"has no spawned-by; found {', '.join(sorted(spawned_by))}"
             findings.append(Finding("INFO", "spawned-by-missing", message, agent.path))
+        elif mentions[qualified] and not declared:
+            message = f"add spawned-by if these spawn it: {', '.join(mentions[qualified])}"
+            findings.append(Finding("INFO", "spawned-by-missing", message, agent.path))
         elif declared != spawned_by:
             message = (
                 f"spawned-by lists {', '.join(sorted(declared))}; "
