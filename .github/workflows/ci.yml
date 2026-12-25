@@ -27,3 +27,5 @@ jobs:
       - run: uv sync --group dev
       - run: git fetch origin main
       - run: make all
+      # Separate from `make all`: skill-eval has its own environment.
+      - run: make test-skill-eval

@@ -3,8 +3,9 @@
 Entry point: python -m skill_eval.cli
 
 Run on demand (e.g. before opening/merging a PR) — not wired to a git hook.
-DeepEval evals need local Vertex AI credentials, so they can't run in CI;
---coverage-check is the CI-side counterpart and needs no AI credentials.
+Evals call a paid Claude endpoint chosen by SKILL_EVAL_* variables (see
+skill_eval/settings.py), so they don't run in CI; --coverage-check is the
+CI-side counterpart and needs no AI credentials.
 
 Modes:
   (default)              Detect changed SKILL.md/reference files against
@@ -14,6 +15,7 @@ Modes:
   --coverage-check       Non-blocking: flag changed skills whose test_cases
                          file wasn't also updated. No AI credentials needed —
                          safe for CI.
+  --composition PATH     Run skill chains from a config and compare their scores.
   --locked               Verify no uncommitted changes in skill-eval/ before running.
 
 All DeepEval and skill_eval.* imports are DEFERRED until after git-diff
@@ -27,11 +29,14 @@ Security constraints:
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import subprocess
 import sys
 from pathlib import Path
+
+from skill_eval.settings import DEFAULT_MODEL, SettingsError, load_settings
 
 # ---------------------------------------------------------------------------
 # Git helpers (stdlib-only, safe for fast-path)
@@ -124,11 +129,16 @@ def _verify_eval_integrity(repo_root: Path) -> tuple[bool, list[str]]:
 # ---------------------------------------------------------------------------
 
 
-def _deferred_imports() -> tuple:
-    """Import eval modules after setting DEEPEVAL env vars."""
+def _configure_deepeval_env() -> None:
+    """Set DEEPEVAL environment variables required before importing eval modules."""
     os.environ["DEEPEVAL_DISABLE_TIMEOUTS"] = "true"
     os.environ["DEEPEVAL_TELEMETRY_OPT_OUT"] = "YES"
-    from skill_eval.judge import VertexSonnetJudge
+
+
+def _deferred_imports() -> tuple:
+    """Import eval modules after setting DEEPEVAL env vars."""
+    _configure_deepeval_env()
+    from skill_eval.judge import ClaudeJudge
     from skill_eval.runner import (
         compare_baselines,
         load_baselines,
@@ -140,7 +150,7 @@ def _deferred_imports() -> tuple:
     )
 
     return (
-        VertexSonnetJudge,
+        ClaudeJudge,
         resolve_skill_bundle,
         load_eval_config,
         load_baselines,
@@ -151,6 +161,24 @@ def _deferred_imports() -> tuple:
     )
 
 
+def _deferred_composition_imports() -> tuple:
+    """Import composition eval modules after setting DEEPEVAL env vars."""
+    _configure_deepeval_env()
+    from skill_eval.judge import ClaudeJudge
+    from skill_eval.runner import (
+        compare_composition_results,
+        load_composition_config,
+        run_composition_eval,
+    )
+
+    return (
+        ClaudeJudge,
+        load_composition_config,
+        run_composition_eval,
+        compare_composition_results,
+    )
+
+
 def _eval_skills(
     skill_dirs: list[Path],
     repo_root: Path,
@@ -158,8 +186,12 @@ def _eval_skills(
     update_baselines: bool = False,
 ) -> bool:
     """Run evals for the given skill dirs. Returns True if all passed."""
+    settings = load_settings()
+    print(f"[skill-eval] Using {settings.describe()}")
+    if not update_baselines:
+        _warn_on_baseline_model(settings.base_model, [d.name for d in skill_dirs])
     (
-        VertexSonnetJudge,
+        ClaudeJudge,
         resolve_skill_bundle,
         load_eval_config,
         load_baselines,
@@ -170,7 +202,7 @@ def _eval_skills(
     ) = _deferred_imports()
 
     reset_progress_log()
-    judge = VertexSonnetJudge()
+    judge = ClaudeJudge(settings)
     baselines = load_baselines()
     all_results: list[dict] = []
     regressions: list[str] = []
@@ -240,7 +272,7 @@ def _eval_skills(
                 file=sys.stderr,
             )
         if valid_results:
-            _write_baselines(valid_results)
+            _write_baselines(valid_results, settings.base_model)
             print("\nBaselines updated: skill-eval/baselines.json")
         else:
             print("\nNo valid results to write — baselines unchanged", file=sys.stderr)
@@ -288,7 +320,30 @@ def _print_compare_table(
         print(f"  {skill_name:<18} {metric:<30} {old:>6.3f} {new:>6.3f} {delta:>+7.3f}{flag}")
 
 
-def _write_baselines(all_results: list[dict]) -> None:
+def _warn_on_baseline_model(model: str, skills: list[str]) -> None:
+    """Warn when stored baselines were scored by a different model.
+
+    Entries without a "model" key were scored by DEFAULT_MODEL.
+    """
+    baselines_path = Path(__file__).parent.parent / "baselines.json"
+    if not baselines_path.exists():
+        return
+    data = json.loads(baselines_path.read_text(encoding="utf-8"))
+    entries = data.get("baselines", data)
+    other = {
+        entries[s].get("model", DEFAULT_MODEL)
+        for s in skills
+        if s in entries and entries[s].get("model", DEFAULT_MODEL) != model
+    }
+    if other:
+        print(
+            f"  [warn] baselines were scored by {', '.join(sorted(other))}, not {model}"
+            " — score changes may come from the model",
+            file=sys.stderr,
+        )
+
+
+def _write_baselines(all_results: list[dict], model: str) -> None:
     baselines_path = Path(__file__).parent.parent / "baselines.json"
     existing: dict = {}
     if baselines_path.exists():
@@ -299,6 +354,7 @@ def _write_baselines(all_results: list[dict]) -> None:
         skill = results.get("skill")
         if skill:
             existing[skill] = {
+                "model": model,
                 "scores": results.get("scores", {}),
                 "per_case_scores": results.get("per_case_scores", {}),
             }
@@ -308,6 +364,89 @@ def _write_baselines(all_results: list[dict]) -> None:
 # ---------------------------------------------------------------------------
 # Mode dispatch
 # ---------------------------------------------------------------------------
+
+
+def _mode_composition(
+    config_path: Path, repo_root: Path, composition_name: str | None = None
+) -> bool:
+    """--composition mode: run composition eval from a JSON config file."""
+    settings = load_settings()
+    (
+        ClaudeJudge,
+        load_composition_config,
+        run_composition_eval,
+        compare_composition_results,
+    ) = _deferred_composition_imports()
+
+    try:
+        config = load_composition_config(config_path)
+    except FileNotFoundError:
+        print(f"[skill-eval] Composition config not found: {config_path}", file=sys.stderr)
+        return False
+
+    compositions = config.get("compositions", [])
+    if composition_name:
+        compositions = [c for c in compositions if c.get("name") == composition_name]
+        if not compositions:
+            print(
+                f"[skill-eval] No composition named {composition_name!r} in config",
+                file=sys.stderr,
+            )
+            return False
+    if not compositions:
+        print("[skill-eval] No compositions found in config", file=sys.stderr)
+        return True
+
+    n_steps = sum(len(cfg["steps"]) for comp in compositions for cfg in comp["configs"])
+    print(
+        f"[skill-eval] Using {settings.describe()}: {n_steps} claude session(s), capped at"
+        f" ${settings.step_budget_usd:g} each (${n_steps * settings.step_budget_usd:g} in"
+        " total), plus judge calls"
+    )
+    judge = ClaudeJudge(settings)
+    all_passed = True
+
+    for composition in compositions:
+        name = composition.get("name", "?")
+        configs = composition.get("configs", [])
+        print(f"  [composition] {name} ({len(configs)} config(s))...")
+
+        try:
+            results = run_composition_eval(composition, repo_root, judge)
+        except Exception as exc:
+            print(f"  [error] {name}: {exc}", file=sys.stderr)
+            all_passed = False
+            continue
+
+        for config_name, result in results.items():
+            if result.infra_error:
+                print(
+                    f"  [error] {name}/{config_name}: infra error during chain execution"
+                    " or scoring",
+                    file=sys.stderr,
+                )
+                all_passed = False
+                continue
+
+            print(f"\n  [{name}/{config_name}]")
+            print(f"  {'Metric':<30} {'Score':>8}")
+            print("  " + "-" * 40)
+            for metric, score in result.final_scores.items():
+                print(f"    {metric:<28} {score:>8.3f}")
+
+            if not result.final_scores:
+                print("    no rubrics configured — chain executed successfully")
+
+        # Compare all non-baseline configs against the first config as baseline.
+        if len(results) > 1 and configs:
+            baseline_config = configs[0]["name"]
+            comparison = compare_composition_results(results, baseline_config)
+            if comparison["degradation_detected"]:
+                all_passed = False
+            for report in comparison["reports"].values():
+                print(report)
+
+    return all_passed
 
 
 def _detect_changed_skills(
@@ -464,7 +603,7 @@ def _mode_coverage_check(repo_root: Path) -> bool:
             *findings,
             "",
             "Run `make eval-changed` locally to verify affected skills still pass their evals"
-            " (requires local Vertex AI credentials — not available in CI).",
+            " (calls a paid Claude endpoint — not available in CI).",
         ]
     )
     print(summary)
@@ -486,10 +625,100 @@ def _mode_coverage_check(repo_root: Path) -> bool:
 
 
 def main() -> None:
-    print("skill-eval is disabled.")
-    import sys
+    # Force line-buffered stdout/stderr so progress output is visible when piped.
+    sys.stdout.reconfigure(line_buffering=True)
+    sys.stderr.reconfigure(line_buffering=True)
 
-    sys.exit(0)
+    parser = argparse.ArgumentParser(description="Skill evaluation CLI (DeepEval-based)")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument(
+        "--all",
+        action="store_true",
+        help="Eval all skills with test cases",
+    )
+    group.add_argument(
+        "--update-baselines",
+        action="store_true",
+        help="Run --all and write results to baselines.json",
+    )
+    group.add_argument(
+        "--coverage-check",
+        action="store_true",
+        help=(
+            "Non-blocking: flag changed skills whose test_cases file wasn't"
+            " also updated. No AI credentials needed — safe for CI."
+        ),
+    )
+    group.add_argument(
+        "--composition",
+        metavar="PATH",
+        help="Run composition eval from a JSON config file",
+    )
+    parser.add_argument(
+        "--composition-name",
+        metavar="NAME",
+        help="Run only the named composition (used with --composition for selective runs)",
+    )
+    parser.add_argument(
+        "--locked",
+        action="store_true",
+        help=(
+            "Verify eval infrastructure has no uncommitted changes before running."
+            " Required for LLM self-improvement loops to prevent test tampering."
+        ),
+    )
+    args = parser.parse_args()
+    if args.composition_name and not args.composition:
+        parser.error("--composition-name requires --composition")
+
+    try:
+        repo_root = _repo_root()
+    except subprocess.CalledProcessError:
+        print("[skill-eval] Not in a git repository — skipping evals", file=sys.stderr)
+        sys.exit(0)
+
+    # --locked: verify eval infrastructure integrity before running.
+    # Prevents LLM self-improvement agents from tampering with tests.
+    if args.locked:
+        if args.update_baselines:
+            print(
+                "[skill-eval] --locked blocks --update-baselines"
+                " (baseline writes are eval infrastructure changes)",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+
+        clean, modified = _verify_eval_integrity(repo_root)
+        if not clean:
+            print(
+                "[skill-eval] INTEGRITY CHECK FAILED — eval infrastructure modified:",
+                file=sys.stderr,
+            )
+            for f in modified:
+                print(f"  {f}", file=sys.stderr)
+            print(
+                "\nEval infrastructure must be clean when using --locked."
+                " Commit or revert changes to skill-eval/ before running.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+
+    try:
+        if args.all:
+            passed = _mode_all(repo_root)
+        elif args.update_baselines:
+            passed = _mode_update_baselines(repo_root)
+        elif args.coverage_check:
+            passed = _mode_coverage_check(repo_root)
+        elif args.composition:
+            passed = _mode_composition(Path(args.composition), repo_root, args.composition_name)
+        else:
+            passed = _mode_prepush(repo_root)
+    except SettingsError as exc:
+        print(f"[skill-eval] {exc}", file=sys.stderr)
+        sys.exit(2)
+
+    sys.exit(0 if passed else 1)
 
 
 if __name__ == "__main__":

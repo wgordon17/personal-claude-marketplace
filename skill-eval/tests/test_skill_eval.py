@@ -102,21 +102,6 @@ def tty_stdin():
         yield
 
 
-class TestDisabledCliMain:
-    """cli.main() was disabled in 6453cefb (PR #169) and exits 0 immediately."""
-
-    def test_cli_main_prints_disabled_and_exits_0(self, capsys):
-        from skill_eval import cli
-
-        with pytest.raises(SystemExit) as exc:
-            cli.main()
-
-        assert exc.value.code == 0
-        captured = capsys.readouterr()
-        assert "skill-eval is disabled." in captured.out
-
-
-@pytest.mark.skip(reason="cli.main() disabled in 6453cefb (PR #169)")
 class TestHookNoChangedSkills:
     """Pre-push and --all with no skills → exit 0."""
 
@@ -147,7 +132,6 @@ class TestHookNoChangedSkills:
         assert exc.value.code == 0
 
 
-@pytest.mark.skip(reason="cli.main() disabled in 6453cefb (PR #169)")
 class TestHookPassingBaseline:
     """_eval_skills returns True → exit 0."""
 
@@ -169,7 +153,6 @@ class TestHookPassingBaseline:
         assert exc.value.code == 0
 
 
-@pytest.mark.skip(reason="cli.main() disabled in 6453cefb (PR #169)")
 class TestHookRegression:
     """_eval_skills returns False → exit 1."""
 
@@ -191,7 +174,6 @@ class TestHookRegression:
         assert exc.value.code == 1
 
 
-@pytest.mark.skip(reason="cli.main() disabled in 6453cefb (PR #169)")
 class TestHookAllFlag:
     """--all dispatches to _mode_all, not _mode_prepush."""
 
@@ -211,7 +193,6 @@ class TestHookAllFlag:
         mock_prepush.assert_not_called()
 
 
-@pytest.mark.skip(reason="cli.main() disabled in 6453cefb (PR #169)")
 class TestHookPrePushDispatch:
     """No flags → dispatches to _mode_prepush."""
 
@@ -229,7 +210,6 @@ class TestHookPrePushDispatch:
         mock_pp.assert_called_once_with(tmp_path)
 
 
-@pytest.mark.skip(reason="cli.main() disabled in 6453cefb (PR #169)")
 class TestHookCoverageCheckDispatch:
     """--coverage-check dispatches to _mode_coverage_check, not _mode_prepush."""
 
@@ -377,6 +357,98 @@ class TestModeCoverageCheck:
             side_effect=subprocess.CalledProcessError(1, "git"),
         ):
             assert cli._mode_coverage_check(tmp_path) is True
+
+
+class TestHookCompositionDispatch:
+    """--composition dispatches to _mode_composition, not _mode_prepush."""
+
+    def test_composition_flag_calls_mode_composition(self, tmp_path, tty_stdin):
+        from skill_eval import cli
+
+        with (
+            patch.object(sys, "argv", ["hook", "--composition", "/some/path.json"]),
+            patch("skill_eval.cli._repo_root", return_value=tmp_path),
+            patch("skill_eval.cli._mode_composition", return_value=True) as mock_comp,
+            patch("skill_eval.cli._mode_prepush") as mock_prepush,
+            pytest.raises(SystemExit),
+        ):
+            cli.main()
+
+        mock_comp.assert_called_once_with(Path("/some/path.json"), tmp_path, None)
+        mock_prepush.assert_not_called()
+
+    def test_composition_name_flag_forwarded(self, tmp_path, tty_stdin):
+        from skill_eval import cli
+
+        with (
+            patch.object(
+                sys,
+                "argv",
+                ["hook", "--composition", "/p.json", "--composition-name", "my-comp"],
+            ),
+            patch("skill_eval.cli._repo_root", return_value=tmp_path),
+            patch("skill_eval.cli._mode_composition", return_value=True) as mock_comp,
+            pytest.raises(SystemExit),
+        ):
+            cli.main()
+
+        mock_comp.assert_called_once_with(Path("/p.json"), tmp_path, "my-comp")
+
+
+# ── Group 1d: CLI configuration errors and baseline model ───────────────────
+
+
+class TestCliConfiguration:
+    def test_missing_backend_exits_2_before_any_eval(self, tmp_path, monkeypatch, capsys):
+        from skill_eval import cli
+
+        monkeypatch.delenv("SKILL_EVAL_BACKEND")
+        with (
+            patch.object(sys, "argv", ["cli", "--all"]),
+            patch("skill_eval.cli._repo_root", return_value=tmp_path),
+            patch("skill_eval.cli._skill_dirs_with_test_cases", return_value=[tmp_path]),
+            patch("skill_eval.cli._deferred_imports") as imports,
+            pytest.raises(SystemExit) as exc,
+        ):
+            cli.main()
+
+        assert exc.value.code == 2
+        assert "SKILL_EVAL_BACKEND" in capsys.readouterr().err
+        imports.assert_not_called()
+
+    def test_coverage_check_needs_no_backend(self, tmp_path, monkeypatch):
+        from skill_eval import cli
+
+        monkeypatch.delenv("SKILL_EVAL_BACKEND")
+        with (
+            patch.object(sys, "argv", ["cli", "--coverage-check"]),
+            patch("skill_eval.cli._repo_root", return_value=tmp_path),
+            patch("skill_eval.cli._merge_base", return_value="abc"),
+            patch("skill_eval.cli._changed_files", return_value=[]),
+            pytest.raises(SystemExit) as exc,
+        ):
+            cli.main()
+
+        assert exc.value.code == 0
+
+    def test_composition_name_requires_composition(self):
+        from skill_eval import cli
+
+        with (
+            patch.object(sys, "argv", ["cli", "--composition-name", "x"]),
+            pytest.raises(SystemExit) as exc,
+        ):
+            cli.main()
+
+        assert exc.value.code == 2
+
+    def test_warns_only_when_baseline_model_differs(self, capsys):
+        from skill_eval.cli import _warn_on_baseline_model
+
+        _warn_on_baseline_model("claude-sonnet-4-6", ["quality-gate"])
+        assert capsys.readouterr().err == ""
+        _warn_on_baseline_model("claude-sonnet-5-5", ["quality-gate"])
+        assert "scored by claude-sonnet-4-6, not claude-sonnet-5-5" in capsys.readouterr().err
 
 
 # ── Group 2: load_eval_config ─────────────────────────────────────────────────
@@ -1064,41 +1136,35 @@ class TestNestedBaselinesFormat:
         assert result["quality-gate"]["anti_deferral"] == pytest.approx(0.85)
 
 
-# ── Group 12: Multi-trial averaging (VertexSonnetJudge) ───────────────────
+# ── Group 12: Multi-trial averaging (ClaudeJudge) ───────────────────
 
 
 class TestMultiTrialAveraging:
-    """Test multi-trial averaging logic in VertexSonnetJudge.generate().
+    """Test multi-trial averaging logic in ClaudeJudge.generate().
 
     These tests mock _single_generate to avoid real API calls, testing only
     the averaging and fallback logic.
     """
 
-    def _make_judge(self, k_samples=5, eval_temperature=0.7):
-        """Create a VertexSonnetJudge with mocked Vertex AI client."""
-        with (
-            patch("skill_eval.judge.anthropic.AnthropicVertex"),
-            patch("skill_eval.judge.instructor.from_anthropic"),
-        ):
-            from skill_eval.judge import VertexSonnetJudge
+    def _make_judge(self, k_samples=5):
+        """Create a ClaudeJudge with a mocked client."""
+        from skill_eval.judge import ClaudeJudge
+        from skill_eval.settings import EvalSettings
 
-            return VertexSonnetJudge(
-                k_samples=k_samples,
-                eval_temperature=eval_temperature,
-            )
+        with patch("skill_eval.judge._build_client"):
+            return ClaudeJudge(EvalSettings("anthropic", "claude-sonnet-4-6"), k_samples=k_samples)
 
-    def test_single_trial_uses_temp_0(self):
-        """k_samples=1 should call _single_generate with temperature=0."""
+    def test_single_trial_makes_one_call(self):
+        """k_samples=1 should call _single_generate once."""
         judge = self._make_judge(k_samples=1)
         mock_result = type("R", (), {"score": 7.0, "reason": "good"})()
         with patch.object(judge, "_single_generate", return_value=mock_result) as mock_sg:
             judge.generate("prompt", schema=type("S", (), {}))
             mock_sg.assert_called_once()
-            assert mock_sg.call_args[1]["temperature"] == 0
 
     def test_multi_trial_averages_scores(self):
         """k_samples=3 should average the scores from 3 calls."""
-        judge = self._make_judge(k_samples=3, eval_temperature=0.5)
+        judge = self._make_judge(k_samples=3)
 
         class FakeSchema:
             def __init__(self, score=0, reason=""):
@@ -1112,7 +1178,7 @@ class TestMultiTrialAveraging:
         ]
         call_count = {"n": 0}
 
-        def mock_single_gen(prompt, schema=None, temperature=0):
+        def mock_single_gen(prompt, schema=None):
             r = results[call_count["n"]]
             call_count["n"] += 1
             return r
@@ -1124,7 +1190,7 @@ class TestMultiTrialAveraging:
 
     def test_multi_trial_skips_failed_samples(self):
         """If some trials fail, average over the successful ones."""
-        judge = self._make_judge(k_samples=3, eval_temperature=0.5)
+        judge = self._make_judge(k_samples=3)
 
         class FakeSchema:
             def __init__(self, score=0, reason=""):
@@ -1133,7 +1199,7 @@ class TestMultiTrialAveraging:
 
         call_count = {"n": 0}
 
-        def mock_single_gen(prompt, schema=None, temperature=0):
+        def mock_single_gen(prompt, schema=None):
             call_count["n"] += 1
             if call_count["n"] == 2:
                 raise RuntimeError("API error")
@@ -1144,8 +1210,8 @@ class TestMultiTrialAveraging:
             assert result.score == pytest.approx(8.0)  # 2 successes, both 8.0
 
     def test_all_trials_fail_falls_back_to_single(self):
-        """If all K trials fail, fall back to single deterministic call."""
-        judge = self._make_judge(k_samples=3, eval_temperature=0.5)
+        """If all K trials fail, fall back to one more call."""
+        judge = self._make_judge(k_samples=3)
 
         class FakeSchema:
             def __init__(self, score=0, reason=""):
@@ -1154,9 +1220,9 @@ class TestMultiTrialAveraging:
 
         call_count = {"n": 0}
 
-        def mock_single_gen(prompt, schema=None, temperature=0):
+        def mock_single_gen(prompt, schema=None):
             call_count["n"] += 1
-            if temperature > 0:
+            if call_count["n"] <= 3:
                 raise RuntimeError("API error")
             return FakeSchema(score=5.0, reason="fallback")
 
@@ -1166,36 +1232,17 @@ class TestMultiTrialAveraging:
             assert result.reason == "fallback"
 
     def test_no_schema_always_single_shot(self):
-        """Skill execution (schema=None) should always use single call at temp=0."""
+        """Skill execution (schema=None) should always use a single call."""
         judge = self._make_judge(k_samples=5)
         with patch.object(judge, "_single_generate", return_value="output") as mock_sg:
             result = judge.generate("prompt", schema=None)
             assert result == "output"
             mock_sg.assert_called_once()
             assert mock_sg.call_args[1]["schema"] is None
-            assert mock_sg.call_args[1]["temperature"] == 0
-
-    def test_multi_trial_uses_eval_temperature(self):
-        """Multi-trial calls should use eval_temperature, not 0."""
-        judge = self._make_judge(k_samples=2, eval_temperature=0.7)
-
-        class FakeSchema:
-            def __init__(self, score=0, reason=""):
-                self.score = score
-                self.reason = reason
-
-        with patch.object(
-            judge,
-            "_single_generate",
-            return_value=FakeSchema(score=5.0, reason="r"),
-        ) as mock_sg:
-            judge.generate("prompt", schema=FakeSchema)
-            for call in mock_sg.call_args_list:
-                assert call[1]["temperature"] == 0.7
 
     def test_multi_trial_produces_continuous_scores(self):
         """With varied integer inputs, averaging should produce non-integer scores."""
-        judge = self._make_judge(k_samples=4, eval_temperature=0.5)
+        judge = self._make_judge(k_samples=4)
 
         class FakeSchema:
             def __init__(self, score=0, reason=""):
@@ -1205,7 +1252,7 @@ class TestMultiTrialAveraging:
         scores = [3.0, 5.0, 4.0, 6.0]
         call_count = {"n": 0}
 
-        def mock_single_gen(prompt, schema=None, temperature=0):
+        def mock_single_gen(prompt, schema=None):
             r = FakeSchema(score=scores[call_count["n"]], reason="r")
             call_count["n"] += 1
             return r
@@ -1215,47 +1262,6 @@ class TestMultiTrialAveraging:
             assert result.score == pytest.approx(4.5)  # (3+5+4+6)/4
             # 4.5 is not one of the 11 discrete values (0.0, 0.1, ..., 1.0)
             # demonstrating the continuous score benefit
-
-    def test_constructor_default_region_is_global(self):
-        """When CLOUD_ML_REGION is absent, AnthropicVertex is called with region='global'."""
-        import os
-
-        env = {k: v for k, v in os.environ.items() if k != "CLOUD_ML_REGION"}
-        env["ANTHROPIC_VERTEX_PROJECT_ID"] = "test-project"
-        with (
-            patch("skill_eval.judge.anthropic.AnthropicVertex") as mock_vertex,
-            patch("skill_eval.judge.instructor.from_anthropic"),
-            patch.dict("os.environ", env, clear=True),
-        ):
-            from skill_eval.judge import VertexSonnetJudge
-
-            VertexSonnetJudge()
-            mock_vertex.assert_called_once_with(
-                project_id="test-project",
-                region="global",
-                timeout=600.0,
-            )
-
-    def test_constructor_cloud_ml_region_override(self):
-        """When CLOUD_ML_REGION is set, AnthropicVertex receives that region."""
-        import os
-
-        env = {k: v for k, v in os.environ.items()}
-        env["CLOUD_ML_REGION"] = "us-central1"
-        env["ANTHROPIC_VERTEX_PROJECT_ID"] = "test-project"
-        with (
-            patch("skill_eval.judge.anthropic.AnthropicVertex") as mock_vertex,
-            patch("skill_eval.judge.instructor.from_anthropic"),
-            patch.dict("os.environ", env, clear=True),
-        ):
-            from skill_eval.judge import VertexSonnetJudge
-
-            VertexSonnetJudge()
-            mock_vertex.assert_called_once_with(
-                project_id="test-project",
-                region="us-central1",
-                timeout=600.0,
-            )
 
 
 # ── Group 13: Eval integrity guard (--locked) ─────────────────────────────
@@ -1308,7 +1314,6 @@ class TestVerifyEvalIntegrity:
         assert len(modified) == 2
 
 
-@pytest.mark.skip(reason="cli.main() disabled in 6453cefb (PR #169)")
 class TestLockedMode:
     """--locked flag blocks update-baselines and verifies integrity."""
 
@@ -2063,3 +2068,19 @@ class TestRunEvalInfraError:
             )
 
         assert result["infra_error"] is False
+
+
+# ── Group 28: Implementer judgment rubric ────────────────────────────────────
+
+
+class TestImplementerJudgmentRubric:
+    def test_implementer_judgment_registered(self):
+        from deepeval.test_case import LLMTestCaseParams
+        from skill_eval.rubrics import RUBRIC_REGISTRY
+
+        assert "implementer_judgment" in RUBRIC_REGISTRY
+        assert RUBRIC_REGISTRY["implementer_judgment"]["evaluation_params"] == [
+            LLMTestCaseParams.INPUT,
+            LLMTestCaseParams.ACTUAL_OUTPUT,
+            LLMTestCaseParams.EXPECTED_OUTPUT,
+        ]
