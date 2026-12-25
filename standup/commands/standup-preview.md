@@ -22,14 +22,13 @@ allowed-tools:
   - mcp__plugin_jira_mcp-atlassian-prod__getAccessibleAtlassianResources
   - mcp__plugin_jira_mcp-atlassian-prod__searchJiraIssuesUsingJql
   - mcp__plugin_jira_mcp-atlassian-prod__getJiraIssue
-  - mcp__plugin_jira_mcp-atlassian-prod__getTransitionsForJiraIssue
+  - mcp__plugin_jira_mcp-atlassian-prod__listJiraIssueTransitions
   - mcp__plugin_jira_mcp-atlassian-prod__lookupJiraAccountId
-  - mcp__plugin_jira_mcp-atlassian-prod__getJiraProjectIssueTypesMetadata
+  - mcp__plugin_jira_mcp-atlassian-prod__listJiraProjectIssueTypesMetadata
   - mcp__plugin_jira_mcp-atlassian-prod__getJiraIssueTypeMetaWithFields
-  - mcp__plugin_jira_mcp-atlassian-prod__getIssueLinkTypes
-  - mcp__plugin_jira_mcp-atlassian-prod__getVisibleJiraProjects
-  - mcp__plugin_jira_mcp-atlassian-prod__getJiraIssueRemoteIssueLinks
-  - mcp__plugin_jira_mcp-atlassian-prod__fetch
+  - mcp__plugin_jira_mcp-atlassian-prod__listJiraIssueLinkTypes
+  - mcp__plugin_jira_mcp-atlassian-prod__listJiraProjects
+  - mcp__plugin_jira_mcp-atlassian-prod__listJiraIssueRemoteIssueLinks
   - mcp__plugin_jira_mcp-atlassian-prod__search
 ---
 

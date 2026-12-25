@@ -118,7 +118,7 @@ Common orderings:
 - `description` — Issue description body
 - `comment` — Issue comments
 - `labels` — Issue labels (e.g., `OSAC`, `gori-ga`)
-- `component` — Components (not used in the OSAC project)
+- `component` — Components (required on every OSAC issue)
 - `text` — Searches both summary and description
 
 ### Links and Hierarchy
@@ -229,7 +229,7 @@ curl -s -u "USER@redhat.com:$JIRA_API_TOKEN" \
   | jq '.visibleFunctionNames | sort_by(.displayName) | .[].displayName'
 ```
 
-The MCP `fetch` tool cannot access this endpoint (ARI-based only). Use the REST API directly
+The plugin's MCP tools do not cover this endpoint. Use the REST API directly
 for periodic discovery.
 
 ## ScriptRunner Functions — NOT Available on Cloud

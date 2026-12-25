@@ -138,7 +138,7 @@ When creating an OSAC issue, always pass:
 - `summary`: from user input
 - `description`: from template
 - `contentFormat`: `"markdown"`
-- `assignee`: `{"id": "<account-id-from-bootstrap>"}` (self-assign)
+- `assignee`: `{"id": "<account-id-from-bootstrap>"}` (self-assign); omit it for an OSAC Bug meant to be unassigned
 - `parent`: the Epic key (e.g. `"OSAC-12345"`) when the work belongs under an epic
 - `fields`: the required fields above, as a list of `{"name": ..., "value": ...}` entries
 
@@ -148,7 +148,7 @@ than guessing.
 **Sprint:** only when the user asks. Find the team board's active sprint with
 `listJiraBoardSprints` (`boardId`, `state: "active"`), then either pass its numeric ID as
 `assignToSprint` on `createJiraIssue` or, for an existing issue, call `transitionJiraIssue`
-with `sprint: {"id": "<sprint-id>"}`.
+with `sprintId: "<sprint-id>"`.
 
 Before writing descriptions, read `[{skill_dir}/../../references/osac-conventions.md](../../references/osac-conventions.md)` for the appropriate template (Epic, Task, Story, or Bug). Read `[{skill_dir}/../../references/jira-formatting.md](../../references/jira-formatting.md)` to write markdown correctly.
 
@@ -158,10 +158,14 @@ structured template from `[{skill_dir}/../../references/osac-conventions.md](../
 Capabilities → Implementation Notes → optional Scope → optional Deliverables).
 
 **Post-create verification:** After every issue creation, call `getJiraIssue` with the new key.
-For OSAC, pass `view: "full"` and `fields: ["assignee", "components", "versions", "customfield_10001", "customfield_10840"]`;
-the default view leaves components and versions out.
-Check that the assignee is the one intended and that every required field is set. Fix any
-gap with `editJiraIssue` and check again. If the second check also fails, tell the user.
+For OSAC, pass `view: "full"` and `fields: ["assignee", "components", "versions", "<team-field-id>", "<severity-field-id>"]`,
+using the Team and Severity IDs that Custom Field Validation resolved this session (omit Severity
+unless it is a Bug). The default view leaves components and versions out.
+If a Bug meant to be unassigned came back with a default assignee, clear it with
+`editJiraIssue` and `fields: [{"name": "Assignee", "value": null}]`.
+Check that the assignee is the one intended and that every required field matches the
+requested value, not just that it is set (match Team by name or by its UUID in
+`osac-conventions.md`). Fix any gap or mismatch with `editJiraIssue` and check again. If the second check also fails, tell the user.
 
 ### Custom Field Validation (First CRUD Operation Each Session)
 
@@ -180,7 +184,7 @@ fields server-side. This prevents silently broken JQL queries from stale field I
 ### Updating Issues
 
 - **Field changes:** Use `editJiraIssue` with `fields` as a list of `{"name": ..., "value": ...}` entries. Values replace what is there: pass the full list for labels, components and other multi-value fields. Change the assignee with `assignee: {"id": ...}`.
-- **Status changes:** Call `listJiraIssueTransitions` to see the moves available now, then call `transitionJiraIssue` with `targetStatus: {"name": "In Progress"}` or `transition: {"id": ...}`
+- **Status changes:** Call `listJiraIssueTransitions` to see the moves available now, pick the one that leads to the wanted status, then call `transitionJiraIssue` with `transitionId: "<id>"`. `transitionName` is the transition's own name, which can differ from the status it leads to.
 - **Comments:** Use `addOrEditJiraIssueComment` with `issueIdOrKey` and `commentBody` (markdown by default). Omit `commentId` to add a comment; passing one replaces that comment's whole body.
 - **Time logging:** Use `addOrEditJiraIssueWorklog` with `issueIdOrKey`, `timeSpent` (e.g., `"2h"`, `"30m"`, `"1d"`), and an optional `comment`. OSAC does not use time tracking but the tool is available for other projects.
 - **Links:** Call `listJiraIssueLinkTypes` for the link type name, then `createJiraIssueLink` with `linkType`, `inwardIssue`, and `outwardIssue`. With `linkType: "Blocks"`, `inwardIssue` blocks `outwardIssue`.

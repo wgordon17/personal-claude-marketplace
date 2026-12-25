@@ -215,7 +215,7 @@ See `jira/references/jira-formatting.md` for markdown guidance.
 - **Custom field:** `customfield_10020` (use the custom field ID or `sprint in openSprints()` in JQL)
 - **Assignment:** find the board's active sprint with `listJiraBoardSprints` (`boardId`,
   `state: "active"`). Pass its numeric ID as `assignToSprint` on `createJiraIssue`, or call
-  `transitionJiraIssue` with `sprint: {"id": "<sprint-id>"}` for an existing issue. Omit for
+  `transitionJiraIssue` with `sprintId: "<sprint-id>"` for an existing issue. Omit for
   backlog items.
 
 ### Labels
@@ -256,7 +256,7 @@ resolves names, and a wrong value is rejected with the valid choices.
 | Severity | `{"name": "Severity", "value": {"name": "Moderate"}}`. Critical: major outage, data loss, or a core service down. Important: key functionality broken. Moderate: core functionality still works. Low: minor or cosmetic. Informational: not really a defect. |
 | Affects versions | `{"name": "Affects versions", "value": [{"name": "0.6"}]}`, the release where the bug was seen. `getJiraProjectVersions` lists them. File one bug per affected version. |
 
-If Team, Severity, or Affects versions is unclear, ask for it before creating the issue.
+If Team, Component, Severity, or Affects versions is unclear, ask for it before creating the issue.
 Do not guess, and do not copy the parent's Fix Version into Affects versions.
 
 **In Progress** issues need an assignee. **In Progress** Features and Epics also need a Fix Version.

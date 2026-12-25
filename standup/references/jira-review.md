@@ -9,7 +9,7 @@ This reference is executed by `/standup` Phase 4 and `/standup-preview` Phase D 
    - Call `getAccessibleAtlassianResources` and match the resource whose `url` corresponds to `collectors.jira.server` from `standup-tool config show` (or the `server` entry in `~/.config/.jira/.config.yml`, or the single accessible site if only one is returned) to capture `cloudId`.
 2. Log: `Using cloudId: <cloudId>, accountId: <accountId>`.
 3. If no accessible resource matches, stop Phase 4 MCP operations, record the issue for Failure Resolution, write `Jira review skipped: <reason>` to `<config_dir>/.jira-review-summary.txt`, and run `chmod 600 "<config_dir>/.jira-review-summary.txt"`.
-4. If an individual MCP call fails mid-review, note the failure for Failure Resolution and continue with the remaining items. Do not fall back to the `jira` CLI for issue inspection or updates (the only CLI fallback is `standup-tool backlog` when clearing a sprint field via MCP is rejected).
+4. If an individual MCP call fails mid-review, note the failure for Failure Resolution and continue with the remaining items. Do not fall back to the `jira` CLI for issue inspection or updates (the only CLI fallback is `standup-tool backlog` when moving an issue to the backlog via MCP is rejected).
 
 ## 2. Anti-Injection Boundary and Key Validation
 
@@ -66,17 +66,17 @@ Scan across git, PRs, Jira, Slack, email, calendar, memory, and conversations:
 - Open PRs whose linked Jira issue is not assigned to the user.
 - In-sprint tickets created by the user that have no assignee.
 - High WIP (>2 tickets `In Progress` simultaneously).
-- Tickets in `Code Review` whose PR has already merged (ready to close).
+- Tickets in `Code Review` whose PR has already merged (ready to close, except Bugs the user fixed, which need someone else to verify them).
 - Sprint items nearing sprint end with zero activity.
 - Assigned tickets not in the active sprint (carryover from a prior sprint).
 - Slack threads, calendar meetings, emails, or coding conversation sessions referencing a Jira key or shared topic whose decisions/blockers should be recorded on the ticket. If additional project background is needed, consult an org knowledge MCP tool, if one is available.
 
 ## 4. Grooming and Semantic Validation
 
-Call `getJiraIssue` with `responseContentFormat: "markdown"` for every ticket that is in-sprint, `In Progress`, or assigned to the user, plus up to the 10 most recent tickets created by the user in the last 30 days:
+Call `getJiraIssue` with `view: "evidence"` (the default view leaves out the parent and custom fields) for every ticket that is in-sprint, `In Progress`, or assigned to the user, plus up to the 10 most recent tickets created by the user in the last 30 days:
 
-- **PR-link verification:** For tickets in `Code Review`, call `getJiraIssueRemoteIssueLinks` and flag a missing link when a corresponding PR exists in `gh`.
-- **Metadata & status hygiene:** Check priority is set, parent/epic link is present where expected, `In Progress` tickets have activity within 7 days, merged PR tickets are closed, and in-sprint `To Do` items have an assignee.
+- **PR-link verification:** For tickets in `Code Review`, call `listJiraIssueRemoteIssueLinks` and flag a missing link when a corresponding PR exists in `gh`.
+- **Metadata & status hygiene:** Check priority is set, parent/epic link is present where expected, `In Progress` tickets have activity within 7 days, merged PR tickets are closed (except Bugs the user fixed), and in-sprint `To Do` items have an assignee.
 - **Semantic accuracy:**
   - Call `getJiraIssue` on the parent epic (when linked) to verify scope alignment.
   - Compare `In Progress` / `Code Review` ticket descriptions against the actual PR/branch diff so stale descriptions are updated.
@@ -86,19 +86,20 @@ Call `getJiraIssue` with `responseContentFormat: "markdown"` for every ticket th
 
 Present a summary table of assigned and in-sprint issues (plus the count of unassigned sprint items), then **call `AskUserQuestion` once per finding** (never batch multiple findings into one multi-select).
 
-Every write operation (`transitionJiraIssue`, `editJiraIssue`, `addCommentToJiraIssue`, `createJiraIssue`, or `standup-tool backlog`) requires **explicit user approval via `AskUserQuestion` showing the exact target issue key and exact field values / comment text / target status** before you invoke the tool:
+Every write operation (`transitionJiraIssue`, `editJiraIssue`, `addOrEditJiraIssueComment`, `createJiraIssue`, or `standup-tool backlog`) requires **explicit user approval via `AskUserQuestion` showing the exact target issue key and exact field values / comment text / target status** before you invoke the tool:
 
 - **Assign / Unassign:**
-  - Assign: `editJiraIssue` with `fields: {"assignee": {"accountId": "<accountId>"}}` (use `lookupJiraAccountId` when assigning to another team member).
-  - Unassign: `editJiraIssue` with `fields: {"assignee": null}`.
+  - Assign: `editJiraIssue` with `assignee: {"id": "<accountId>"}` (use `lookupJiraAccountId` when assigning to another team member).
+  - Unassign: `editJiraIssue` with `fields: [{"name": "Assignee", "value": null}]`, then call `getJiraIssue` to confirm it is unassigned.
 - **Closing sequence (mandatory order before closing any ticket):**
+  - Never offer to close a Bug whose fix the user authored. Someone else verifies and closes it; offer a comment asking for verification instead.
   1. Call `getJiraIssue` and check `fields.assignee.accountId`. If not assigned to the user, call `editJiraIssue` to assign it first.
-  2. Call `addCommentToJiraIssue` with `commentBody` and `contentFormat: "markdown"` (for example `"PR #47 merged on 2026-11-06. Closing."`).
-  3. Call `getTransitionsForJiraIssue` to inspect valid transitions from the current state, then call `transitionJiraIssue` with the discovered transition ID. Never guess status names or transition IDs.
+  2. Call `addOrEditJiraIssueComment` with `issueIdOrKey` and markdown `commentBody`, and no `commentId` (passing one overwrites that comment) (for example `"PR #47 merged on 2026-11-06. Closing."`).
+  3. Call `listJiraIssueTransitions` to inspect valid transitions from the current state, then call `transitionJiraIssue` with `transitionId: "<id>"`, using the discovered transition ID. Never guess status names or transition IDs.
 - **Sprint operations:**
-  - Discover active sprint: call `searchJiraIssuesUsingJql` with `project = <collectors.jira.project> AND sprint in openSprints()` and `fields: ["customfield_10020"]`. Filter the `customfield_10020` array for `state: "active"` and extract its integer `id`. If no active sprint exists, skip sprint mutations and note `"No active sprint found."`
-  - Add to sprint: `editJiraIssue` with `fields: {"customfield_10020": <sprint-id>}`.
-  - Remove from sprint (move to backlog): try `editJiraIssue` with `fields: {"customfield_10020": null}`. If Jira rejects clearing the sprint field and `jira` CLI is available, confirm with the user via `AskUserQuestion` and run:
+  - Discover active sprint: teams in one project can each run their own sprint, so read the target ticket's Team with `getJiraIssue` (`view: "evidence"`), then call `searchJiraIssuesUsingJql` with `project = <collectors.jira.project> AND "Team[Team]" = <team-id> AND sprint in openSprints()`, `fields: ["customfield_10020"]`, and `view: "evidence"`. Custom fields come back by name under `fields.customFields`; in the Sprint value, find the entries with `state: "active"` and take the numeric `id`. If the ticket has no Team, or the results hold more than one active sprint, show the sprint names and ask the user which one to use; do not pick one. If no active sprint exists, skip sprint mutations and note `"No active sprint found."`
+  - Add to sprint: `transitionJiraIssue` with `sprintId: "<sprint-id>"`.
+  - Remove from sprint (move to backlog): call `transitionJiraIssue` with the backlog input from its tool schema. If Jira rejects the move and `jira` CLI is available, confirm with the user via `AskUserQuestion` and run:
     ```bash
     uv run --frozen --directory "${CLAUDE_PLUGIN_ROOT}" standup-tool backlog <KEY>
     ```

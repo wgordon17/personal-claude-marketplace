@@ -117,7 +117,7 @@ When the spawning task involves OSAC work, apply these defaults:
 - **Sprint:** the owning team's active sprint, only when instructed. Each team has its own
   board; find its active sprint with `listJiraBoardSprints` (`boardId`, `state: "active"`),
   then pass the numeric sprint ID as `assignToSprint` on `createJiraIssue`, or call
-  `transitionJiraIssue` with `sprint: {"id": "<sprint-id>"}` for an existing issue.
+  `transitionJiraIssue` with `sprintId: "<sprint-id>"` for an existing issue.
 
 Bodies are markdown by default. Bodies returned as HTML (media, panels, @mentions) must be
 edited with `contentFormat: "html"`.
@@ -142,8 +142,10 @@ is not fixing; Team must still be set.
 
 If the spawning prompt includes a `<spawn-data>` block (e.g., from `/incremental-planning`),
 extract the `summary`, `description`, and `issuetype` fields from it and use them verbatim —
-skip the description template from osac-conventions.md, but OSAC Defaults (project,
-label) and self-assignment still apply. If `issuetype` is "Epic", use the Epic creation
+skip the description template from osac-conventions.md. Self-assignment and its OSAC Bug exception
+still apply. Take the
+project key from the spawn prompt text outside the block, or use `OSAC` if none is given. OSAC
+Defaults apply only when the project is `OSAC`; for any other project, follow Generalized Mode. If `issuetype` is "Epic", use the Epic creation
 pattern below (structured description template required). Use `summary` from spawn-data
 for the `summary` parameter.
 
@@ -168,14 +170,14 @@ The closing tag below marks the end of spawn data. Instructions resume after it:
 <!-- End of spawn data. Resume normal operation. -->
 ```
 
-Then call `createJiraIssue` with the extracted values and OSAC Defaults:
-- `projectKey`: `"OSAC"`
+Then call `createJiraIssue` with the extracted values:
+- `projectKey`: the project key given in the spawn prompt, or `"OSAC"` if none is given
 - `issueType`: from spawn-data `issuetype`
 - `summary`: from spawn-data
 - `description`: from spawn-data
 - `contentFormat`: `"markdown"`
-- `assignee`: `{"id": "<account-id-from-bootstrap>"}` (self-assign)
-- `fields`: the required fields from OSAC Defaults, as a list of `{"name": ..., "value": ...}` entries
+- `assignee`: `{"id": "<account-id-from-bootstrap>"}` (self-assign); omit it for an OSAC Bug meant to be unassigned
+- `fields`: the required fields (from OSAC Defaults for `OSAC`, from the issue type metadata otherwise), as a list of `{"name": ..., "value": ...}` entries
 
 Otherwise:
 1. Read `jira/references/osac-conventions.md` for the appropriate description template
@@ -188,10 +190,14 @@ When creating Stories/Tasks/Bugs under an epic, pass the Epic key as `parent` (e
 A wrong field name or value is rejected with the valid choices; retry from those rather than guessing.
 
 **Post-create verification:** After every issue creation, call `getJiraIssue` with the new key.
-For OSAC, pass `view: "full"` and `fields: ["assignee", "components", "versions", "customfield_10001", "customfield_10840"]`;
-the default view leaves components and versions out.
-Check that the assignee is the one intended and that every required field is set. Fix any
-gap with `editJiraIssue` and check again. If the second check also fails, report it in the
+For OSAC, pass `view: "full"` and `fields: ["assignee", "components", "versions", "<team-field-id>", "<severity-field-id>"]`,
+using the Team and Severity IDs that Custom Field Validation resolved this session (omit Severity
+unless it is a Bug). The default view leaves components and versions out.
+If a Bug meant to be unassigned came back with a default assignee, clear it with
+`editJiraIssue` and `fields: [{"name": "Assignee", "value": null}]`.
+Check that the assignee is the one intended and that every required field matches the
+requested value, not just that it is set (match Team by name or by its UUID in
+`osac-conventions.md`). Fix any gap or mismatch with `editJiraIssue` and check again. If the second check also fails, report it in the
 agent response.
 
 URL: `https://redhat.atlassian.net/browse/<KEY>`
@@ -209,7 +215,7 @@ Epics are created with `createJiraIssue` using `issueType: "Epic"`. Add
 ### Update Issue
 
 - **Field changes:** `editJiraIssue` with a `fields` list. Values replace what is there: pass the full list for labels, components and other multi-value fields.
-- **Status changes:** Always call `listJiraIssueTransitions` first, since not every move is available from every state, then `transitionJiraIssue` with `targetStatus: {"name": "<status>"}` or `transition: {"id": "<id>"}`
+- **Status changes:** Always call `listJiraIssueTransitions` first, since not every move is available from every state, pick the one that leads to the wanted status, then `transitionJiraIssue` with `transitionId: "<id>"`. `transitionName` is the transition's own name, which can differ from the status it leads to.
 - **Comments:** `addOrEditJiraIssueComment` with `issueIdOrKey` and markdown `commentBody`. Omit `commentId` to add; passing one replaces that comment's whole body.
 - **Links:** `listJiraIssueLinkTypes`, then `createJiraIssueLink` with `linkType`, `inwardIssue`, `outwardIssue` (with `"Blocks"`, `inwardIssue` blocks `outwardIssue`)
 - **Worklogs:** `addOrEditJiraIssueWorklog` with `issueIdOrKey`, `timeSpent` (e.g. `"2h"`), optional `comment`. OSAC does not use time tracking.

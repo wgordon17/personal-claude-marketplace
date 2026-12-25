@@ -47,9 +47,12 @@ UNASSIGNED_RULE_PHRASES = (
 )
 POST_CREATE_PHRASES = (
     "**Post-create verification:**",
-    "Check that the assignee is the one intended and that every required field is set",
+    "Check that the assignee is the one intended and that every required field matches the",
+    "requested value, not just that it is set",
 )
 SELF_ASSIGN_PARAM = '`assignee`: `{"id": "<account-id-from-bootstrap>"}`'
+JQL_REFERENCE = REPO_ROOT / "jira" / "references" / "jql-reference.md"
+ISSUE_TRACKING = REPO_ROOT / "code-quality/skills/incremental-planning/references/issue-tracking.md"
 JIRA_MCP_CONFIGS = (REPO_ROOT / "jira" / ".mcp.json", REPO_ROOT / "jira" / "mcp.json")
 JIRA_MCP_URL = "https://mcp.atlassian.com/v2/mcp?tools=all"
 JIRA_TOOL_PREFIX = "mcp__plugin_jira_mcp-atlassian-prod__"
@@ -197,6 +200,70 @@ class TestJiraPluginIntegrity:
             assert f"{JIRA_TOOL_PREFIX}{name}" not in content, (
                 f"{path} allows {name}, which can run any Atlassian operation"
             )
+
+    def test_no_v1_only_jira_tools_in_plugin_docs(self):
+        """Every plugin doc that uses the Jira plugin's server must use its v2 tool names."""
+        docs = [
+            p
+            for plugin in ("jira", "standup", "code-quality")
+            for p in (REPO_ROOT / plugin).rglob("*.md")
+            if not any(part.startswith(".") for part in p.relative_to(REPO_ROOT).parts)
+        ]
+        stale = [
+            f"{p.relative_to(REPO_ROOT)}: {name}"
+            for p in docs
+            for name in (*JIRA_V1_ONLY_TOOLS, f"{JIRA_TOOL_PREFIX}fetch", "MCP `fetch` tool")
+            if name in p.read_text()
+        ]
+        assert not stale, "v1-only Jira tools:\n" + "\n".join(stale)
+
+    def test_agent_spawn_data_create_uses_requested_project(self):
+        """Planning passes the approved project separately, so the agent must not assume OSAC."""
+        create = JIRA_AGENT.read_text().split("### Create Issue", 1)[1]
+        spawn_create = create.split("Then call `createJiraIssue`", 1)[1].split("Otherwise:", 1)[0]
+        assert '- `projectKey`: `"OSAC"`' not in spawn_create
+        assert "- `projectKey`: the project key given in the spawn prompt" in spawn_create
+
+    def test_planning_collects_osac_required_fields(self):
+        """The Jira agent refuses OSAC issues without these, so planning must pass them."""
+        content = ISSUE_TRACKING.read_text()
+        for field in ("Team", "Component", "Severity", "Affects versions"):
+            assert field in content, f"{ISSUE_TRACKING} does not collect {field}"
+
+    def test_jql_reference_does_not_call_components_unused(self):
+        """Component is a required OSAC field, so the JQL reference must not say otherwise."""
+        assert "Components (not used" not in JQL_REFERENCE.read_text()
+
+    def test_transition_calls_use_inputs_the_v2_server_accepts(self):
+        """v2 rejects transition, targetStatus and sprint: atlassian-mcp-server issue 306."""
+        docs = [
+            p
+            for plugin in ("jira", "standup")
+            for p in (REPO_ROOT / plugin).rglob("*.md")
+            if not any(part.startswith(".") for part in p.relative_to(REPO_ROOT).parts)
+        ]
+        rejected = re.compile(r"`(?:transition|targetStatus|sprint|board): ?[{\"]")
+        stale = [str(p.relative_to(REPO_ROOT)) for p in docs if rejected.search(p.read_text())]
+        assert not stale, f"Rejected transitionJiraIssue inputs in: {stale}"
+        for path in (JIRA_SKILL, JIRA_AGENT, REPO_ROOT / "standup/references/jira-review.md"):
+            content = path.read_text()
+            assert '`transitionId: "<id>"`' in content, path
+            assert "`sprintId: " in content, path
+
+    @pytest.mark.parametrize("path", (JIRA_SKILL, JIRA_AGENT), ids=lambda p: p.name)
+    def test_create_payload_honors_unassigned_bug_exception(self, path):
+        """The payload list must not order self-assignment for a Bug meant to be unassigned."""
+        lines = [ln for ln in path.read_text().splitlines() if SELF_ASSIGN_PARAM in ln]
+        assert len(lines) == 1
+        assert "omit it for an OSAC Bug meant to be unassigned" in lines[0]
+
+    @pytest.mark.parametrize("path", (JIRA_SKILL, JIRA_AGENT), ids=lambda p: p.name)
+    def test_post_create_verification_uses_resolved_field_ids(self, path):
+        """A remapped field must be read back by its new ID, not by the snapshot ID."""
+        verify = path.read_text().split("**Post-create verification:**", 1)[1].split("\n\n", 1)[0]
+        assert "customfield_" not in verify
+        assert '"<team-field-id>", "<severity-field-id>"' in verify
+        assert "Custom Field Validation" in verify
 
     def test_skill_and_agent_allow_the_same_jira_tools(self):
         """The interactive skill and the spawnable agent must expose the same Jira tools."""
