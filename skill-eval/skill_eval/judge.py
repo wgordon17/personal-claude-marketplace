@@ -26,6 +26,7 @@ from skill_eval.settings import (
     ANTHROPIC_URL,
     GATEWAY_PLACEHOLDER_KEY,
     EvalSettings,
+    WrongModelError,
     load_settings,
 )
 
@@ -38,10 +39,6 @@ _TIMEOUT_SECONDS = 600.0
 
 # Default for multi-trial averaging.
 _DEFAULT_K_SAMPLES = 5
-
-
-class WrongModelError(RuntimeError):
-    """A model other than the configured one answered."""
 
 
 class _Ping(BaseModel):

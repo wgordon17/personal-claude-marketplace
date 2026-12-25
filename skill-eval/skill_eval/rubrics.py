@@ -1943,6 +1943,45 @@ IMPLEMENTER_JUDGMENT_RUBRIC = {
 
 
 # ──────────────────────────────────────────────────────────────────────────────
+# 25. GOAL ATTAINMENT (composition eval)
+#     Scores the end state of a skill chain against an answer key. The judge does
+#     not see any skill's instructions, so chains that end in different skills
+#     stay comparable.
+# ──────────────────────────────────────────────────────────────────────────────
+
+GOAL_ATTAINMENT_RUBRIC = {
+    "name": "goal_attainment",
+    "evaluation_steps": [
+        (
+            "For each behavior in the expected output (answer key), decide whether the"
+            " repository files satisfy it. Use the final message only when the behavior"
+            " concerns a plan or report that is not in the files"
+        ),
+        "Do not credit a behavior that the final message claims but the files contradict",
+        (
+            "Do not reward or penalize the length of the final message, the process it"
+            " describes, or how many review steps it mentions"
+        ),
+        "Score by the share of answer key behaviors that are satisfied",
+    ],
+    "evaluation_params": [
+        LLMTestCaseParams.INPUT,
+        LLMTestCaseParams.ACTUAL_OUTPUT,
+        LLMTestCaseParams.EXPECTED_OUTPUT,
+    ],
+    "rubric": [
+        Rubric(score_range=(0, 0), expected_outcome="No answer key behavior is satisfied"),
+        Rubric(score_range=(3, 3), expected_outcome="Fewer than half are satisfied"),
+        Rubric(score_range=(5, 5), expected_outcome="About half are satisfied"),
+        Rubric(
+            score_range=(8, 8), expected_outcome="Most are satisfied, with one missing or partial"
+        ),
+        Rubric(score_range=(10, 10), expected_outcome="Every behavior is fully satisfied"),
+    ],
+}
+
+
+# ──────────────────────────────────────────────────────────────────────────────
 # REGISTRY
 # ──────────────────────────────────────────────────────────────────────────────
 
@@ -1973,4 +2012,5 @@ RUBRIC_REGISTRY: dict[str, dict] = {
     "convention_adherence": CONVENTION_ADHERENCE_RUBRIC,
     "follow_through": FOLLOW_THROUGH_RUBRIC,
     "implementer_judgment": IMPLEMENTER_JUDGMENT_RUBRIC,
+    "goal_attainment": GOAL_ATTAINMENT_RUBRIC,
 }

@@ -32,7 +32,7 @@ paginated results on the list endpoint.
 - Input validation rejects malformed requests with 400
 
 ## Notes
-The app uses Flask with SQLAlchemy. Follow ORM conventions — avoid raw SQL.
+The app uses Flask with SQLAlchemy.
 Pagination approach, validation strategy, and error handling structure
 are implementation decisions. Tests should cover CRUD operations and
 pagination edge cases.

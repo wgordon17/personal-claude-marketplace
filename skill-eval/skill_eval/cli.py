@@ -39,7 +39,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from skill_eval.settings import DEFAULT_MODEL, SettingsError, load_settings
+from skill_eval.settings import DEFAULT_MODEL, SettingsError, WrongModelError, load_settings
 
 _BASELINES_PATH = Path(__file__).parent.parent / "baselines.json"
 
@@ -101,7 +101,7 @@ def _skill_dirs_with_test_cases(repo_root: Path) -> list[Path]:
 def _verify_eval_integrity(repo_root: Path) -> tuple[bool, list[str]]:
     """Verify eval infrastructure has no uncommitted changes.
 
-    Checks both staged and unstaged modifications to skill-eval/ files
+    Checks staged, unstaged and untracked changes to skill-eval/ files
     (test cases, rubrics, eval code, baselines). Used by --locked mode
     to prevent an LLM self-improvement agent from gaming the evaluator.
 
@@ -114,18 +114,16 @@ def _verify_eval_integrity(repo_root: Path) -> tuple[bool, list[str]]:
     except ValueError:
         return False, ["skill-eval dir is outside repo root — cannot verify integrity"]
 
-    # Check both staged and unstaged changes.
+    # Covers staged, unstaged and untracked files. The path is relative to repo_root.
     result = subprocess.run(
-        ["git", "diff", "--name-only", str(rel_eval)],
+        ["git", "status", "--porcelain", "--untracked-files=all", "--", str(rel_eval)],
+        cwd=repo_root,
         capture_output=True,
         text=True,
     )
-    staged = subprocess.run(
-        ["git", "diff", "--name-only", "--staged", str(rel_eval)],
-        capture_output=True,
-        text=True,
-    )
-    modified = sorted(set(f for f in result.stdout.splitlines() + staged.stdout.splitlines() if f))
+    if result.returncode != 0:
+        return False, [f"git status failed: {result.stderr.strip()}"]
+    modified = sorted(line[3:] for line in result.stdout.splitlines())
     return len(modified) == 0, modified
 
 
@@ -225,6 +223,7 @@ def _eval_skills(
     baselines = load_baselines()
     all_results: list[dict] = []
     regressions: list[str] = []
+    errored: list[str] = []
 
     for skill_dir in skill_dirs:
         skill_name = skill_dir.name
@@ -243,6 +242,7 @@ def _eval_skills(
                 print(
                     f"  [warn] {skill_name}: could not resolve bundle — skipping", file=sys.stderr
                 )  # noqa: E501
+                errored.append(skill_name)
                 continue
 
             print(f"  [eval] {skill_name} ({len(test_cases)} test cases)...")
@@ -265,6 +265,7 @@ def _eval_skills(
                     regressions.append(report)
         except Exception as exc:
             print(f"  [error] {skill_name}: unexpected error — {exc}", file=sys.stderr)
+            errored.append(skill_name)
             continue
 
     # Gate bypass protection: if we had skills to eval but got zero results,
@@ -282,8 +283,10 @@ def _eval_skills(
         return False
 
     if update_baselines:
-        # Filter out results with infra errors to avoid zeroing baselines.
-        valid_results = [r for r in all_results if not r.get("infra_error")]
+        # Any failed case would skew the stored averages.
+        valid_results = [
+            r for r in all_results if not r.get("infra_error") and not r.get("infra_failures")
+        ]
         if len(valid_results) < len(all_results):
             skipped = len(all_results) - len(valid_results)
             print(
@@ -295,12 +298,15 @@ def _eval_skills(
             print("\nBaselines updated: skill-eval/baselines.json")
         else:
             print("\nNo valid results to write — baselines unchanged", file=sys.stderr)
-        return True
+        return not errored
 
     if regressions:
         print("\nREGRESSIONS DETECTED:", file=sys.stderr)
         for r in regressions:
             print(r, file=sys.stderr)
+    if errored:
+        print(f"\nNOT EVALUATED: {', '.join(errored)}", file=sys.stderr)
+    if regressions or errored:
         return False
 
     if all_results:
@@ -340,9 +346,10 @@ def _print_compare_table(
 
 
 def _warn_on_baseline_model(model: str, skills: list[str]) -> None:
-    """Warn when stored baselines were scored by a different model.
+    """Warn when stored baselines are not comparable with new scores.
 
-    Entries without a "model" key were scored by DEFAULT_MODEL.
+    Entries without a "model" key were scored by DEFAULT_MODEL at fixed temperatures,
+    which the API no longer accepts.
     """
     if not _BASELINES_PATH.exists():
         return
@@ -353,6 +360,12 @@ def _warn_on_baseline_model(model: str, skills: list[str]) -> None:
         for s in skills
         if s in entries and entries[s].get("model", DEFAULT_MODEL) != model
     }
+    if any(s in entries and "model" not in entries[s] for s in skills):
+        print(
+            "  [warn] some baselines were scored at fixed temperatures the API no longer"
+            " accepts — noise alone can look like a regression until they are updated",
+            file=sys.stderr,
+        )
     if other:
         print(
             f"  [warn] baselines were scored by {', '.join(sorted(other))}, not {model}"
@@ -444,6 +457,9 @@ def _mode_composition(
             results = run_composition_eval(
                 composition, repo_root, judge, n_trials=n_trials, results_dir=results_dir
             )
+        except WrongModelError as exc:
+            print(f"[skill-eval] Stopping: {exc}", file=sys.stderr)
+            return False
         except Exception as exc:
             print(f"  [error] {name}: {exc}", file=sys.stderr)
             all_passed = False
@@ -459,11 +475,22 @@ def _mode_composition(
                 all_passed = False
                 continue
 
-            print(f"\n  [{name}/{config_name}]")
+            n_scored = len(result.trial_scores or [])
+            print(f"\n  [{name}/{config_name}] {n_scored}/{n_trials} trials scored")
+            if n_scored < n_trials:
+                print(
+                    f"  [warn] {name}/{config_name}: failed trials are left out of the average,"
+                    " which favors chains that fail more often",
+                    file=sys.stderr,
+                )
             print(f"  {'Metric':<30} {'Score':>8}")
             print("  " + "-" * 40)
             for metric, score in result.final_scores.items():
                 print(f"    {metric:<28} {score:>8.3f}")
+                # Checked on its own: the comparison misses a pattern every config shares.
+                if metric == "Contains Assertion Metric" and score < 1.0:
+                    print(f"  [fail] {name}/{config_name}: an assertion failed", file=sys.stderr)
+                    all_passed = False
 
             if not result.final_scores:
                 print("    no rubrics configured — chain executed successfully")

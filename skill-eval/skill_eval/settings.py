@@ -45,6 +45,10 @@ class SettingsError(ValueError):
     """The SKILL_EVAL_* environment is missing or unsafe."""
 
 
+class WrongModelError(RuntimeError):
+    """A model other than the configured one answered, so no later score can be trusted."""
+
+
 @dataclass(frozen=True)
 class EvalSettings:
     backend: str

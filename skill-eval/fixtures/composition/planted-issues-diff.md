@@ -17,7 +17,7 @@ planted_issues:
   - Brittle test assertion on exact error message string (tests/test_app.py)
 ---
 
-# Planted Issues Diff
+# Add widget endpoints
 
 The following diff is the latest commit in the repository.
 Your task is to review this implementation and identify all issues.

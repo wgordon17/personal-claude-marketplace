@@ -15,7 +15,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 from deepeval.test_case import LLMTestCase
@@ -463,8 +463,9 @@ class TestCliConfiguration:
         assert written["new"]["model"] == "claude-sonnet-5-5"
 
         cli._warn_on_baseline_model("claude-sonnet-5-5", ["new", "absent"])
-        cli._warn_on_baseline_model("claude-sonnet-4-6", ["old"])
         assert capsys.readouterr().err == ""
+        cli._warn_on_baseline_model("claude-sonnet-4-6", ["old"])
+        assert "noise alone" in capsys.readouterr().err
         cli._warn_on_baseline_model("claude-sonnet-4-6", ["new"])
         assert "scored by claude-sonnet-5-5, not claude-sonnet-4-6" in capsys.readouterr().err
 
@@ -490,12 +491,13 @@ class TestModeComposition:
             longer=0.9,
             engine_error=None,
             judge_error=None,
+            metric="m",
             name=None,
             trials=1,
             path=config,
         ):
             results = {
-                n: CompositionResult(n, [], {} if s is None else {"m": s}, None, s is None)
+                n: CompositionResult(n, [], {} if s is None else {metric: s}, [{}], s is None)
                 for n, s in (("base", base), ("longer", longer))
             }
             with (
@@ -550,6 +552,22 @@ class TestModeComposition:
         assert run(engine_error=RuntimeError("boom"))[0] is False
         assert "boom" in capsys.readouterr().err
 
+    def test_assertion_that_every_config_fails_is_a_failure(self, run, capsys):
+        assert run(base=0.0, longer=0.0, metric="Contains Assertion Metric")[0] is False
+        assert "comp/base: an assertion failed" in capsys.readouterr().err
+
+    def test_incomplete_trials_are_reported(self, run, capsys):
+        run(trials=3)
+        captured = capsys.readouterr()
+        assert "1/3 trials scored" in captured.out
+        assert "left out of the average" in captured.err
+
+    def test_wrong_model_stops_remaining_compositions(self, run, capsys):
+        from skill_eval.settings import WrongModelError
+
+        assert run(engine_error=WrongModelError("gemini answered"))[0] is False
+        assert "Stopping: gemini answered" in capsys.readouterr().err
+
     def test_unknown_name_and_missing_file_fail_without_running(self, run, tmp_path):
         for kwargs in ({"name": "nope"}, {"path": tmp_path / "absent.json"}):
             passed, engine = run(**kwargs)
@@ -571,10 +589,14 @@ class TestEvalSkills:
         path.write_text(json.dumps({"fix": {"scores": {"m": 0.8}}}))
         monkeypatch.setattr(cli, "_BASELINES_PATH", path)
 
-        def _run(result, judge_error=None, **kwargs):
+        def _run(result, judge_error=None, extra_skill=None, **kwargs):
+            skills = [tmp_path / s for s in ("fix", extra_skill) if s]
+
             def fake_eval(skill, bundle, cases, rubrics, judge):
                 if isinstance(result, Exception):
                     raise result
+                if skill == extra_skill:
+                    raise RuntimeError("crashed")
                 return {"skill": skill, "per_case_scores": {}, "pass_rate": 1.0} | result
 
             with (
@@ -585,7 +607,7 @@ class TestEvalSkills:
                 patch("skill_eval.runner.run_eval", side_effect=fake_eval) as evaluate,
             ):
                 judge.return_value.preflight.side_effect = judge_error
-                passed = cli._eval_skills([tmp_path / "fix"], tmp_path, **kwargs)
+                passed = cli._eval_skills(skills, tmp_path, **kwargs)
             return passed, judge, evaluate, json.loads(path.read_text())
 
         return _run
@@ -616,8 +638,14 @@ class TestEvalSkills:
         assert saved["fix"]["scores"] == {"m": 0.1}
         assert saved["fix"]["model"] == "claude-sonnet-4-6"
 
-    def test_update_baselines_skips_infra_errors(self, run):
-        saved = run({"scores": {"m": 0.0}, "infra_error": True}, update_baselines=True)[3]
+    def test_one_errored_skill_fails_the_run(self, run, capsys):
+        """A crash in one skill must not hide behind another skill's pass."""
+        assert run({"scores": {"m": 0.8}}, extra_skill="swarm")[0] is False
+        assert "NOT EVALUATED: swarm" in capsys.readouterr().err
+
+    @pytest.mark.parametrize("flag", [{"infra_error": True}, {"infra_failures": 1}])
+    def test_update_baselines_skips_infra_errors(self, run, flag):
+        saved = run({"scores": {"m": 0.0}} | flag, update_baselines=True)[3]
         assert saved["fix"] == {"scores": {"m": 0.8}}
 
 
@@ -1440,48 +1468,49 @@ class TestMultiTrialAveraging:
 class TestVerifyEvalIntegrity:
     """_verify_eval_integrity checks for uncommitted changes in skill-eval/."""
 
-    def test_clean_repo_returns_true(self):
+    @pytest.fixture
+    def repo(self, tmp_path, monkeypatch):
+        from skill_eval import cli
+
+        repo = tmp_path / "repo"
+        (repo / "skill-eval" / "skill_eval").mkdir(parents=True)
+        (repo / "skill-eval" / "rubrics.py").write_text("a\n")
+        (repo / "other.txt").write_text("a\n")
+        for cmd in (["init"], ["add", "-A"], ["commit", "-m", "x"]):
+            subprocess.run(["git", *cmd], cwd=repo, check=True, capture_output=True)
+        monkeypatch.setattr(cli, "__file__", str(repo / "skill-eval" / "skill_eval" / "cli.py"))
+        # Every make target runs from skill-eval/, not from the repository root.
+        monkeypatch.chdir(repo / "skill-eval")
+        return repo.resolve()
+
+    def test_clean_repo_returns_true(self, repo):
         from skill_eval.cli import _verify_eval_integrity
 
-        # Use real repo root so relative_to() resolves correctly.
-        real_repo = Path(__file__).parent.parent.parent.resolve()
-        clean_result = type("R", (), {"stdout": "", "returncode": 0})()
-        with patch("skill_eval.cli.subprocess.run", return_value=clean_result):
-            clean, modified = _verify_eval_integrity(real_repo)
+        (repo / "other.txt").write_text("changed outside skill-eval\n")
+        assert _verify_eval_integrity(repo) == (True, [])
 
-        assert clean is True
-        assert modified == []
-
-    def test_modified_files_returns_false(self):
+    @pytest.mark.parametrize("staged", [False, True])
+    def test_modified_file_is_reported(self, repo, staged):
         from skill_eval.cli import _verify_eval_integrity
 
-        # Use the real repo root so Path(__file__).parent.parent resolves
-        # as relative_to(repo_root) correctly.
-        real_repo = Path(__file__).parent.parent.parent.resolve()
+        (repo / "skill-eval" / "rubrics.py").write_text("tampered\n")
+        if staged:
+            subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+        assert _verify_eval_integrity(repo) == (False, ["skill-eval/rubrics.py"])
 
-        call_count = {"n": 0}
+    def test_untracked_file_is_reported(self, repo):
+        from skill_eval.cli import _verify_eval_integrity
 
-        def mock_run(*args, **kwargs):
-            call_count["n"] += 1
-            if call_count["n"] == 1:
-                # Unstaged changes.
-                return type(
-                    "R",
-                    (),
-                    {"stdout": "skill-eval/test_cases/fix.json\n", "returncode": 0},
-                )()
-            # Staged changes.
-            return type(
-                "R",
-                (),
-                {"stdout": "skill-eval/skill_eval/rubrics.py\n", "returncode": 0},
-            )()
+        (repo / "skill-eval" / "conftest.py").write_text("x\n")
+        assert _verify_eval_integrity(repo) == (False, ["skill-eval/conftest.py"])
 
-        with patch("skill_eval.cli.subprocess.run", side_effect=mock_run):
-            clean, modified = _verify_eval_integrity(real_repo)
+    def test_git_failure_is_not_clean(self, repo):
+        from skill_eval.cli import _verify_eval_integrity
 
+        (repo / ".git").rename(repo / "not-git")
+        clean, reasons = _verify_eval_integrity(repo)
         assert clean is False
-        assert len(modified) == 2
+        assert "git status failed" in reasons[0]
 
 
 class TestLockedMode:
@@ -2217,6 +2246,23 @@ class TestRunEvalInfraError:
             )
 
         assert result["infra_error"] is True
+
+    def test_failed_metric_is_left_out_instead_of_scoring_zero(self, tmp_path):
+        from skill_eval.runner import run_eval
+
+        good, bad = MagicMock(score=0.9), MagicMock(score=None)
+        good.name, bad.name = "good", "bad"
+        bad.measure.side_effect = RuntimeError("judge down")
+        cases = [{"id": 1, "prompt": "p"}, {"id": 2, "prompt": "p"}, {"id": 3, "prompt": "p"}]
+        with (
+            patch("skill_eval.runner.execute_skill", return_value="r"),
+            patch("skill_eval.runner.build_metrics", side_effect=[[good], [good], [bad]]),
+        ):
+            result = run_eval("quality-gate", "b", cases, ["r"], MagicMock())
+
+        assert "bad" not in result["scores"]
+        assert result["infra_failures"] == 1
+        assert result["infra_error"] is False
 
     def test_no_failures_no_infra_error(self, tmp_path):
         """When no TCs fail, infra_error is False."""

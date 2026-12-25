@@ -11,7 +11,7 @@ coverage check.
 | `make eval-changed` | Skills changed since `origin/main` |
 | `make eval` | Every skill with test cases |
 | `make eval-update-baselines` | Every skill, then writes `baselines.json` |
-| `make eval-composition NAME=<composition> TRIALS=<n>` | One skill-chain comparison, averaged over `n` runs. Omit `NAME` for all of them; `TRIALS` defaults to 1 |
+| `make eval-composition NAME=<composition> TRIALS=<n>` | One skill-chain comparison, averaged over the trials that succeed. Omit `NAME` for all of them; `TRIALS` defaults to 1 |
 | `make eval-coverage-check` | Lists changed skills without updated test cases (no model calls) |
 | `make test-skill-eval` | The unit tests (no model calls) |
 
@@ -28,8 +28,14 @@ There is no default, so nothing is billed until you pick one.
 
 `anthropic` also needs `ANTHROPIC_API_KEY`, and `vertex` needs `ANTHROPIC_VERTEX_PROJECT_ID`.
 
-The stored baselines were scored by `claude-sonnet-4-6`. Another model prints a warning, because a
+The stored baselines and the 0.15 regression threshold date from when `claude-sonnet-4-6` ran at
+fixed temperatures, which the API no longer accepts. Until `make eval-update-baselines` has recorded
+new ones, noise alone can look like a regression. Another model also prints a warning, because a
 score change may then come from the model and not from the skill.
+
+An `ANTHROPIC_API_KEY` or Vertex project in the `env` block of your Claude `settings.json` overrides
+the one in your shell for chain steps, so with the `anthropic` and `vertex` backends the steps could
+bill a different account than the judge. The gateway backend is not affected.
 
 ### Local gateway
 
@@ -47,7 +53,7 @@ stops with an error instead. The judge also rejects an answer that names a diffe
 `test_cases/composition.json` runs one fixture through several skill chains and compares the final
 results, to show whether chaining skills makes them worse. The rubrics score the last step's message
 together with the files left in the trial repository. The `contains:` and `not-contains:` assertions
-check only the files.
+check only the files, and a failed assertion fails the run even when every chain shares it.
 
 **The scores are not calibrated yet.** Nobody has confirmed that `implementer_judgment` separates a
 terse plan from an over-specified one, or that every skill works fully under `claude --print`. Treat
