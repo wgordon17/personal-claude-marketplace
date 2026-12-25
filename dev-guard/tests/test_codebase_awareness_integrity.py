@@ -10,11 +10,14 @@ Verifies that:
    reference paths, handoff rules, and exclusions.
 4. All 3 manifests agree on code-quality's version (>= 3.39.0).
 
-These are static structural tests — no LLM calls, no subprocess execution.
+These are structural tests — no LLM calls; subprocess execution is limited to git.
 """
 
 import json
+import os
 import re
+import shlex
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -146,8 +149,8 @@ class TestSharedReferenceIntegrity:
             "Creation Gatekeeper",
             "in-memory only",
             "never create a memory directory",
-            "git rev-parse HEAD:.",
-            "{merge_base}:.",
+            "git rev-parse 'HEAD^{tree}'",
+            "{merge_base}^{tree}",
             "^[0-9a-f]{40,64}$",
             "72h",
             "test ! -L",
@@ -184,6 +187,38 @@ class TestSharedReferenceIntegrity:
         missing_idx = freshness.index("→ `MISSING`")
         assert unsafe_idx < missing_idx, "UNSAFE check must precede MISSING check."
         assert "refuse BOTH reading AND persisting" in freshness
+
+    def test_documented_tree_hash_commands_run(self, tmp_path: Path):
+        match = re.search(
+            r"Compute tree hash with `(git rev-parse [^`]+)` "
+            r"\(never commit SHA; in `pr-review`, compare against `([^`]+)`\)",
+            AUDIT_PREREQ.read_text(),
+        )
+        assert match is not None, "Missing documented tree hash commands."
+        head_command, merge_base_rev = match.groups()
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        env |= {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+        subdir = tmp_path / "sub"
+        subdir.mkdir()
+        (subdir / "file.txt").write_text("content\n")
+
+        def run(*args: str) -> str:
+            return subprocess.run(
+                args, cwd=subdir, env=env, check=True, capture_output=True, text=True
+            ).stdout.strip()
+
+        run("git", "init", "-q", str(tmp_path))
+        run("git", "add", "file.txt")
+        root_tree = run("git", "write-tree")
+        run(
+            *("git", "-c", "user.name=t", "-c", "user.email=t@example.com"),
+            *("commit", "-q", "-m", "init"),
+        )
+        head_sha = run("git", "rev-parse", "HEAD")
+        assert run(*shlex.split(head_command)) == root_tree
+        assert (
+            run("git", "rev-parse", merge_base_rev.replace("{merge_base}", head_sha)) == root_tree
+        )
 
     def test_index_soft_dependency_precedes_structural_coverage(self):
         content = AUDIT_PREREQ.read_text()
