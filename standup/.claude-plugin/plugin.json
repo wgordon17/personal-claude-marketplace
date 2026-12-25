@@ -1,7 +1,7 @@
 {
   "name": "standup",
   "description": "Daily standup digest from git, PRs, Jira, Slack, Google Workspace, and project memory, with config-driven collectors and a Slack-ready draft",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "author": {
     "name": "wgordon17"
   }

@@ -28,12 +28,12 @@ In practice, most OSAC work uses the Epic → Story/Task/Bug levels.
 - **Weakness** — Product Security: known security weaknesses for remediation tracking
 - **Vulnerability** — Product Security: CVE-based vulnerabilities from manifest data
 
-**Epic Link:** Stories, Tasks, and Bugs are linked to their parent Epic via `customfield_10014` (Epic Link) set to the parent epic key in `createJiraIssue` `additional_fields`.
+**Epic Link:** Stories, Tasks, and Bugs are linked to their parent Epic by passing the epic key as `parent` to `createJiraIssue`.
 
 ## Status Workflows
 
 All issue types in OSAC share a single simplified workflow (verified 2026-05-05 via
-`getTransitionsForJiraIssue` on OSAC-354, OSAC-2, OSAC-75):
+transition lookups on OSAC-354, OSAC-2, OSAC-75):
 
 ```
 New → Refinement → In Progress → Closed
@@ -57,7 +57,7 @@ statusCategory = "In Progress"
 statusCategory = Done
 ```
 
-Use `getTransitionsForJiraIssue` to discover valid transitions before calling `transitionJiraIssue`.
+Use `listJiraIssueTransitions` to discover valid transitions before calling `transitionJiraIssue`.
 
 ## Description Templates
 
@@ -209,13 +209,14 @@ See `jira/references/jira-formatting.md` for markdown guidance.
 
 ### Sprint
 
-- **Naming pattern:** `OSAC Sprint <N>` (sequential integers, e.g., `OSAC Sprint 42`)
-- **Board ID:** 4269
-- **Custom field:** `customfield_10020` (alias `sprint` may work in `fields` arrays; use the custom field ID in JQL for reliability)
-- **Assignment:** Sprint is not available at create time. Assign post-creation via
-  `editJiraIssue` with `fields: {"customfield_10020": <sprint-id>}` (raw integer).
-  Discover sprint IDs by querying `sprint in openSprints()` and reading `customfield_10020`
-  from the results. Omit for backlog items.
+- **Naming pattern:** each team has its own board and sprint names, e.g. `Storage-2612` on
+  board 15735 or `VMaaS Sprint 6` on board 15652. Read the active sprint from one of the
+  team's issues.
+- **Custom field:** `customfield_10020` (use the custom field ID or `sprint in openSprints()` in JQL)
+- **Assignment:** find the board's active sprint with `listJiraBoardSprints` (`boardId`,
+  `state: "active"`). Pass its numeric ID as `assignToSprint` on `createJiraIssue`, or call
+  `transitionJiraIssue` with `sprintId: "<sprint-id>"` for an existing issue. Omit for
+  backlog items.
 
 ### Labels
 
@@ -234,23 +235,67 @@ the `OSAC` label; the rest were unlabeled or used unrelated labels (`jira-autofi
 `e2e-demo`, `bootstrap`, `jira-triage-not-fixable`). The `OSAC` label is not a required
 convention for issue creation.
 
+### Required Fields
+
+Jira's create screen does not enforce these, but the team does (verified 2026-12-14).
+Set them through the `fields` list on `createJiraIssue` or `editJiraIssue`; the server
+resolves names, and a wrong value is rejected with the valid choices.
+
+**Every issue:**
+
+| Field | How to set it |
+|-------|---------------|
+| Team | `{"name": "Team", "value": {"name": "OSAC-Storage"}}`, using a team name from the table below |
+| Component | `{"name": "Components", "value": [{"name": "Storage"}]}`, the same as the parent Feature's. `listJiraProjectComponents` lists them. |
+| Parent | The Epic the work belongs to, if it is still open, as the `parent` input |
+
+**Bugs also need:**
+
+| Field | How to set it |
+|-------|---------------|
+| Severity | `{"name": "Severity", "value": {"name": "Moderate"}}`. Critical: major outage, data loss, or a core service down. Important: key functionality broken. Moderate: core functionality still works. Low: minor or cosmetic. Informational: not really a defect. |
+| Affects versions | `{"name": "Affects versions", "value": [{"name": "0.6"}]}`, the release where the bug was seen. `getJiraProjectVersions` lists them. File one bug per affected version. |
+
+If Team, Component, Severity, or Affects versions is unclear, ask for it before creating the issue.
+Do not guess, and do not copy the parent's Fix Version into Affects versions.
+
+**In Progress** issues need an assignee. **In Progress** Features and Epics also need a Fix Version.
+
+Team IDs, for JQL (`"Team[Team]" = <id>`) and for matching what `getJiraIssue` returns:
+
+| Team | UUID |
+|------|------|
+| OSAC-Storage | `79daf97e-198e-43e4-b2a8-00925442bcd2` |
+| OSAC-Infrastructure | `683a4065-b74b-4e79-b57e-effdea29b508` |
+| OSAC-Core | `ab57b451-a878-4901-aee7-6a0e40e6c594` |
+| OSAC-Connectivity & Fabric | `a63c4ba4-a73c-41ea-a397-0a4020253953` |
+| OSAC-UI | `b2085ca5-d82c-4751-801f-45c921840840` |
+| OSAC-VMaaS | `fb86f568-c9c8-4a18-9b55-7e270ac40278` |
+| Osac-Caas | `b29325e5-601a-4d53-b84b-0170920db548` |
+
 ### Field Defaults
 
-Default field usage for OSAC issues. Most fields below are not set unless specifically
-requested; exceptions noted in the table.
+Fields below are not set unless specifically requested; exceptions noted in the table.
 
 | Field | Status |
 |-------|--------|
-| Priority | Not set — all issues show "Undefined" |
-| fixVersions | Not used |
+| Priority | Leave unset on bugs; the Team Lead sets it, along with the target sprint |
+| fixVersions | The release the work is planned for, not where a bug was found |
 | Story Points | Not used (`customfield_10028` present but empty) |
 | Security Level | Not set |
 | Due Date | Sometimes set — lightweight, not enforced |
 
+### Closing Bugs
+
+The person who fixes a bug does not close it. Someone else verifies and closes it.
+
 ### Self-Assignment Rule
 
-Always assign newly created OSAC issues to the current user via `assignee_account_id`
-(account ID captured from `atlassianUserInfo` at session start). Never create unassigned cards.
+Always assign newly created OSAC issues to the current user via `assignee: {"id": "<account-id>"}`
+(account ID captured from `atlassianUserInfo` at session start).
+
+**Exception:** leave a Bug unassigned when the user asks for that or is not the one fixing it.
+Team must be set, so its Team Lead can route the bug.
 
 | Scenario | Risk |
 |----------|------|
@@ -270,8 +315,9 @@ fields server-side.
 
 | Field | Custom Field ID | Notes |
 |-------|-----------------|-------|
-| Epic Link | `customfield_10014` | Set in `createJiraIssue` `additional_fields` |
-| Epic Name (Epic type only) | `customfield_10011` | Set in `createJiraIssue` `additional_fields` |
+| Epic Link | `customfield_10014` | Legacy; set the epic as `parent` instead |
+| Epic Name (Epic type only) | `customfield_10011` | Set in the `createJiraIssue` `fields` list |
+| Team | `customfield_10001` | Required on every issue; set by team name, returned with its UUID |
 | Sprint | `customfield_10020` | Sprint assignment |
 | Story Points | `customfield_10028` | Present but unused in OSAC |
 | Blocked | `customfield_10517` | Select: True/False (default: False) |
@@ -285,5 +331,5 @@ fields server-side.
 |-----------|-------|
 | Project key | `OSAC` |
 | Project name | Open Sovereign AI Cloud Platform |
-| Board ID | `4269` |
+| Board ID | One per team; see Sprint above |
 | Instance | `redhat.atlassian.net` |

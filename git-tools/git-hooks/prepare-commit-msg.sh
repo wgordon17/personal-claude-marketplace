@@ -132,8 +132,31 @@ if [[ "$CURRENT_BRANCH" == "main" ]] || [[ "$CURRENT_BRANCH" == "master" ]]; the
 fi
 
 # Check 2: Block commits with unresolved merge conflicts
-if git diff --cached --name-only | xargs grep -l "^<<<<<<< HEAD" 2>/dev/null | head -1 | grep -q .; then
-    CONFLICT_FILES=$(git diff --cached --name-only | xargs grep -l "^<<<<<<< HEAD" 2>/dev/null || true)
+# Search staged content (not the working tree) of every staged path except deletions. Paths are
+# NUL-separated and literal, so spaces, quotes and non-ASCII names cannot hide a file.
+# Match any label (HEAD, ours, a branch) and markers lengthened by conflict-marker-size.
+# Shorter markers (sizes 1-6) are matched only in files whose attributes set that size, because
+# a line starting with "<<< " is ordinary content elsewhere.
+# git grep exits 1 for "no match"; a higher status is a real error and must block the commit.
+find_standard_conflicts() {
+    # shellcheck disable=SC2016
+    git diff --cached --name-only --diff-filter=d -z |
+        xargs -0 -r sh -c 'git --literal-pathspecs grep --cached -lE "^<{7,} " -- "$@" || [ $? -eq 1 ]' sh
+}
+find_short_conflicts() {
+    local file size
+    git diff --cached --name-only --diff-filter=d -z |
+        git check-attr -z --stdin conflict-marker-size |
+        while IFS= read -r -d '' file && IFS= read -r -d '' _ && IFS= read -r -d '' size; do
+            [[ "$size" =~ ^[1-6]$ ]] || continue
+            git --literal-pathspecs grep --cached -lE "^<{$size,6} " -- "$file" || [ $? -eq 1 ] || exit 1
+        done
+}
+if ! CONFLICT_FILES=$(find_standard_conflicts && find_short_conflicts); then
+    echo -e "${RED}❌ BLOCKED: Could not check staged files for merge conflicts${NC}" >&2
+    exit 1
+fi
+if [[ -n "$CONFLICT_FILES" ]]; then
     echo -e "${RED}❌ BLOCKED: Unresolved merge conflicts detected${NC}" >&2
     echo "" >&2
     echo "Files with conflict markers:" >&2
@@ -141,7 +164,7 @@ if git diff --cached --name-only | xargs grep -l "^<<<<<<< HEAD" 2>/dev/null | h
         echo "  - $file" >&2
     done
     echo "" >&2
-    echo "Resolve conflicts and remove <<<<<<< HEAD markers before committing" >&2
+    echo "Resolve conflicts and remove <<<<<<< markers before committing" >&2
     exit 1
 fi
 
@@ -154,7 +177,7 @@ if [ "$PRE_COMMIT_BYPASSED" = true ]; then
 
     # Check Conventional Commits format: type(scope): description
     # Allow: feat, fix, docs, chore, refactor, test, perf, style, build, ci
-    if ! echo "$FIRST_LINE" | grep -qE "^(feat|fix|docs|chore|refactor|test|perf|style|build|ci)(\(.+\))?!?:[[:space:]].+"; then
+    if ! grep -qE "^(feat|fix|docs|chore|refactor|test|perf|style|build|ci)(\(.+\))?!?:[[:space:]].+" < <(echo "$FIRST_LINE"); then
         echo -e "${RED}❌ BLOCKED: Invalid commit message format${NC}" >&2
         echo "" >&2
         echo "Conventional Commits format required:" >&2

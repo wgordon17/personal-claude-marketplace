@@ -28,7 +28,7 @@ fi
 # "# Benjamin-Plus". Strip that header (the first two lines).
 tail -n +3 "$RAW_FILE" > "$OUT_FILE"
 
-if ! head -n 1 "$OUT_FILE" | grep -qx '# Benjamin-Plus'; then
+if ! grep -qx '# Benjamin-Plus' < <(head -n 1 "$OUT_FILE"); then
   echo "::error::Stripped content does not start with '# Benjamin-Plus' -- upstream header format may have changed" >&2
   exit 1
 fi

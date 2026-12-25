@@ -118,7 +118,7 @@ Common orderings:
 - `description` — Issue description body
 - `comment` — Issue comments
 - `labels` — Issue labels (e.g., `OSAC`, `gori-ga`)
-- `component` — Components (not used in the OSAC project)
+- `component` — Components (required on every OSAC issue)
 - `text` — Searches both summary and description
 
 ### Links and Hierarchy
@@ -135,7 +135,7 @@ These IDs are point-in-time snapshots (verified 2026-05-05). Use `getJiraIssueTy
 |-------|-----------------|-----------|
 | Epic Link | `customfield_10014` | `"Epic Link" = OSAC-12345` |
 | Epic Name (Epic type only) | `customfield_10011` | `customfield_10011 = "My Epic Name"` |
-| Sprint | `customfield_10020` | `sprint in openSprints()` or `customfield_10020 = "OSAC Sprint 42"` |
+| Sprint | `customfield_10020` | `sprint in openSprints()` or `customfield_10020 = "Storage-2612"` |
 | Story Points | `customfield_10028` | `customfield_10028 IS EMPTY` (unused in OSAC) |
 | Blocked | `customfield_10517` | `customfield_10517 = "True"` |
 | Blocked Reason | `customfield_10483` | `customfield_10483 IS NOT EMPTY` |
@@ -229,7 +229,7 @@ curl -s -u "USER@redhat.com:$JIRA_API_TOKEN" \
   | jq '.visibleFunctionNames | sort_by(.displayName) | .[].displayName'
 ```
 
-The MCP `fetch` tool cannot access this endpoint (ARI-based only). Use the REST API directly
+The plugin's MCP tools do not cover this endpoint. Use the REST API directly
 for periodic discovery.
 
 ## ScriptRunner Functions — NOT Available on Cloud
@@ -244,7 +244,7 @@ The following functions existed on Jira Server but are **absent on Atlassian Clo
 - `epicsOf()` / `issuesInEpics()` — epic hierarchy
 - `portfolioChildrenOf()` / `portfolioParentsOf()` — Advanced Roadmaps hierarchy (Cloud has `portfolioChildIssuesOf()` instead — see Issue Functions above)
 
-For link traversal on Cloud, use `linkedIssues()` function in JQL, or `getJiraIssueRemoteIssueLinks` and `getIssueLinkTypes` MCP tools for programmatic access.
+For link traversal on Cloud, use `linkedIssues()` function in JQL, or `listJiraIssueRemoteIssueLinks` and `listJiraIssueLinkTypes` MCP tools for programmatic access.
 
 ## OSAC Query Patterns
 
