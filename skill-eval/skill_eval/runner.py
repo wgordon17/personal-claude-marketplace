@@ -1278,7 +1278,7 @@ def _git(trial_root: Path, *args: str, stdin: str | None = None) -> str:
         timeout=_GIT_TIMEOUT_SECONDS,
     )
     if proc.returncode != 0:
-        detail = _redact(proc.stderr.strip())[-300:]
+        detail = _redact(proc.stderr.strip())[:300]
         raise RuntimeError(f"git {args[0]} failed (exit {proc.returncode}): {detail}")
     return proc.stdout
 
