@@ -63,6 +63,17 @@ Personal Claude Code plugin marketplace with 16 plugins. Master registry: `.clau
 
 Each plugin ships dual manifests: `.claude-plugin/plugin.json` (Claude Code) and root `plugin.json` (Agent Plugins v1), registered in `.claude-plugin/marketplace.json` and `.agents/plugins/marketplace.json`. Hooks register in `hooks/hooks.json`. Skills live in `skills/*/SKILL.md`.
 
+**Agent spawn convention:** spawn plugin agents with their full name, `subagent_type="plugin:agent-name"`. When an agent declares `spawned-by: [skill, /command]` in its frontmatter, keep it in step with the skills and commands that spawn it. The ATLAS health report flags mismatches.
+
+## ATLAS.md
+
+`ATLAS.md` is a generated inventory of every plugin, with a spawn graph, reference users and a health report. Never edit it by hand.
+
+- **Regenerate:** `uv run .claude/commands/generate-atlas.py` (reads tracked files only, so `git add` new files first). The pre-commit hook does this too. CI fails when the page is out of date, except for version numbers, which Renovate bumps without regenerating.
+- **Workflow guide:** `docs/WORKFLOW.md` is written by hand and included at the top. Use no relative links in it.
+- **Semantic check:** the pre-push hook asks Claude on Vertex AI whether changed skills and agents contradict their descriptions and whether changed references repeat a neighbour. It needs `ANTHROPIC_VERTEX_PROJECT_ID` and is skipped without it. Only a critical finding with real quotes blocks a push; `SKIP=atlas-health git push` overrides it. `--all` checks everything, `--dry-run` lists the calls.
+- **Hooks:** `make prek-install` installs both.
+
 ## CI
 
-GitHub Actions on PRs to main. Three workflows: `ci.yml` (Python checks via `make all`, `uv sync --group dev`), `plugin-lint.yml` (plugin structure via `uvx skillsaw@0.23.0 lint --strict --no-plugins` configured in `.skillsaw.yaml`, plus `actionlint` for workflow YAML validation), and `secrets-scan.yml` (unfiltered Gitleaks secret scanning across git history on `pull_request` and `push` to `main`).
+GitHub Actions on PRs to main. Three workflows: `ci.yml` (Python checks via `make all`, `uv sync --group dev`), `plugin-lint.yml` (plugin structure via `uvx skillsaw@0.23.0 lint --strict --no-plugins` configured in `.skillsaw.yaml`, the `ATLAS.md` staleness check, plus `actionlint` for workflow YAML validation), and `secrets-scan.yml` (unfiltered Gitleaks secret scanning across git history on `pull_request` and `push` to `main`).

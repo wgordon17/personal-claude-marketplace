@@ -147,9 +147,11 @@ jobs:
         if: steps.diff.outputs.changed == 'true'
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
 
-      - name: Bump patch version
+      - name: Bump patch version and regenerate ATLAS.md
         if: steps.diff.outputs.changed == 'true'
-        run: uv run --no-project python -I .github/scripts/skillsaw_custom_rules.py --bump-plugin drawio
+        run: |
+          uv run --no-project python -I .github/scripts/skillsaw_custom_rules.py --bump-plugin drawio
+          uv run .claude/commands/generate-atlas.py
 
       - name: Create branch and signed commit
         # Uses GitHub's GraphQL createCommitOnBranch mutation so the commit gets
@@ -174,6 +176,7 @@ jobs:
             --add drawio/.claude-plugin/plugin.json
             --add drawio/plugin.json
             --add .claude-plugin/marketplace.json
+            --add ATLAS.md
           )
           while IFS=: read -r src rel; do
             [[ -z "$src" ]] && continue

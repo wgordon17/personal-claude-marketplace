@@ -5,6 +5,7 @@ description: |
 model: sonnet
 color: cyan
 tools: Read, Bash, LSP
+spawned-by: [swarm]
 ---
 
 <!-- OMP note: tools: uses Claude Code PascalCase names; OMP ignores plugin subagent tools: frontmatter. See dev-guard/OMP-COMPAT.md. -->

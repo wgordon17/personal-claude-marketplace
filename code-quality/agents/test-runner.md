@@ -4,6 +4,7 @@ description: Use when running pytest or pre-commit test suites, parsing test fai
 model: haiku
 color: green
 tools: Bash, Read, TaskCreate, TaskUpdate, TaskList
+spawned-by: [swarm, test-runner, unfuck]
 ---
 
 <!-- OMP note: tools: uses Claude Code PascalCase names; OMP ignores plugin subagent tools: frontmatter. See dev-guard/OMP-COMPAT.md. -->

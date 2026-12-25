@@ -677,6 +677,7 @@ class TestSyncWorkflowContracts:
             f"{plugin}/.claude-plugin/plugin.json",
             f"{plugin}/plugin.json",
             ".claude-plugin/marketplace.json",
+            "ATLAS.md",
             *vendored,
         }
 

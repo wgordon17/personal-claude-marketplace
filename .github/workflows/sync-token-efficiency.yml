@@ -126,6 +126,7 @@ jobs:
           ' dev-guard/UPSTREAM.md
 
           uv run --no-project python -I .github/scripts/skillsaw_custom_rules.py --bump-plugin dev-guard
+          uv run .claude/commands/generate-atlas.py
 
       - name: Construct PR body
         if: steps.diff.outputs.changed == 'true'
@@ -192,7 +193,8 @@ jobs:
             --add dev-guard/UPSTREAM.md \
             --add dev-guard/.claude-plugin/plugin.json \
             --add dev-guard/plugin.json \
-            --add .claude-plugin/marketplace.json
+            --add .claude-plugin/marketplace.json \
+            --add ATLAS.md
 
       - name: Create draft PR
         if: steps.diff.outputs.changed == 'true'

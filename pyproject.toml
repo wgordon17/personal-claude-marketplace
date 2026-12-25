@@ -38,7 +38,7 @@ quote-style = "double"
 exclude = ["*.md"]
 
 [tool.pyright]
-include = ["dev-guard/hooks", "chai-bot/hooks", "code-quality/hooks", ".github/scripts", "git-tools/scripts", "feature-delivery/scripts", "tech-radar/skills/radar/scripts"]
-extraPaths = ["feature-delivery/scripts"]
+include = ["dev-guard/hooks", "chai-bot/hooks", "code-quality/hooks", ".github/scripts", "git-tools/scripts", "feature-delivery/scripts", "tech-radar/skills/radar/scripts", ".claude/commands"]
+extraPaths = ["feature-delivery/scripts", ".claude/commands"]
 pythonVersion = "3.13"
 typeCheckingMode = "basic"
