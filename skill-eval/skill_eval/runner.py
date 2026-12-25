@@ -14,6 +14,7 @@ Security constraints (enforced throughout):
 from __future__ import annotations
 
 import functools
+import hashlib
 import json
 import logging
 import os
@@ -32,6 +33,8 @@ if TYPE_CHECKING:
     from deepeval.models.base_model import DeepEvalBaseLLM
 
     from skill_eval.contains_metric import ContainsMetric
+    from skill_eval.limits import SpendTracker
+    from skill_eval.settings import StopRunError
 
 logger = logging.getLogger(__name__)
 
@@ -860,8 +863,13 @@ def run_eval(
             details: list of per-test-case result dicts
             infra_error: True if >= 50% of test cases had infrastructure failures
             infra_failures: number of test cases with an infrastructure failure
+
+    Raises:
+        StopRunError: If no later call can work. Test cases already running finish first.
     """
     from deepeval.test_case import LLMTestCase
+
+    from skill_eval.settings import StopRunError
 
     total_tc = len(test_cases)
     print_lock = threading.Lock()
@@ -872,6 +880,8 @@ def run_eval(
         try:
             metric.measure(llm_tc)  # type: ignore[union-attr]
             return metric_name, metric.score, metric.is_successful()  # type: ignore[union-attr]
+        except StopRunError:
+            raise
         except Exception as exc:
             logger.warning("metric %s failed: %s", metric_name, exc)
             return metric_name, None, False
@@ -897,6 +907,8 @@ def run_eval(
             response = execute_skill(
                 skill_prompt_bundle, prompt, judge, context_preamble=context_preamble
             )
+        except StopRunError:
+            raise
         except Exception as exc:
             with print_lock:
                 _log_progress(f"    tc {tc_id}: EXEC FAILED: {exc}")
@@ -1363,11 +1375,76 @@ def _scaffold_repo(trial_root: Path, scaffold_spec: dict, fixture_content: str =
         _git(trial_root, "commit", "-m", "change under review")
 
 
+def _resolve_step_bundle(step: dict, skill_root: Path) -> str:
+    """Return the skill bundle of one chain step."""
+    skill_name = step["skill"]
+    if not _SKILL_NAME_RE.match(skill_name):
+        raise ValueError(f"Invalid skill name in chain step: {skill_name!r}")
+    if "skill_dir" in step:
+        skill_dir = Path(step["skill_dir"])
+        if not skill_dir.resolve().is_relative_to(skill_root.resolve()):
+            raise ValueError(f"skill_dir {skill_dir!r} resolves outside skill repo root")
+    else:
+        skill_dir = skill_root / "code-quality" / "skills" / skill_name
+    if not (skill_dir / "SKILL.md").is_file():
+        raise RuntimeError(f"Could not find skill directory for {skill_name!r}")
+    bundle = resolve_skill_bundle(skill_dir, repo_root=skill_root)
+    if bundle is None:
+        raise RuntimeError(f"Could not resolve skill bundle for {skill_name!r}")
+    return bundle
+
+
+def _parse_cli_stream(stdout: str) -> tuple[str, dict, dict]:
+    """Read `claude --print --output-format stream-json` output.
+
+    Returns:
+        (text, result, api_error): the text of every finished turn, the last result
+        message, and the last message that reports an API error. The error message names
+        the error's category and code, which the result message leaves out.
+    """
+    turns: list[str] = []
+    result: dict = {}
+    api_error: dict = {}
+    # Not splitlines(): JSON strings may hold other line separators, such as U+2028.
+    for line in stdout.split("\n"):
+        try:
+            message = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(message, dict):
+            continue
+        if message.get("type") == "result":
+            result = message
+            if not message.get("is_error") and message.get("result"):
+                turns.append(message["result"])
+        elif message.get("error") and not message.get("parent_tool_use_id"):
+            api_error = message
+    return "\n".join(turns), result, api_error
+
+
+def _step_error(skill_name: str, returncode: int, stderr: str, stdout: str) -> RuntimeError:
+    """Describe a failed `claude` step. An account failure becomes an AccountError."""
+    from skill_eval.limits import AccountError, is_account_failure
+
+    _, result, api_error = _parse_cli_stream(stdout)
+    detail = result.get("result") or "; ".join(result.get("errors") or [])
+    detail = _redact(detail or stderr.strip() or stdout.strip())[:300]
+    status = result.get("api_error_status")
+    if status is None and result.get("terminal_reason") != "api_error":
+        api_error = {}  # the run recovered from it and failed for another reason
+    if is_account_failure(
+        status, detail, api_error.get("api_error_code"), str(api_error.get("error", ""))
+    ):
+        return AccountError(f"The claude step {skill_name!r} was refused: {detail}")
+    return RuntimeError(f"claude CLI failed (step {skill_name!r}, exit {returncode}): {detail}")
+
+
 def execute_chain(
     steps: list[dict],
     repo_root: Path,
     initial_captures: dict[str, str] | None = None,
     skill_repo_root: Path | None = None,
+    spend: SpendTracker | None = None,
 ) -> list[ChainStepResult]:
     """Execute a chain of skill steps sequentially, threading outputs between steps.
 
@@ -1389,29 +1466,32 @@ def execute_chain(
         skill_repo_root: Repository root for skill bundle resolution. Falls back
             to ``repo_root`` when None. Use when ``repo_root`` is a trial repository
             that lacks ``code-quality/skills/``.
+        spend: Tracks what the steps cost. Without one, only the step cap limits them.
 
     Returns:
         List of ChainStepResult, one per step.
 
     Raises:
-        RuntimeError: If a step's skill bundle cannot be resolved.
+        StopRunError: If the account cannot pay for any more steps, or the next step could
+            exceed the run's spend limit.
+        RuntimeError: If a step fails or its skill bundle cannot be resolved.
         SettingsError: If the SKILL_EVAL_* environment is missing or unsafe.
         KeyError: If a step is missing required "timeout_seconds" key.
         subprocess.TimeoutExpired: If a step exceeds its timeout_seconds.
     """
     # Deferred: dev-guard's tests load this module without the skill_eval package.
+    from skill_eval.limits import SpendTracker
     from skill_eval.settings import load_settings
 
     settings = load_settings()
+    spend = spend or SpendTracker()
     captures: dict[str, str] = dict(initial_captures or {})
     results: list[ChainStepResult] = []
     total_steps = len(steps)
 
     for step_idx, step in enumerate(steps, 1):
         skill_name = step["skill"]
-        if not _SKILL_NAME_RE.match(skill_name):
-            raise ValueError(f"Invalid skill name in chain step: {skill_name!r}")
-
+        bundle = _resolve_step_bundle(step, skill_repo_root or repo_root)
         prompt_template: str = step["prompt_template"]
         capture_as: str | None = step.get("capture_as")
         timeout_seconds: int = step["timeout_seconds"]
@@ -1427,27 +1507,14 @@ def execute_chain(
         else:
             resolved_prompt = prompt_template
 
-        # Resolve skill bundle from code-quality/skills/.
-        _skill_root = skill_repo_root if skill_repo_root is not None else repo_root
-        if "skill_dir" in step:
-            skill_dir = Path(step["skill_dir"])
-            if not skill_dir.resolve().is_relative_to(_skill_root.resolve()):
-                raise ValueError(f"skill_dir {skill_dir!r} resolves outside skill repo root")
-        else:
-            skill_dir = _skill_root / "code-quality" / "skills" / skill_name
-        if not (skill_dir / "SKILL.md").is_file():
-            raise RuntimeError(f"Could not find skill directory for {skill_name!r}")
-
-        bundle = resolve_skill_bundle(skill_dir, repo_root=_skill_root)
-        if bundle is None:
-            raise RuntimeError(f"Could not resolve skill bundle for {skill_name!r}")
-
         bare_mode = step.get("bare", False)
         cmd = [
             "claude",
             "--print",
+            # The only format that has the cost, the error's category and every turn's text.
             "--output-format",
-            "text",
+            "stream-json",
+            "--verbose",
             *(["--bare"] if bare_mode else []),
             "--model",
             settings.model,
@@ -1471,7 +1538,10 @@ def execute_chain(
         )
 
         # A bundle can exceed the size limit for one argument, so it goes through a file.
-        with tempfile.NamedTemporaryFile("w", suffix=".md", encoding="utf-8") as bundle_file:
+        with (
+            spend.reserve(settings.step_budget_usd) as charge,
+            tempfile.NamedTemporaryFile("w", suffix=".md", encoding="utf-8") as bundle_file,
+        ):
             bundle_file.write(bundle)
             bundle_file.flush()
             try:
@@ -1487,24 +1557,27 @@ def execute_chain(
             except subprocess.TimeoutExpired:
                 print(f"    step {step_idx}/{total_steps}: {skill_name} TIMED OUT", flush=True)
                 raise
+            except OSError:
+                charge.usd = 0  # claude never started
+                raise
+            text, cli_result, _ = _parse_cli_stream(proc.stdout)
+            if "total_cost_usd" in cli_result:
+                charge.usd = cli_result["total_cost_usd"]
 
-        if proc.returncode != 0:
-            # claude --print reports some failures, such as API errors, on stdout.
-            detail = _redact((proc.stderr or "").strip() or (proc.stdout or "").strip())
+        if proc.returncode != 0 or not cli_result or cli_result.get("is_error"):
             print(
                 f"    step {step_idx}/{total_steps}: {skill_name} FAILED (exit {proc.returncode})",
                 flush=True,
             )
-            raise RuntimeError(
-                f"claude CLI failed (step {skill_name!r}, exit {proc.returncode}): {detail[:200]}"
-            )
+            raise _step_error(skill_name, proc.returncode, proc.stderr, proc.stdout)
 
         print(
-            f"    step {step_idx}/{total_steps}: {skill_name} done ({len(proc.stdout)} chars)",
+            f"    step {step_idx}/{total_steps}: {skill_name} done ({len(text)} chars,"
+            f" ${charge.usd:.2f})",
             flush=True,
         )
 
-        output = _redact_keys(proc.stdout.strip())
+        output = _redact_keys(text.strip())
 
         if not output:
             logger.warning("Step %r produced empty output", skill_name)
@@ -1536,6 +1609,85 @@ def execute_chain(
     return results
 
 
+def _file_stem(*names: str) -> str:
+    return re.sub(r"[^a-zA-Z0-9_.-]", "-", ".".join(names))
+
+
+def _write_json(path: Path, data: dict) -> None:
+    """Write a results file in one step, so an interrupted run leaves no broken one."""
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    partial = path.with_suffix(".partial")
+    partial.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    partial.replace(path)
+
+
+def _trial_path(results_dir: Path, composition_name: str, config_name: str, trial: int) -> Path:
+    return results_dir / f"{_file_stem(composition_name, config_name)}.trial-{trial}.json"
+
+
+def _load_trial(path: Path | None) -> dict | None:
+    """Return a trial whose chain has finished, or None if it still has to run."""
+    if path is None or not path.exists():
+        return None
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _run_trial_chain(
+    config: dict,
+    fixture_content: str,
+    scaffold_spec: dict,
+    repo_root: Path,
+    spend: SpendTracker | None,
+) -> dict:
+    """Run one chain in its own repository and return a trial without scores."""
+    trial_root = _create_trial_repo(config["name"])
+    try:
+        if scaffold_spec:
+            _scaffold_repo(trial_root, scaffold_spec, fixture_content)
+        step_results = execute_chain(
+            config["steps"],
+            trial_root,
+            initial_captures={"fixture": fixture_content},
+            skill_repo_root=repo_root,
+            spend=spend,
+        )
+        return {
+            "step_results": [step._asdict() for step in step_results],
+            "repo_content": _collect_repo_content(trial_root),
+            "scores": {},
+        }
+    finally:
+        shutil.rmtree(trial_root, ignore_errors=True)
+
+
+def _score_trial(trial: dict, metrics: list[tuple[object, object]]) -> StopRunError | None:
+    """Add the scores a trial still lacks. Returns the error that ended the run, if any."""
+    from skill_eval.settings import StopRunError
+
+    stops: list[StopRunError] = []
+
+    def _score_one(item: tuple[object, object]) -> tuple[str, float | None]:
+        metric, tc = item
+        m_name = getattr(metric, "name", type(metric).__name__)
+        try:
+            metric.measure(tc)  # type: ignore[union-attr]
+            return m_name, metric.score  # type: ignore[union-attr]
+        except StopRunError as exc:
+            stops.append(exc)
+            return m_name, None
+        except Exception as exc:
+            logger.warning("Metric %s failed: %s", m_name, exc)
+            return m_name, None
+
+    if metrics:
+        with ThreadPoolExecutor(max_workers=len(metrics)) as metric_pool:
+            for name, score in metric_pool.map(_score_one, metrics):
+                # A metric without a score is a judge failure, not a zero.
+                if score is not None:
+                    trial["scores"][name] = score
+    return stops[0] if stops else None
+
+
 def _run_single_config(
     composition_name: str,
     config: dict,
@@ -1547,45 +1699,40 @@ def _run_single_config(
     repo_root: Path,
     judge: DeepEvalBaseLLM,
     n_trials: int,
+    results_dir: Path | None = None,
+    spend: SpendTracker | None = None,
 ) -> CompositionResult:
-    """Run one config's chain for all trials and return averaged CompositionResult."""
+    """Run one config's chain for all trials and return averaged CompositionResult.
+
+    A trial is saved once its chain has finished and again once it is scored. One that
+    results_dir already holds is not run again; only its missing scores are.
+    """
     from deepeval.test_case import LLMTestCase
 
-    from skill_eval.settings import WrongModelError
+    from skill_eval.settings import StopRunError
 
     config_name: str = config["name"]
-    steps: list[dict] = config["steps"]
     sanitized_expected = _sanitize_expected_behaviors(expected_behaviors)
     trial_scores: list[dict[str, float]] = []
-    last_step_results: list[ChainStepResult] = []
-    last_repo_content = ""
+    last_trial: dict = {"step_results": [], "repo_content": ""}
     metric_names: set[str] = set()
 
     for trial_idx in range(n_trials):
-        print(
-            f"  trial {trial_idx + 1}/{n_trials} ({config_name}): creating trial repo...",
-            flush=True,
+        label = f"  trial {trial_idx + 1}/{n_trials} ({config_name})"
+        path = results_dir and _trial_path(
+            results_dir, composition_name, config_name, trial_idx + 1
         )
-        trial_root: Path | None = None
-
-        try:
+        trial = _load_trial(path)
+        if trial is not None:
+            print(f"{label}: chain already finished", flush=True)
+        else:
+            print(f"{label}: creating trial repo...", flush=True)
             try:
-                trial_root = _create_trial_repo(config_name)
-                if scaffold_spec:
-                    _scaffold_repo(trial_root, scaffold_spec, fixture_content)
-                step_results = execute_chain(
-                    steps,
-                    trial_root,
-                    initial_captures={"fixture": fixture_content},
-                    skill_repo_root=repo_root,
-                )
-                repo_content = _collect_repo_content(trial_root)
-                last_step_results, last_repo_content = step_results, repo_content
+                trial = _run_trial_chain(config, fixture_content, scaffold_spec, repo_root, spend)
+            except StopRunError:
+                raise
             except Exception as exc:
-                print(
-                    f"  trial {trial_idx + 1}/{n_trials} ({config_name}): FAILED — {exc}",
-                    flush=True,
-                )
+                print(f"{label}: FAILED — {exc}", flush=True)
                 logger.warning(
                     "Chain execution failed for %r config %r trial %d: %s",
                     composition_name,
@@ -1594,54 +1741,39 @@ def _run_single_config(
                     exc,
                 )
                 continue
+            if path:
+                _write_json(path, trial)
 
-            final_output = step_results[-1].skill_output if step_results else ""
+        steps, repo_content = trial["step_results"], trial["repo_content"]
+        final_output = steps[-1]["skill_output"] if steps else ""
+        llm_tc = LLMTestCase(
+            input=fixture_content,
+            actual_output=(
+                f"FINAL MESSAGE:\n{final_output}\n\nREPOSITORY AFTER THE CHAIN:\n{repo_content}"
+            ),
+            expected_output="\n".join(sanitized_expected) if sanitized_expected else None,
+        )
+        # Assertions check the files alone. The message may name a pattern it avoided.
+        repo_tc = LLMTestCase(input=fixture_content, actual_output=repo_content)
 
-            llm_tc = LLMTestCase(
-                input=fixture_content,
-                actual_output=(
-                    f"FINAL MESSAGE:\n{final_output}\n\nREPOSITORY AFTER THE CHAIN:\n{repo_content}"
-                ),
-                expected_output="\n".join(sanitized_expected) if sanitized_expected else None,
-            )
-            # Assertions check the files alone. The message may name a pattern it avoided.
-            repo_tc = LLMTestCase(input=fixture_content, actual_output=repo_content)
+        metrics = [(m, llm_tc) for m in build_metrics(rubric_names, judge)]
+        if assertions:
+            metrics.append((build_assertion_metrics(assertions), repo_tc))
+        names = [getattr(m, "name", type(m).__name__) for m, _ in metrics]
+        metric_names.update(names)
+        missing = [
+            item for item, name in zip(metrics, names, strict=True) if name not in trial["scores"]
+        ]
+        stop = _score_trial(trial, missing)
+        if path:
+            _write_json(path, trial)
+        if stop:
+            raise stop
 
-            metrics = [(m, llm_tc) for m in build_metrics(rubric_names, judge)]
-            if assertions:
-                metrics.append((build_assertion_metrics(assertions), repo_tc))
-
-            def _score_one(item: tuple[object, object]) -> tuple[str, float | None]:
-                metric, tc = item
-                m_name = getattr(metric, "name", type(metric).__name__)
-                try:
-                    metric.measure(tc)  # type: ignore[union-attr]
-                    return m_name, metric.score  # type: ignore[union-attr]
-                except WrongModelError:
-                    raise
-                except Exception as exc:
-                    logger.warning("Metric %s failed: %s", m_name, exc)
-                    return m_name, None
-
-            tc_scores: dict[str, float] = {}
-            if metrics:
-                with ThreadPoolExecutor(max_workers=len(metrics)) as metric_pool:
-                    for name, score in metric_pool.map(_score_one, metrics):
-                        metric_names.add(name)
-                        # A metric without a score is a judge failure, not a zero.
-                        if score is not None:
-                            tc_scores[name] = score
-
-            trial_scores.append(tc_scores)
-            score_summary = ", ".join(f"{k}={v:.2f}" for k, v in tc_scores.items())
-            print(
-                f"  trial {trial_idx + 1}/{n_trials} ({config_name}): scored [{score_summary}]",
-                flush=True,
-            )
-
-        finally:
-            if trial_root is not None:
-                shutil.rmtree(trial_root, ignore_errors=True)
+        last_trial = trial
+        trial_scores.append(trial["scores"])
+        score_summary = ", ".join(f"{k}={v:.2f}" for k, v in trial["scores"].items())
+        print(f"{label}: scored [{score_summary}]", flush=True)
 
     if not trial_scores:
         return CompositionResult(
@@ -1660,12 +1792,68 @@ def _run_single_config(
 
     return CompositionResult(
         config_name=config_name,
-        step_results=last_step_results,
+        step_results=[ChainStepResult(**step) for step in last_trial["step_results"]],
         final_scores=final_scores,
         trial_scores=trial_scores,
         infra_error=len(final_scores) < len(metric_names),
-        repo_content=last_repo_content,
+        repo_content=last_trial["repo_content"],
     )
+
+
+def composition_fingerprint(compositions: list[dict], repo_root: Path, model: str) -> dict:
+    """Identify what a run measures: a digest for each input that would change its scores.
+
+    The model is named without its route, so a run can resume on another account.
+
+    Raises:
+        KeyError, OSError, RuntimeError, ValueError: If a fixture or skill cannot be read.
+    """
+
+    def digest(text: str) -> str:
+        return hashlib.sha256(text.encode()).hexdigest()
+
+    rubrics = Path(__file__).with_name("rubrics.py").read_text(encoding="utf-8")
+    parts = {
+        "model": model,
+        "config": digest(json.dumps(compositions, sort_keys=True)),
+        "rubrics": digest(rubrics),
+    }
+    for composition in compositions:
+        key = composition["fixture"]
+        parts[f"fixture {key}"] = digest(load_composition_fixture(key, repo_root))
+        for config in composition["configs"]:
+            for step in config["steps"]:
+                name = f"skill {step.get('skill_dir') or step['skill']}"
+                if name not in parts:
+                    parts[name] = digest(_resolve_step_bundle(step, repo_root))
+    return parts
+
+
+def remaining_work(
+    compositions: list[dict], n_trials: int, results_dir: Path | None = None
+) -> tuple[int, int, int]:
+    """Count what a run still has to do.
+
+    Returns:
+        (chain steps to run, rubric scores to get, trials that are complete)
+    """
+    steps = scores = complete = 0
+    for composition in compositions:
+        n_rubrics = len(composition.get("rubrics", []))
+        for config in composition["configs"]:
+            for number in range(1, n_trials + 1):
+                trial = _load_trial(
+                    results_dir
+                    and _trial_path(results_dir, composition["name"], config["name"], number)
+                )
+                if trial is None:
+                    steps += len(config["steps"])
+                    scores += n_rubrics
+                    continue
+                done = [name for name in trial["scores"] if name != "Contains Assertion Metric"]
+                scores += n_rubrics - len(done)
+                complete += len(done) == n_rubrics
+    return steps, scores, complete
 
 
 def run_composition_eval(
@@ -1674,6 +1862,7 @@ def run_composition_eval(
     judge: DeepEvalBaseLLM,
     n_trials: int = 1,
     results_dir: Path | None = None,
+    spend: SpendTracker | None = None,
 ) -> dict[str, CompositionResult]:
     """Run all configs of a composition and return results keyed by config name.
 
@@ -1692,10 +1881,15 @@ def run_composition_eval(
         repo_root: Repository root.
         judge: DeepEvalBaseLLM for scoring.
         n_trials: Number of trial runs per config (scores are averaged).
-        results_dir: When set, each config's result is saved here as it finishes.
+        results_dir: When set, trials and results are saved here as they finish, and
+            trials that it already holds are not run again.
+        spend: Tracks what the chain steps cost. The judge has its own reference to it.
 
     Returns:
         dict mapping config name -> CompositionResult.
+
+    Raises:
+        StopRunError: If no later call can work.
     """
     name: str = composition["name"]
     fixture_key: str = composition["fixture"]
@@ -1737,6 +1931,8 @@ def run_composition_eval(
             repo_root=repo_root,
             judge=judge,
             n_trials=n_trials,
+            results_dir=results_dir,
+            spend=spend,
         )
         if results_dir is not None:
             _save_result(results_dir, name, results[config_name])
@@ -1746,10 +1942,8 @@ def run_composition_eval(
 
 def _save_result(results_dir: Path, composition_name: str, result: CompositionResult) -> None:
     """Write one config's scores, step outputs and files to {composition}.{config}.json."""
-    results_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    stem = re.sub(r"[^a-zA-Z0-9_.-]", "-", f"{composition_name}.{result.config_name}")
     data = result._asdict() | {"step_results": [s._asdict() for s in result.step_results]}
-    (results_dir / f"{stem}.json").write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    _write_json(results_dir / f"{_file_stem(composition_name, result.config_name)}.json", data)
 
 
 def compare_composition_results(

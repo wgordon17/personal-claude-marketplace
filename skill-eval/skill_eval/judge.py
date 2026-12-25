@@ -20,12 +20,24 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import anthropic
 from deepeval.models.base_model import DeepEvalBaseLLM
+from google.auth.exceptions import GoogleAuthError
 from pydantic import BaseModel
 
+from skill_eval.limits import (
+    AccountError,
+    Charge,
+    SpendLimitError,
+    SpendTracker,
+    is_account_failure,
+    max_call_usd,
+    token_cost_usd,
+)
+from skill_eval.runner import _redact
 from skill_eval.settings import (
     ANTHROPIC_URL,
     GATEWAY_PLACEHOLDER_KEY,
     EvalSettings,
+    StopRunError,
     WrongModelError,
     load_settings,
 )
@@ -75,16 +87,19 @@ class ClaudeJudge(DeepEvalBaseLLM):
         k_samples: Number of independent scoring calls to average per evaluation.
             Only applies when schema is provided (GEval scoring path). Default 5.
             Set to 1 to disable multi-trial averaging.
+        spend: Tracks what the calls cost. Without one, nothing limits them.
     """
 
     def __init__(
         self,
         settings: EvalSettings | None = None,
         k_samples: int = _DEFAULT_K_SAMPLES,
+        spend: SpendTracker | None = None,
     ) -> None:
         self.settings = settings or load_settings()
         self.k_samples = k_samples
-        self._wrong_model: WrongModelError | None = None
+        self.spend = spend or SpendTracker()
+        self._stopped: StopRunError | None = None
         try:
             self.client = _build_client(self.settings)
         except Exception as e:
@@ -100,11 +115,25 @@ class ClaudeJudge(DeepEvalBaseLLM):
     def _check_served_model(self, served: str) -> None:
         """Reject an answer from another model, and refuse every later call."""
         if not self.settings.is_expected_model(served):
-            self._wrong_model = WrongModelError(
+            self._stopped = WrongModelError(
                 f"Requested {self.settings.model} but {served} answered; its scores"
                 " would not be comparable"
             )
-            raise self._wrong_model
+            raise self._stopped
+
+    def _call_error(self, error: Exception) -> RuntimeError:
+        """Describe a failed call. An account failure also refuses every later call."""
+        detail = _redact(str(error))
+        if isinstance(error, anthropic.APIStatusError):
+            stop = is_account_failure(error.status_code, error.api_message or "", error.error_code)
+        else:
+            # The SDK reports a failed connection to Google as its own APIConnectionError,
+            # so what is left here is a refused or missing credential.
+            stop = isinstance(error, GoogleAuthError) and not error.retryable
+        if stop:
+            self._stopped = AccountError(f"A judge call was refused: {detail}")
+            return self._stopped
+        return RuntimeError(f"Judge call failed ({type(error).__name__}): {detail}")
 
     def preflight(self) -> None:
         """Make one tiny call, so a bad endpoint fails before any expensive work.
@@ -120,26 +149,27 @@ class ClaudeJudge(DeepEvalBaseLLM):
         schema: type[BaseModel] | None = None,
     ) -> str | BaseModel:
         """Single LLM call — the building block for both direct and multi-trial modes."""
-        if self._wrong_model is not None:
-            raise self._wrong_model
-        messages = [{"role": "user", "content": prompt}]
+        if self._stopped is not None:
+            raise self._stopped
+        model = self.settings.base_model
+        max_tokens = _MAX_TOKENS_EXECUTE if schema is None else _MAX_TOKENS_SCORE
         try:
-            if schema is None:
-                # Skill execution — needs room for full structured output.
-                message = self.client.messages.create(
-                    model=self.settings.model,
-                    max_tokens=_MAX_TOKENS_EXECUTE,
-                    messages=messages,
+            with self.spend.reserve(max_call_usd(model, len(prompt), max_tokens)) as charge:
+                # Another thread's call may have ended the run during the wait.
+                if self._stopped is not None:
+                    charge.usd = 0
+                    raise self._stopped
+                message = self._send(prompt, schema, max_tokens, charge)
+                usage = message.usage
+                input_tokens = (
+                    usage.input_tokens
+                    + (usage.cache_creation_input_tokens or 0)
+                    + (usage.cache_read_input_tokens or 0)
                 )
-            else:
-                message = self.client.messages.parse(
-                    model=self.settings.model,
-                    max_tokens=_MAX_TOKENS_SCORE,
-                    messages=messages,
-                    output_format=schema,
-                )
-        except Exception as e:
-            raise RuntimeError(f"Judge call failed ({type(e).__name__}): {e}") from None
+                charge.usd = token_cost_usd(model, input_tokens, usage.output_tokens)
+        except SpendLimitError as e:
+            self._stopped = e
+            raise
 
         self._check_served_model(message.model)
 
@@ -156,6 +186,27 @@ class ClaudeJudge(DeepEvalBaseLLM):
                 _MAX_TOKENS_EXECUTE,
             )
         return next((block.text for block in message.content if block.type == "text"), "")
+
+    def _send(self, prompt: str, schema: type[BaseModel] | None, max_tokens: int, charge: Charge):
+        """Make the request. A failure that cannot have been billed clears the charge."""
+        messages = [{"role": "user", "content": prompt}]
+        try:
+            if schema is None:
+                return self.client.messages.create(
+                    model=self.settings.model, max_tokens=max_tokens, messages=messages
+                )
+            return self.client.messages.parse(
+                model=self.settings.model,
+                max_tokens=max_tokens,
+                messages=messages,
+                output_format=schema,
+            )
+        except Exception as e:
+            # A timed-out call, or an answer that does not fit the schema, was still generated.
+            unbilled = (anthropic.APIStatusError, anthropic.APIConnectionError, GoogleAuthError)
+            if isinstance(e, unbilled) and not isinstance(e, anthropic.APITimeoutError):
+                charge.usd = 0
+            raise self._call_error(e) from None
 
     def generate(self, prompt: str, schema: type[BaseModel] | None = None) -> str | BaseModel:
         """Generate a response, optionally structured against a Pydantic schema.
@@ -184,7 +235,7 @@ class ClaudeJudge(DeepEvalBaseLLM):
         def _run_trial(trial_idx: int) -> BaseModel | None:
             try:
                 return self._single_generate(prompt, schema=schema)
-            except WrongModelError:
+            except StopRunError:
                 raise
             except Exception as e:
                 logger.warning(

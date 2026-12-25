@@ -289,8 +289,88 @@ class TestJudgeRequests:
             "type": "error",
             "error": {"type": "invalid_request_error", "message": "credit balance is too low"},
         }
-        with pytest.raises(RuntimeError, match="Judge call failed.*credit balance"):
+        with pytest.raises(RuntimeError, match="refused.*credit balance"):
             ClaudeJudge().preflight()
+
+    def _fail(self, fake_api, status, kind, message):
+        fake_api.status = status
+        fake_api.reply = {"type": "error", "error": {"type": kind, "message": message}}
+
+    def test_account_failure_stops_all_later_calls(self, fake_api):
+        from skill_eval.judge import ClaudeJudge
+        from skill_eval.limits import AccountError
+
+        self._fail(fake_api, 402, "billing_error", "billing issue")
+        judge = ClaudeJudge(k_samples=3)
+        with pytest.raises(AccountError, match="402"):
+            judge.generate("prompt", schema=ReasonScore)
+        sent = len(fake_api.requests)
+        assert sent <= 3
+        with pytest.raises(AccountError):
+            judge.generate("prompt")
+        assert len(fake_api.requests) == sent
+        assert judge.spend.spent_usd == 0
+
+    def test_rate_limit_is_not_an_account_failure(self, fake_api):
+        from skill_eval.judge import ClaudeJudge
+        from skill_eval.settings import StopRunError
+
+        self._fail(fake_api, 429, "rate_limit_error", "slow down")
+        judge = ClaudeJudge(k_samples=1)
+        judge.client = judge.client.with_options(max_retries=0)
+        with pytest.raises(RuntimeError, match="Judge call failed") as exc:
+            judge.generate("prompt")
+        assert not isinstance(exc.value, StopRunError)
+
+    @pytest.mark.parametrize("retryable", [False, True])
+    def test_refused_google_credential_is_an_account_failure(self, fake_api, retryable):
+        from unittest.mock import MagicMock
+
+        from google.auth.exceptions import RefreshError
+        from skill_eval.judge import ClaudeJudge
+        from skill_eval.limits import AccountError
+
+        judge = ClaudeJudge(k_samples=1)
+        judge.client = MagicMock()
+        judge.client.messages.create.side_effect = RefreshError("expired", retryable=retryable)
+        with pytest.raises(RuntimeError) as exc:
+            judge.generate("prompt")
+        assert isinstance(exc.value, AccountError) is not retryable
+
+    def test_cost_comes_from_the_reported_usage(self, fake_api):
+        from skill_eval.judge import ClaudeJudge
+
+        usage = {"input_tokens": 100_000, "output_tokens": 10_000}
+        fake_api.reply = {**fake_api.reply, "usage": usage}
+        judge = ClaudeJudge(k_samples=2)
+        judge.generate("prompt", schema=ReasonScore)
+        assert judge.spend.spent_usd == pytest.approx(2 * (0.30 + 0.15))
+
+    def test_answer_that_breaks_the_schema_is_charged(self, fake_api):
+        """It was generated, so it was billed, but the SDK does not pass on its usage."""
+        from skill_eval.judge import ClaudeJudge
+
+        fake_api.reply = {**fake_api.reply, "content": [{"type": "text", "text": '{"reas'}]}
+        judge = ClaudeJudge(k_samples=1)
+        with pytest.raises(RuntimeError, match="Judge call failed"):
+            judge.generate("prompt", schema=ReasonScore)
+        assert judge.spend.spent_usd == pytest.approx(16_384 * 15 / 1e6, abs=0.001)
+
+    def test_spend_limit_stops_all_later_calls(self, fake_api):
+        from skill_eval.judge import ClaudeJudge
+        from skill_eval.limits import SpendLimitError, SpendTracker
+
+        usage = {"input_tokens": 0, "output_tokens": 10_000}  # $0.15
+        fake_api.reply = {**fake_api.reply, "usage": usage}
+        judge = ClaudeJudge(k_samples=5, spend=SpendTracker(0.5))
+        with pytest.raises(SpendLimitError):
+            for _ in range(5):
+                judge.generate("prompt", schema=ReasonScore)
+        assert len(fake_api.requests) == 2  # $0.30 spent; a third could cost $0.25 more
+        assert judge.spend.spent_usd <= 0.5
+        with pytest.raises(SpendLimitError):
+            judge.generate("prompt", schema=ReasonScore)
+        assert len(fake_api.requests) == 2
 
     def test_wrong_model_stops_all_later_calls(self, fake_api):
         """One bad answer must not be retried or averaged around at the user's expense."""

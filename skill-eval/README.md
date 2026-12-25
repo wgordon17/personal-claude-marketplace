@@ -12,8 +12,48 @@ coverage check.
 | `make eval` | Every skill with test cases |
 | `make eval-update-baselines` | Every skill, then writes `baselines.json` |
 | `make eval-composition NAME=<composition> TRIALS=<n>` | One skill-chain comparison, averaged over the trials that succeed. Omit `NAME` for all of them; `TRIALS` defaults to 1 |
+| `make eval-composition RESUME=<results folder>` | What is left of a composition run that stopped early |
 | `make eval-coverage-check` | Lists changed skills without updated test cases (no model calls) |
 | `make test-skill-eval` | The unit tests (no model calls) |
+
+## Spend limit
+
+Every command that calls a model first shows the most it can cost and asks you to confirm, with a
+limit of $25 for the whole run. `MAX_COST=<usd>` (`--max-cost`) sets another limit and skips the
+question. Without a terminal the variable is required, and a run without it is refused.
+
+A call starts only if the most it can cost still fits under the limit, so a run can stop with money
+left. What counts towards the limit:
+
+| Call | How its cost is found |
+|------|-----------------------|
+| Judge call, or running a skill in the per-skill commands | Token usage the API reports, at the list prices in `limits.py`. A model without a price there counts at the highest one |
+| Chain step | The cost `claude` reports, which is its own estimate. A step can pass its cap by one request, and the run can pass its limit by the same amount |
+| Timed-out call, or a judge answer that does not fit its schema | Not reported, so it counts as the maximum |
+
+The maximum shown before a run estimates each prompt's tokens from its length, at two characters per
+token. Neither figure is your bill: discounts, credits and regional Vertex prices are left out.
+
+## When a run stops early
+
+A run stops at the first failure that every later call would share, and at its spend limit:
+
+| Stops the run | Costs one trial or test case |
+|---------------|------------------------------|
+| HTTP 401, 402 or 403; missing Google credentials | Rate limits (429) and overloads (529), after retries |
+| A spending cap or exhausted credit, which the API reports as 400 or 429 | A step that hits its own cap or times out |
+
+Caps are recognised by the API's error code. A limit you set yourself and exhausted credit have no
+code, and the local gateway removes every code, so those are recognised by the API's message. If that
+wording changes, the run treats them as ordinary failures and carries on.
+
+A run that did not finish everything exits non-zero and says `INCOMPLETE, not a regression`.
+
+A composition run prints its results folder and the command to resume it. Resuming skips finished
+trials, retries failed ones, and scores a finished chain without running it again. It is refused if
+the composition, a skill, a fixture, the rubrics or the model has changed. The route may change, so a
+run can continue on another account. A chain that stopped partway starts over, because its next step
+would need the trial repository exactly as the last one left it. Per-skill runs cannot be resumed.
 
 ## Choosing an endpoint
 
@@ -63,7 +103,7 @@ No chain ending in `swarm` has finished yet, and the variation between runs has 
 Treat a reported degradation as a lead, above all with a single trial.
 
 Each step is a real `claude` session that can take up to an hour. The command first prints the number
-of sessions, their total cap and the number of judge calls, which have no cap. It saves each config's
+of sessions, their total cap and the number of judge calls. It saves each trial and each config's
 result under `results/` in the work folder as it finishes.
 
 Steps run with permission checks bypassed, under your user account and with your Claude settings,
