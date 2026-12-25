@@ -16,6 +16,8 @@ sys.path.insert(0, str(COMMANDS))
 
 import _atlas_lib as lib  # noqa: E402
 
+pytestmark = pytest.mark.usefixtures("clean_git_env")
+
 
 def _load() -> ModuleType:
     spec = importlib.util.spec_from_file_location("generate_atlas", COMMANDS / "generate-atlas.py")
@@ -77,9 +79,14 @@ def findings(root: Path) -> set[tuple[str, str]]:
     source = lib.Source(root)
     plugins = lib.load_plugins(source)
     spawners = atlas.collect_spawners(source, plugins)
-    graph = atlas.build_spawn_graph(spawners)
-    references = atlas.build_reference_graph(source, plugins)
-    return {(f.category, f.path) for f in atlas.check_health(plugins, spawners, graph, references)}
+    found = atlas.check_health(
+        plugins,
+        spawners,
+        atlas.build_spawn_graph(spawners),
+        atlas.build_mentions(spawners, plugins),
+        atlas.build_reference_graph(source, plugins),
+    )
+    return {(finding.category, finding.path) for finding in found}
 
 
 class TestRender:
@@ -93,7 +100,7 @@ class TestRender:
         assert "| run | <small>Read, Agent</small> | alpha:worker<br>opus: helper |" in page
         assert "| `skills/run/references/guide.md` | run |" in page
         assert "| /go | Goes \\| fast &lt;b&gt; |" in page
-        assert "| alpha:worker | run |" in page
+        assert "| alpha:worker | run | run |" in page
         assert "No structural findings." in page
 
     def test_is_deterministic(self, tmp_path: Path) -> None:
@@ -138,12 +145,13 @@ class TestReferences:
             "beta/commands/go.md": "---\ndescription: d\n---\nUse `references/rules.md`",
             "beta/README.md": "references/rules.md",
             "alpha/agents/worker.md": AGENT.format(name="worker", by="run")
-            + "beta/references/rules.md",
+            + "Adapted from beta/references/rules.md",
+            "alpha/hooks/borrow.sh": "cat beta/references/rules.md",
         }
         make_repo(tmp_path, files)
         source = lib.Source(tmp_path)
         graph = atlas.build_reference_graph(source, lib.load_plugins(source))
-        assert graph["beta/references/rules.md"] == ["/go", "load.sh", "worker (agent)"]
+        assert graph["beta/references/rules.md"] == ["/go", "borrow.sh", "load.sh"]
 
 
 class TestAgentCalls:
@@ -152,6 +160,10 @@ class TestAgentCalls:
         calls = list(atlas.iter_agent_calls(text))
         assert calls == ['name="a", prompt="x ) y", opts=f(1)', "name=..."]
         assert [atlas.is_spawn_call(call) for call in calls] == [True, False]
+
+    def test_single_quotes_hide_parentheses(self) -> None:
+        text = "Agent(prompt='sad :)', subagent_type='a:b') x"
+        assert list(atlas.iter_agent_calls(text)) == ["prompt='sad :)', subagent_type='a:b'"]
 
     def test_apostrophe_does_not_open_a_string(self) -> None:
         assert list(atlas.iter_agent_calls("Agent(prompt=<the skill's text>) x")) == [
@@ -197,13 +209,13 @@ class TestHealth:
             (
                 "beta/skills/s/SKILL.md",
                 SKILL.format(name="s", tools="Read", body="Call WebSearch"),
-                "tool-undeclared",
+                "allowed-tools",
                 "beta/skills/s/SKILL.md",
             ),
             (
                 "beta/skills/s/SKILL.md",
                 SKILL.format(name="s", tools="Read WebSearch", body="Nothing"),
-                "tool-unmentioned",
+                "allowed-tools",
                 "beta/skills/s/SKILL.md",
             ),
             (
@@ -219,6 +231,11 @@ class TestHealth:
     ) -> None:
         make_repo(tmp_path, base_files() | {path: text})
         assert findings(tmp_path) == {(category, reported)}
+
+    def test_tool_a_skill_says_not_to_use_is_fine(self, tmp_path: Path) -> None:
+        skill = SKILL.format(name="s", tools="Read", body="Do not call `WebSearch` here")
+        make_repo(tmp_path, base_files() | {"beta/skills/s/SKILL.md": skill})
+        assert findings(tmp_path) == set()
 
     def test_empty_plugin(self, tmp_path: Path) -> None:
         files = base_files()

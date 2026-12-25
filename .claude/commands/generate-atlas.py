@@ -21,7 +21,7 @@ import posixpath
 import re
 import sys
 from collections.abc import Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -81,13 +81,8 @@ class Spawner:
     """A skill or command, with every text file that belongs to it."""
 
     name: str
-    plugin: str
     path: str
-    texts: list[str] = field(default_factory=list)
-
-    @property
-    def text(self) -> str:
-        return "\n".join(self.texts)
+    text: str
 
 
 # --- Cross-references -------------------------------------------------------------------
@@ -103,10 +98,9 @@ def collect_spawners(source: Source, plugins: list[Plugin]) -> list[Spawner]:
                 for ref in plugin.references
                 if ref.startswith(f"{skill.directory}/") and ref.endswith(".md")
             ]
-            spawners.append(Spawner(skill.name, plugin.name, skill.path, texts))
+            spawners.append(Spawner(skill.name, skill.path, "\n".join(texts)))
         for command in plugin.commands:
-            name = f"/{command.name}"
-            spawners.append(Spawner(name, plugin.name, command.path, [command.body]))
+            spawners.append(Spawner(f"/{command.name}", command.path, command.body))
     return spawners
 
 
@@ -117,6 +111,15 @@ def build_spawn_graph(spawners: list[Spawner]) -> dict[str, list[str]]:
         for agent in _SUBAGENT_RE.findall(spawner.text):
             graph.setdefault(agent, set()).add(spawner.name)
     return {agent: sorted(names) for agent, names in graph.items()}
+
+
+def build_mentions(spawners: list[Spawner], plugins: list[Plugin]) -> dict[str, list[str]]:
+    """Map each `plugin:agent` name to the skills and commands whose text contains it."""
+    mentions: dict[str, list[str]] = {}
+    for name in (agent.qualified for plugin in plugins for agent in plugin.agents):
+        pattern = re.compile(rf"(?<![\w-]){re.escape(name)}(?![\w-])")
+        mentions[name] = sorted({s.name for s in spawners if pattern.search(s.text)})
+    return mentions
 
 
 def _consumer_files(source: Source, plugins: list[Plugin]) -> Iterator[tuple[str, str, Plugin]]:
@@ -155,8 +158,11 @@ def _resolve_reference(
         attempts += [f"{skill_dir}/references/{name}", f"{plugin.directory}/references/{name}"]
     for attempt in attempts:
         candidate = posixpath.normpath(attempt)
-        if candidate in known:
-            return candidate
+        if candidate not in known:
+            continue
+        # Documents may credit another plugin's reference; only scripts load one across plugins.
+        same_plugin = candidate.startswith(f"{plugin.directory}/")
+        return candidate if same_plugin or not consumer.endswith(".md") else None
     return None
 
 
@@ -189,7 +195,7 @@ def iter_agent_calls(text: str) -> Iterator[str]:
                     index += 1
                 elif char == quote:
                     quote = ""
-            elif char == '"':
+            elif char == '"' or (char == "'" and text[index - 1] in "=(,[{ "):
                 quote = char
             elif char in "()":
                 depth += 1 if char == "(" else -1
@@ -224,6 +230,12 @@ def generic_roles(text: str) -> dict[str, list[str]]:
 # --- Health checks ----------------------------------------------------------------------
 
 
+def _is_used(tool: str, text: str) -> bool:
+    """True unless every line naming the tool says not to use it."""
+    lines = [line for line in text.splitlines() if re.search(rf"\b{tool}\b", line)]
+    return not all(re.search(rf"\b(?:not|never)\b.*\b{tool}\b", line, re.I) for line in lines)
+
+
 def _tool_findings(skill: Skill, text: str) -> Iterator[Finding]:
     declared = {tool.split("(", 1)[0] for tool in skill.tools}
     if not declared:
@@ -232,14 +244,15 @@ def _tool_findings(skill: Skill, text: str) -> Iterator[Finding]:
     calls_agent = any(map(is_spawn_call, iter_agent_calls(text)))
     if calls_agent:
         used.add("Agent")
-    undeclared = sorted(used - declared)
+    undeclared = sorted(tool for tool in used - declared if tool == "Agent" or _is_used(tool, text))
     unmentioned = sorted((declared & set(DISTINCTIVE_TOOLS)) - used)
+    problems = []
     if undeclared:
-        message = f"names tools missing from allowed-tools: {', '.join(undeclared)}"
-        yield Finding("INFO", "tool-undeclared", message, skill.path)
+        problems.append(f"text names tools it does not allow: {', '.join(undeclared)}")
     if unmentioned:
-        message = f"allows tools its text never names: {', '.join(unmentioned)}"
-        yield Finding("INFO", "tool-unmentioned", message, skill.path)
+        problems.append(f"allows tools its text never names: {', '.join(unmentioned)}")
+    if problems:
+        yield Finding("INFO", "allowed-tools", "; ".join(problems), skill.path)
     if "Agent" in declared and not calls_agent:
         message = "allows Agent but has no Agent(...) call, only prose"
         yield Finding("INFO", "prose-agent", message, skill.path)
@@ -249,6 +262,7 @@ def check_health(
     plugins: list[Plugin],
     spawners: list[Spawner],
     spawn_graph: dict[str, list[str]],
+    mentions: dict[str, list[str]],
     reference_graph: dict[str, list[str]],
 ) -> list[Finding]:
     findings: list[Finding] = []
@@ -289,8 +303,7 @@ def check_health(
     for qualified, agent in agents.items():
         spawned_by = set(spawn_graph.get(qualified, []))
         declared = set(agent.spawned_by)
-        mentioned = re.compile(rf"(?<![\w-]){re.escape(qualified)}(?![\w-])")
-        if not spawned_by and not any(mentioned.search(text) for text in texts.values()):
+        if not mentions[qualified]:
             message = "no skill or command spawns or names this agent"
             findings.append(Finding("INFO", "orphan-agent", message, agent.path))
         if declared and declared != spawned_by:
@@ -445,8 +458,9 @@ def render(source: Source) -> str:
     plugins = load_plugins(source)
     spawners = collect_spawners(source, plugins)
     spawn_graph = build_spawn_graph(spawners)
+    mentions = build_mentions(spawners, plugins)
     reference_graph = build_reference_graph(source, plugins)
-    findings = check_health(plugins, spawners, spawn_graph, reference_graph)
+    findings = check_health(plugins, spawners, spawn_graph, mentions, reference_graph)
     texts = {spawner.path: spawner.text for spawner in spawners}
 
     lines = [
@@ -455,7 +469,8 @@ def render(source: Source) -> str:
         f"<!-- Generated by `{REGENERATE}`. Do not edit by hand. -->",
         "",
         "Versions are those at the last regeneration; `.claude-plugin/marketplace.json` is "
-        "authoritative. MCP tools are shown as `server:function`.",
+        "authoritative. MCP tools are shown as `server:function`. The Spawns columns list literal "
+        "`Agent(...)` calls; agents that a skill only describes in prose are not in them.",
         "",
         *include_workflow(source),
         "## Plugin Inventory",
@@ -471,10 +486,14 @@ def render(source: Source) -> str:
 
     agents = [agent for plugin in plugins for agent in plugin.agents]
     spawn_rows = [
-        (cell(agent.qualified), cell(", ".join(spawn_graph.get(agent.qualified, []))))
+        (
+            cell(agent.qualified),
+            cell(", ".join(spawn_graph.get(agent.qualified, []))),
+            cell(", ".join(mentions[agent.qualified])),
+        )
         for agent in agents
     ]
-    lines += ["## Agent Spawn Graph", "", *table(("Agent", "Spawned by"), spawn_rows)]
+    lines += ["## Agent Spawn Graph", "", *table(("Agent", "Spawned by", "Named in"), spawn_rows)]
 
     lines += ["## Health Report", ""]
     if findings:

@@ -11,7 +11,7 @@ Two checks, limited to the files the push changes:
 
 Usage:
     uv run .claude/commands/atlas-health-llm.py             # pre-push check
-    uv run .claude/commands/atlas-health-llm.py --all       # every component
+    uv run .claude/commands/atlas-health-llm.py --all       # every component, no time limit
     uv run .claude/commands/atlas-health-llm.py --dry-run   # list the calls, make none
 
 Environment:
@@ -35,6 +35,7 @@ import sys
 import time
 import unicodedata
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from types import ModuleType
@@ -42,7 +43,9 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _atlas_lib import (  # noqa: E402
+    Agent,
     AtlasError,
+    Skill,
     Source,
     find_repo_root,
     load_plugins,
@@ -54,7 +57,8 @@ DEFAULT_MODEL = "claude-sonnet-5-5"
 DEFAULT_REGION = "global"
 MAX_TOKENS = 8192  # Thinking tokens count towards this limit.
 CALL_TIMEOUT_SECONDS = 45.0
-TOTAL_BUDGET_SECONDS = 90.0
+PUSH_BUDGET_SECONDS = 90.0
+PARALLEL_CALLS = 4
 NEIGHBOUR_EXCERPT_CHARS = 1500
 MAX_FINDINGS_PER_CALL = 5
 MAX_MESSAGE_CHARS = 400
@@ -108,17 +112,36 @@ class Finding:
 
 @dataclass
 class Job:
-    """One planned model call."""
+    """One planned model call: a component's drift, or a reference against its neighbours."""
 
-    kind: str
     path: str
+    component: Skill | Agent | None = None
     neighbours: tuple[str, ...] = ()
 
     @property
     def label(self) -> str:
-        if not self.neighbours:
-            return f"{self.kind}: {self.path}"
-        return f"{self.kind}: {self.path} against {len(self.neighbours)} neighbour(s)"
+        if self.component is not None:
+            return f"{type(self.component).__name__.lower()}: {self.path}"
+        return f"reference: {self.path} against {len(self.neighbours)} neighbour(s)"
+
+
+@dataclass
+class Request:
+    """A prompt, plus the texts a finding may quote."""
+
+    prompt: str
+    main_text: str
+    compared: list[tuple[str, str]]
+    notes: list[str]
+
+
+@dataclass
+class Redaction:
+    text: str
+    shortened: bool
+
+
+Redactor = Callable[[str], Redaction | None]
 
 
 # --- What changed -----------------------------------------------------------------------
@@ -126,7 +149,7 @@ class Job:
 
 def resolve_commit(root: Path, ref: str) -> str | None:
     """Return the commit SHA for ref, or None when it does not name one."""
-    if not ref or not ref.strip("0"):
+    if not ref.strip("0"):
         return None
     try:
         return run_git(
@@ -147,11 +170,15 @@ def changed_paths(root: Path, target: str, from_ref: str) -> set[str] | None:
     Comparing with the merge base leaves out changes that came in by merging main.
     """
     pushed_from = resolve_commit(root, from_ref)
+    if from_ref.strip("0") and pushed_from is None:
+        print("PRE_COMMIT_FROM_REF is not a commit; checking the whole branch")
     main = resolve_commit(root, "origin/main")
     try:
         base = run_git(root, "merge-base", main, target).strip() if main else None
     except AtlasError:
         base = None
+    if base is None and pushed_from:
+        print("No merge base with origin/main; changes merged from it are checked too")
     comparisons = [_diff(root, commit, target) for commit in (base, pushed_from) if commit]
     return set.intersection(*comparisons) if comparisons else None
 
@@ -164,10 +191,9 @@ def plan_jobs(source: Source, changed: set[str] | None) -> list[Job]:
         return changed is None or path in changed
 
     jobs = [
-        Job(kind, component.path)
+        Job(component.path, component)
         for plugin in plugins
-        for kind, components in (("skill", plugin.skills), ("agent", plugin.agents))
-        for component in components
+        for component in (*plugin.skills, *plugin.agents)
         if component.description and relevant(component.path)
     ]
     references = [
@@ -187,14 +213,14 @@ def plan_jobs(source: Source, changed: set[str] | None) -> list[Job]:
         )
         covered.update(frozenset((ref, other)) for other in neighbours)
         if neighbours:
-            jobs.append(Job("reference", ref, neighbours))
+            jobs.append(Job(ref, neighbours=neighbours))
     return jobs
 
 
 # --- Prompts ----------------------------------------------------------------------------
 
 
-def load_redactor(root: Path) -> Callable[[str], str | None]:
+def load_redactor(root: Path) -> Redactor:
     """Return a function that redacts text, or gives None when it must not be sent."""
     path = root / REDACTOR
     spec = importlib.util.spec_from_file_location("atlas_redact", path)
@@ -204,9 +230,11 @@ def load_redactor(root: Path) -> Callable[[str], str | None]:
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
 
-    def redact(text: str) -> str | None:
+    def redact(text: str) -> Redaction | None:
         result = module.redact_event(text)
-        return None if result.action == "drop" else result.text
+        if result.action == "drop":
+            return None
+        return Redaction(result.text, shortened=result.action == "truncate")
 
     return redact
 
@@ -217,45 +245,40 @@ def fence(title: str, text: str) -> str:
     return f"{title}\n<{marker}>\n{text}\n</{marker}>"
 
 
-@dataclass
-class Request:
-    prompt: str
-    first: str
-    seconds: list[tuple[str, str]]
+def build_request(source: Source, job: Job, redact: Redactor) -> Request:
+    main = redact(job.component.body if job.component else source.read(job.path))
+    if main is None:
+        raise NotChecked("redaction withheld the text")
+    notes = [f"part of {job.path}: long blocks were cut"] if main.shortened else []
 
-
-def build_request(source: Source, job: Job, redact: Callable[[str], str | None]) -> Request:
-    def clean(text: str) -> str:
-        redacted = redact(text)
-        if redacted is None:
-            raise NotChecked("redaction withheld the text")
-        return redacted
-
-    if job.kind == "reference":
-        main = clean(source.read(job.path))
-        neighbours = [
-            (path, clean(source.read(path))[:NEIGHBOUR_EXCERPT_CHARS]) for path in job.neighbours
-        ]
-        prompt = DUPLICATION_PROMPT.format(
-            main=fence(f"Main document {job.path}:", main),
-            neighbours="\n\n".join(
-                fence(f"Neighbour {number}, {path}:", text)
-                for number, (path, text) in enumerate(neighbours, start=1)
-            ),
+    if job.component is not None:
+        description = redact(job.component.description)
+        if description is None:
+            raise NotChecked("redaction withheld the description")
+        prompt = DRIFT_PROMPT.format(
+            kind=type(job.component).__name__.lower(),
+            description=fence("Description:", description.text),
+            body=fence("Text:", main.text),
         )
-        return Request(prompt, main, neighbours)
+        return Request(prompt, description.text, [(job.path, main.text)], notes)
 
-    components = {
-        component.path: component
-        for plugin in load_plugins(source)
-        for component in (*plugin.skills, *plugin.agents)
-    }
-    component = components[job.path]
-    description, body = clean(component.description), clean(component.body)
-    prompt = DRIFT_PROMPT.format(
-        kind=job.kind, description=fence("Description:", description), body=fence("Text:", body)
+    compared: list[tuple[str, str]] = []
+    for path in job.neighbours:
+        neighbour = redact(source.read(path))
+        if neighbour is None:
+            notes.append(f"{job.path} against {path}: redaction withheld the text")
+        else:
+            compared.append((path, neighbour.text[:NEIGHBOUR_EXCERPT_CHARS]))
+    if not compared:
+        raise NotChecked("redaction withheld every neighbour")
+    prompt = DUPLICATION_PROMPT.format(
+        main=fence(f"Main document {job.path}:", main.text),
+        neighbours="\n\n".join(
+            fence(f"Neighbour {number}, {path}:", text)
+            for number, (path, text) in enumerate(compared, start=1)
+        ),
     )
-    return Request(prompt, description, [(job.path, body)])
+    return Request(prompt, main.text, compared, notes)
 
 
 # --- Replies ----------------------------------------------------------------------------
@@ -288,10 +311,10 @@ def parse_reply(reply: str, job: Job, request: Request) -> list[Finding]:
             continue
         message = printable(str(item.get("message", "")))
         number = item.get("neighbour", 1)
-        if not message or type(number) is not int or not 1 <= number <= len(request.seconds):
+        if not message or type(number) is not int or not 1 <= number <= len(request.compared):
             continue
-        other_path, other_text = request.seconds[number - 1]
-        quoted = _contains(item.get("quote_a"), request.first) and _contains(
+        other_path, other_text = request.compared[number - 1]
+        quoted = _contains(item.get("quote_a"), request.main_text) and _contains(
             item.get("quote_b"), other_text
         )
         severity = "CRITICAL" if item["severity"] == "CRITICAL" and quoted else "INFO"
@@ -319,25 +342,42 @@ def ask(client: Any, model: str, prompt: str) -> str:
 def run_jobs(
     source: Source,
     jobs: list[Job],
-    redact: Callable[[str], str | None],
+    redact: Redactor,
     client: Any,
     model: str,
-    clock: Callable[[], float] = time.monotonic,
-) -> tuple[list[Finding], list[str]]:
-    """Return (findings, notes about anything that was not checked)."""
+    budget: float | None = None,
+) -> tuple[list[Finding], list[str], int]:
+    """Return (findings, notes on anything not fully checked, number of calls answered)."""
     findings: list[Finding] = []
     notes: list[str] = []
-    deadline = clock() + TOTAL_BUDGET_SECONDS
-    for index, job in enumerate(jobs):
-        if clock() >= deadline:
-            notes += [f"{left.label}: out of time" for left in jobs[index:]]
-            break
+    ready: list[tuple[Job, Request]] = []
+    for job in jobs:
         try:
-            request = build_request(source, job, redact)
-            findings += parse_reply(ask(client, model, request.prompt), job, request)
+            ready.append((job, build_request(source, job, redact)))
         except NotChecked as exc:
             notes.append(f"{job.label}: {exc}")
-    return findings, notes
+
+    deadline = None if budget is None else time.monotonic() + budget
+
+    def check(item: tuple[Job, Request]) -> list[Finding] | str:
+        job, request = item
+        if deadline is not None and time.monotonic() >= deadline:
+            return f"{job.label}: out of time"
+        try:
+            return parse_reply(ask(client, model, request.prompt), job, request)
+        except NotChecked as exc:
+            return f"{job.label}: {exc}"
+
+    answered = 0
+    with ThreadPoolExecutor(max_workers=PARALLEL_CALLS) as pool:
+        for (_, request), outcome in zip(ready, pool.map(check, ready), strict=True):
+            if isinstance(outcome, str):
+                notes.append(outcome)
+                continue
+            answered += 1
+            findings += outcome
+            notes += request.notes
+    return findings, notes, answered
 
 
 def make_client(project: str, region: str) -> Any:
@@ -351,15 +391,16 @@ def make_client(project: str, region: str) -> Any:
 # --- Command line -----------------------------------------------------------------------
 
 
-def report(findings: list[Finding], notes: list[str], checked: int) -> int:
+def report(findings: list[Finding], notes: list[str], answered: int, planned: int) -> int:
     critical = [finding for finding in findings if finding.severity == "CRITICAL"]
-    for finding in sorted(findings, key=lambda f: f.severity):
+    info = [finding for finding in findings if finding.severity != "CRITICAL"]
+    for finding in (*critical, *info):
         print(f"[{finding.severity}] {finding.subject}\n  {finding.message}")
     for note in notes:
         print(f"Not checked: {printable(note)}")
     print(
-        f"ATLAS health: {checked} checked, {len(notes)} not checked, "
-        f"{len(critical)} critical, {len(findings) - len(critical)} info"
+        f"ATLAS health: {answered} of {planned} checks done, "
+        f"{len(critical)} critical, {len(info)} info"
     )
     if critical:
         print("Push blocked. Fix the critical findings, or push with SKIP=atlas-health.")
@@ -370,11 +411,13 @@ def report(findings: list[Finding], notes: list[str], checked: int) -> int:
 def run(check_all: bool, dry_run: bool) -> int:
     root = find_repo_root(Path.cwd())
     to_ref = os.environ.get("PRE_COMMIT_TO_REF", "")
-    target = resolve_commit(root, to_ref) or resolve_commit(root, "HEAD")
+    target = resolve_commit(root, to_ref)
+    if target is None:
+        if to_ref:
+            print("PRE_COMMIT_TO_REF is not a commit; checking HEAD instead")
+        target = resolve_commit(root, "HEAD")
     if target is None:
         raise AtlasError("no commit to check")
-    if to_ref and resolve_commit(root, to_ref) is None:
-        print("PRE_COMMIT_TO_REF is not a commit; checking HEAD instead")
 
     changed: set[str] | None = None
     if not check_all:
@@ -399,10 +442,10 @@ def run(check_all: bool, dry_run: bool) -> int:
     if not project:
         print("ATLAS health skipped: ANTHROPIC_VERTEX_PROJECT_ID is not set")
         return 0
-    findings, notes = run_jobs(
-        source, jobs, load_redactor(root), make_client(project, region), model
-    )
-    return report(findings, notes, len(jobs) - len(notes))
+    budget = None if check_all else PUSH_BUDGET_SECONDS
+    client = make_client(project, region)
+    findings, notes, answered = run_jobs(source, jobs, load_redactor(root), client, model, budget)
+    return report(findings, notes, answered, len(jobs))
 
 
 def main(argv: list[str] | None = None) -> int:

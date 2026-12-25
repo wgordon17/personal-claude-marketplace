@@ -100,7 +100,6 @@ class Source:
 @dataclass
 class Skill:
     name: str
-    plugin: str
     path: str
     description: str
     tools: list[str]
@@ -130,7 +129,6 @@ class Agent:
 @dataclass
 class Command:
     name: str
-    plugin: str
     path: str
     description: str
     body: str
@@ -176,9 +174,10 @@ class Plugin:
 
 def split_frontmatter(text: str, path: str) -> tuple[dict[str, Any], str]:
     """Return (frontmatter, body). A file without frontmatter yields an empty mapping."""
+    text = text.removeprefix("\ufeff")
     match = _FRONTMATTER_RE.match(text)
     if match is None:
-        if text.startswith("---\n"):
+        if text.startswith(("---\n", "---\r\n")):
             raise AtlasError(f"{path}: frontmatter is not closed")
         return {}, text
     try:
@@ -276,7 +275,7 @@ def _parse_components(source: Source, plugin: Plugin) -> None:
         if is_skill:
             tools = split_list(meta.get("allowed-tools"))
             name = _text(meta.get("name")) or parts[1]
-            plugin.skills.append(Skill(name, plugin.name, path, description, tools, body))
+            plugin.skills.append(Skill(name, path, description, tools, body))
         elif parts[0] == "agents":
             plugin.agents.append(
                 Agent(
@@ -291,7 +290,7 @@ def _parse_components(source: Source, plugin: Plugin) -> None:
                 )
             )
         else:
-            plugin.commands.append(Command(stem, plugin.name, path, description, body))
+            plugin.commands.append(Command(stem, path, description, body))
 
 
 def load_plugins(source: Source) -> list[Plugin]:

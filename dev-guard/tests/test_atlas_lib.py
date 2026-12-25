@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -12,6 +13,8 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT / ".claude" / "commands"))
 
 import _atlas_lib as lib  # noqa: E402
+
+pytestmark = pytest.mark.usefixtures("clean_git_env")
 
 
 def make_repo(root: Path, files: dict[str, str]) -> lib.Source:
@@ -61,10 +64,15 @@ class TestSplitFrontmatter:
         assert meta == {"name": "x"}
         assert body == "# Title\n---\n"
 
+    def test_byte_order_mark_is_ignored(self) -> None:
+        assert lib.split_frontmatter("\ufeff---\na: 1\n---\nB", "f.md") == ({"a": 1}, "B")
+
     def test_missing_is_empty(self) -> None:
         assert lib.split_frontmatter("# Title\n", "f.md") == ({}, "# Title\n")
 
-    @pytest.mark.parametrize("text", ["---\nname: x\n", "---\na: [\n---\n", "---\n- a\n---\n"])
+    @pytest.mark.parametrize(
+        "text", ["---\nname: x\n", "---\r\nname: x\r\n", "---\na: [\n---\n", "---\n- a\n---\n"]
+    )
     def test_broken_names_the_file(self, text: str) -> None:
         with pytest.raises(lib.AtlasError, match=r"^f\.md: "):
             lib.split_frontmatter(text, "f.md")
@@ -175,12 +183,15 @@ class TestLoadPlugins:
             lib.load_plugins(make_repo(tmp_path, files))
 
 
-def test_live_repo_matches_the_file_system() -> None:
+def test_live_repo_matches_the_tracked_files() -> None:
     plugins = {plugin.name: plugin for plugin in lib.load_plugins(lib.Source(REPO_ROOT))}
     registered = json.loads((REPO_ROOT / lib.MARKETPLACE).read_text(encoding="utf-8"))["plugins"]
     assert list(plugins) == [entry["name"] for entry in registered]
+    tracked = lib.run_git(REPO_ROOT, "ls-files").splitlines()
     for name, plugin in plugins.items():
-        assert len(plugin.agents) == len(list((REPO_ROOT / name).glob("agents/*.md")))
-        assert len(plugin.commands) == len(list((REPO_ROOT / name).glob("commands/*.md")))
-        assert len(plugin.skills) == len(list((REPO_ROOT / name).glob("skills/*/SKILL.md")))
+        for kind, components in (("agents", plugin.agents), ("commands", plugin.commands)):
+            pattern = re.compile(rf"{re.escape(name)}/{kind}/[^/]+\.md")
+            assert len(components) == sum(bool(pattern.fullmatch(path)) for path in tracked)
+        skill = re.compile(rf"{re.escape(name)}/skills/[^/]+/SKILL\.md")
+        assert len(plugin.skills) == sum(bool(skill.fullmatch(path)) for path in tracked)
     assert sum(plugin.is_lsp for plugin in plugins.values()) == 5

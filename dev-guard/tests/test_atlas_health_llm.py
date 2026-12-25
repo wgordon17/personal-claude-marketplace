@@ -4,19 +4,23 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import shlex
+import subprocess
 import sys
-from collections.abc import Callable
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any
 
 import pytest
+import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 COMMANDS = REPO_ROOT / ".claude" / "commands"
 sys.path.insert(0, str(COMMANDS))
 
 import _atlas_lib as lib  # noqa: E402
+
+pytestmark = pytest.mark.usefixtures("clean_git_env")
 
 
 def _load() -> ModuleType:
@@ -110,12 +114,16 @@ class FakeClient:
         return SimpleNamespace(stop_reason=self.stop_reason, content=blocks)
 
 
+def keep(text: str) -> Any:
+    return health.Redaction(text, shortened=False)
+
+
 def run_all(
-    repo: Path, client: FakeClient, redact: Callable[[str], str | None] = str, **kwargs: Any
-) -> tuple[list[Any], list[str]]:
+    repo: Path, client: FakeClient, redact: Any = keep, budget: float | None = None
+) -> tuple[list[Any], list[str], int]:
     source = lib.Source(repo, "HEAD")
     jobs = health.plan_jobs(source, None)
-    return health.run_jobs(source, jobs, redact, client, "model", **kwargs)
+    return health.run_jobs(source, jobs, redact, client, "model", budget)
 
 
 class TestChangedPaths:
@@ -139,6 +147,15 @@ class TestChangedPaths:
         assert "alpha/references/c.md" in health._diff(repo, pushed, merged)
         assert health.changed_paths(repo, merged, pushed) == set()
 
+    def test_fallbacks_are_announced(self, repo: Path, capsys: pytest.CaptureFixture[str]) -> None:
+        base = git(repo, "rev-parse", "HEAD")
+        head = commit(repo, {"alpha/references/a.md": "new"})
+        assert health.changed_paths(repo, head, "gone") == {"alpha/references/a.md"}
+        assert "PRE_COMMIT_FROM_REF is not a commit" in capsys.readouterr().out
+        git(repo, "update-ref", "-d", "refs/remotes/origin/main")
+        assert health.changed_paths(repo, head, base) == {"alpha/references/a.md"}
+        assert "No merge base" in capsys.readouterr().out
+
     def test_unknown_when_nothing_to_compare_with(self, repo: Path) -> None:
         git(repo, "update-ref", "-d", "refs/remotes/origin/main")
         assert health.changed_paths(repo, git(repo, "rev-parse", "HEAD"), "") is None
@@ -152,9 +169,9 @@ class TestChangedPaths:
 class TestPlanJobs:
     def test_changed_reference_is_compared_with_its_neighbours(self, repo: Path) -> None:
         jobs = health.plan_jobs(lib.Source(repo), {"alpha/references/b.md", "README.md"})
-        assert [(j.kind, j.path, j.neighbours) for j in jobs] == [
+        assert [(j.component, j.path, j.neighbours) for j in jobs] == [
             (
-                "reference",
+                None,
                 "alpha/references/b.md",
                 ("alpha/references/a.md", "alpha/references/c.md"),
             )
@@ -164,41 +181,65 @@ class TestPlanJobs:
         jobs = health.plan_jobs(lib.Source(repo), None)
         pairs = [(j.path[-4], n[-4]) for j in jobs for n in j.neighbours]
         assert pairs == [("a", "b"), ("a", "c"), ("b", "c")]
-        assert [j.path for j in jobs if j.kind == "skill"] == ["alpha/skills/run/SKILL.md"]
+        assert [j.path for j in jobs if j.component] == ["alpha/skills/run/SKILL.md"]
 
 
 class TestRunJobs:
     def test_quoted_critical_finding_is_kept(self, repo: Path) -> None:
-        found, notes = run_all(repo, FakeClient([CRITICAL], [], []))
+        found, notes, answered = run_all(repo, FakeClient([CRITICAL], [], []))
         assert [(f.severity, f.message) for f in found] == [("CRITICAL", "Counts differ")]
-        assert notes == []
+        assert notes == [] and answered == 3
 
     @pytest.mark.parametrize("quote", ["spawns forty agents", "", "no", None])
     def test_critical_without_a_real_quote_drops_to_info(self, repo: Path, quote: object) -> None:
-        found, _ = run_all(repo, FakeClient([CRITICAL | {"quote_b": quote}], [], []))
+        found, _, _ = run_all(repo, FakeClient([CRITICAL | {"quote_b": quote}], [], []))
         assert [f.severity for f in found] == ["INFO"]
 
     def test_later_failure_keeps_earlier_critical(self, repo: Path) -> None:
-        found, notes = run_all(repo, FakeClient([CRITICAL], RuntimeError("boom"), "not json"))
+        found, notes, answered = run_all(
+            repo, FakeClient([CRITICAL], RuntimeError("boom"), "not json")
+        )
         assert [f.severity for f in found] == ["CRITICAL"]
-        assert len(notes) == 2 and "boom" in notes[0] and "not JSON" in notes[1]
-        assert health.report(found, notes, 1) == health.EXIT_BLOCKED
+        assert len(notes) == 2 and answered == 1
+        assert "boom" in " ".join(notes) and "not JSON" in " ".join(notes)
+        assert health.report(found, notes, answered, 3) == health.EXIT_BLOCKED
 
     def test_truncated_reply_is_not_a_pass(self, repo: Path) -> None:
-        found, notes = run_all(repo, FakeClient([], [], [], stop_reason="max_tokens"))
-        assert found == [] and len(notes) == 3
+        found, notes, answered = run_all(repo, FakeClient([], [], [], stop_reason="max_tokens"))
+        assert found == [] and len(notes) == 3 and answered == 0
 
-    def test_budget_stops_the_run_and_names_what_is_left(self, repo: Path) -> None:
-        ticks = iter([0.0, 0.0, health.TOTAL_BUDGET_SECONDS])
-        client = FakeClient([])
-        _, notes = run_all(repo, client, clock=lambda: next(ticks))
-        assert len(client.calls) == 1
-        assert len(notes) == 2 and all("out of time" in note for note in notes)
+    def test_spent_budget_makes_no_calls_and_names_what_is_left(self, repo: Path) -> None:
+        client = FakeClient()
+        _, notes, answered = run_all(repo, client, budget=0)
+        assert client.calls == [] and answered == 0
+        assert len(notes) == 3 and all("out of time" in note for note in notes)
 
     def test_withheld_text_is_never_sent(self, repo: Path) -> None:
         client = FakeClient()
-        found, notes = run_all(repo, client, redact=lambda text: None)
-        assert client.calls == [] and found == [] and len(notes) == 3
+        _, notes, answered = run_all(repo, client, redact=lambda text: None)
+        assert client.calls == [] and answered == 0 and len(notes) == 3
+
+    def test_only_the_withheld_neighbour_is_left_out(self, repo: Path) -> None:
+        client = FakeClient([], [], [])
+        _, notes, answered = run_all(
+            repo, client, redact=lambda text: None if "again" in text else keep(text)
+        )
+        assert answered == 2 and len(client.calls) == 2
+        assert any("a.md against alpha/references/b.md" in note for note in notes)
+        assert not any("again" in str(call) for call in client.calls)
+
+    def test_shortened_text_is_reported_as_partly_checked(self, repo: Path) -> None:
+        shorten = lambda text: health.Redaction(text, shortened=True)  # noqa: E731
+        _, notes, answered = run_all(repo, FakeClient([], [], []), redact=shorten)
+        assert answered == 3 and len(notes) == 3
+        assert all("long blocks were cut" in note for note in notes)
+
+    def test_request_settings(self, repo: Path) -> None:
+        client = FakeClient([], [], [])
+        run_all(repo, client)
+        for call in client.calls:
+            assert call["max_tokens"] == 8192
+            assert call["output_config"] == {"effort": "low"}
 
     def test_control_characters_and_bad_items_are_dropped(self, repo: Path) -> None:
         items = [
@@ -207,14 +248,14 @@ class TestRunJobs:
             CRITICAL | {"neighbour": 9},
             CRITICAL | {"message": "red \x1b[31malert\x07‮"},
         ]
-        found, _ = run_all(repo, FakeClient(items, [], []))
+        found, _, _ = run_all(repo, FakeClient(items, [], []))
         assert [f.message for f in found] == ["red [31malert"]
 
 
 class TestPrompt:
     def test_every_text_is_redacted_and_fenced(self, repo: Path) -> None:
         client = FakeClient([], [], [])
-        run_all(repo, client, redact=lambda text: text.replace("naming", "[GONE]"))
+        run_all(repo, client, redact=lambda text: keep(text.replace("naming", "[GONE]")))
         prompts = [call["messages"][0]["content"] for call in client.calls]
         assert len(prompts) == 3
         assert not any("naming" in prompt for prompt in prompts)
@@ -224,7 +265,7 @@ class TestPrompt:
     def test_redactor_hides_known_token_shapes(self) -> None:
         token = "ghp_" + "aB3dE5gH7jK9mN1pQ3sT5vW7yZ9bC1dE3fG5"
         redacted = health.load_redactor(REPO_ROOT)(f"Use {token} here")
-        assert redacted is None or token not in redacted
+        assert redacted is None or token not in redacted.text
 
     def test_missing_redactor_is_an_error(self, repo: Path) -> None:
         with pytest.raises(lib.AtlasError, match="redactor"):
@@ -259,7 +300,7 @@ class TestMain:
         client = FakeClient([CRITICAL | {"quote_b": "spawns no such agents"}])
         monkeypatch.setenv("PRE_COMMIT_TO_REF", pushed)
         monkeypatch.setenv("ANTHROPIC_VERTEX_PROJECT_ID", "project")
-        monkeypatch.setattr(health, "load_redactor", lambda root: str)
+        monkeypatch.setattr(health, "load_redactor", lambda root: keep)
         monkeypatch.setattr(health, "make_client", lambda project, region: client)
         assert health.main([]) == health.EXIT_BLOCKED
         assert "Push blocked" in capsys.readouterr().out
@@ -272,7 +313,38 @@ class TestMain:
 
         commit(repo, {"alpha/references/a.md": "new"})
         monkeypatch.setenv("ANTHROPIC_VERTEX_PROJECT_ID", "project")
-        monkeypatch.setattr(health, "load_redactor", lambda root: str)
+        monkeypatch.setattr(health, "load_redactor", lambda root: keep)
         monkeypatch.setattr(health, "make_client", fail)
         assert health.main([]) == 0
         assert "skipped: ImportError" in capsys.readouterr().out
+
+    def test_client_settings(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        stub = SimpleNamespace(AnthropicVertex=lambda **kwargs: kwargs)
+        monkeypatch.setitem(sys.modules, "anthropic", stub)
+        assert health.make_client("project", "global") == {
+            "project_id": "project",
+            "region": "global",
+            "timeout": 45.0,
+            "max_retries": 0,
+        }
+
+
+class TestHookWiring:
+    CONFIG = yaml.safe_load((REPO_ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8"))
+    HOOKS = {hook["id"]: hook for repo in CONFIG["repos"] for hook in repo["hooks"]}
+
+    def test_only_the_health_check_runs_at_push_time(self) -> None:
+        assert self.CONFIG["default_stages"] == ["pre-commit"]
+        staged = {name: hook["stages"] for name, hook in self.HOOKS.items() if "stages" in hook}
+        assert staged == {"atlas-health": ["pre-push"]}
+        for name in ("atlas", "atlas-health"):
+            assert self.HOOKS[name]["always_run"] is True
+            assert self.HOOKS[name]["pass_filenames"] is False
+
+    @pytest.mark.parametrize(("script_exit", "blocks"), [(0, 0), (1, 0), (2, 0), (127, 0), (3, 1)])
+    def test_only_a_critical_finding_blocks(self, script_exit: int, blocks: int) -> None:
+        command = "uv run .claude/commands/atlas-health-llm.py"
+        program, flag, script = shlex.split(self.HOOKS["atlas-health"]["entry"])
+        assert command in script
+        wrapped = script.replace(command, f"(exit {script_exit})")
+        assert subprocess.run([program, flag, wrapped], check=False).returncode == blocks

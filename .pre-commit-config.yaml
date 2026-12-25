@@ -1,3 +1,6 @@
+# Without this, every hook would also run (and edit files) at push time.
+default_stages: [pre-commit]
+
 repos:
   - repo: https://github.com/astral-sh/ruff-pre-commit
     rev: v0.17.6
