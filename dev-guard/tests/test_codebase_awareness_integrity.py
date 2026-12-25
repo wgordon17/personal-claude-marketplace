@@ -220,6 +220,78 @@ class TestSharedReferenceIntegrity:
             run("git", "rev-parse", merge_base_rev.replace("{merge_base}", head_sha)) == root_tree
         )
 
+    def test_exemplars_persist_only_from_clean_tree(self, tmp_path: Path):
+        content = AUDIT_PREREQ.read_text()
+        match = re.search(
+            r"\*\*Clean-tree persist gate:\*\* .*`(git status [^`]+)`.*"
+            r"empty output.*before the first extraction read.*immediately before persisting",
+            content,
+        )
+        assert match is not None, "Persisting must require a clean working tree."
+        structural = content.split("## Structural Coverage Protocol")[1].split("\n## ")[0]
+        for tier in ("Standard", "Deep"):
+            section = structural.split(f"- **{tier}:**")[1].split("\n- **")[0]
+            persist_step = next(ln for ln in section.splitlines() if "before persisting" in ln)
+            assert "clean-tree persist gate" in persist_step
+
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        env |= {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+
+        def run(*args: str) -> str:
+            return subprocess.run(
+                args, cwd=tmp_path, env=env, check=True, capture_output=True, text=True, timeout=30
+            ).stdout
+
+        status = shlex.split(match.group(1))
+        source = tmp_path / "file.py"
+        source.write_text("committed = 1\n")
+        run("git", "init", "-q")
+        run("git", "add", "file.py")
+        run(
+            *("git", "-c", "user.name=t", "-c", "user.email=t@example.com"),
+            *("commit", "-q", "-m", "init"),
+        )
+        assert run(*status) == ""
+        source.write_text("uncommitted = 1\n")
+        assert run(*status) != ""
+        run("git", "checkout", "--", "file.py")
+        assert run(*status) == ""
+
+        # Index flags hide edits from git status, so flagged files must also block persisting.
+        flags_match = re.search(r"`(git ls-files -v [^`]+)` prints nothing", match.group(0))
+        assert flags_match is not None, "Persisting must reject files hidden from git status."
+        subdir = tmp_path / "sub"
+        subdir.mkdir()
+
+        def flagged() -> str:
+            return subprocess.run(
+                ["bash", "-c", flags_match.group(1)],
+                cwd=subdir,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            ).stdout
+
+        assert flagged() == ""
+        for flag in ("assume-unchanged", "skip-worktree"):
+            run("git", "update-index", f"--{flag}", "file.py")
+            source.write_text("uncommitted = 1\n")
+            assert run(*status) == ""
+            assert "file.py" in flagged()
+            source.write_text("committed = 1\n")
+            run("git", "update-index", f"--no-{flag}", "file.py")
+            assert flagged() == ""
+
+        (tmp_path / "new.py").write_text("untracked = 1\n")
+        assert run(*status) != ""
+
+    def test_pr_review_keeps_distinct_findings_that_share_a_key(self):
+        skill = (AUDIT_PREREQ.parents[1] / "skills/pr-review/SKILL.md").read_text()
+        filter_step = skill.split("### Filter")[1].split("\n## ")[0]
+        assert "both the same `finding_key`" in filter_step
+        assert "and the same `description`" in filter_step
+
     def test_index_soft_dependency_precedes_structural_coverage(self):
         content = AUDIT_PREREQ.read_text()
         structural_idx = content.index("## Structural Coverage Protocol")
