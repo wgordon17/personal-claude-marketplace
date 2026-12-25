@@ -265,6 +265,11 @@ class TestJiraPluginIntegrity:
         assert '"<team-field-id>", "<severity-field-id>"' in verify
         assert "Custom Field Validation" in verify
 
+    def test_agent_stays_within_context_budget(self):
+        """CI's strict lint fails above 3,500 estimated tokens (4 chars each); keep headroom."""
+        estimated = len(JIRA_AGENT.read_text(encoding="utf-8")) // 4
+        assert estimated <= 3350, f"{JIRA_AGENT} is about {estimated} tokens"
+
     def test_skill_and_agent_allow_the_same_jira_tools(self):
         """The interactive skill and the spawnable agent must expose the same Jira tools."""
         pattern = re.compile(re.escape(JIRA_TOOL_PREFIX) + r"(\w+)")
