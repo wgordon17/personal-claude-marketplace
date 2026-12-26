@@ -182,6 +182,11 @@ class TestBehavioralProhibitions:
         assert "No action deferral" in text
         assert "never pose blocking questions as prose" in text
 
+    def test_review_commits_manual_review_prohibition(self) -> None:
+        text = _read_text("git-tools/commands/review-commits.md")
+        assert "Review each commit individually and manually" in text
+        assert "Do not use scripts or automation" in text
+
 
 class TestAntiDeferralReferenceIntegrity:
     """Verifies the canonical anti-deferral reference exists with all required sections."""
