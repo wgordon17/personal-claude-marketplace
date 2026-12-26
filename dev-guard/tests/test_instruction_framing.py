@@ -26,6 +26,11 @@ REFRAMED_FILES: list[str] = [
     "code-quality/skills/quality-gate/SKILL.md",
     "code-quality/skills/quality-gate/references/gate-specifications.md",
     "code-quality/skills/test-runner/SKILL.md",
+    "dev-guard/hooks/tool-selection-guard.py",
+    "dev-guard/references/shared-feedback.md",
+    "git-tools/commands/contributing.md",
+    "git-tools/commands/review-commits.md",
+    "git-tools/skills/git-history/SKILL.md",
 ]
 
 ANTI_DEFERRAL_SKILLS = ("map-reduce", "speculative", "swarm", "quality-gate")
@@ -147,6 +152,11 @@ class TestTier1SecurityPreservation:
         assert "No self-scoping deferral" in text
         assert "No fabricated user deferral" in text
         assert "PRs are standalone work" in text
+
+    def test_shared_feedback_start_work_prohibitions(self) -> None:
+        text = _read_text("dev-guard/references/shared-feedback.md")
+        assert 'Do not ask "want me to scope this?"' in text
+        assert "never pose blocking questions as prose" in text
 
     def test_review_rules_prompt_trust_boundaries(self) -> None:
         prompt_delimiters = (

@@ -64,7 +64,7 @@ git log --oneline <base>..<current-branch>
 
 ### Step 2: Careful Analysis of Each Commit
 
-**CRITICAL:** Do NOT use scripts or automation. You MUST manually review each commit individually.
+Review each commit individually and manually: read its full message and diff yourself. Do not use scripts or automation, because they miss semantic problems that a manual review catches.
 
 For each commit:
 
@@ -87,9 +87,9 @@ For each commit:
 
 ### Step 2.5: Detect and Flag AI Slop Commit Messages
 
-**CRITICAL:** These patterns indicate AI-generated meta-commentary instead of meaningful descriptions:
+These patterns indicate AI-generated meta-commentary instead of meaningful descriptions:
 
-**FORBIDDEN PATTERNS (flag immediately):**
+**Patterns not allowed in commit messages (flag immediately):**
 - "addresses PR review feedback"
 - "addresses review feedback"
 - "addresses feedback"
@@ -321,7 +321,7 @@ Present your analysis and ask:
 - **Check CONTRIBUTING.md first:** Understand project conventions before analyzing
 - **No automation:** Every commit requires your thoughtful analysis
 - **Context matters:** Read the actual code changes, not just messages
-- **Explain reasoning:** Don't just say "squash these"—explain why
+- **Explain reasoning:** Don't just say "squash these"; explain why, because the user needs the reason to decide whether to apply the suggestion
 - **User decides:** You provide analysis, user makes final decision
 - **Rewriting history is fine:** These are pre-PR commits on a feature branch
 
