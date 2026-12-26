@@ -657,6 +657,43 @@ class TestCheckDrawioSyncScript:
             res.stderr
         )
 
+    def test_check_unicode_accepts_empty_file(self, tmp_path):
+        empty = tmp_path / "empty.md"
+        empty.touch()
+        res = _run_script(CHECK_DRAWIO_SYNC_SCRIPT, "check-unicode", str(empty))
+        assert res.returncode == 0, res.stderr
+
+    def test_check_unicode_checks_every_line(self, tmp_path):
+        tainted = tmp_path / "tainted.md"
+        tainted.write_text("line one\nline two\nline\u200b three\n", encoding="utf-8")
+        res = _run_script(CHECK_DRAWIO_SYNC_SCRIPT, "check-unicode", str(tainted))
+        assert res.returncode == 1
+
+    @pytest.mark.parametrize(
+        "raw_bytes",
+        [
+            pytest.param(b"hello \xff world\n", id="invalid-byte"),
+            pytest.param(b"truncated \xe2\x80", id="truncated-multibyte"),
+            pytest.param(b"overlong \xc0\xaf\n", id="overlong-utf8"),
+            pytest.param(b"surrogate \xed\xa0\x80\n", id="utf8-surrogate"),
+            pytest.param("safe text\u200bmore text\n".encode("utf-16"), id="utf16-with-zwsp"),
+            pytest.param(
+                b"\xfe\xff" + "safe text\u202emore text\n".encode("utf-16-be"),
+                id="utf16be-with-bidi",
+            ),
+            pytest.param(
+                "safe text\u200bmore text\n".encode("utf-16-le"), id="utf16le-zwsp-without-bom"
+            ),
+        ],
+    )
+    def test_check_unicode_fails_closed_on_non_utf8_text(self, tmp_path, raw_bytes):
+        malformed = tmp_path / "malformed.md"
+        malformed.write_bytes(raw_bytes)
+        res = _run_script(CHECK_DRAWIO_SYNC_SCRIPT, "check-unicode", str(malformed))
+        assert res.returncode == 2
+        assert "::error::" in res.stderr
+        assert "Unicode safety check failed" in res.stderr
+
     def test_check_size_boundaries(self, tmp_path):
         local = tmp_path / "local.md"
         new = tmp_path / "new.md"
