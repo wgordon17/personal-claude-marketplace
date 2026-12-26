@@ -51,11 +51,11 @@ Two-tier taxonomy:
   says Cucumber.js but the project uses Vitest") — user-confirmed decision, must escalate not auto-fix
 
 **What is NOT `needs-input`:**
-- "I'm not sure if this is worth fixing" → `needs-fix`. Your opinion of worth is irrelevant.
-- "This is a documented accepted risk" → `needs-fix` if it has a clear resolution, or don't report it.
-- "This could go either way" → `needs-fix`. Pick the better option and explain why.
-- "This is stylistic" → `needs-fix`. Apply the project's conventions.
-- "The risk is low" → `needs-fix` if there's a fix, or don't report it. Risk assessment is not input.
+- Classify "I'm not sure if this is worth fixing" as `needs-fix` — because subjective worth judgments do not make a concrete defect a user decision.
+- Classify "This is a documented accepted risk" as `needs-fix` when it has a clear resolution, or omit it — because reporting an accepted risk without a fix creates noise instead of an actionable choice.
+- Classify "This could go either way" as `needs-fix`, pick the better option, and explain why — because choosing between comparable implementation details is engineering judgment rather than user input.
+- Classify "This is stylistic" as `needs-fix` and apply the project's conventions — because existing conventions already specify the right outcome.
+- Classify "The risk is low" as `needs-fix` when a fix exists, or omit it — because risk assessment informs priority, not whether user input is required.
 
 ## Verifier De-escalation
 

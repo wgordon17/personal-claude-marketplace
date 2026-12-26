@@ -81,7 +81,7 @@ Development environment policy enforcement: tool selection guard, commit validat
 | `references/token-efficiency.LICENSE` | token-efficiency.md |
 | `references/token-efficiency.md` | hooks.json, inject-reference.sh |
 
-### code-quality (v3.39.6)
+### code-quality (v3.39.7)
 
 Code quality agents, development utilities, learned review rules (review-rules CLI, UserPromptSubmit prompt capture hook, local history and GitHub review…
 
@@ -142,10 +142,11 @@ Code quality agents, development utilities, learned review rules (review-rules C
 |---|---|
 | `hooks/capture-prompt.py` | UserPromptSubmit |
 
-**References (57)**
+**References (58)**
 
 | Reference | Used by |
 |---|---|
+| `references/anti-deferral-rules.md` | map-reduce, quality-gate, speculative, swarm |
 | `references/codebase-audit-prerequisite.md` | architect (agent), bug-investigation, business-panel, code-reviewer (agent), code-simplifier (agent), file-audit, fix, incremental-planning, map-reduce, performance (agent), plan-adherence (agent), pr-review, qa (agent), quality-gate, roadmap, security (agent), speculative, swarm, test-plan, test-runner (agent), unfuck |
 | `references/dependency-evaluation.md` | architect (agent), code-simplifier (agent), deep-research, quality-gate, simplification-checklist.md, swarm |
 | `references/documentation-taxonomy.md` | incremental-planning, quality-gate, swarm, unfuck |
