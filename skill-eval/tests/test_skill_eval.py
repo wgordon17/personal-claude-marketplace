@@ -189,7 +189,7 @@ class TestHookAllFlag:
         ):
             cli.main()
 
-        mock_all.assert_called_once_with(tmp_path)
+        mock_all.assert_called_once_with(tmp_path, None)
         mock_prepush.assert_not_called()
 
 
@@ -207,7 +207,7 @@ class TestHookPrePushDispatch:
         ):
             cli.main()
 
-        mock_pp.assert_called_once_with(tmp_path)
+        mock_pp.assert_called_once_with(tmp_path, None)
 
 
 class TestHookCoverageCheckDispatch:
@@ -374,7 +374,7 @@ class TestHookCompositionDispatch:
         ):
             cli.main()
 
-        mock_comp.assert_called_once_with(Path("/some/path.json"), tmp_path, None, 1)
+        mock_comp.assert_called_once_with(Path("/some/path.json"), tmp_path, None, 1, None, None)
         mock_prepush.assert_not_called()
 
     def test_composition_name_flag_forwarded(self, tmp_path, tty_stdin):
@@ -395,7 +395,7 @@ class TestHookCompositionDispatch:
         ):
             cli.main()
 
-        mock_comp.assert_called_once_with(Path("/p.json"), tmp_path, "my-comp", 3)
+        mock_comp.assert_called_once_with(Path("/p.json"), tmp_path, "my-comp", 3, None, None)
 
 
 # ── Group 1d: CLI configuration errors and baseline model ───────────────────
@@ -482,7 +482,7 @@ class TestModeComposition:
         from skill_eval.runner import CompositionResult
 
         configs = [{"name": n, "steps": [{}, {}]} for n in ("base", "longer")]
-        comp = {"name": "comp", "configs": configs, "rubrics": ["r1", "r2"]}
+        comp = {"name": "comp", "configs": configs, "rubrics": ["r1"]}
         config = tmp_path / "c.json"
         config.write_text(json.dumps({"compositions": [comp]}))
 
@@ -494,10 +494,20 @@ class TestModeComposition:
             metric="m",
             name=None,
             trials=1,
+            scored=1,
             path=config,
+            max_cost=1000,
+            resume=None,
+            fingerprint=None,
         ):
             results = {
-                n: CompositionResult(n, [], {} if s is None else {metric: s}, [{}], s is None)
+                n: CompositionResult(
+                    n,
+                    [],
+                    {} if s is None else {metric: s},
+                    None if s is None else [{metric: s}] * scored,
+                    s is None,
+                )
                 for n, s in (("base", base), ("longer", longer))
             }
             with (
@@ -507,23 +517,42 @@ class TestModeComposition:
                     return_value=results,
                     side_effect=engine_error,
                 ) as engine,
+                patch(
+                    "skill_eval.runner.composition_fingerprint",
+                    return_value=fingerprint or {"model": "m"},
+                ),
             ):
-                judge.return_value.k_samples = 5
                 judge.return_value.preflight.side_effect = judge_error
-                passed = cli._mode_composition(path, tmp_path, name, trials)
+                self.judge = judge
+                passed = cli._mode_composition(path, tmp_path, name, trials, max_cost, resume)
             return passed, engine
 
         return _run
 
     def test_pass_prints_cost_and_scores(self, run, capsys):
-        passed, engine = run(trials=3)
+        passed, engine = run(trials=3, scored=3)
         out = capsys.readouterr().out
         assert passed is True
         assert engine.call_args.kwargs["n_trials"] == 3
         assert "12 claude session(s), capped at $5 each ($60 in total)" in out
-        assert "about 60 judge calls" in out
+        assert "about 30 judge calls" in out
         assert "directional" not in out
         assert "longer (vs base)" in out
+
+    def test_steps_and_judge_calls_share_one_limit(self, run):
+        spend = run(max_cost=7)[1].call_args.kwargs["spend"]
+        assert spend.limit_usd == 7
+        assert self.judge.call_args.kwargs["spend"] is spend
+
+    def test_unattended_run_without_a_limit_is_refused(self, run, monkeypatch, capsys):
+        monkeypatch.setattr(sys, "stdin", MagicMock(**{"isatty.return_value": False}))
+        passed, engine = run(max_cost=None)
+        assert passed is False
+        engine.assert_not_called()
+        captured = capsys.readouterr()
+        assert "--max-cost" in captured.err
+        # 4 steps at $5, plus 10 judge calls that read 100,000 tokens and write 16,384.
+        assert f"could reach ${20 + 10 * (0.3 + 16_384 * 15 / 1e6):,.2f}" in captured.out
 
     def test_single_trial_is_labelled_directional(self, run, capsys):
         run()
@@ -533,7 +562,9 @@ class TestModeComposition:
         passed, engine = run(judge_error=RuntimeError("credit balance is too low"))
         assert passed is False
         engine.assert_not_called()
-        assert "credit balance" in capsys.readouterr().err
+        err = capsys.readouterr().err
+        assert "STOPPED: The judge is not usable: credit balance is too low" in err
+        assert "INCOMPLETE, not a regression" in err
 
     def test_no_compositions_passes(self, run, tmp_path):
         empty = tmp_path / "empty.json"
@@ -556,9 +587,13 @@ class TestModeComposition:
         assert run(base=0.0, longer=0.0, metric="Contains Assertion Metric")[0] is False
         assert "comp/base: an assertion failed" in capsys.readouterr().err
 
-    def test_incomplete_trials_are_reported(self, run, capsys):
-        run(trials=3)
+    def test_incomplete_trials_are_not_a_pass(self, run, capsys):
+        """Averages that leave out failed trials must not exit 0, or look like a regression."""
+        assert run(trials=3, longer=0.1)[0] is False
         captured = capsys.readouterr()
+        assert "INCOMPLETE, not a regression: comp/base (1/3 trials)" in captured.err
+        assert "--resume " in captured.err
+        assert "DEGRADATION" not in captured.out
         assert "1/3 trials scored" in captured.out
         assert "left out of the average" in captured.err
 
@@ -566,7 +601,7 @@ class TestModeComposition:
         from skill_eval.settings import WrongModelError
 
         assert run(engine_error=WrongModelError("gemini answered"))[0] is False
-        assert "Stopping: gemini answered" in capsys.readouterr().err
+        assert "STOPPED: gemini answered" in capsys.readouterr().err
 
     def test_unknown_name_and_missing_file_fail_without_running(self, run, tmp_path):
         for kwargs in ({"name": "nope"}, {"path": tmp_path / "absent.json"}):
@@ -607,7 +642,7 @@ class TestEvalSkills:
                 patch("skill_eval.runner.run_eval", side_effect=fake_eval) as evaluate,
             ):
                 judge.return_value.preflight.side_effect = judge_error
-                passed = cli._eval_skills(skills, tmp_path, **kwargs)
+                passed = cli._eval_skills(skills, tmp_path, **{"max_cost": 1000} | kwargs)
             return passed, judge, evaluate, json.loads(path.read_text())
 
         return _run
@@ -622,9 +657,15 @@ class TestEvalSkills:
         assert run({"scores": {"m": 0.1}})[0] is False
         assert "REGRESSIONS DETECTED" in capsys.readouterr().err
 
+    def test_judge_calls_count_towards_the_limit(self, run):
+        judge = run({"scores": {"m": 0.8}}, max_cost=7)[1]
+        assert judge.call_args.kwargs["spend"].limit_usd == 7
+
     def test_all_errors_fail_instead_of_passing(self, run, capsys):
         assert run(RuntimeError("boom"))[0] is False
-        assert "All evaluations failed" in capsys.readouterr().err
+        err = capsys.readouterr().err
+        assert "All evaluations failed" in err
+        assert "INCOMPLETE, not a regression. NOT FULLY EVALUATED: fix" in err
 
     def test_unusable_judge_stops_before_any_eval(self, run, capsys):
         passed, _, evaluate, _ = run({"scores": {}}, judge_error=RuntimeError("no credit"))
@@ -647,6 +688,15 @@ class TestEvalSkills:
         """An average over the cases that happened to work is not a pass."""
         assert run({"scores": {"m": 0.9}, "infra_failures": 2})[0] is False
         assert "cases failed" in capsys.readouterr().err
+
+    @pytest.mark.parametrize("infra_error", [False, True])
+    def test_failed_calls_are_not_called_a_regression(self, run, capsys, infra_error):
+        """A metric without scores looks like a drop to compare_baselines."""
+        assert run({"scores": {}, "infra_failures": 2, "infra_error": infra_error})[0] is False
+        captured = capsys.readouterr()
+        assert "INCOMPLETE, not a regression. NOT FULLY EVALUATED: fix" in captured.err
+        assert "REGRESSIONS" not in captured.err
+        assert "FAIL" not in captured.out
 
     @pytest.mark.parametrize("flag", [{"infra_error": True}, {"infra_failures": 1}])
     def test_update_baselines_skips_infra_errors(self, run, flag):
@@ -1412,8 +1462,8 @@ class TestMultiTrialAveraging:
             result = judge.generate("prompt", schema=FakeSchema)
             assert result.score == pytest.approx(8.0)  # 2 successes, both 8.0
 
-    def test_all_trials_fail_falls_back_to_single(self):
-        """If all K trials fail, fall back to one more call."""
+    def test_all_trials_fail_raises_without_another_call(self):
+        """Each trial already had its own retries, and a timed-out one may have been billed."""
         judge = self._make_judge(k_samples=3)
 
         class FakeSchema:
@@ -1425,14 +1475,14 @@ class TestMultiTrialAveraging:
 
         def mock_single_gen(prompt, schema=None):
             call_count["n"] += 1
-            if call_count["n"] <= 3:
-                raise RuntimeError("API error")
-            return FakeSchema(score=5.0, reason="fallback")
+            raise RuntimeError("API error")
 
-        with patch.object(judge, "_single_generate", side_effect=mock_single_gen):
-            result = judge.generate("prompt", schema=FakeSchema)
-            assert result.score == pytest.approx(5.0)
-            assert result.reason == "fallback"
+        with (
+            patch.object(judge, "_single_generate", side_effect=mock_single_gen),
+            pytest.raises(RuntimeError, match="API error"),
+        ):
+            judge.generate("prompt", schema=FakeSchema)
+        assert call_count["n"] == 3
 
     def test_no_schema_always_single_shot(self):
         """Skill execution (schema=None) should always use a single call."""
@@ -1564,7 +1614,7 @@ class TestLockedMode:
         ):
             cli.main()
 
-        mock_all.assert_called_once_with(tmp_path)
+        mock_all.assert_called_once_with(tmp_path, None)
         assert exc.value.code == 0
 
 

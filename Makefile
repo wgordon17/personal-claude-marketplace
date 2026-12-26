@@ -52,17 +52,21 @@ prek:  ## Run pre-commit on all files
 prek-install:  ## Install pre-commit and pre-push hooks
 	uvx prek install --install-hooks --hook-type pre-commit --hook-type pre-push
 
-eval-changed:  ## On-demand: eval only changed skills (run before opening/merging a PR)
-	cd skill-eval && uv run python -m skill_eval.cli
+# Every eval that calls a model asks for confirmation. MAX_COST=<usd> sets the run's spend limit
+# and skips the question, and is required without a terminal.
+EVAL_LIMIT = $(if $(MAX_COST),--max-cost "$(MAX_COST)")
 
-eval:  ## Run skill evals for all skills with test cases
-	cd skill-eval && uv run python -m skill_eval.cli --all
+eval-changed:  ## On-demand: eval only changed skills (run before opening/merging a PR; MAX_COST=<usd>)
+	cd skill-eval && uv run python -m skill_eval.cli $(EVAL_LIMIT)
 
-eval-update-baselines:  ## Update baselines.json with current scores
-	cd skill-eval && uv run python -m skill_eval.cli --update-baselines
+eval:  ## Run skill evals for all skills with test cases (MAX_COST=<usd>)
+	cd skill-eval && uv run python -m skill_eval.cli --all $(EVAL_LIMIT)
+
+eval-update-baselines:  ## Update baselines.json with current scores (MAX_COST=<usd>)
+	cd skill-eval && uv run python -m skill_eval.cli --update-baselines $(EVAL_LIMIT)
 
 eval-coverage-check:  ## CI: flag changed skills whose test_cases file wasn't updated (no AI creds needed)
 	cd skill-eval && uv run python -m skill_eval.cli --coverage-check
 
-eval-composition:  ## Run skill-chain evals (NAME=<composition> runs one; TRIALS=<n> averages n runs)
-	cd skill-eval && uv run python -m skill_eval.cli --composition test_cases/composition.json $(if $(NAME),--composition-name "$(NAME)") $(if $(TRIALS),--trials "$(TRIALS)")
+eval-composition:  ## Run skill-chain evals (NAME=<composition>, TRIALS=<n>, MAX_COST=<usd>; RESUME=<absolute results folder> finishes a stopped run)
+	cd skill-eval && uv run python -m skill_eval.cli --composition test_cases/composition.json $(if $(NAME),--composition-name "$(NAME)") $(if $(TRIALS),--trials "$(TRIALS)") $(if $(RESUME),--resume "$(RESUME)") $(EVAL_LIMIT)

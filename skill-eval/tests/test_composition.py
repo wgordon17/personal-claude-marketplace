@@ -55,11 +55,17 @@ def _make_composition_config(tmp_path: Path, data: dict) -> Path:
 _DEFAULT_OUTPUT = "This is a sufficiently long mock output for the composition eval test suite."
 
 
+def _cli_stdout(text: str = _DEFAULT_OUTPUT, cost: float = 0.5, **result) -> str:
+    """What `claude --print --output-format stream-json` prints for one finished turn."""
+    message = {"type": "result", "is_error": False, "result": text, "total_cost_usd": cost}
+    return "\n".join(json.dumps(m) for m in ({"type": "system"}, message | result))
+
+
 def _mock_claude_proc(output: str = _DEFAULT_OUTPUT) -> MagicMock:
     """Return a mock CompletedProcess for claude CLI invocations."""
     proc = MagicMock()
     proc.returncode = 0
-    proc.stdout = output
+    proc.stdout = _cli_stdout(output)
     proc.stderr = ""
     return proc
 
@@ -125,7 +131,7 @@ class TestExecuteChain:
             captured_inputs.append(kwargs.get("input", ""))
             proc = MagicMock()
             proc.returncode = 0
-            proc.stdout = next(call_iter)
+            proc.stdout = _cli_stdout(next(call_iter))
             proc.stderr = ""
             return proc
 
@@ -166,7 +172,7 @@ class TestExecuteChain:
             captured_prompt.append(kwargs.get("input", ""))
             proc = MagicMock()
             proc.returncode = 0
-            proc.stdout = "response"
+            proc.stdout = _cli_stdout("response")
             proc.stderr = ""
             return proc
 
@@ -204,7 +210,7 @@ class TestExecuteChain:
             captured_inputs.append(kwargs.get("input", ""))
             proc = MagicMock()
             proc.returncode = 0
-            proc.stdout = next(call_iter)
+            proc.stdout = _cli_stdout(next(call_iter))
             proc.stderr = ""
             return proc
 
@@ -262,7 +268,7 @@ class TestExecuteChain:
             captured_inputs.append(kwargs.get("input", ""))
             proc = MagicMock()
             proc.returncode = 0
-            proc.stdout = _DEFAULT_OUTPUT
+            proc.stdout = _cli_stdout(_DEFAULT_OUTPUT)
             proc.stderr = ""
             return proc
 
@@ -298,7 +304,7 @@ class TestExecuteChain:
             captured_inputs.append(kwargs.get("input", ""))
             proc = MagicMock()
             proc.returncode = 0
-            proc.stdout = next(call_iter)
+            proc.stdout = _cli_stdout(next(call_iter))
             proc.stderr = ""
             return proc
 
@@ -560,7 +566,7 @@ class TestExecuteChain:
         def mock_run(*args, **kwargs):
             proc = MagicMock()
             proc.returncode = 0
-            proc.stdout = next(call_iter)
+            proc.stdout = _cli_stdout(next(call_iter))
             proc.stderr = ""
             return proc
 
@@ -749,7 +755,7 @@ class TestRunCompositionEval:
         assert "committed_marker" in content
         assert "uncommitted_marker" in content
 
-        monkeypatch.setattr(runner, "_MAX_REPO_CHARS", 20)
+        monkeypatch.setattr(runner, "MAX_REPO_CHARS", 20)
         assert runner._collect_repo_content(trial).endswith("[truncated]\n")
 
     def test_git_in_a_trial_repo_sees_no_credentials(self, tmp_path, monkeypatch):
@@ -1403,7 +1409,7 @@ class TestExecuteChainEdgeCases:
         repo = _make_repo(tmp_path)
         proc = MagicMock()
         proc.returncode = 0
-        proc.stdout = ""
+        proc.stdout = _cli_stdout("")
         proc.stderr = ""
 
         with (
@@ -1429,7 +1435,7 @@ class TestExecuteChainEdgeCases:
         repo = _make_repo(tmp_path)
         proc = MagicMock()
         proc.returncode = 0
-        proc.stdout = "too short"
+        proc.stdout = _cli_stdout("too short")
         proc.stderr = ""
 
         with (
