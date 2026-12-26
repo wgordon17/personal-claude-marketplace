@@ -179,6 +179,8 @@ class TestBehavioralProhibitions:
     def test_shared_feedback_start_work_prohibitions(self) -> None:
         text = _read_text("dev-guard/references/shared-feedback.md")
         assert 'Do not ask "want me to scope this?"' in text
+        assert "should I open a follow-up?" in text
+        assert "not with version labels" in text
         assert "No action deferral" in text
         assert "never pose blocking questions as prose" in text
 
