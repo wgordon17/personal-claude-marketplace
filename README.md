@@ -231,7 +231,7 @@ claude plugin install rust-analyzer-rustup@personal-claude-marketplace
 
 ### For LSP Plugins
 
-- **pyright**: `uv tool install pyright` (for pyright-uvx)
+- **pyright**: `uv tool install pyright` (for pyright-uvx). It also needs Node.js, and downloads its own copy on first launch if `node` is missing
 - **Node.js/npm**: `npm install -g @vtsls/language-server vscode-langservers-extracted` (for vtsls-npx and vscode-html-css-npx)
 - **Go**: `brew install go` (for gopls)
 - **Rust/rustup**: `brew install rustup` (for rust-analyzer)
@@ -246,7 +246,8 @@ claude plugin install rust-analyzer-rustup@personal-claude-marketplace
 
 ```bash
 uv --version           # uv (required for all non-LSP plugins)
-pyright --version      # pyright (for pyright-uvx)
+command -v pyright-langserver  # pyright (for pyright-uvx)
+node --version         # Node.js (for pyright-uvx, vtsls-npx, vscode-html-css-npx)
 vtsls --version        # vtsls (for vtsls-npx)
 go version             # go (for gopls)
 rustup --version       # rustup (for rust-analyzer)
@@ -260,6 +261,7 @@ These plugins start language servers that are already installed and on `PATH`:
 
 - **Idle sessions can close**: launchers such as `uvx` and `npx`, when wrapped by a package-security proxy, stay running with an open port for as long as the server does, and T3 Code keeps a session loaded while anything in it is listening
 - **Fewer processes**: no launcher stays running beside each server
+- **Safer in untrusted repositories**: the Python, TypeScript and HTML/CSS plugins skip `PATH` entries that belong to the open project, so a repository can't supply the server that runs
 - **Deliberate updates**: versions change when you run `uv tool upgrade pyright` or `npm update -g`, not when a session starts
 
 ## Troubleshooting
@@ -271,10 +273,11 @@ These plugins start language servers that are already installed and on `PATH`:
 tail -f ~/.claude/debug/latest
 
 # Test servers manually
-pyright --version
+command -v pyright-langserver
 vtsls --version
 gopls version
-npm ls -g vscode-langservers-extracted
+command -v vscode-html-language-server
+command -v vscode-css-language-server
 rust-analyzer --version
 ```
 
@@ -310,7 +313,7 @@ Plugins in this marketplace have external tool requirements and optional MCP ser
 | [`pre-commit`](https://pre-commit.com/) | git-tools | Defense-in-depth git hook scripts |
 | [Chrome / Chromium](https://www.google.com/chrome/) | fetchaller-mcp | Dedicated logged-out browser (`BROWSER_EXECUTABLE_PATH`) for bot-protected site fallback |
 | [draw.io Desktop CLI](https://www.drawio.com/) | drawio (optional) | Optional PNG/SVG/PDF export from generated `.drawio` files |
-| [Node.js/npm](https://nodejs.org/) | vtsls-npx, vscode-html-css-npx | Installs and runs the language servers |
+| [Node.js/npm](https://nodejs.org/) | pyright-uvx, vtsls-npx, vscode-html-css-npx | Runs the language servers, and installs the npm ones |
 | [Go](https://go.dev/) | gopls-go | Runs gopls language server |
 | [Rust/rustup](https://rustup.rs/) | rust-analyzer-rustup | Runs rust-analyzer |
 | T3 Code | feature-delivery | Multi-thread orchestration, schedules, pending requests, and inline tracker rendering |

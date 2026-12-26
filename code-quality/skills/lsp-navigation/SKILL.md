@@ -207,9 +207,11 @@ All LSP operations require:
 
 2. **Verify prerequisites are installed:**
    ```bash
-   pyright --version      # For Python
-   vtsls --version        # For TypeScript/JavaScript
-   command -v vscode-html-language-server vscode-css-language-server  # For HTML/CSS
+   command -v node                         # For Python, TypeScript/JavaScript and HTML/CSS
+   command -v pyright-langserver           # For Python
+   command -v vtsls                        # For TypeScript/JavaScript
+   command -v vscode-html-language-server  # For HTML
+   command -v vscode-css-language-server   # For CSS
    gopls version          # For Go
    ```
 
@@ -231,36 +233,30 @@ All LSP operations require:
 - Verify you're on the correct symbol (not whitespace or operators)
 - Try `hover` first to confirm LSP recognizes the symbol
 
-### Cache Issues
+### Outdated Server
 
-**Clear pyright cache:**
-```bash
-uv cache clean pyright
-```
+Language servers change version only when you upgrade them:
 
-**Clear npx cache:**
 ```bash
-rm -rf ~/.npm/_npx
+uv tool upgrade pyright   # Python
+npm update -g             # TypeScript/JavaScript, HTML/CSS
 ```
 
 ## Integration with uv-python
 
-The pyright language server runs via `uvx`, using the same infrastructure as other Python tools:
+Pyright is installed as a `uv` tool, separate from any project environment:
 
-- Uses `uvx --from pyright pyright-langserver --stdio`
-- No global installation needed
-- Cache: `~/.cache/uv/`
-- Always gets latest version on first run
-- Clear cache: `uv cache clean pyright`
+- Install: `uv tool install pyright`
+- Needs `node`; without it, Pyright downloads its own copy on first launch
 
 ## Available Language Servers
 
-Current configuration (installed from `personal-claude-marketplace`):
+Current configuration (installed from `personal-claude-marketplace`). Each server must be installed first; see the plugin's README. The Python, TypeScript and HTML/CSS plugins ignore copies inside the open project.
 
 | Plugin | Language | Command |
 |--------|----------|---------|
-| pyright-uvx | Python | `uvx --from pyright pyright-langserver --stdio` |
-| vtsls-npx | TypeScript/JS | `npx -y @vtsls/language-server --stdio` |
+| pyright-uvx | Python | `pyright-langserver --stdio` |
+| vtsls-npx | TypeScript/JS | `vtsls --stdio` |
 | gopls-go | Go | `gopls serve` |
-| vscode-html-css-npx | HTML/CSS | `npx -y vscode-langservers-extracted vscode-html-language-server --stdio` |
+| vscode-html-css-npx | HTML/CSS | `vscode-html-language-server --stdio`, `vscode-css-language-server --stdio` |
 

@@ -1,7 +1,7 @@
 {
   "python": {
-    "command": "pyright-langserver",
-    "args": ["--stdio"],
+    "command": "/bin/sh",
+    "args": ["${CLAUDE_PLUGIN_ROOT}/launch.sh", "pyright-langserver", "--stdio"],
     "extensionToLanguage": {
       ".py": "python",
       ".pyi": "python"
