@@ -183,6 +183,8 @@ In scan-only mode:
 
 ---
 
+> Scope integrity, phase compliance, and cost framing rules: see `[{skill_dir}/../../references/anti-deferral-rules.md](../../references/anti-deferral-rules.md)`.
+
 ## Layer 1.5: Domain Expert Review
 
 **Applies to: Code and Mixed work types only.** Skip for Research, Planning, Config, and
@@ -190,7 +192,7 @@ Question work types.
 
 Domain reviewers apply dedicated heuristics (adversarial security, cost-model performance, test coverage QA, holistic maintainability) that self-review lenses miss.
 
-**Layer 1.5 is NOT optional for code work.** Do not skip it because Layer 1 "seemed thorough."
+**Run Layer 1.5 for all Code and Mixed work** — because self-review lenses miss dedicated security, performance, QA, and maintainability defects even when Layer 1 seemed thorough.
 
 ### Trigger
 
@@ -269,7 +271,7 @@ unchecked tasks as `needs-fix` findings.
 Same-context review has an anchoring ceiling. Fresh-context subagents break through it by
 reviewing with no knowledge of your implementation decisions.
 
-**Layer 2 is NEVER optional and NEVER substitutable.** Do not skip it or substitute prior review work (see `[{skill_dir}/references/gate-specifications.md](./references/gate-specifications.md)`, Layer 2 Fresh-Context Rationale).
+**Run Layer 2 with fresh subagents on every gate** — because prior reviews share your anchoring bias (see `[{skill_dir}/references/gate-specifications.md](./references/gate-specifications.md)`, Layer 2 Fresh-Context Rationale).
 
 If you find yourself writing "SUBSTITUTED by" or "already covered by" for Layer 2, you are rationalizing. Stop. Spawn the subagents.
 
@@ -298,22 +300,15 @@ Collect:
 
 ### Subagent Execution (2 passes each — BOTH mandatory)
 
-Each subagent runs TWO passes. Pass 2 is NOT optional — it catches issues the subagent
-missed on Pass 1 and verifies your fixes didn't introduce new problems.
+Run two passes per subagent — Pass 2 catches Pass 1 blind spots and fix regressions.
 
 Pass 2 resumes the Pass 1 agent via `SendMessage` using the **agent ID** (not the name).
 This preserves the agent's full conversation history from Pass 1. You MUST use the agent
 ID returned in the Pass 1 result — using the agent name routes to a team inbox instead.
 
-**CRITICAL — Pass 2 synchronization:** `SendMessage` is asynchronous — it returns immediately
-but the agent's response arrives later as a teammate notification. You MUST wait for each
-Pass 2 response before proceeding. Do NOT move to Memory Gate or any subsequent gate until
-BOTH Pass 2 responses are received and all findings are fixed. "Message sent" is not
-"response received." If the agent does not respond within 2 minutes, re-do the Pass 2 check
-yourself: re-read the files you fixed and verify the fixes are semantically correct (not just
-syntactically applied). A self-performed Pass 2 is better than a skipped one.
+**Pass 2 synchronization:** `SendMessage` is async — wait for both Pass 2 notifications and fix their findings before advancing to Memory Gate or later gates, because "message sent" does not confirm review completion. If no response arrives within 2 minutes, re-read the fixed files yourself and verify semantic correctness rather than advancing unverified.
 
-Run **Subagent A: Completeness Reviewer (opus)** and **Subagent B: Adversarial Reviewer (opus)** across Pass 1 (`Agent(model="opus")`) and Pass 2 (`SendMessage(to=<agentId from Pass 1>, ...)`) using the exact execution blocks in `[{skill_dir}/references/gate-specifications.md](./references/gate-specifications.md)` and prompts in `[{skill_dir}/references/subagent-prompts.md](./references/subagent-prompts.md)`. Pass 2 catches issues introduced by fixes or missed on Pass 1 — never skip it.
+Run **Subagent A: Completeness Reviewer (opus)** and **Subagent B: Adversarial Reviewer (opus)** across Pass 1 (`Agent(model="opus")`) and Pass 2 (`SendMessage(to=<agentId from Pass 1>, ...)`) using the exact execution blocks in `[{skill_dir}/references/gate-specifications.md](./references/gate-specifications.md)` and prompts in `[{skill_dir}/references/subagent-prompts.md](./references/subagent-prompts.md)`.
 
 ---
 
