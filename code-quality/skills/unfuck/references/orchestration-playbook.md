@@ -188,7 +188,7 @@ Each teammate runs in its own independent context window, writes its JSON findin
 
 **Why teammates, not background Agents:** Background `Agent(run_in_background=true)` agents dump their full output into the orchestrator's context when checked via `TaskOutput`. With 7 agents producing detailed findings, this causes context overflow. Teammates have independent context windows and communicate via short `SendMessage` summaries.
 
-**CRITICAL:** All 7 agents MUST be launched in the SAME message. Do not conditionally skip agents. The orchestrator should wait for all 7 completion summaries before proceeding to Phase 2.
+Launch all 7 agents in the SAME message. Do not conditionally skip any — because each agent owns one finding category, and a skipped agent leaves that category without its own review. The orchestrator should wait for all 7 completion summaries before proceeding to Phase 2 — because planning from partial findings misses cross-cutting issues. If a teammate fails or goes idle without results, follow Monitoring below.
 
 ### Agent Roster
 
@@ -644,7 +644,7 @@ Branch: cleanup/comprehensive-{run-id}
 ## Changes by Category
 
 ### Security (N fixes)
-- S-001: <one-line description of what was fixed>
+- S-001: <one-line description of what was fixed; for a replaced secret, keep the "not rotated" notice and the search result>
 - S-002: ...
 Commit: `abc1234` -- `fix(security): <message>`
 

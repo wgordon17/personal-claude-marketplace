@@ -27,7 +27,7 @@ Read all markdown files in the memory directory to understand what's already doc
 
 ---
 
-## Content Placement Rules (CRITICAL)
+## Content Placement Rules
 
 See `code-quality/references/project-memory-reference.md` (Content Placement Rules section) for the authoritative table of where each content type belongs.
 
@@ -79,7 +79,7 @@ Keep it current: Remove outdated info, update stale sections.
 - Main accomplishment 3
 ```
 
-**FORBIDDEN in SESSIONS.md:**
+**Keep all of these out of SESSIONS.md** — because it is a short log, and details buried there are hard to find later:
 - Implementation details (→ PROJECT.md)
 - Technical decisions (→ PROJECT.md)
 - Task lists or todos (→ TODO.md)
@@ -109,7 +109,7 @@ Keep it current: Remove outdated info, update stale sections.
 - Brief context if needed (1 sentence max)
 - Optionally: 2-3 options for user to choose from
 
-**FORBIDDEN in NEXT.md:**
+**Keep all of these out of NEXT.md** — because it is a pointer, not a plan:
 - Implementation details
 - Full task descriptions (those belong in TODO.md)
 - Decisions or rationale (→ PROJECT.md)

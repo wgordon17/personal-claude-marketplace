@@ -576,7 +576,7 @@ Assign `loe` per finding:
 - **medium**: Fix requires architectural change (add auth middleware layer, implement RBAC)
 - **high**: Fix may break existing functionality (changing auth flow, updating major dependency versions)
 
-### CRITICAL RULES
+### Security Reporting Rules
 1. **Never report test fixture credentials as real secrets.** Check if the file is in a test directory and the value is obviously fake (`"test"`, `"password123"`, `"changeme"`).
 2. **Never report .env.example files as exposed secrets.** They contain placeholders.
 3. **Always include CWE ID** when applicable (e.g., CWE-89 for SQL injection).

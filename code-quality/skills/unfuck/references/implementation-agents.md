@@ -118,8 +118,8 @@ Run the full test suite one final time before committing.
 ## Safety Rules
 
 - NEVER remove anything that has >0 references (even 1 reference means not dead)
-- NEVER remove test fixtures without checking ALL test files for imports
-- NEVER remove public API exports without confirming no external consumers
+- NEVER remove test fixtures without checking ALL test files for imports — because another test file may still depend on them
+- NEVER remove public API exports without confirming no external consumers — because outside callers do not show up in this repo's reference counts
 - NEVER remove `__init__` / `__new__` / `__del__` / lifecycle methods — they are called implicitly
 - NEVER remove signal handlers, event listeners, or callback registrations — they are called by the framework
 - NEVER remove code guarded by `if TYPE_CHECKING:` — it exists for type checkers only
@@ -246,10 +246,10 @@ After all consolidations, run the project's formatter.
 
 ## Safety Rules
 
-- NEVER modify a function's external behavior while consolidating — only its location changes
-- NEVER consolidate functions that look similar but handle DIFFERENT business logic (e.g., `validate_user_email` and `validate_admin_email` may intentionally differ)
-- NEVER change function signatures in ways that break existing callers — add optional parameters instead
-- NEVER consolidate across architectural boundaries (e.g., do not merge a frontend validator with a backend validator even if they look identical)
+- NEVER modify a function's external behavior while consolidating — only its location changes, because callers rely on the current behavior
+- NEVER consolidate functions that look similar but handle DIFFERENT business logic (e.g., `validate_user_email` and `validate_admin_email` may intentionally differ) — because merging them ties unrelated rules together
+- NEVER change function signatures in ways that break existing callers — add optional parameters instead, because callers depend on the current signature
+- NEVER consolidate across architectural boundaries (e.g., do not merge a frontend validator with a backend validator even if they look identical) — because each side must be able to change on its own
 - Use LSP `findReferences` for EVERY function before removing any copy
 - If duplicates have subtle behavioral differences you cannot reconcile safely, flag as `needs-input`
 - Test after EACH consolidation group, not just at the end
@@ -325,7 +325,12 @@ For each finding, apply the appropriate fix pattern:
 2. Replace with environment variable reference: `os.environ["SECRET_NAME"]` / `process.env.SECRET_NAME`
 3. Add the variable name (NOT the value) to `.env.example` or equivalent template with a placeholder
 4. If `.gitignore` does not already exclude `.env`, add it
-5. Grep the entire repo and git history (`git log -S"<secret_value>" --all`) to confirm the secret is not exposed elsewhere
+5. Search the entire repo and git history for other copies of the secret, without printing it. Do not type the value into a command; report only file names and commit hashes. In one Bash call:
+   - Load the value from the committed file (`git show HEAD:<file>`) into a shell variable: only the value, without quotes or the variable name. For a multi-line value, load one distinctive line from its middle, because `git grep` matches each line separately
+   - Check that it is not empty and that `git grep -lF -e "$SECRET" HEAD -- <file>` lists the file. If either check fails, do not run the search; fix the loading, or report the search as not done
+   - Run `git grep --untracked -lF -e "$SECRET"; git log --all --format=%h -S"$SECRET"`, joined with `;` because `git grep` exits non-zero when nothing matches
+
+   If the file is not in `HEAD`, do this step before step 2, load the value from the file itself, and check that `git grep --untracked -lF -e "$SECRET" -- <file>` lists the file instead. Report any other file as a remaining copy. The history search always lists the commit that added a committed secret. Ignored files such as `.env` are not searched
 
 **SQL/NoSQL injection:**
 1. Replace string concatenation/interpolation with parameterized queries
@@ -395,11 +400,11 @@ After all fixes, run the formatter, then run the full test suite.
 
 ## Safety Rules
 
-- NEVER auto-fix if the fix could change business logic — create a `needs-input` entry instead
+- NEVER auto-fix if the fix could change business logic — create a `needs-input` entry instead, because changing business logic is the user's decision
 - NEVER remove existing security middleware, checks, or guards even if they seem redundant (defense in depth)
-- NEVER log or print secret values, even in error messages or debug output
-- NEVER weaken existing security controls (e.g., do not relax a strict CSP to fix a convenience issue)
-- NEVER commit actual secret values — only references to environment variables
+- NEVER log or print secret values, even in error messages or debug output — because any output, including your own command output and summaries, can be captured and kept
+- NEVER weaken existing security controls (e.g., do not relax a strict CSP to fix a convenience issue) — because one relaxed control can expose the whole application
+- NEVER commit actual secret values — only references to environment variables, because a committed secret stays in git history even after it is deleted
 - Test after EVERY security fix, not in batches
 - If a security fix requires architectural changes (e.g., redesigning the auth flow), flag as `needs-input`
 - If you are unsure whether a fix is correct, do not apply it — flag as `needs-input`
@@ -415,7 +420,7 @@ Fixed: N vulnerabilities
 Needs-input: R findings (collected in FixSummary needs_input_items, sent to Lead for user triage)
   - <finding ID>: LoE=<loe>. <description>. Input needed: <what decision>
   - ...
-Secrets found and rotated: S
+Secrets replaced with environment variables: S (not rotated — the user must revoke and reissue each one)
   - <secret type> in <file> — replaced with env var <VAR_NAME>
   - ...
 Test failures encountered: F
@@ -429,6 +434,8 @@ for the full schema). Every agent MUST emit this — the SubagentStop hook valid
 ```
 SendMessage(to="team-lead", message='{"schema": "FixSummary", "findings_fixed": ["<id>", ...], "needs_input_items": [{"id": "<id>", "loe": "<trivial|moderate|significant>", "description": "...", "input_needed": "...", "suggested_action": "..."}], "user_deferred": [], "fixes": [{"finding_id": "<id>", "description": "...", "file": "...", "line_range": "..."}], "files_modified": ["..."]}', summary="FixSummary: N fixed, N needs-input")
 ```
+
+For each replaced secret, end its `fixes` description with "not rotated — the user must revoke and reissue it", plus the other files and commit hashes where the search found it, or "search for other copies not done" if a check failed, because the Lead builds the user's report from this JSON.
 
 ## Commit Message Format
 
@@ -590,11 +597,11 @@ After all simplifications, run the project's formatter, then the full test suite
 ## Safety Rules
 
 - NEVER simplify code at system boundaries (API handlers, file I/O, network calls, database queries) — these need their verbosity for error handling
-- NEVER remove error handling that catches errors from external sources (network, filesystem, user input, database)
-- NEVER remove logging that records security events, errors, or audit trails
-- NEVER simplify code that handles concurrent access (locks, semaphores, atomic operations)
-- NEVER simplify code in hot paths without understanding performance implications
-- NEVER change the public API of a module (exported function names, parameter types, return types)
+- NEVER remove error handling that catches errors from external sources (network, filesystem, user input, database) — because those failures happen in production even when tests never trigger them
+- NEVER remove logging that records security events, errors, or audit trails — because incident investigation and audits depend on those records
+- NEVER simplify code that handles concurrent access (locks, semaphores, atomic operations) — because tests rarely catch the race conditions a change here can introduce
+- NEVER simplify code in hot paths without understanding performance implications — because a simpler form can be much slower
+- NEVER change the public API of a module (exported function names, parameter types, return types) — because external code may depend on it, and reference searches cannot show that
 - If a simplification would change how errors propagate to callers, flag as `needs-input`
 - If you are unsure whether a pattern is slop or intentional design, flag as `needs-input`
 - Test after every 5 simplifications
@@ -728,8 +735,8 @@ After all unification changes, run the formatter, then the full test suite.
 - Use LSP `findReferences` for EVERY rename or move — no exceptions
 - Architecture changes affect many files — run the FULL test suite after each change, not just affected tests
 - If fixing a circular dependency requires adding a new module, ensure it is properly integrated (added to `__init__.py`, build configs, etc.)
-- NEVER change the external behavior of any function while unifying its implementation pattern
-- NEVER unify patterns across intentional boundaries (e.g., different microservices may intentionally use different patterns)
+- NEVER change the external behavior of any function while unifying its implementation pattern, because callers rely on that behavior
+- NEVER unify patterns across intentional boundaries (e.g., different microservices may intentionally use different patterns) — because a shared pattern couples code that is meant to stay separate
 - If unifying a pattern would require changing >20 files, flag as `needs-input` first
 - If a naming convention is language-idiomatic in its context (e.g., `camelCase` in JavaScript, `snake_case` in Python), do not cross-language standardize
 - When in doubt about which pattern should be dominant, flag as `needs-input`
@@ -1147,10 +1154,10 @@ After all refactorings, run the formatter, then the full test suite.
 - Use LSP `findReferences` when extracting, renaming, or moving any symbol
 - Each extraction MUST be a standalone, testable change — do not combine multiple refactorings into one edit
 - Run tests after EACH refactoring, not just at the end
-- NEVER change the observable behavior of any function while reducing its complexity
-- NEVER change the public API (function names, parameters, return types) without updating all callers
+- NEVER change the observable behavior of any function while reducing its complexity — because a refactoring that alters results is a bug, not a cleanup
+- NEVER change the public API (function names, parameters, return types) without updating all callers — because any caller left behind breaks
 - NEVER extract a function if the extracted code relies on local variables that would require passing >5 parameters (that trades one complexity for another)
-- NEVER split a file if the result would create circular dependencies — flag as `needs-input`
+- NEVER split a file if the result would create circular dependencies — flag as `needs-input`, because breaking the cycle needs a design decision
 - When extracting guard clauses, ensure the error types and messages are preserved exactly
 - When replacing magic values, verify the constant is not already defined elsewhere in the codebase (avoid duplicating constants)
 - If a complexity finding is in performance-critical code (tight loops, hot paths), flag as `needs-input` — extraction can impact performance

@@ -31,6 +31,19 @@ REFRAMED_FILES: list[str] = [
     "git-tools/commands/contributing.md",
     "git-tools/commands/review-commits.md",
     "git-tools/skills/git-history/SKILL.md",
+    "code-quality/skills/uv-python/SKILL.md",
+    "code-quality/commands/review-project.md",
+    "code-quality/commands/session-end.md",
+    "code-quality/commands/session-start.md",
+    "code-quality/references/dependency-evaluation.md",
+    "code-quality/skills/incremental-planning/references/plan-format.md",
+    "code-quality/skills/roadmap/SKILL.md",
+    "code-quality/skills/swarm/references/warm-bundle-handoff.md",
+    "code-quality/skills/swarm/references/agent-prompts.md",
+    "code-quality/skills/business-panel/references/agent-prompts.md",
+    "code-quality/skills/unfuck/references/discovery-agents.md",
+    "code-quality/skills/unfuck/references/orchestration-playbook.md",
+    "code-quality/skills/unfuck/references/implementation-agents.md",
 ]
 
 ANTI_DEFERRAL_SKILLS = ("map-reduce", "speculative", "swarm", "quality-gate")
@@ -40,22 +53,53 @@ BOILERPLATE_PHRASES = (
 )
 
 # Repo-relative path -> allowed line substrings for Tier 1 security rules.
-ALLOWLIST: dict[str, set[str]] = {}
+ALLOWLIST: dict[str, set[str]] = {
+    "code-quality/skills/business-panel/references/agent-prompts.md": {
+        "pure reasoning agent (prompt-in, JSON-out)"
+    }
+}
 
 DISALLOWED_TOKENS_RE = re.compile(r"\b(?:FORBIDDEN|CRITICAL)\b")
 FIX_SKILL_READONLY_RE = re.compile(r"MUST NOT edit, write,\s*(?:>\s*)?or delete any files")
-ROADMAP_RAW_DIFF_PATTERNS = (
-    re.compile(r"NEVER IN CHAT:.*raw diff"),
-    re.compile(r"(?i)\b(?:never|do not|must not)\s+echo\s+raw diff\b"),
-)
+ROADMAP_RAW_DIFF_RE = re.compile(r"(?i)\b(?:never|do not|must not)\s+echo\s+raw diff\b")
 WORD_NEVER_UPPER_RE = re.compile(r"\bNEVER\b")
 
+# Whole lines, so an exception added on the same line fails.
 UNFUCK_SECURITY_GUARDS = (
-    "NEVER auto-fix if the fix could change business logic",
-    "NEVER remove existing security middleware, checks, or guards",
-    "NEVER log or print secret values",
-    "NEVER weaken existing security controls",
-    "NEVER commit actual secret values",
+    (
+        "- NEVER auto-fix if the fix could change business logic — create a `needs-input` "
+        "entry instead, because changing business logic is the user's decision"
+    ),
+    (
+        "- NEVER remove existing security middleware, checks, or guards even if they seem "
+        "redundant (defense in depth)"
+    ),
+    (
+        "- NEVER log or print secret values, even in error messages or debug output — "
+        "because any output, including your own command output and summaries, can be "
+        "captured and kept"
+    ),
+    (
+        "- NEVER weaken existing security controls (e.g., do not relax a strict CSP to fix a "
+        "convenience issue) — because one relaxed control can expose the whole application"
+    ),
+    (
+        "- NEVER commit actual secret values — only references to environment variables, "
+        "because a committed secret stays in git history even after it is deleted"
+    ),
+    (
+        "- NEVER remove logging that records security events, errors, or audit trails — "
+        "because incident investigation and audits depend on those records"
+    ),
+)
+
+# The whole paragraph, including the blank line that ends it.
+BUSINESS_PANEL_NO_TOOLS = (
+    "CRITICAL: You are a pure reasoning agent (prompt-in, JSON-out). "
+    "Do NOT invoke any tools (no Bash,\n"
+    "Read, Write, Edit, WebFetch, WebSearch, Agent, or MCP tools). "
+    "Analyze only the data provided above\n"
+    "and return a single JSON object.\n\n"
 )
 
 PLAN_ADHERENCE_GUARDS = (
@@ -95,9 +139,9 @@ class TestTier1SecurityPreservation:
         assert "MUST NOT echo raw diff content" in modes_text
 
         skill_lines = _read_text("code-quality/skills/roadmap/SKILL.md").splitlines()
-        assert any(
-            pattern.search(line) for line in skill_lines for pattern in ROADMAP_RAW_DIFF_PATTERNS
-        ), "roadmap/SKILL.md must retain a per-line raw diff prohibition"
+        assert any(ROADMAP_RAW_DIFF_RE.search(line) for line in skill_lines), (
+            "roadmap/SKILL.md must retain a per-line raw diff prohibition"
+        )
 
     def test_bug_investigation_no_tmp(self) -> None:
         text = _read_text("code-quality/skills/bug-investigation/SKILL.md")
@@ -105,7 +149,7 @@ class TestTier1SecurityPreservation:
 
     def test_business_panel_no_tools_and_no_bypass(self) -> None:
         prompts_text = _read_text("code-quality/skills/business-panel/references/agent-prompts.md")
-        assert prompts_text.count("Do NOT invoke any tools") >= 2
+        assert prompts_text.count(BUSINESS_PANEL_NO_TOOLS) == 2
 
         skill_text = _read_text("code-quality/skills/business-panel/SKILL.md")
         assert "never execute commands" in skill_text
@@ -133,7 +177,7 @@ class TestTier1SecurityPreservation:
             f"Expected >= 28 lines matching \\bNEVER\\b, found {len(never_lines)}"
         )
         for guard in UNFUCK_SECURITY_GUARDS:
-            assert guard in agents_text, f"Missing security guard: {guard!r}"
+            assert guard in agents_text.splitlines(), f"Missing security guard: {guard!r}"
 
     def test_agent_security_and_anti_fabrication_rules(self) -> None:
         reviewer_text = _read_text("code-quality/agents/code-reviewer.md").lower()
