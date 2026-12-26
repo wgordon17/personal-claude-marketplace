@@ -222,7 +222,8 @@ def _confirm_spend(worst_usd: float, max_cost: float | None) -> SpendTracker | N
         return None
     try:
         answer = input("Start the run? [y/N] ")
-    except EOFError:
+    except (EOFError, KeyboardInterrupt):
+        print()
         answer = ""
     if answer.strip().lower() not in ("y", "yes"):
         print("[skill-eval] Not started. Nothing was spent.", file=sys.stderr)
@@ -271,16 +272,22 @@ def _preflight(judge) -> str | None:
     return None
 
 
-def _report_stop(reason: object, route: str, finished: str, resume: str) -> None:
+_INCOMPLETE = "INCOMPLETE, not a regression"
+
+
+def _report_stop(
+    reason: object, route: str, finished: str, resume: str, last_line: bool = True
+) -> None:
     """Say why a run ended early, what it leaves behind and how to go on."""
     print(
         f"\n[skill-eval] STOPPED: {str(reason) or 'interrupted'}\n"
         f"  Route:    {route}\n"
         f"  Finished: {finished}\n"
-        f"  Resume:   {resume}\n"
-        "INCOMPLETE, not a regression: the rest did not run",
+        f"  Resume:   {resume}",
         file=sys.stderr,
     )
+    if last_line:
+        print(f"{_INCOMPLETE}: the rest did not run", file=sys.stderr)
 
 
 def _eval_skills(
@@ -376,7 +383,14 @@ def _eval_skills(
     print(f"\n[skill-eval] Spent about ${spend.spent_usd:.2f}")
     if stopped:
         finished = ", ".join(r["skill"] for r in all_results) or "none"
-        _report_stop(stopped, settings.describe(), f"{finished} (results above)", no_resume)
+        # The summary below names the skills that did not finish.
+        _report_stop(
+            stopped,
+            settings.describe(),
+            f"{finished} (results above)",
+            no_resume,
+            last_line=False,
+        )
 
     # Gate bypass protection: if we had skills to eval but got zero results, the run
     # must fail rather than silently pass.
@@ -407,7 +421,7 @@ def _eval_skills(
             print("\nNo valid results to write — baselines unchanged", file=sys.stderr)
         if errored:
             print(
-                f"\nINCOMPLETE, not a regression. No new baseline for: {', '.join(errored)}",
+                f"\n{_INCOMPLETE}. No new baseline for: {', '.join(errored)}",
                 file=sys.stderr,
             )
         return not errored
@@ -418,7 +432,7 @@ def _eval_skills(
             print(r, file=sys.stderr)
     if errored:
         print(
-            f"\nINCOMPLETE, not a regression. NOT FULLY EVALUATED: {', '.join(errored)}",
+            f"\n{_INCOMPLETE}. NOT FULLY EVALUATED: {', '.join(errored)}",
             file=sys.stderr,
         )
     if regressions or errored:
@@ -547,10 +561,10 @@ def _confirm_composition_spend(
         f"[skill-eval] Plus about {n_calls} judge calls, each with up to {MAX_REPO_CHARS:,}"
         f" characters of code (about ${judge_usd:,.2f} at most)"
     )
-    if n_steps and chain_usd > (max_cost or DEFAULT_MAX_COST_USD):
+    if n_steps and chain_usd >= (max_cost or DEFAULT_MAX_COST_USD):
         print(
-            f"[skill-eval] The longest chain can cost ${chain_usd:g}, which is over the limit. A"
-            " chain that the limit cuts off starts over when resumed"
+            f"[skill-eval] The longest chain can cost ${chain_usd:g}, which the limit does not"
+            " cover. A chain that the limit cuts off starts over when resumed"
         )
     return _confirm_spend(steps_usd + judge_usd, max_cost)
 
@@ -689,7 +703,7 @@ def _mode_composition(
             )
             return False
 
-    n_steps, n_scores, n_done = remaining_work(compositions, n_trials, resume)
+    n_steps, n_scores, n_done, longest = remaining_work(compositions, n_trials, resume)
     n_total = n_trials * sum(len(c["configs"]) for c in compositions)
     if resume:
         print(f"[skill-eval] Resuming: {n_done} of {n_total} trials are complete")
@@ -697,7 +711,6 @@ def _mode_composition(
         print("[skill-eval] One trial per config: treat differences as directional only")
     # A run whose trials are all complete only needs its report.
     needs_calls = bool(n_steps or n_scores)
-    longest = max(len(cfg["steps"]) for comp in compositions for cfg in comp["configs"])
     chain_usd = longest * settings.step_budget_usd
     spend = (
         _confirm_composition_spend(settings, n_steps, n_scores, chain_usd, max_cost)
@@ -750,12 +763,13 @@ def _mode_composition(
                 spend=spend,
             )
         except (StopRunError, KeyboardInterrupt) as exc:
-            n_done = remaining_work(compositions, n_trials, results_dir)[2]
+            _, _, n_done, longest = remaining_work(compositions, n_trials, results_dir)
             advice = ""
-            if isinstance(exc, SpendLimitError):
+            if longest and isinstance(exc, SpendLimitError):
                 advice = (
                     "\n            A chain that was cut off starts over, so allow more than"
-                    f" ${chain_usd:g}, the most one chain can cost (MAX_COST=<usd>)"
+                    f" ${longest * settings.step_budget_usd:g}, the most one chain can cost"
+                    " (MAX_COST=<usd>)"
                 )
             _report_stop(
                 exc,
@@ -779,8 +793,7 @@ def _mode_composition(
     print(f"\n[skill-eval] Spent about ${spend.spent_usd:.2f}")
     if incomplete:
         print(
-            f"\nINCOMPLETE, not a regression: {', '.join(incomplete)}\n"
-            f"  Finish the run with: {resume_command}",
+            f"\n{_INCOMPLETE}: {', '.join(incomplete)}\n  Finish the run with: {resume_command}",
             file=sys.stderr,
         )
     return all_passed and not incomplete

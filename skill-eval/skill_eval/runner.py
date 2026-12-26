@@ -23,7 +23,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -971,10 +971,12 @@ def run_eval(
         try:
             for future in futures:
                 tc_results.append(future.result())
-        except BaseException:
+        except BaseException as exc:
             # Leaving the pool waits for its work, which must not make more paid calls.
             tc_pool.shutdown(wait=False, cancel_futures=True)
-            judge.stop("The run was stopped")  # type: ignore[attr-defined]
+            # An ordinary error only ends this skill. The next one still needs the judge.
+            if isinstance(exc, KeyboardInterrupt):
+                judge.stop("interrupted")  # type: ignore[attr-defined]
             raise
 
     # Aggregate results from all test cases.
@@ -1666,8 +1668,13 @@ def _run_trial_chain(
         shutil.rmtree(trial_root, ignore_errors=True)
 
 
-def _score_trial(trial: dict, metrics: list[tuple[object, object]]) -> StopRunError | None:
-    """Add the scores a trial still lacks. Returns the error that ended the run, if any."""
+def _score_trial(
+    trial: dict, metrics: list[tuple[object, object]], judge: DeepEvalBaseLLM
+) -> StopRunError | None:
+    """Add the scores a trial still lacks. Returns the error that ended the run, if any.
+
+    An interrupt also ends the run, but keeps the scores of the calls already under way.
+    """
     from skill_eval.settings import StopRunError
 
     stops: list[StopRunError] = []
@@ -1687,10 +1694,17 @@ def _score_trial(trial: dict, metrics: list[tuple[object, object]]) -> StopRunEr
 
     if metrics:
         with ThreadPoolExecutor(max_workers=len(metrics)) as metric_pool:
-            for name, score in metric_pool.map(_score_one, metrics):
-                # A metric without a score is a judge failure, not a zero.
-                if score is not None:
-                    trial["scores"][name] = score
+            futures = [metric_pool.submit(_score_one, item) for item in metrics]
+            try:
+                wait(futures)
+            except KeyboardInterrupt:
+                judge.stop("interrupted")  # type: ignore[attr-defined]
+                stops.append(StopRunError("interrupted"))
+        for future in futures:
+            name, score = future.result()
+            # A metric without a score is a judge failure, not a zero.
+            if score is not None:
+                trial["scores"][name] = score
     return stops[0] if stops else None
 
 
@@ -1770,7 +1784,7 @@ def _run_single_config(
         missing = [
             item for item, name in zip(metrics, names, strict=True) if name not in trial["scores"]
         ]
-        stop = _score_trial(trial, missing)
+        stop = _score_trial(trial, missing, judge)
         if path:
             write_json(path, trial)
         if stop:
@@ -1837,13 +1851,14 @@ def composition_fingerprint(compositions: list[dict], repo_root: Path, model: st
 
 def remaining_work(
     compositions: list[dict], n_trials: int, results_dir: Path | None = None
-) -> tuple[int, int, int]:
+) -> tuple[int, int, int, int]:
     """Count what a run still has to do.
 
     Returns:
-        (chain steps to run, rubric scores to get, trials that are complete)
+        (chain steps to run, rubric scores to get, trials that are complete, steps in the
+        longest chain to run)
     """
-    steps = scores = complete = 0
+    steps = scores = complete = longest = 0
     for composition in compositions:
         n_rubrics = len(composition.get("rubrics", []))
         for config in composition["configs"]:
@@ -1854,12 +1869,13 @@ def remaining_work(
                 )
                 if trial is None:
                     steps += len(config["steps"])
+                    longest = max(longest, len(config["steps"]))
                     scores += n_rubrics
                     continue
                 done = [name for name in trial["scores"] if name != "Contains Assertion Metric"]
                 scores += n_rubrics - len(done)
                 complete += len(done) == n_rubrics
-    return steps, scores, complete
+    return steps, scores, complete, longest
 
 
 def run_composition_eval(

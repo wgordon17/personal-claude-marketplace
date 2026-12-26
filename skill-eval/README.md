@@ -30,7 +30,7 @@ left, and a limit below the cap of one chain step stops a composition before its
 |------|-----------------------|
 | Judge call, or running a skill in the per-skill commands | Token usage the API reports, at the list prices in `limits.py`. A model without a price there counts at the highest one |
 | Chain step | The cost `claude` reports, which is its own estimate. A step can pass its cap by one request, and the run can pass its limit by the same amount |
-| Timed-out call, dropped connection, or a judge answer that does not fit its schema | Not reported, so it counts as the maximum and is not resent |
+| Timed-out call (HTTP 408 and 504 included), dropped connection, or a judge answer that does not fit its schema | Not reported, so it counts as the maximum and is not resent |
 
 The maximum shown before a run estimates each prompt's tokens from its length, at two characters per
 token. For compositions it counts only the repository's files, and it always leaves out the rubric

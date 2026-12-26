@@ -17,7 +17,7 @@ import asyncio
 import logging
 import os
 import random
-import time
+import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import anthropic
@@ -64,11 +64,15 @@ def _is_refusal(error: anthropic.APIStatusError) -> bool:
 def _is_unbilled(error: Exception) -> bool:
     """True if the call cannot have produced an answer.
 
-    A timeout, a dropped connection, or an answer that breaks the schema may have.
+    A timeout on either side, a dropped connection, or an answer that breaks the schema
+    may have.
     """
     if isinstance(error, anthropic.APIConnectionError):
-        return isinstance(error.__cause__, httpx2.ConnectError)
-    return isinstance(error, (anthropic.APIStatusError, GoogleAuthError))
+        # Never connected to the endpoint, or to Google for an access token.
+        return isinstance(error.__cause__, (httpx2.ConnectError, GoogleAuthError))
+    if isinstance(error, anthropic.APIStatusError):
+        return error.status_code not in (408, 504)
+    return isinstance(error, GoogleAuthError)
 
 
 def _is_temporary(error: Exception) -> bool:
@@ -77,7 +81,7 @@ def _is_temporary(error: Exception) -> bool:
         return isinstance(error, anthropic.APIConnectionError)
     if _is_refusal(error) or error.response.headers.get("x-should-retry") == "false":
         return False
-    return error.status_code in (408, 409, 429) or error.status_code >= 500
+    return error.status_code in (409, 429) or error.status_code >= 500
 
 
 def _retry_delay(error: Exception, attempt: int) -> float:
@@ -142,6 +146,7 @@ class ClaudeJudge(DeepEvalBaseLLM):
         self.k_samples = k_samples
         self.spend = spend or SpendTracker()
         self._stopped: StopRunError | None = None
+        self._stop_event = threading.Event()
         try:
             self.client = _build_client(self.settings)
         except Exception as e:
@@ -157,11 +162,12 @@ class ClaudeJudge(DeepEvalBaseLLM):
     def _check_served_model(self, served: str) -> None:
         """Reject an answer from another model, and refuse every later call."""
         if not self.settings.is_expected_model(served):
-            self._stopped = WrongModelError(
-                f"Requested {self.settings.model} but {served} answered; its scores"
-                " would not be comparable"
+            raise self._refuse_later_calls(
+                WrongModelError(
+                    f"Requested {self.settings.model} but {served} answered; its scores"
+                    " would not be comparable"
+                )
             )
-            raise self._stopped
 
     def _call_error(self, error: Exception) -> RuntimeError:
         """Describe a failed call. An account failure also refuses every later call."""
@@ -173,13 +179,17 @@ class ClaudeJudge(DeepEvalBaseLLM):
             # so what is left here is a refused or missing credential.
             stop = isinstance(error, GoogleAuthError) and not error.retryable
         if stop:
-            self._stopped = AccountError(f"A judge call was refused: {detail}")
-            return self._stopped
+            return self._refuse_later_calls(AccountError(f"A judge call was refused: {detail}"))
         return RuntimeError(f"Judge call failed ({type(error).__name__}): {detail}")
 
+    def _refuse_later_calls(self, error: StopRunError) -> StopRunError:
+        self._stopped = self._stopped or error
+        self._stop_event.set()
+        return error
+
     def stop(self, reason: str) -> None:
-        """Refuse every later call."""
-        self._stopped = self._stopped or StopRunError(reason)
+        """Refuse every later call, including the retries of those under way."""
+        self._refuse_later_calls(StopRunError(reason))
 
     def preflight(self) -> None:
         """Make one tiny call, so a bad endpoint fails before any expensive work.
@@ -210,7 +220,7 @@ class ClaudeJudge(DeepEvalBaseLLM):
                     )
                     charge.usd = token_cost_usd(model, input_tokens, usage.output_tokens)
         except SpendLimitError as e:
-            self._stopped = e
+            self._refuse_later_calls(e)
             raise
 
         self._check_served_model(message.model)
@@ -252,7 +262,7 @@ class ClaudeJudge(DeepEvalBaseLLM):
             except Exception as e:
                 if _is_unbilled(e):
                     if attempt < _MAX_ATTEMPTS and _is_temporary(e):
-                        time.sleep(_retry_delay(e, attempt))
+                        self._stop_event.wait(_retry_delay(e, attempt))
                         continue
                     charge.usd = 0
                 raise self._call_error(e) from None

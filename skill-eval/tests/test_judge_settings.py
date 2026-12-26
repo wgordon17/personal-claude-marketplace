@@ -345,24 +345,61 @@ class TestJudgeRequests:
 
         import anthropic
         import httpx2
+        from google.auth.exceptions import TransportError
         from skill_eval.judge import ClaudeJudge
 
         request = httpx2.Request("POST", "http://127.0.0.1:1")
         refused = anthropic.APIConnectionError(request=request)
         refused.__cause__ = httpx2.ConnectError("refused")
+        no_token = anthropic.APIConnectionError(request=request)
+        no_token.__cause__ = TransportError("Google is unreachable")
         full = 128_000 * 15 / 1e6
         for error, usd, calls in (
             (refused, 0, 3),
+            (no_token, 0, 3),
             (anthropic.APIConnectionError(request=request), full, 1),  # dropped later on
             (anthropic.APITimeoutError(request=request), full, 1),
         ):
             judge = ClaudeJudge()
             judge.client = MagicMock()
             judge.client.messages.create.side_effect = error
-            with patch("skill_eval.judge.time.sleep"), pytest.raises(RuntimeError):
+            with (
+                patch("skill_eval.judge._retry_delay", return_value=0),
+                pytest.raises(RuntimeError),
+            ):
                 judge.generate("prompt")
             assert judge.spend.spent_usd == pytest.approx(usd, abs=0.001)
             assert judge.client.messages.create.call_count == calls
+
+    @pytest.mark.parametrize("status", [408, 504])
+    def test_timeout_reported_by_the_server_is_charged_in_full(self, fake_api, status):
+        """The gateway answers 504 when the model outlasts its own timeout."""
+        from skill_eval.judge import ClaudeJudge
+
+        self._fail(fake_api, status, "timeout_error", "timed out")
+        judge = ClaudeJudge(k_samples=1)
+        with pytest.raises(RuntimeError):
+            judge.generate("prompt")
+        assert len(fake_api.requests) == 1
+        assert judge.spend.spent_usd == pytest.approx(128_000 * 15 / 1e6, abs=0.001)
+
+    def test_stop_ends_a_retry_wait(self, fake_api):
+        """An interrupt must not sit out a long retry-after, or resend the call."""
+        import threading
+        import time
+
+        from skill_eval.judge import ClaudeJudge
+        from skill_eval.settings import StopRunError
+
+        self._fail(fake_api, 429, "rate_limit_error", "slow down")
+        judge = ClaudeJudge(k_samples=1)
+        with patch("skill_eval.judge._retry_delay", return_value=60):
+            threading.Timer(0.2, judge.stop, ["interrupted"]).start()
+            started = time.monotonic()
+            with pytest.raises(StopRunError, match="interrupted"):
+                judge.generate("prompt")
+        assert time.monotonic() - started < 10
+        assert len(fake_api.requests) == 1
 
     def test_sdk_does_not_retry_on_its_own(self, fake_api):
         """Its retries of a timed-out call would not count towards the limit."""
@@ -376,9 +413,12 @@ class TestJudgeRequests:
         from skill_eval.judge import ClaudeJudge
 
         judge = ClaudeJudge(k_samples=1)
-        with patch("skill_eval.judge.time.sleep") as sleep, pytest.raises(RuntimeError):
+        with (
+            patch("skill_eval.judge._retry_delay", return_value=0) as delay,
+            pytest.raises(RuntimeError),
+        ):
             judge.generate("prompt")
-        assert sleep.call_count == 2
+        assert delay.call_count == 2
         assert judge.spend.spent_usd == 0
 
     @pytest.mark.parametrize(
@@ -420,12 +460,12 @@ class TestJudgeRequests:
 
         self._fail(fake_api, 429, "rate_limit_error", "slow down")
         with (
-            patch("skill_eval.judge.time.sleep") as sleep,
+            patch("skill_eval.judge._retry_delay", return_value=0) as delay,
             pytest.raises(RuntimeError, match="Judge call failed") as exc,
         ):
             ClaudeJudge(k_samples=1).generate("prompt")
         assert not isinstance(exc.value, StopRunError)
-        assert sleep.call_count == 2
+        assert delay.call_count == 2
         assert len(fake_api.requests) == 3
 
     @pytest.mark.parametrize("retryable", [False, True])

@@ -305,14 +305,14 @@ def world(repo, tmp_path, monkeypatch):
         scored: list[str] = []
         fail_chain: dict = {}
         fail_metric: dict = {}
-        engine_calls = 0
+        judge = MagicMock()
 
         def run(self, *args):
             argv = ["cli", "--composition", str(self.config), "--max-cost", "1000", *args]
             with (
                 patch.object(sys, "argv", argv),
                 patch("skill_eval.cli._repo_root", return_value=repo),
-                patch("skill_eval.judge.ClaudeJudge"),
+                patch("skill_eval.judge.ClaudeJudge") as self.judge,
                 patch("skill_eval.runner.execute_chain", side_effect=self._chain),
                 patch("skill_eval.runner.build_metrics", side_effect=self._metrics),
                 pytest.raises(SystemExit) as exc,
@@ -382,8 +382,34 @@ class TestCompositionStopAndResume:
         world.fail_chain = {1: SpendLimitError("limit")}
         world.run("--max-cost", "9")
         captured = capsys.readouterr()
-        assert "longest chain can cost $10, which is over the limit" in captured.out
+        assert "longest chain can cost $10, which the limit does not cover" in captured.out
         assert "allow more than $10" in captured.err
+
+    def test_chain_warning_counts_only_what_is_left(self, world, capsys):
+        composition = _composition()
+        composition["configs"][1]["steps"] = [STEP]
+        world.config.write_text(json.dumps({"compositions": [composition]}))
+        world.fail_chain = {2: SpendLimitError("limit")}
+        world.run("--max-cost", "9")
+        assert "allow more than $5," in capsys.readouterr().err
+        world.fail_chain = {}
+        world.run("--resume", str(world.folder), "--max-cost", "5")
+        assert "longest chain can cost $5," in capsys.readouterr().out
+
+    def test_interrupt_while_scoring_keeps_finished_scores(self, world, capsys):
+        """Those calls were paid for, so a resume must not buy them again."""
+        real_wait = runner.wait
+
+        def interrupted_wait(futures):
+            real_wait(futures)
+            raise KeyboardInterrupt
+
+        with patch("skill_eval.runner.wait", side_effect=interrupted_wait):
+            assert world.run() == 1
+        world.judge.return_value.stop.assert_called_once_with("interrupted")
+        assert "STOPPED: interrupted" in capsys.readouterr().err
+        saved = json.loads((world.folder / "comp.base.trial-1.json").read_text())
+        assert saved["scores"] == {"r1": 0.8, "r2": 0.8}
 
     def test_refused_preflight_keeps_the_resume_command(self, world, capsys):
         world.fail_chain = {2: AccountError("no credit")}
@@ -549,6 +575,14 @@ class TestRunEvalStops:
             runner.run_eval("s", "# bundle", cases, ["r"], judge)
         judge.stop.assert_called_once()
 
+    def test_broken_skill_does_not_stop_the_judge(self):
+        """The skills after it still have to be evaluated."""
+        judge = MagicMock()
+        judge.generate.return_value = "answer"
+        with pytest.raises(ValueError, match="Unknown rubric"):
+            runner.run_eval("s", "# b", [{"id": 1, "prompt": "p"}], ["no-such-rubric"], judge)
+        judge.stop.assert_not_called()
+
     def test_stopped_judge_makes_no_more_calls(self):
         from skill_eval.judge import ClaudeJudge
 
@@ -605,6 +639,7 @@ class TestSkillModeStops:
         assert "Finished: fix (" in err
         assert "INCOMPLETE, not a regression. NOT FULLY EVALUATED: swarm, unfuck" in err
         assert "REGRESSIONS" not in err
+        assert err.count("INCOMPLETE") == 1
 
     def test_finished_baselines_are_kept(self, run, capsys):
         passed, _, saved = run([self.FIX, AccountError("no credit")], update_baselines=True)
@@ -644,7 +679,7 @@ class TestConfirmSpend:
         assert "Maximum cost: about $25.00" in out
         assert "$395.00" in out
 
-    @pytest.mark.parametrize("text", ["", "n", EOFError])
+    @pytest.mark.parametrize("text", ["", "n", EOFError, KeyboardInterrupt])
     def test_anything_else_does_not_start(self, answer, text):
         answer(text)
         assert cli._confirm_spend(395, None) is None
