@@ -522,8 +522,8 @@ class TestModeComposition:
                     return_value=fingerprint or {"model": "m"},
                 ),
             ):
-                judge.return_value.k_samples = 5
                 judge.return_value.preflight.side_effect = judge_error
+                self.judge = judge
                 passed = cli._mode_composition(path, tmp_path, name, trials, max_cost, resume)
             return passed, engine
 
@@ -538,6 +538,21 @@ class TestModeComposition:
         assert "about 30 judge calls" in out
         assert "directional" not in out
         assert "longer (vs base)" in out
+
+    def test_steps_and_judge_calls_share_one_limit(self, run):
+        spend = run(max_cost=7)[1].call_args.kwargs["spend"]
+        assert spend.limit_usd == 7
+        assert self.judge.call_args.kwargs["spend"] is spend
+
+    def test_unattended_run_without_a_limit_is_refused(self, run, monkeypatch, capsys):
+        monkeypatch.setattr(sys, "stdin", MagicMock(**{"isatty.return_value": False}))
+        passed, engine = run(max_cost=None)
+        assert passed is False
+        engine.assert_not_called()
+        captured = capsys.readouterr()
+        assert "--max-cost" in captured.err
+        # 4 steps at $5, plus 10 judge calls that read 100,000 tokens and write 16,384.
+        assert f"could reach ${20 + 10 * (0.3 + 16_384 * 15 / 1e6):,.2f}" in captured.out
 
     def test_single_trial_is_labelled_directional(self, run, capsys):
         run()
@@ -640,6 +655,10 @@ class TestEvalSkills:
         assert run({"scores": {"m": 0.1}})[0] is False
         assert "REGRESSIONS DETECTED" in capsys.readouterr().err
 
+    def test_judge_calls_count_towards_the_limit(self, run):
+        judge = run({"scores": {"m": 0.8}}, max_cost=7)[1]
+        assert judge.call_args.kwargs["spend"].limit_usd == 7
+
     def test_all_errors_fail_instead_of_passing(self, run, capsys):
         assert run(RuntimeError("boom"))[0] is False
         assert "All evaluations failed" in capsys.readouterr().err
@@ -665,6 +684,15 @@ class TestEvalSkills:
         """An average over the cases that happened to work is not a pass."""
         assert run({"scores": {"m": 0.9}, "infra_failures": 2})[0] is False
         assert "cases failed" in capsys.readouterr().err
+
+    @pytest.mark.parametrize("infra_error", [False, True])
+    def test_failed_calls_are_not_called_a_regression(self, run, capsys, infra_error):
+        """A metric without scores looks like a drop to compare_baselines."""
+        assert run({"scores": {}, "infra_failures": 2, "infra_error": infra_error})[0] is False
+        captured = capsys.readouterr()
+        assert "INCOMPLETE, not a regression. NOT FULLY EVALUATED: fix" in captured.err
+        assert "REGRESSIONS" not in captured.err
+        assert "FAIL" not in captured.out
 
     @pytest.mark.parametrize("flag", [{"infra_error": True}, {"infra_failures": 1}])
     def test_update_baselines_skips_infra_errors(self, run, flag):

@@ -1114,7 +1114,7 @@ _GIT_CONFIG_VARS = ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM")
 _MIN_STEP_OUTPUT_LEN = 50
 
 # Repository content beyond this length is left out of the judge's prompt.
-_MAX_REPO_CHARS = 200_000
+MAX_REPO_CHARS = 200_000
 
 # Paths in a trial repository that are not the chain's own work product.
 _REPO_EXCLUDES = (
@@ -1141,11 +1141,11 @@ def _subprocess_env() -> dict[str, str]:
 
 
 def _redact_keys(text: str) -> str:
-    """Mask API keys. Safe for source code, which _redact would garble."""
+    """Mask API keys. Safe for source code, which redact would garble."""
     return _API_KEY_RE.sub("[REDACTED_KEY]", text)
 
 
-def _redact(text: str) -> str:
+def redact(text: str) -> str:
     """Mask credentials in CLI output before it is printed or logged."""
     return _redact_keys(_SECRET_RE.sub(r"\1=[REDACTED]", text))
 
@@ -1294,7 +1294,7 @@ def _git(trial_root: Path, *args: str, stdin: str | None = None) -> str:
         timeout=_GIT_TIMEOUT_SECONDS,
     )
     if proc.returncode != 0:
-        detail = _redact(proc.stderr.strip())[:300]
+        detail = redact(proc.stderr.strip())[:300]
         raise RuntimeError(f"git {args[0]} failed (exit {proc.returncode}): {detail}")
     return proc.stdout
 
@@ -1316,13 +1316,13 @@ def _collect_repo_content(trial_root: Path) -> str:
     content = _redact_keys(content)
     for delim in _PROMPT_DELIMITERS:
         content = content.replace(delim, "")
-    if len(content) > _MAX_REPO_CHARS:
+    if len(content) > MAX_REPO_CHARS:
         logger.warning(
             "Trial repository content is %d chars; scoring the first %d",
             len(content),
-            _MAX_REPO_CHARS,
+            MAX_REPO_CHARS,
         )
-        content = content[:_MAX_REPO_CHARS] + "\n[truncated]\n"
+        content = content[:MAX_REPO_CHARS] + "\n[truncated]\n"
     return content
 
 
@@ -1428,7 +1428,7 @@ def _step_error(skill_name: str, returncode: int, stderr: str, stdout: str) -> R
 
     _, result, api_error = _parse_cli_stream(stdout)
     detail = result.get("result") or "; ".join(result.get("errors") or [])
-    detail = _redact(detail or stderr.strip() or stdout.strip())[:300]
+    detail = redact(detail or stderr.strip() or stdout.strip())[:300]
     status = result.get("api_error_status")
     if status is None and result.get("terminal_reason") != "api_error":
         api_error = {}  # the run recovered from it and failed for another reason
@@ -1613,7 +1613,7 @@ def _file_stem(*names: str) -> str:
     return re.sub(r"[^a-zA-Z0-9_.-]", "-", ".".join(names))
 
 
-def _write_json(path: Path, data: dict) -> None:
+def write_json(path: Path, data: dict) -> None:
     """Write a results file in one step, so an interrupted run leaves no broken one."""
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     partial = path.with_suffix(".partial")
@@ -1742,7 +1742,7 @@ def _run_single_config(
                 )
                 continue
             if path:
-                _write_json(path, trial)
+                write_json(path, trial)
 
         steps, repo_content = trial["step_results"], trial["repo_content"]
         final_output = steps[-1]["skill_output"] if steps else ""
@@ -1766,7 +1766,7 @@ def _run_single_config(
         ]
         stop = _score_trial(trial, missing)
         if path:
-            _write_json(path, trial)
+            write_json(path, trial)
         if stop:
             raise stop
 
@@ -1943,7 +1943,7 @@ def run_composition_eval(
 def _save_result(results_dir: Path, composition_name: str, result: CompositionResult) -> None:
     """Write one config's scores, step outputs and files to {composition}.{config}.json."""
     data = result._asdict() | {"step_results": [s._asdict() for s in result.step_results]}
-    _write_json(results_dir / f"{_file_stem(composition_name, result.config_name)}.json", data)
+    write_json(results_dir / f"{_file_stem(composition_name, result.config_name)}.json", data)
 
 
 def compare_composition_results(

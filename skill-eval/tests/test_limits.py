@@ -68,7 +68,14 @@ class TestIsAccountFailure:
 
     @pytest.mark.parametrize(
         ("category", "expected"),
-        [("cloud_credential_error", True), ("billing_error", True), ("rate_limit", False)],
+        [
+            ("account_on_hold", True),
+            ("authentication_failed", True),
+            ("billing_error", True),
+            ("cloud_credential_error", True),
+            ("oauth_org_not_allowed", True),
+            ("rate_limit", False),
+        ],
     )
     def test_cli_categories(self, category, expected):
         assert is_account_failure(None, cli_error=category) is expected
@@ -227,6 +234,27 @@ class TestChainStepFailures:
         results, _ = self._run(repo, [_stream(_done(first), _done("second"))])
         assert results[0].skill_output == f"{first}\nsecond"
 
+    def test_output_without_a_result_is_a_failure(self, repo):
+        error, _ = self._run(repo, [_stream({"type": "system"})])
+        assert isinstance(error, RuntimeError)
+
+    def test_error_result_with_exit_code_0_is_a_failure(self, repo):
+        failed = _api_failure(500, "API Error: 500", "server_error")
+        failed.returncode = 0
+        error, _ = self._run(repo, [failed])
+        assert isinstance(error, RuntimeError)
+
+    def test_subagent_error_does_not_stop_the_run(self, repo):
+        proc = _api_failure(None, "x", "billing_error", parent_tool_use_id="toolu_1")
+        error, _ = self._run(repo, [proc])
+        assert not isinstance(error, StopRunError)
+
+    def test_step_asks_for_structured_output(self, repo):
+        _, run = self._run(repo, [_stream(_done())])
+        cmd = run.call_args.args[0]
+        assert cmd[cmd.index("--output-format") + 1] == "stream-json"
+        assert "--verbose" in cmd  # the CLI requires it with stream-json
+
     def test_error_text_is_redacted(self, repo):
         key = "-".join(["sk", "ant", "api03", "x" * 20])
         error, _ = self._run(repo, [_api_failure(401, f"bad {key}", "authentication_failed")])
@@ -326,6 +354,7 @@ class TestCompositionStopAndResume:
         assert "STOPPED: The claude step 'x' was refused: no credit" in err
         assert "direct-200-claude-sonnet-4-6 via http://127.0.0.1:1" in err
         assert "1 of 6 trials" in err
+        assert f"Results:  {world.folder}" in err
         assert f"make eval-composition RESUME='{world.folder}'" in err
         assert "INCOMPLETE, not a regression" in err
 
@@ -343,13 +372,15 @@ class TestCompositionStopAndResume:
         assert "4 claude session(s)" in out
         assert "[comp/base] 2/2 trials scored" in out
 
-    def test_finished_chain_survives_a_judge_failure(self, world):
+    def test_finished_chain_survives_a_judge_failure(self, world, capsys):
         """The chain is the expensive part, so a resume only scores it."""
         world.fail_metric = {"r2": AccountError("no credit")}
         assert world.run() == 1
         world.chains, world.fail_metric, world.scored = 0, {}, []
+        capsys.readouterr()
 
         assert world.run("--resume", str(world.folder)) == 0
+        assert "Resuming: 0 of 2 trials are complete" in capsys.readouterr().out
         assert world.chains == 1  # the second config alone
         assert sorted(world.scored) == ["r1", "r2", "r2"]
 
@@ -376,7 +407,7 @@ class TestCompositionStopAndResume:
         preflight.assert_not_called()
         assert world.chains == 0
 
-    @pytest.mark.parametrize("change", ["config", "skill", "fixture", "model"])
+    @pytest.mark.parametrize("change", ["config", "skill", "fixture", "model", "rubrics"])
     def test_resume_is_refused_after_a_change(self, world, repo, change, monkeypatch, capsys):
         world.run()
         world.chains = 0
@@ -388,6 +419,11 @@ class TestCompositionStopAndResume:
         elif change == "fixture":
             path = repo / "skill-eval" / "fixtures" / "composition" / "plan.md"
             path.write_text("# New plan\n")
+        elif change == "rubrics":
+            path = world.folder / "run.json"
+            saved = json.loads(path.read_text())
+            assert len(saved["fingerprint"].pop("rubrics")) == 64
+            path.write_text(json.dumps(saved))
         else:
             monkeypatch.setenv("SKILL_EVAL_MODEL", "direct-200-claude-opus-5-6")
 
@@ -501,6 +537,8 @@ class TestSkillModeStops:
         assert evaluate.call_count == 2
         err = capsys.readouterr().err
         assert "STOPPED: no credit" in err
+        assert "direct-200-claude-sonnet-4-6 via" in err
+        assert "not possible for per-skill runs" in err
         assert "Finished: fix (" in err
         assert "INCOMPLETE, not a regression. NOT FULLY EVALUATED: swarm, unfuck" in err
         assert "REGRESSIONS" not in err
@@ -567,6 +605,7 @@ class TestConfirmSpend:
         [
             ["--max-cost", "0"],
             ["--max-cost", "nan"],
+            ["--max-cost", "inf"],
             ["--max-cost", "ten"],
             ["--resume", "x"],
             ["--composition", "c", "--resume", "x", "--trials", "2"],

@@ -755,7 +755,7 @@ class TestRunCompositionEval:
         assert "committed_marker" in content
         assert "uncommitted_marker" in content
 
-        monkeypatch.setattr(runner, "_MAX_REPO_CHARS", 20)
+        monkeypatch.setattr(runner, "MAX_REPO_CHARS", 20)
         assert runner._collect_repo_content(trial).endswith("[truncated]\n")
 
     def test_git_in_a_trial_repo_sees_no_credentials(self, tmp_path, monkeypatch):

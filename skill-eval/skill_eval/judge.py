@@ -32,7 +32,7 @@ from skill_eval.limits import (
     max_call_usd,
     token_cost_usd,
 )
-from skill_eval.runner import _redact
+from skill_eval.runner import redact
 from skill_eval.settings import (
     ANTHROPIC_URL,
     GATEWAY_PLACEHOLDER_KEY,
@@ -44,13 +44,13 @@ from skill_eval.settings import (
 
 logger = logging.getLogger(__name__)
 
-_MAX_TOKENS_EXECUTE = 128000  # Set high to avoid truncation; API caps at model's actual limit.
+MAX_TOKENS_EXECUTE = 128000  # Set high to avoid truncation; API caps at model's actual limit.
 # ReasonScore JSON is small, but models that think by default spend this budget on it too.
-_MAX_TOKENS_SCORE = 16384
+MAX_TOKENS_SCORE = 16384
 _TIMEOUT_SECONDS = 600.0
 
 # Default for multi-trial averaging.
-_DEFAULT_K_SAMPLES = 5
+DEFAULT_K_SAMPLES = 5
 
 
 class _Ping(BaseModel):
@@ -93,7 +93,7 @@ class ClaudeJudge(DeepEvalBaseLLM):
     def __init__(
         self,
         settings: EvalSettings | None = None,
-        k_samples: int = _DEFAULT_K_SAMPLES,
+        k_samples: int = DEFAULT_K_SAMPLES,
         spend: SpendTracker | None = None,
     ) -> None:
         self.settings = settings or load_settings()
@@ -123,7 +123,7 @@ class ClaudeJudge(DeepEvalBaseLLM):
 
     def _call_error(self, error: Exception) -> RuntimeError:
         """Describe a failed call. An account failure also refuses every later call."""
-        detail = _redact(str(error))
+        detail = redact(str(error))
         if isinstance(error, anthropic.APIStatusError):
             stop = is_account_failure(error.status_code, error.api_message or "", error.error_code)
         else:
@@ -152,7 +152,7 @@ class ClaudeJudge(DeepEvalBaseLLM):
         if self._stopped is not None:
             raise self._stopped
         model = self.settings.base_model
-        max_tokens = _MAX_TOKENS_EXECUTE if schema is None else _MAX_TOKENS_SCORE
+        max_tokens = MAX_TOKENS_EXECUTE if schema is None else MAX_TOKENS_SCORE
         try:
             with self.spend.reserve(max_call_usd(model, len(prompt), max_tokens)) as charge:
                 # Another thread's call may have ended the run during the wait.
@@ -182,8 +182,8 @@ class ClaudeJudge(DeepEvalBaseLLM):
             logger.warning(
                 "TRUNCATED: skill execution hit %d token limit"
                 " — output is incomplete, scores will be unreliable."
-                " Increase _MAX_TOKENS_EXECUTE in judge.py",
-                _MAX_TOKENS_EXECUTE,
+                " Increase MAX_TOKENS_EXECUTE in judge.py",
+                MAX_TOKENS_EXECUTE,
             )
         return next((block.text for block in message.content if block.type == "text"), "")
 

@@ -300,16 +300,73 @@ class TestJudgeRequests:
         from skill_eval.judge import ClaudeJudge
         from skill_eval.limits import AccountError
 
-        self._fail(fake_api, 402, "billing_error", "billing issue")
+        self._fail(fake_api, 402, "billing_error", f"billing issue {'-'.join(['sk', 'x' * 20])}")
         judge = ClaudeJudge(k_samples=3)
-        with pytest.raises(AccountError, match="402"):
+        with pytest.raises(AccountError, match="402") as exc:
             judge.generate("prompt", schema=ReasonScore)
+        assert "x" * 20 not in str(exc.value)
         sent = len(fake_api.requests)
         assert sent <= 3
         with pytest.raises(AccountError):
             judge.generate("prompt")
         assert len(fake_api.requests) == sent
         assert judge.spend.spent_usd == 0
+
+    def test_one_refused_sample_is_not_averaged_away(self, fake_api):
+        """The other samples may still succeed, but the run cannot continue."""
+        from skill_eval.judge import ClaudeJudge
+        from skill_eval.limits import AccountError
+
+        judge = ClaudeJudge(k_samples=2)
+        real, calls = judge._send, iter([None, AccountError("no credit")])
+
+        def send(*args):
+            if error := next(calls):
+                raise error
+            return real(*args)
+
+        judge._send = send
+        with pytest.raises(AccountError):
+            judge.generate("prompt", schema=ReasonScore)
+
+    def test_spend_cap_is_recognised_by_its_code(self, fake_api):
+        from skill_eval.judge import ClaudeJudge
+        from skill_eval.limits import AccountError
+
+        self._fail(fake_api, 429, "rate_limit_error", "reworded")
+        fake_api.reply["error"]["details"] = {"error_code": "enforced_spend_limit_reached"}
+        judge = ClaudeJudge(k_samples=1)
+        judge.client = judge.client.with_options(max_retries=0)
+        with pytest.raises(AccountError):
+            judge.generate("prompt")
+
+    def test_timed_out_call_is_charged_in_full(self, fake_api):
+        from unittest.mock import MagicMock
+
+        import anthropic
+        import httpx2
+        from skill_eval.judge import ClaudeJudge
+
+        judge = ClaudeJudge()
+        judge.client = MagicMock()
+        request = httpx2.Request("POST", "http://127.0.0.1:1")
+        for error, usd in (
+            (anthropic.APIConnectionError(request=request), 0),
+            (anthropic.APITimeoutError(request=request), 128_000 * 15 / 1e6),
+        ):
+            judge.client.messages.create.side_effect = error
+            with pytest.raises(RuntimeError):
+                judge.generate("prompt")
+            assert judge.spend.spent_usd == pytest.approx(usd, abs=0.001)
+
+    def test_long_prompt_that_cannot_fit_is_not_sent(self, fake_api):
+        from skill_eval.judge import ClaudeJudge
+        from skill_eval.limits import SpendLimitError, SpendTracker
+
+        judge = ClaudeJudge(k_samples=1, spend=SpendTracker(1))
+        with pytest.raises(SpendLimitError):
+            judge.generate("x" * 1_000_000, schema=ReasonScore)
+        assert fake_api.requests == []
 
     def test_rate_limit_is_not_an_account_failure(self, fake_api):
         from skill_eval.judge import ClaudeJudge
@@ -340,7 +397,12 @@ class TestJudgeRequests:
     def test_cost_comes_from_the_reported_usage(self, fake_api):
         from skill_eval.judge import ClaudeJudge
 
-        usage = {"input_tokens": 100_000, "output_tokens": 10_000}
+        usage = {
+            "input_tokens": 50_000,
+            "cache_creation_input_tokens": 30_000,
+            "cache_read_input_tokens": 20_000,
+            "output_tokens": 10_000,
+        }
         fake_api.reply = {**fake_api.reply, "usage": usage}
         judge = ClaudeJudge(k_samples=2)
         judge.generate("prompt", schema=ReasonScore)

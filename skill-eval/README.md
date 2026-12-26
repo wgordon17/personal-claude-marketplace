@@ -19,11 +19,12 @@ coverage check.
 ## Spend limit
 
 Every command that calls a model first shows the most it can cost and asks you to confirm, with a
-limit of $25 for the whole run. `MAX_COST=<usd>` (`--max-cost`) sets another limit and skips the
-question. Without a terminal the variable is required, and a run without it is refused.
+limit of $25 for everything that command does. `MAX_COST=<usd>` (`--max-cost`) sets another limit and
+skips the question. Without a terminal the variable is required, and a run without it is refused.
+Resuming a run is a new command, so it asks again and starts from zero.
 
 A call starts only if the most it can cost still fits under the limit, so a run can stop with money
-left. What counts towards the limit:
+left, and a limit below the cap of one chain step stops a composition before its first step. What counts towards the limit:
 
 | Call | How its cost is found |
 |------|-----------------------|
@@ -32,7 +33,7 @@ left. What counts towards the limit:
 | Timed-out call, or a judge answer that does not fit its schema | Not reported, so it counts as the maximum |
 
 The maximum shown before a run estimates each prompt's tokens from its length, at two characters per
-token. Neither figure is your bill: discounts, credits and regional Vertex prices are left out.
+token, and leaves out the rubric text and retries. The limit itself holds either way. Neither figure is your bill: discounts, credits and regional Vertex prices are left out.
 
 ## When a run stops early
 

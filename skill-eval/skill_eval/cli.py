@@ -44,7 +44,7 @@ import sys
 from pathlib import Path
 
 from skill_eval.limits import DEFAULT_MAX_COST_USD, SpendTracker, max_call_usd
-from skill_eval.settings import SettingsError, StopRunError, load_settings, work_dir
+from skill_eval.settings import EvalSettings, SettingsError, StopRunError, load_settings, work_dir
 
 _BASELINES_PATH = Path(__file__).parent.parent / "baselines.json"
 # The model behind baseline entries that name none.
@@ -183,6 +183,7 @@ def _deferred_composition_imports() -> tuple:
         load_composition_config,
         remaining_work,
         run_composition_eval,
+        write_json,
     )
 
     return (
@@ -192,6 +193,7 @@ def _deferred_composition_imports() -> tuple:
         compare_composition_results,
         composition_fingerprint,
         remaining_work,
+        write_json,
     )
 
 
@@ -226,14 +228,14 @@ def _confirm_spend(worst_usd: float, max_cost: float | None) -> SpendTracker | N
 
 def _worst_judge_usd(model: str, n_calls: int, prompt_chars: int, extra_tokens: int = 0) -> float:
     """The most n_calls scoring calls can cost, for prompts of up to prompt_chars."""
-    from skill_eval.judge import _MAX_TOKENS_SCORE
+    from skill_eval.judge import MAX_TOKENS_SCORE
 
-    return n_calls * max_call_usd(model, prompt_chars, _MAX_TOKENS_SCORE, extra_tokens)
+    return n_calls * max_call_usd(model, prompt_chars, MAX_TOKENS_SCORE, extra_tokens)
 
 
 def _worst_skill_usd(model: str, skill_dirs: list[Path], repo_root: Path) -> float:
     """The most that evaluating these skills can cost. Leaves out skills that cannot run."""
-    from skill_eval.judge import _DEFAULT_K_SAMPLES, _MAX_TOKENS_EXECUTE
+    from skill_eval.judge import DEFAULT_K_SAMPLES, MAX_TOKENS_EXECUTE
     from skill_eval.runner import build_fixture_prompt, load_eval_config, resolve_skill_bundle
 
     total = 0.0
@@ -246,10 +248,10 @@ def _worst_skill_usd(model: str, skill_dirs: list[Path], repo_root: Path) -> flo
         for case in config.get("test_cases", []):
             prompt = build_fixture_prompt(skill_dir.name, case.get("prompt", ""))[0]
             n_scores = len(case.get("rubrics") or config.get("rubrics", []))
-            total += max_call_usd(model, len(bundle) + len(prompt), _MAX_TOKENS_EXECUTE)
+            total += max_call_usd(model, len(bundle) + len(prompt), MAX_TOKENS_EXECUTE)
             # Each score reads the prompt and the whole answer.
             total += _worst_judge_usd(
-                model, n_scores * _DEFAULT_K_SAMPLES, len(prompt), _MAX_TOKENS_EXECUTE
+                model, n_scores * DEFAULT_K_SAMPLES, len(prompt), MAX_TOKENS_EXECUTE
             )
     return total
 
@@ -336,12 +338,13 @@ def _eval_skills(
             else:
                 passed, report = compare_baselines(results, baselines)
                 _print_result_table(results, passed)
-                if not passed:
-                    regressions.append(report)
-                elif results.get("infra_failures"):
-                    # The average covers only the cases that worked.
-                    n_failed = results["infra_failures"]
+                n_failed = results.get("infra_failures", 0)
+                if n_failed:
+                    # The average covers only the cases that worked, so neither a pass nor a
+                    # drop says anything about the skill.
                     errored.append(f"{skill_name} ({n_failed}/{len(test_cases)} cases failed)")
+                elif not passed:
+                    regressions.append(report)
         except StopRunError as exc:
             stopped = exc
             errored += [d.name for d in skill_dirs[skill_dirs.index(skill_dir) :]]
@@ -417,6 +420,8 @@ def _print_result_table(results: dict, passed: bool) -> None:
     skill = results.get("skill", "?")
     scores = results.get("scores", {})
     status = "PASS" if passed else "FAIL"
+    if results.get("infra_failures"):
+        status = "INCOMPLETE"
     print(f"\n{'Skill':<20} {'Metric':<30} {'Score':>6}  {'Status'}")
     print("-" * 65)
     for metric, score in scores.items():
@@ -507,6 +512,90 @@ def _load_run(results_dir: Path) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def _confirm_composition_spend(
+    settings: EvalSettings, n_steps: int, n_scores: int, max_cost: float | None
+) -> SpendTracker | None:
+    """Show what the remaining steps and scores can cost, and get consent."""
+    from skill_eval.judge import DEFAULT_K_SAMPLES
+    from skill_eval.runner import MAX_REPO_CHARS
+
+    steps_usd = n_steps * settings.step_budget_usd
+    print(
+        f"[skill-eval] Using {settings.describe()}: {n_steps} claude session(s), capped at"
+        f" ${settings.step_budget_usd:g} each (${steps_usd:g} in total)"
+    )
+    n_calls = n_scores * DEFAULT_K_SAMPLES
+    judge_usd = _worst_judge_usd(settings.base_model, n_calls, MAX_REPO_CHARS)
+    print(
+        f"[skill-eval] Plus about {n_calls} judge calls, each with up to {MAX_REPO_CHARS:,}"
+        f" characters of code (about ${judge_usd:,.2f} at most)"
+    )
+    return _confirm_spend(steps_usd + judge_usd, max_cost)
+
+
+def _report_composition(
+    composition: dict, results: dict, n_trials: int, compare
+) -> tuple[bool, list[str]]:
+    """Print the scores of one composition and compare its configs.
+
+    Returns:
+        (passed, incomplete): False if a finished config failed an assertion or got worse,
+        and a label for each config that lacks trials or scores.
+    """
+    name = composition.get("name", "?")
+    configs = composition.get("configs", [])
+    all_passed = True
+    incomplete: list[str] = []
+    complete: dict = {}
+    n_metrics = len(composition.get("rubrics", [])) + bool(composition.get("assertions"))
+    for config_name, result in results.items():
+        # A trial with a missing score still counts towards the other averages.
+        n_complete = sum(len(scores) == n_metrics for scores in result.trial_scores or [])
+        if n_complete == n_trials and not result.infra_error:
+            complete[config_name] = result
+        else:
+            incomplete.append(f"{name}/{config_name} ({n_complete}/{n_trials} trials)")
+        if result.infra_error:
+            print(
+                f"  [error] {name}/{config_name}: infra error during chain execution or scoring",
+                file=sys.stderr,
+            )
+            continue
+
+        print(f"\n  [{name}/{config_name}] {n_complete}/{n_trials} trials scored")
+        if n_complete < n_trials:
+            print(
+                f"  [warn] {name}/{config_name}: failed trials are left out of the average,"
+                " which favors chains that fail more often",
+                file=sys.stderr,
+            )
+        print(f"  {'Metric':<30} {'Score':>8}")
+        print("  " + "-" * 40)
+        for metric, score in result.final_scores.items():
+            print(f"    {metric:<28} {score:>8.3f}")
+            # Checked on its own: the comparison misses a pattern every config shares.
+            if metric == "Contains Assertion Metric" and score < 1.0:
+                print(f"  [fail] {name}/{config_name}: an assertion failed", file=sys.stderr)
+                all_passed = False
+
+        if not result.final_scores:
+            print("    no rubrics configured — chain executed successfully")
+
+    # Compare all non-baseline configs against the first config as baseline. An average
+    # over some of the trials would make a failed call look like a degradation.
+    if len(results) > 1 and configs:
+        baseline_config = configs[0]["name"]
+        if len(complete) < len(results):
+            print(f"\n  [{name}] incomplete configs are not compared")
+        if baseline_config in complete and len(complete) > 1:
+            comparison = compare(complete, baseline_config)
+            if comparison["degradation_detected"]:
+                all_passed = False
+            for report in comparison["reports"].values():
+                print(report)
+    return all_passed, incomplete
+
+
 def _mode_composition(
     config_path: Path,
     repo_root: Path,
@@ -527,6 +616,7 @@ def _mode_composition(
         compare_composition_results,
         composition_fingerprint,
         remaining_work,
+        write_json,
     ) = _deferred_composition_imports()
 
     try:
@@ -535,7 +625,7 @@ def _mode_composition(
     except (FileNotFoundError, ValueError) as exc:
         print(f"[skill-eval] {exc}", file=sys.stderr)
         return False
-    if saved_run:
+    if resume:
         composition_name, n_trials = saved_run["composition_name"], saved_run["trials"]
 
     compositions = config.get("compositions", [])
@@ -556,7 +646,7 @@ def _mode_composition(
     except (KeyError, OSError, RuntimeError, ValueError) as exc:
         print(f"[skill-eval] Not started: {exc}", file=sys.stderr)
         return False
-    if saved_run:
+    if resume:
         old = saved_run["fingerprint"]
         changed = sorted(k for k in old | fingerprint if old.get(k) != fingerprint.get(k))
         if changed:
@@ -571,26 +661,15 @@ def _mode_composition(
     n_total = n_trials * sum(len(c["configs"]) for c in compositions)
     if resume:
         print(f"[skill-eval] Resuming: {n_done} of {n_total} trials are complete")
-    steps_usd = n_steps * settings.step_budget_usd
-    print(
-        f"[skill-eval] Using {settings.describe()}: {n_steps} claude session(s), capped at"
-        f" ${settings.step_budget_usd:g} each (${steps_usd:g} in total)"
-    )
     if n_trials == 1:
         print("[skill-eval] One trial per config: treat differences as directional only")
-
-    from skill_eval.judge import _DEFAULT_K_SAMPLES
-    from skill_eval.runner import _MAX_REPO_CHARS
-
-    n_calls = n_scores * _DEFAULT_K_SAMPLES
-    judge_usd = _worst_judge_usd(settings.base_model, n_calls, _MAX_REPO_CHARS)
-    print(
-        f"[skill-eval] Plus about {n_calls} judge calls, each with up to {_MAX_REPO_CHARS:,}"
-        f" characters of code (about ${judge_usd:,.2f} at most)"
-    )
     # A run whose trials are all complete only needs its report.
     needs_calls = bool(n_steps or n_scores)
-    spend = _confirm_spend(steps_usd + judge_usd, max_cost) if needs_calls else SpendTracker()
+    spend = (
+        _confirm_composition_spend(settings, n_steps, n_scores, max_cost)
+        if needs_calls
+        else SpendTracker()
+    )
     if spend is None:
         return False
     judge = ClaudeJudge(settings, spend=spend)
@@ -602,9 +681,8 @@ def _mode_composition(
     else:
         stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
         results_dir = work_dir() / "results" / stamp
-        results_dir.mkdir(mode=0o700, parents=True)
         run = {"composition_name": composition_name, "trials": n_trials, "fingerprint": fingerprint}
-        (results_dir / _RUN_FILE).write_text(json.dumps(run, indent=2) + "\n", encoding="utf-8")
+        write_json(results_dir / _RUN_FILE, run)
     resume_command = f"make eval-composition RESUME='{results_dir}'"
     print(f"[skill-eval] Saving results to {results_dir}")
     print(f"[skill-eval] If the run ends early, finish it with: {resume_command}")
@@ -631,7 +709,8 @@ def _mode_composition(
             print(
                 f"\n[skill-eval] STOPPED: {exc}\n"
                 f"  Route:    {settings.describe()}\n"
-                f"  Finished: {n_done} of {n_total} trials, for about ${spend.spent_usd:.2f}\n"
+                f"  Finished: {n_done} of {n_total} trials. This invocation spent about"
+                f" ${spend.spent_usd:.2f}\n"
                 f"  Results:  {results_dir}\n"
                 f"  Resume:   {resume_command}\n"
                 "INCOMPLETE, not a regression: the remaining trials did not run",
@@ -643,54 +722,11 @@ def _mode_composition(
             incomplete.append(name)
             continue
 
-        complete: dict = {}
-        n_metrics = len(composition.get("rubrics", [])) + bool(composition.get("assertions"))
-        for config_name, result in results.items():
-            # A trial with a missing score still counts towards the other averages.
-            n_complete = sum(len(scores) == n_metrics for scores in result.trial_scores or [])
-            if n_complete == n_trials and not result.infra_error:
-                complete[config_name] = result
-            else:
-                incomplete.append(f"{name}/{config_name} ({n_complete}/{n_trials} trials)")
-            if result.infra_error:
-                print(
-                    f"  [error] {name}/{config_name}: infra error during chain execution"
-                    " or scoring",
-                    file=sys.stderr,
-                )
-                continue
-
-            print(f"\n  [{name}/{config_name}] {n_complete}/{n_trials} trials scored")
-            if n_complete < n_trials:
-                print(
-                    f"  [warn] {name}/{config_name}: failed trials are left out of the average,"
-                    " which favors chains that fail more often",
-                    file=sys.stderr,
-                )
-            print(f"  {'Metric':<30} {'Score':>8}")
-            print("  " + "-" * 40)
-            for metric, score in result.final_scores.items():
-                print(f"    {metric:<28} {score:>8.3f}")
-                # Checked on its own: the comparison misses a pattern every config shares.
-                if metric == "Contains Assertion Metric" and score < 1.0:
-                    print(f"  [fail] {name}/{config_name}: an assertion failed", file=sys.stderr)
-                    all_passed = False
-
-            if not result.final_scores:
-                print("    no rubrics configured — chain executed successfully")
-
-        # Compare all non-baseline configs against the first config as baseline. An average
-        # over some of the trials would make a failed call look like a degradation.
-        if len(results) > 1 and configs:
-            baseline_config = configs[0]["name"]
-            if len(complete) < len(results):
-                print(f"\n  [{name}] incomplete configs are not compared")
-            if baseline_config in complete and len(complete) > 1:
-                comparison = compare_composition_results(complete, baseline_config)
-                if comparison["degradation_detected"]:
-                    all_passed = False
-                for report in comparison["reports"].values():
-                    print(report)
+        passed, unfinished = _report_composition(
+            composition, results, n_trials, compare_composition_results
+        )
+        all_passed = all_passed and passed
+        incomplete += unfinished
 
     print(f"\n[skill-eval] Spent about ${spend.spent_usd:.2f}")
     if incomplete:
