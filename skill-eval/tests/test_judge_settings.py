@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from unittest.mock import patch
 
 import pytest
 from pydantic import BaseModel
@@ -335,10 +336,9 @@ class TestJudgeRequests:
 
         self._fail(fake_api, 429, "rate_limit_error", "reworded")
         fake_api.reply["error"]["details"] = {"error_code": "enforced_spend_limit_reached"}
-        judge = ClaudeJudge(k_samples=1)
-        judge.client = judge.client.with_options(max_retries=0)
         with pytest.raises(AccountError):
-            judge.generate("prompt")
+            ClaudeJudge(k_samples=1).generate("prompt")
+        assert len(fake_api.requests) == 1
 
     def test_timed_out_call_is_charged_in_full(self, fake_api):
         from unittest.mock import MagicMock
@@ -347,17 +347,63 @@ class TestJudgeRequests:
         import httpx2
         from skill_eval.judge import ClaudeJudge
 
-        judge = ClaudeJudge()
-        judge.client = MagicMock()
         request = httpx2.Request("POST", "http://127.0.0.1:1")
-        for error, usd in (
-            (anthropic.APIConnectionError(request=request), 0),
-            (anthropic.APITimeoutError(request=request), 128_000 * 15 / 1e6),
+        refused = anthropic.APIConnectionError(request=request)
+        refused.__cause__ = httpx2.ConnectError("refused")
+        full = 128_000 * 15 / 1e6
+        for error, usd, calls in (
+            (refused, 0, 3),
+            (anthropic.APIConnectionError(request=request), full, 1),  # dropped later on
+            (anthropic.APITimeoutError(request=request), full, 1),
         ):
+            judge = ClaudeJudge()
+            judge.client = MagicMock()
             judge.client.messages.create.side_effect = error
-            with pytest.raises(RuntimeError):
+            with patch("skill_eval.judge.time.sleep"), pytest.raises(RuntimeError):
                 judge.generate("prompt")
             assert judge.spend.spent_usd == pytest.approx(usd, abs=0.001)
+            assert judge.client.messages.create.call_count == calls
+
+    def test_sdk_does_not_retry_on_its_own(self, fake_api):
+        """Its retries of a timed-out call would not count towards the limit."""
+        from skill_eval.judge import ClaudeJudge
+
+        assert ClaudeJudge().client.max_retries == 0
+        assert ClaudeJudge(EvalSettings("anthropic", DEFAULT_MODEL)).client.max_retries == 0
+
+    def test_refused_connection_is_recognised(self, monkeypatch):
+        """Through the real SDK: port 1 refuses, so nothing was billed."""
+        from skill_eval.judge import ClaudeJudge
+
+        judge = ClaudeJudge(k_samples=1)
+        with patch("skill_eval.judge.time.sleep") as sleep, pytest.raises(RuntimeError):
+            judge.generate("prompt")
+        assert sleep.call_count == 2
+        assert judge.spend.spent_usd == 0
+
+    @pytest.mark.parametrize(
+        ("header", "low", "high"), [("7", 7, 7), ("3600", 1, 2), ("soon", 1, 2), (None, 1, 2)]
+    )
+    def test_retry_waits_as_long_as_asked(self, header, low, high):
+        import anthropic
+        import httpx2
+        from skill_eval.judge import _retry_delay
+
+        response = httpx2.Response(
+            429,
+            headers={"retry-after": header} if header else {},
+            request=httpx2.Request("POST", "http://127.0.0.1:1"),
+        )
+        error = anthropic.RateLimitError("429", response=response, body=None)
+        assert low <= _retry_delay(error, 1) <= high
+
+    def test_answer_without_usage_counts_in_full(self, fake_api):
+        from skill_eval.judge import ClaudeJudge
+
+        fake_api.reply = {k: v for k, v in fake_api.reply.items() if k != "usage"}
+        judge = ClaudeJudge(k_samples=1)
+        judge.generate("prompt", schema=ReasonScore)
+        assert judge.spend.spent_usd > 0.2
 
     def test_long_prompt_that_cannot_fit_is_not_sent(self, fake_api):
         from skill_eval.judge import ClaudeJudge
@@ -373,11 +419,14 @@ class TestJudgeRequests:
         from skill_eval.settings import StopRunError
 
         self._fail(fake_api, 429, "rate_limit_error", "slow down")
-        judge = ClaudeJudge(k_samples=1)
-        judge.client = judge.client.with_options(max_retries=0)
-        with pytest.raises(RuntimeError, match="Judge call failed") as exc:
-            judge.generate("prompt")
+        with (
+            patch("skill_eval.judge.time.sleep") as sleep,
+            pytest.raises(RuntimeError, match="Judge call failed") as exc,
+        ):
+            ClaudeJudge(k_samples=1).generate("prompt")
         assert not isinstance(exc.value, StopRunError)
+        assert sleep.call_count == 2
+        assert len(fake_api.requests) == 3
 
     @pytest.mark.parametrize("retryable", [False, True])
     def test_refused_google_credential_is_an_account_failure(self, fake_api, retryable):
@@ -486,8 +535,6 @@ class TestJudgeRequests:
         assert client.api_key == "fake"
 
     def test_vertex_client_settings(self, monkeypatch):
-        from unittest.mock import patch
-
         from skill_eval.judge import ClaudeJudge
 
         monkeypatch.setenv("SKILL_EVAL_BACKEND", "vertex")
@@ -500,5 +547,5 @@ class TestJudgeRequests:
             with patch("skill_eval.judge.anthropic.AnthropicVertex") as client:
                 ClaudeJudge()
             client.assert_called_once_with(
-                project_id="test-project", region=expected, timeout=600.0
+                project_id="test-project", region=expected, timeout=600.0, max_retries=0
             )

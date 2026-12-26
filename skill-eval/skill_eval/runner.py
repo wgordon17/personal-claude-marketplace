@@ -968,8 +968,14 @@ def run_eval(
     tc_results: list[dict] = []
     with ThreadPoolExecutor(max_workers=min(total_tc, _MAX_CONCURRENT_TCS)) as tc_pool:
         futures = [tc_pool.submit(_eval_tc, i, tc) for i, tc in enumerate(test_cases, 1)]
-        for future in futures:
-            tc_results.append(future.result())
+        try:
+            for future in futures:
+                tc_results.append(future.result())
+        except BaseException:
+            # Leaving the pool waits for its work, which must not make more paid calls.
+            tc_pool.shutdown(wait=False, cancel_futures=True)
+            judge.stop("The run was stopped")  # type: ignore[attr-defined]
+            raise
 
     # Aggregate results from all test cases.
     score_accum: dict[str, list[float]] = {}
@@ -1561,8 +1567,8 @@ def execute_chain(
                 charge.usd = 0  # claude never started
                 raise
             text, cli_result, _ = _parse_cli_stream(proc.stdout)
-            if "total_cost_usd" in cli_result:
-                charge.usd = cli_result["total_cost_usd"]
+            if isinstance(cost := cli_result.get("total_cost_usd"), (int, float)):
+                charge.usd = cost
 
         if proc.returncode != 0 or not cli_result or cli_result.get("is_error"):
             print(

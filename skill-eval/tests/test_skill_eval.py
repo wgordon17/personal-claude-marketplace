@@ -562,7 +562,9 @@ class TestModeComposition:
         passed, engine = run(judge_error=RuntimeError("credit balance is too low"))
         assert passed is False
         engine.assert_not_called()
-        assert "credit balance" in capsys.readouterr().err
+        err = capsys.readouterr().err
+        assert "STOPPED: The judge is not usable: credit balance is too low" in err
+        assert "INCOMPLETE, not a regression" in err
 
     def test_no_compositions_passes(self, run, tmp_path):
         empty = tmp_path / "empty.json"
@@ -590,7 +592,7 @@ class TestModeComposition:
         assert run(trials=3, longer=0.1)[0] is False
         captured = capsys.readouterr()
         assert "INCOMPLETE, not a regression: comp/base (1/3 trials)" in captured.err
-        assert "make eval-composition RESUME=" in captured.err
+        assert "--resume " in captured.err
         assert "DEGRADATION" not in captured.out
         assert "1/3 trials scored" in captured.out
         assert "left out of the average" in captured.err
@@ -661,7 +663,9 @@ class TestEvalSkills:
 
     def test_all_errors_fail_instead_of_passing(self, run, capsys):
         assert run(RuntimeError("boom"))[0] is False
-        assert "All evaluations failed" in capsys.readouterr().err
+        err = capsys.readouterr().err
+        assert "All evaluations failed" in err
+        assert "INCOMPLETE, not a regression. NOT FULLY EVALUATED: fix" in err
 
     def test_unusable_judge_stops_before_any_eval(self, run, capsys):
         passed, _, evaluate, _ = run({"scores": {}}, judge_error=RuntimeError("no credit"))

@@ -12,7 +12,7 @@ coverage check.
 | `make eval` | Every skill with test cases |
 | `make eval-update-baselines` | Every skill, then writes `baselines.json` |
 | `make eval-composition NAME=<composition> TRIALS=<n>` | One skill-chain comparison, averaged over the trials that succeed. Omit `NAME` for all of them; `TRIALS` defaults to 1 |
-| `make eval-composition RESUME=<results folder>` | What is left of a composition run that stopped early |
+| `make eval-composition RESUME=<absolute path of the results folder>` | What is left of a composition run that stopped early |
 | `make eval-coverage-check` | Lists changed skills without updated test cases (no model calls) |
 | `make test-skill-eval` | The unit tests (no model calls) |
 
@@ -30,14 +30,16 @@ left, and a limit below the cap of one chain step stops a composition before its
 |------|-----------------------|
 | Judge call, or running a skill in the per-skill commands | Token usage the API reports, at the list prices in `limits.py`. A model without a price there counts at the highest one |
 | Chain step | The cost `claude` reports, which is its own estimate. A step can pass its cap by one request, and the run can pass its limit by the same amount |
-| Timed-out call, or a judge answer that does not fit its schema | Not reported, so it counts as the maximum |
+| Timed-out call, dropped connection, or a judge answer that does not fit its schema | Not reported, so it counts as the maximum and is not resent |
 
 The maximum shown before a run estimates each prompt's tokens from its length, at two characters per
-token, and leaves out the rubric text and retries. The limit itself holds either way. Neither figure is your bill: discounts, credits and regional Vertex prices are left out.
+token. For compositions it counts only the repository's files, and it always leaves out the rubric
+text and retries. The limit itself holds either way. Neither figure is your bill: discounts, credits and regional Vertex prices are left out.
 
 ## When a run stops early
 
-A run stops at the first failure that every later call would share, and at its spend limit:
+A run stops at the first failure that every later call would share, at its spend limit, and on
+Ctrl-C, once the judge calls already under way have returned:
 
 | Stops the run | Costs one trial or test case |
 |---------------|------------------------------|
@@ -54,7 +56,8 @@ A composition run prints its results folder and the command to resume it. Resumi
 trials, retries failed ones, and scores a finished chain without running it again. It is refused if
 the composition, a skill, a fixture, the rubrics or the model has changed. The route may change, so a
 run can continue on another account. A chain that stopped partway starts over, because its next step
-would need the trial repository exactly as the last one left it. Per-skill runs cannot be resumed.
+would need the trial repository exactly as the last one left it. The limit therefore has to cover the
+longest chain, or resuming repeats that chain without ever finishing it. Per-skill runs cannot be resumed.
 
 ## Choosing an endpoint
 

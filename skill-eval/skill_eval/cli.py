@@ -39,16 +39,20 @@ import datetime
 import json
 import math
 import os
+import shlex
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
-from skill_eval.limits import DEFAULT_MAX_COST_USD, SpendTracker, max_call_usd
+from skill_eval.limits import DEFAULT_MAX_COST_USD, SpendLimitError, SpendTracker, max_call_usd
 from skill_eval.settings import EvalSettings, SettingsError, StopRunError, load_settings, work_dir
 
 _BASELINES_PATH = Path(__file__).parent.parent / "baselines.json"
 # The model behind baseline entries that name none.
 _UNLABELLED_BASELINE_MODEL = "claude-sonnet-4-6"
+# The config that `make eval-composition` runs.
+_DEFAULT_COMPOSITIONS_PATH = Path(__file__).parent.parent / "test_cases" / "composition.json"
 # Identifies a composition run inside its results folder.
 _RUN_FILE = "run.json"
 
@@ -256,14 +260,27 @@ def _worst_skill_usd(model: str, skill_dirs: list[Path], repo_root: Path) -> flo
     return total
 
 
-def _preflight(judge) -> bool:
-    """Check that the judge answers. Prints the reason and returns False if it does not."""
+def _preflight(judge) -> str | None:
+    """Check that the judge answers. Returns the reason if the run cannot start."""
     try:
         judge.preflight()
+    except StopRunError as exc:
+        return str(exc)
     except RuntimeError as exc:
-        print(f"[skill-eval] The judge is not usable: {exc}", file=sys.stderr)
-        return False
-    return True
+        return f"The judge is not usable: {exc}"
+    return None
+
+
+def _report_stop(reason: object, route: str, finished: str, resume: str) -> None:
+    """Say why a run ended early, what it leaves behind and how to go on."""
+    print(
+        f"\n[skill-eval] STOPPED: {str(reason) or 'interrupted'}\n"
+        f"  Route:    {route}\n"
+        f"  Finished: {finished}\n"
+        f"  Resume:   {resume}\n"
+        "INCOMPLETE, not a regression: the rest did not run",
+        file=sys.stderr,
+    )
 
 
 def _eval_skills(
@@ -294,13 +311,15 @@ def _eval_skills(
         return False
     reset_progress_log()
     judge = ClaudeJudge(settings, spend=spend)
-    if not _preflight(judge):
+    no_resume = "not possible for per-skill runs. Fix the cause and start again"
+    if reason := _preflight(judge):
+        _report_stop(reason, settings.describe(), "none", no_resume)
         return False
     baselines = load_baselines()
     all_results: list[dict] = []
     regressions: list[str] = []
     errored: list[str] = []
-    stopped: StopRunError | None = None
+    stopped: BaseException | None = None
 
     for skill_dir in skill_dirs:
         skill_name = skill_dir.name
@@ -345,7 +364,7 @@ def _eval_skills(
                     errored.append(f"{skill_name} ({n_failed}/{len(test_cases)} cases failed)")
                 elif not passed:
                     regressions.append(report)
-        except StopRunError as exc:
+        except (StopRunError, KeyboardInterrupt) as exc:
             stopped = exc
             errored += [d.name for d in skill_dirs[skill_dirs.index(skill_dir) :]]
             break
@@ -357,27 +376,18 @@ def _eval_skills(
     print(f"\n[skill-eval] Spent about ${spend.spent_usd:.2f}")
     if stopped:
         finished = ", ".join(r["skill"] for r in all_results) or "none"
-        print(
-            f"\n[skill-eval] STOPPED: {stopped}\n"
-            f"  Route:    {settings.describe()}\n"
-            f"  Finished: {finished} (results above)\n"
-            "  Resume:   not possible for per-skill runs. Fix the cause and start again",
-            file=sys.stderr,
-        )
+        _report_stop(stopped, settings.describe(), f"{finished} (results above)", no_resume)
 
-    # Gate bypass protection: if we had skills to eval but got zero results,
-    # all evals threw exceptions — fail the gate rather than silently passing.
+    # Gate bypass protection: if we had skills to eval but got zero results, the run
+    # must fail rather than silently pass.
     expected_evals = sum(
         1
         for d in skill_dirs
         if (Path(__file__).parent.parent / "test_cases" / f"{d.name}.json").exists()
     )
     if expected_evals > 0 and not all_results and not stopped:
-        print(
-            "\nAll evaluations failed with errors — blocking push",
-            file=sys.stderr,
-        )
-        return False
+        print("\nAll evaluations failed with errors", file=sys.stderr)
+        errored = errored or [d.name for d in skill_dirs]
 
     if update_baselines:
         # Any failed case would skew the stored averages.
@@ -396,7 +406,10 @@ def _eval_skills(
         else:
             print("\nNo valid results to write — baselines unchanged", file=sys.stderr)
         if errored:
-            print(f"\nINCOMPLETE, no new baseline for: {', '.join(errored)}", file=sys.stderr)
+            print(
+                f"\nINCOMPLETE, not a regression. No new baseline for: {', '.join(errored)}",
+                file=sys.stderr,
+            )
         return not errored
 
     if regressions:
@@ -513,9 +526,13 @@ def _load_run(results_dir: Path) -> dict:
 
 
 def _confirm_composition_spend(
-    settings: EvalSettings, n_steps: int, n_scores: int, max_cost: float | None
+    settings: EvalSettings, n_steps: int, n_scores: int, chain_usd: float, max_cost: float | None
 ) -> SpendTracker | None:
-    """Show what the remaining steps and scores can cost, and get consent."""
+    """Show what the remaining steps and scores can cost, and get consent.
+
+    Args:
+        chain_usd: The most the longest chain can cost.
+    """
     from skill_eval.judge import DEFAULT_K_SAMPLES
     from skill_eval.runner import MAX_REPO_CHARS
 
@@ -530,7 +547,22 @@ def _confirm_composition_spend(
         f"[skill-eval] Plus about {n_calls} judge calls, each with up to {MAX_REPO_CHARS:,}"
         f" characters of code (about ${judge_usd:,.2f} at most)"
     )
+    if n_steps and chain_usd > (max_cost or DEFAULT_MAX_COST_USD):
+        print(
+            f"[skill-eval] The longest chain can cost ${chain_usd:g}, which is over the limit. A"
+            " chain that the limit cuts off starts over when resumed"
+        )
     return _confirm_spend(steps_usd + judge_usd, max_cost)
+
+
+def _resume_command(config_path: Path, results_dir: Path) -> str:
+    folder = shlex.quote(str(results_dir))
+    if config_path.resolve() == _DEFAULT_COMPOSITIONS_PATH.resolve():
+        return f"make eval-composition RESUME={folder}"
+    config = shlex.quote(str(config_path.resolve()))
+    return (
+        f"cd skill-eval && uv run python -m skill_eval.cli --composition {config} --resume {folder}"
+    )
 
 
 def _report_composition(
@@ -665,25 +697,38 @@ def _mode_composition(
         print("[skill-eval] One trial per config: treat differences as directional only")
     # A run whose trials are all complete only needs its report.
     needs_calls = bool(n_steps or n_scores)
+    longest = max(len(cfg["steps"]) for comp in compositions for cfg in comp["configs"])
+    chain_usd = longest * settings.step_budget_usd
     spend = (
-        _confirm_composition_spend(settings, n_steps, n_scores, max_cost)
+        _confirm_composition_spend(settings, n_steps, n_scores, chain_usd, max_cost)
         if needs_calls
         else SpendTracker()
     )
     if spend is None:
         return False
     judge = ClaudeJudge(settings, spend=spend)
-    if needs_calls and not _preflight(judge):
+    if needs_calls and (reason := _preflight(judge)):
+        _report_stop(
+            reason,
+            settings.describe(),
+            f"{n_done} of {n_total} trials",
+            _resume_command(config_path, resume)
+            if resume
+            else "nothing to resume. Fix the cause and start again",
+        )
         return False
 
     if resume:
         results_dir = resume
     else:
         stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-        results_dir = work_dir() / "results" / stamp
+        parent = work_dir() / "results"
+        parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        # Unique, so that runs started together cannot mix their trials.
+        results_dir = Path(tempfile.mkdtemp(prefix=f"{stamp}-", dir=parent))
         run = {"composition_name": composition_name, "trials": n_trials, "fingerprint": fingerprint}
         write_json(results_dir / _RUN_FILE, run)
-    resume_command = f"make eval-composition RESUME='{results_dir}'"
+    resume_command = _resume_command(config_path, results_dir)
     print(f"[skill-eval] Saving results to {results_dir}")
     print(f"[skill-eval] If the run ends early, finish it with: {resume_command}")
 
@@ -704,17 +749,20 @@ def _mode_composition(
                 results_dir=results_dir,
                 spend=spend,
             )
-        except StopRunError as exc:
+        except (StopRunError, KeyboardInterrupt) as exc:
             n_done = remaining_work(compositions, n_trials, results_dir)[2]
-            print(
-                f"\n[skill-eval] STOPPED: {exc}\n"
-                f"  Route:    {settings.describe()}\n"
-                f"  Finished: {n_done} of {n_total} trials. This invocation spent about"
-                f" ${spend.spent_usd:.2f}\n"
-                f"  Results:  {results_dir}\n"
-                f"  Resume:   {resume_command}\n"
-                "INCOMPLETE, not a regression: the remaining trials did not run",
-                file=sys.stderr,
+            advice = ""
+            if isinstance(exc, SpendLimitError):
+                advice = (
+                    "\n            A chain that was cut off starts over, so allow more than"
+                    f" ${chain_usd:g}, the most one chain can cost (MAX_COST=<usd>)"
+                )
+            _report_stop(
+                exc,
+                settings.describe(),
+                f"{n_done} of {n_total} trials. This invocation spent about"
+                f" ${spend.spent_usd:.2f}\n  Results:  {results_dir}",
+                resume_command + advice,
             )
             return False
         except Exception as exc:
@@ -969,7 +1017,7 @@ def main() -> None:
         metavar="DIR",
         help=(
             "Finish a composition run from its results folder (used with --composition)."
-            " Refused if the config, a skill, a fixture or the model has changed."
+            " Refused if the config, a skill, a fixture, the rubrics or the model changed."
         ),
     )
     parser.add_argument(

@@ -271,6 +271,12 @@ class TestChainStepFailures:
         self._run(repo, subprocess.TimeoutExpired(["claude"], 30), spend)
         assert spend.spent_usd == 5
 
+    def test_unusable_cost_counts_as_the_full_cap(self, repo):
+        spend = SpendTracker()
+        results, _ = self._run(repo, [_stream(_done() | {"total_cost_usd": None})], spend)
+        assert results[0].skill_name == "quality-gate"
+        assert spend.spent_usd == 5
+
     def test_step_that_never_started_is_free(self, repo):
         spend = SpendTracker()
         self._run(repo, FileNotFoundError("claude"), spend)
@@ -355,8 +361,47 @@ class TestCompositionStopAndResume:
         assert "direct-200-claude-sonnet-4-6 via http://127.0.0.1:1" in err
         assert "1 of 6 trials" in err
         assert f"Results:  {world.folder}" in err
-        assert f"make eval-composition RESUME='{world.folder}'" in err
+        assert f"--composition {world.config} --resume {world.folder}" in err
         assert "INCOMPLETE, not a regression" in err
+
+    def test_default_config_is_resumed_with_make(self, world, monkeypatch, capsys):
+        monkeypatch.setattr(cli, "_DEFAULT_COMPOSITIONS_PATH", world.config)
+        world.run()
+        assert f"make eval-composition RESUME={world.folder}\n" in capsys.readouterr().out
+
+    def test_interrupted_run_says_how_to_resume(self, world, capsys):
+        world.fail_chain = {2: KeyboardInterrupt()}
+        assert world.run() == 1
+        err = capsys.readouterr().err
+        assert "STOPPED: interrupted" in err
+        assert "1 of 2 trials" in err
+        assert "INCOMPLETE, not a regression" in err
+
+    def test_spend_limit_warns_that_a_cut_off_chain_starts_over(self, world, capsys):
+        """Otherwise the same resume command could spend its limit again and again."""
+        world.fail_chain = {1: SpendLimitError("limit")}
+        world.run("--max-cost", "9")
+        captured = capsys.readouterr()
+        assert "longest chain can cost $10, which is over the limit" in captured.out
+        assert "allow more than $10" in captured.err
+
+    def test_refused_preflight_keeps_the_resume_command(self, world, capsys):
+        world.fail_chain = {2: AccountError("no credit")}
+        world.run()
+        capsys.readouterr()
+        with patch("skill_eval.cli._preflight", return_value="no credit"):
+            assert world.run("--resume", str(world.folder)) == 1
+        err = capsys.readouterr().err
+        assert "STOPPED: no credit" in err
+        assert "1 of 2 trials" in err
+        assert f"--resume {world.folder}" in err
+
+    def test_runs_started_together_get_their_own_folders(self, world, tmp_path):
+        with patch("skill_eval.cli.datetime") as clock:
+            clock.datetime.now.return_value.strftime.return_value = "20261225-120000"
+            world.run()
+            world.run()
+        assert len(list((tmp_path / "cache" / "skill-eval" / "results").iterdir())) == 2
 
     def test_resume_runs_only_what_is_left(self, world, capsys):
         world.fail_chain = {3: AccountError("no credit")}
@@ -496,6 +541,24 @@ class TestRunEvalStops:
         with pytest.raises(AccountError):
             self._run(AccountError("no credit"))
 
+    def test_interrupt_starts_no_more_test_cases(self):
+        judge = MagicMock()
+        judge.generate.side_effect = KeyboardInterrupt
+        cases = [{"id": i, "prompt": "p"} for i in range(50)]
+        with pytest.raises(KeyboardInterrupt):
+            runner.run_eval("s", "# bundle", cases, ["r"], judge)
+        judge.stop.assert_called_once()
+
+    def test_stopped_judge_makes_no_more_calls(self):
+        from skill_eval.judge import ClaudeJudge
+
+        judge = ClaudeJudge()
+        judge.client = MagicMock()
+        judge.stop("interrupted")
+        with pytest.raises(StopRunError, match="interrupted"):
+            judge.generate("prompt")
+        judge.client.messages.create.assert_not_called()
+
     def test_scoring_failure_ends_the_run(self):
         metric = MagicMock()
         metric.measure.side_effect = AccountError("no credit")
@@ -547,7 +610,7 @@ class TestSkillModeStops:
         passed, _, saved = run([self.FIX, AccountError("no credit")], update_baselines=True)
         assert passed is False
         assert list(saved) == ["fix"]
-        assert "no new baseline for: swarm, unfuck" in capsys.readouterr().err
+        assert "No new baseline for: swarm, unfuck" in capsys.readouterr().err
 
     def test_unattended_run_without_a_limit_is_refused(self, run, monkeypatch, capsys):
         monkeypatch.setattr(sys, "stdin", MagicMock(**{"isatty.return_value": False}))

@@ -16,9 +16,12 @@ Multi-trial averaging (K-trial):
 import asyncio
 import logging
 import os
+import random
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import anthropic
+import httpx2
 from deepeval.models.base_model import DeepEvalBaseLLM
 from google.auth.exceptions import GoogleAuthError
 from pydantic import BaseModel
@@ -48,9 +51,45 @@ MAX_TOKENS_EXECUTE = 128000  # Set high to avoid truncation; API caps at model's
 # ReasonScore JSON is small, but models that think by default spend this budget on it too.
 MAX_TOKENS_SCORE = 16384
 _TIMEOUT_SECONDS = 600.0
+_MAX_ATTEMPTS = 3
 
 # Default for multi-trial averaging.
 DEFAULT_K_SAMPLES = 5
+
+
+def _is_refusal(error: anthropic.APIStatusError) -> bool:
+    return is_account_failure(error.status_code, error.api_message or "", error.error_code)
+
+
+def _is_unbilled(error: Exception) -> bool:
+    """True if the call cannot have produced an answer.
+
+    A timeout, a dropped connection, or an answer that breaks the schema may have.
+    """
+    if isinstance(error, anthropic.APIConnectionError):
+        return isinstance(error.__cause__, httpx2.ConnectError)
+    return isinstance(error, (anthropic.APIStatusError, GoogleAuthError))
+
+
+def _is_temporary(error: Exception) -> bool:
+    """True if an unbilled call is worth repeating."""
+    if not isinstance(error, anthropic.APIStatusError):
+        return isinstance(error, anthropic.APIConnectionError)
+    if _is_refusal(error) or error.response.headers.get("x-should-retry") == "false":
+        return False
+    return error.status_code in (408, 409, 429) or error.status_code >= 500
+
+
+def _retry_delay(error: Exception, attempt: int) -> float:
+    """Seconds to wait: what the API asks for, up to a minute, or a growing delay."""
+    if isinstance(error, anthropic.APIStatusError):
+        try:
+            asked = float(error.response.headers.get("retry-after", ""))
+        except ValueError:
+            asked = 0
+        if 0 < asked <= 60:
+            return asked
+    return 2**attempt * random.uniform(0.5, 1)
 
 
 class _Ping(BaseModel):
@@ -63,12 +102,14 @@ def _build_client(settings: EvalSettings) -> anthropic.Anthropic | anthropic.Ant
             project_id=os.environ.get("ANTHROPIC_VERTEX_PROJECT_ID", ""),
             region=os.environ.get("CLOUD_ML_REGION") or "global",
             timeout=_TIMEOUT_SECONDS,
+            max_retries=0,
         )
     if settings.backend == "gateway":
         return anthropic.Anthropic(
             api_key=GATEWAY_PLACEHOLDER_KEY,
             base_url=settings.base_url,
             timeout=_TIMEOUT_SECONDS,
+            max_retries=0,
             # Loopback traffic must not go through an HTTP_PROXY from the environment.
             http_client=anthropic.DefaultHttpxClient(trust_env=False),
         )
@@ -76,6 +117,7 @@ def _build_client(settings: EvalSettings) -> anthropic.Anthropic | anthropic.Ant
         api_key=os.environ.get("ANTHROPIC_API_KEY"),
         base_url=ANTHROPIC_URL,
         timeout=_TIMEOUT_SECONDS,
+        max_retries=0,
     )
 
 
@@ -125,7 +167,7 @@ class ClaudeJudge(DeepEvalBaseLLM):
         """Describe a failed call. An account failure also refuses every later call."""
         detail = redact(str(error))
         if isinstance(error, anthropic.APIStatusError):
-            stop = is_account_failure(error.status_code, error.api_message or "", error.error_code)
+            stop = _is_refusal(error)
         else:
             # The SDK reports a failed connection to Google as its own APIConnectionError,
             # so what is left here is a refused or missing credential.
@@ -134,6 +176,10 @@ class ClaudeJudge(DeepEvalBaseLLM):
             self._stopped = AccountError(f"A judge call was refused: {detail}")
             return self._stopped
         return RuntimeError(f"Judge call failed ({type(error).__name__}): {detail}")
+
+    def stop(self, reason: str) -> None:
+        """Refuse every later call."""
+        self._stopped = self._stopped or StopRunError(reason)
 
     def preflight(self) -> None:
         """Make one tiny call, so a bad endpoint fails before any expensive work.
@@ -155,18 +201,14 @@ class ClaudeJudge(DeepEvalBaseLLM):
         max_tokens = MAX_TOKENS_EXECUTE if schema is None else MAX_TOKENS_SCORE
         try:
             with self.spend.reserve(max_call_usd(model, len(prompt), max_tokens)) as charge:
-                # Another thread's call may have ended the run during the wait.
-                if self._stopped is not None:
-                    charge.usd = 0
-                    raise self._stopped
                 message = self._send(prompt, schema, max_tokens, charge)
-                usage = message.usage
-                input_tokens = (
-                    usage.input_tokens
-                    + (usage.cache_creation_input_tokens or 0)
-                    + (usage.cache_read_input_tokens or 0)
-                )
-                charge.usd = token_cost_usd(model, input_tokens, usage.output_tokens)
+                if usage := message.usage:
+                    input_tokens = (
+                        usage.input_tokens
+                        + (usage.cache_creation_input_tokens or 0)
+                        + (usage.cache_read_input_tokens or 0)
+                    )
+                    charge.usd = token_cost_usd(model, input_tokens, usage.output_tokens)
         except SpendLimitError as e:
             self._stopped = e
             raise
@@ -188,25 +230,32 @@ class ClaudeJudge(DeepEvalBaseLLM):
         return next((block.text for block in message.content if block.type == "text"), "")
 
     def _send(self, prompt: str, schema: type[BaseModel] | None, max_tokens: int, charge: Charge):
-        """Make the request. A failure that cannot have been billed clears the charge."""
-        messages = [{"role": "user", "content": prompt}]
-        try:
-            if schema is None:
-                return self.client.messages.create(
-                    model=self.settings.model, max_tokens=max_tokens, messages=messages
-                )
-            return self.client.messages.parse(
-                model=self.settings.model,
-                max_tokens=max_tokens,
-                messages=messages,
-                output_format=schema,
-            )
-        except Exception as e:
-            # A timed-out call, or an answer that does not fit the schema, was still generated.
-            unbilled = (anthropic.APIStatusError, anthropic.APIConnectionError, GoogleAuthError)
-            if isinstance(e, unbilled) and not isinstance(e, anthropic.APITimeoutError):
+        """Make the request, retrying temporary failures.
+
+        Only a failure that cannot have been billed is retried, and only one clears the
+        charge. The SDK's own retries would repeat a timed-out call without counting it.
+        """
+        request = {
+            "model": self.settings.model,
+            "max_tokens": max_tokens,
+            "messages": [{"role": "user", "content": prompt}],
+        }
+        for attempt in range(1, _MAX_ATTEMPTS + 1):
+            # Another thread's call may have ended the run during a wait.
+            if self._stopped is not None:
                 charge.usd = 0
-            raise self._call_error(e) from None
+                raise self._stopped
+            try:
+                if schema is None:
+                    return self.client.messages.create(**request)
+                return self.client.messages.parse(**request, output_format=schema)
+            except Exception as e:
+                if _is_unbilled(e):
+                    if attempt < _MAX_ATTEMPTS and _is_temporary(e):
+                        time.sleep(_retry_delay(e, attempt))
+                        continue
+                    charge.usd = 0
+                raise self._call_error(e) from None
 
     def generate(self, prompt: str, schema: type[BaseModel] | None = None) -> str | BaseModel:
         """Generate a response, optionally structured against a Pydantic schema.

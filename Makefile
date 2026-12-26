@@ -68,5 +68,5 @@ eval-update-baselines:  ## Update baselines.json with current scores (MAX_COST=<
 eval-coverage-check:  ## CI: flag changed skills whose test_cases file wasn't updated (no AI creds needed)
 	cd skill-eval && uv run python -m skill_eval.cli --coverage-check
 
-eval-composition:  ## Run skill-chain evals (NAME=<composition>, TRIALS=<n>, MAX_COST=<usd>; RESUME=<results folder> finishes a stopped run)
+eval-composition:  ## Run skill-chain evals (NAME=<composition>, TRIALS=<n>, MAX_COST=<usd>; RESUME=<absolute results folder> finishes a stopped run)
 	cd skill-eval && uv run python -m skill_eval.cli --composition test_cases/composition.json $(if $(NAME),--composition-name "$(NAME)") $(if $(TRIALS),--trials "$(TRIALS)") $(if $(RESUME),--resume "$(RESUME)") $(EVAL_LIMIT)
