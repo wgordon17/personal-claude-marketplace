@@ -644,7 +644,7 @@ Branch: cleanup/comprehensive-{run-id}
 ## Changes by Category
 
 ### Security (N fixes)
-- S-001: <one-line description of what was fixed>
+- S-001: <one-line description of what was fixed; for a replaced secret, keep the "not rotated" notice and the search result>
 - S-002: ...
 Commit: `abc1234` -- `fix(security): <message>`
 

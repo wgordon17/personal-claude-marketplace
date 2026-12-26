@@ -325,7 +325,12 @@ For each finding, apply the appropriate fix pattern:
 2. Replace with environment variable reference: `os.environ["SECRET_NAME"]` / `process.env.SECRET_NAME`
 3. Add the variable name (NOT the value) to `.env.example` or equivalent template with a placeholder
 4. If `.gitignore` does not already exclude `.env`, add it
-5. Search the entire repo and git history to confirm the secret is not exposed elsewhere, without printing it. In one Bash call, load the value from the committed file (`git show HEAD:<file>`) into a shell variable, check that it is not empty, and check that `git grep -lF -e "$SECRET" HEAD -- <file>` lists the file. Then run `git grep --untracked -lF -e "$SECRET"; git log --all --format=%h -S"$SECRET"`, joined with `;` because `git grep` exits non-zero when nothing matches. Do not type the value into a command; report only file names and commit hashes
+5. Search the entire repo and git history for other copies of the secret, without printing it. Do not type the value into a command; report only file names and commit hashes. In one Bash call:
+   - Load the value from the committed file (`git show HEAD:<file>`) into a shell variable: only the value, without quotes or the variable name. For a multi-line value, load one distinctive line from its middle, because `git grep` matches each line separately
+   - Check that it is not empty and that `git grep -lF -e "$SECRET" HEAD -- <file>` lists the file. If either check fails, do not run the search; fix the loading, or report the search as not done
+   - Run `git grep --untracked -lF -e "$SECRET"; git log --all --format=%h -S"$SECRET"`, joined with `;` because `git grep` exits non-zero when nothing matches
+
+   If the file is not in `HEAD`, do this step before step 2, load the value from the file itself, and check that `git grep --untracked -lF -e "$SECRET" -- <file>` lists the file instead. Report any other file as a remaining copy. The history search always lists the commit that added a committed secret. Ignored files such as `.env` are not searched
 
 **SQL/NoSQL injection:**
 1. Replace string concatenation/interpolation with parameterized queries
@@ -429,6 +434,8 @@ for the full schema). Every agent MUST emit this — the SubagentStop hook valid
 ```
 SendMessage(to="team-lead", message='{"schema": "FixSummary", "findings_fixed": ["<id>", ...], "needs_input_items": [{"id": "<id>", "loe": "<trivial|moderate|significant>", "description": "...", "input_needed": "...", "suggested_action": "..."}], "user_deferred": [], "fixes": [{"finding_id": "<id>", "description": "...", "file": "...", "line_range": "..."}], "files_modified": ["..."]}', summary="FixSummary: N fixed, N needs-input")
 ```
+
+For each replaced secret, end its `fixes` description with "not rotated — the user must revoke and reissue it", plus the other files and commit hashes where the search found it, or "search for other copies not done" if a check failed, because the Lead builds the user's report from this JSON.
 
 ## Commit Message Format
 
