@@ -355,7 +355,8 @@ Phase 0: Detect & Route (HITL, requires project memory dir) →
 CHAT: Mode routing, ingest summary, dependency edges, grouping summary,
       per-phase write confirmations, status/drift report, completion validation verdicts
 FILE: Full roadmap document (header + phase blocks, optional Status/Last updated fields)
-NEVER IN CHAT: Full roadmap content, raw table data, raw diff content from subagent validators
+FILE ONLY, never in chat: Full roadmap content, raw table data — because raw tables bury the summaries and questions the user needs to act on
+Never echo raw diff content from subagent validators into chat — because diffs may contain sensitive content
 ```
 
 ### Roadmap File Location (Phase 4 — document generation)

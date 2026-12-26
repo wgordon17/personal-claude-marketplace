@@ -187,7 +187,7 @@ Or use `.local/`, `scratch/`, or `.dev/` if the user prefers.
 
 ## Tooling
 [For Python projects:]
-**CRITICAL: ALWAYS use `uv run` instead of direct `python` invocation**
+**Always use `uv run` instead of direct `python` invocation** — because direct calls bypass the managed environment and its dependencies
 - Use: `uv run script.py` NOT `python script.py`
 - Use: `uv add package` NOT `pip install package`
 ```

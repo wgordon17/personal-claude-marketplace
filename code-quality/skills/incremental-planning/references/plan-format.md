@@ -305,7 +305,7 @@ Phase 5: Validate → Phase 6: Complete (issue creation + completion report)
 ### What Goes Where
 CHAT: Research findings, reasoning, questions, 1-sentence task summaries
 FILE: Plan header, task definitions, code snippets, test commands, commit messages
-NEVER IN CHAT: Full plan content, task details, code blocks from the plan
+FILE ONLY, never in chat: Full plan content, task details, code blocks from the plan — because pasting them buries the summaries and questions the user needs to act on
 
 ### Plan File Location
 1. {memory_dir}/plans/{run-id}-<feature>.md → if memory dir exists (detect per [{skill_dir}/../../references/project-memory-reference.md](../../../references/project-memory-reference.md))

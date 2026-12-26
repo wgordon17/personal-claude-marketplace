@@ -81,7 +81,7 @@ Development environment policy enforcement: tool selection guard, commit validat
 | `references/token-efficiency.LICENSE` | token-efficiency.md |
 | `references/token-efficiency.md` | hooks.json, inject-reference.sh |
 
-### code-quality (v3.39.7)
+### code-quality (v3.39.8)
 
 Code quality agents, development utilities, learned review rules (review-rules CLI, UserPromptSubmit prompt capture hook, local history and GitHub review…
 

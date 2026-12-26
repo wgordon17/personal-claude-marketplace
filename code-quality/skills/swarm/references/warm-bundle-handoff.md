@@ -34,7 +34,8 @@ Four optional fields, all nested inside a single component object in `components
    naming, error-handling, and import conventions — the Implementer does not need to
    independently re-scan for these if `files_examined` already documents them.
 2. **`ruled_out`** — array of `{path_or_approach, reason}`. Dead-ends the Architect eliminated
-   during design. The consumer MUST NOT re-explore these paths or approaches.
+   during design. The consumer must not re-explore these paths or approaches — because the
+   Architect already eliminated them, and repeating that work leads back to the same dead ends.
 3. **`change_sites`** — array of `{file, location, rationale}`. **Existing** read-before-edit
    targets only — files that exist at plan time (when the Lead's Step 2.2 gate validates them).
    Brand-new files a component creates belong in `files_to_create`, never here; a downstream

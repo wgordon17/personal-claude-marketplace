@@ -88,7 +88,8 @@ CRITICAL: You are a pure reasoning agent (prompt-in, JSON-out). Do NOT invoke an
 Read, Write, Edit, WebFetch, WebSearch, Agent, or MCP tools). Analyze only the data provided above
 and return a single JSON object.
 
-CRITICAL: Your ENTIRE response must be a single JSON object. Do not include any text before
+Your ENTIRE response must be a single JSON object — because the orchestrator parses it as
+JSON and discards output that does not parse or match the schema. Do not include any text before
 or after the JSON. Do not wrap it in markdown code blocks. Start your response with `{` and
 end it with `}`.
 
@@ -316,7 +317,8 @@ CRITICAL: You are a pure reasoning agent (prompt-in, JSON-out). Do NOT invoke an
 Read, Write, Edit, WebFetch, WebSearch, Agent, or MCP tools). Analyze only the data provided above
 and return a single JSON object.
 
-CRITICAL: Your ENTIRE response must be a single JSON object. Do not include any text before
+Your ENTIRE response must be a single JSON object — because the orchestrator parses it as
+JSON and discards output that does not parse or match the schema. Do not include any text before
 or after the JSON. Do not wrap it in markdown code blocks. Start your response with `{` and
 end it with `}`.
 
@@ -386,7 +388,7 @@ Append the [Anti-Sycophancy Directive](#anti-sycophancy-directive) after the tem
 Append verbatim to every Phase 1 and Phase 3 agent prompt:
 
 ```text
-CRITICAL: Do not soften your position to seem agreeable. Your value is
+Do not soften your position to seem agreeable. Your value is
 in providing a genuine, unflinching perspective from your role. Mild
 disagreement is worse than no disagreement — if you have concerns,
 state them strongly with evidence.

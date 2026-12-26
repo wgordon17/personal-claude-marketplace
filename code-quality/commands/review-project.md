@@ -7,7 +7,7 @@ allowed-tools: Read, Write, Edit, Bash, LSP, AskUserQuestion
 
 Perform comprehensive project review and TODO validation with **actual testing and execution**.
 
-**CRITICAL:** This skill validates FEATURES, not just files. "Encryption works" ≠ "encryption.py exists".
+**This skill validates FEATURES, not just files** — because a file existing does not prove the feature works. "Encryption works" ≠ "encryption.py exists".
 
 **CAPABILITIES:**
 1. **Legacy Migration** - Migrates CONTEXT.md + NOTES.md → PROJECT.md (new format)
@@ -86,7 +86,7 @@ Continuing with project review...
 
 ## Step 1: Claim Verification (Use LSP + Grep)
 
-**CRITICAL:** Verify what we've SAID we did actually matches the codebase reality.
+**Verify that what we've SAID we did actually matches the codebase reality** — because project memory drifts from the code.
 
 ### 1a. Extract Claims from Project Memory
 
@@ -221,7 +221,7 @@ For each `[ ]` item:
 
 ---
 
-## Step 4: User Clarification (CRITICAL)
+## Step 4: User Clarification
 
 **BEFORE making any changes, present collected ambiguities to the user.**
 
@@ -254,7 +254,7 @@ Question 2: "Ready to archive 8 old sessions. Proceed?"
 - Option C: "Don't archive yet"
 ```
 
-### NEVER Assume:
+### Do Not Assume:
 - Old = deletable
 - Missing = incomplete
 - Archived = safe to ignore

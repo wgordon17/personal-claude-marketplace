@@ -161,7 +161,8 @@ Flag anything that needs human attention:
 - Anything you'd want a human to decide before the team starts coding
 - **For Complex domain:** include reclassification guidance based on probe outcomes
 
-**CRITICAL — Do NOT reduce scope.** You are the Architect, not the product owner. If a task
+**Keep the full requested scope.** You are the Architect, not the product owner — cutting scope is
+the user's decision, because a silent cut hides unfinished requirements. If a task
 component looks high-risk, complex, or architecturally difficult:
 - Add it to `questions` for the user to decide
 - Include it as a component with the risks clearly documented
@@ -1849,8 +1850,8 @@ For each proposed abstraction (interface, factory, strategy, plugin architecture
 For each proposed custom implementation exceeding ~100 lines of non-trivial logic:
 - WebSearch for existing libraries that solve this problem
 - Evaluate against `code-quality/references/dependency-evaluation.md` criteria
-- CRITICAL: Use today's actual date for all recency checks. A library last updated
-  in 2024 is NOT "recent" if today is 2026.
+- Use today's actual date for all recency checks — because training data makes old releases
+  look recent. A library last updated in 2024 is NOT "recent" if today is 2026.
 - Report: library name, stars, last commit date, last release date, license, verdict
 
 ### 4. Net Complexity Assessment

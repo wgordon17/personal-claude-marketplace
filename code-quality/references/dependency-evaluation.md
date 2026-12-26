@@ -14,7 +14,7 @@ Search for existing libraries when:
 
 ## Evaluation Criteria
 
-**CRITICAL: Use the actual current date for all recency checks.** The current date is available
+**Use the actual current date for all recency checks.** The current date is available
 from system context. Do NOT rely on training data for date comparisons -- training data creates
 a false sense of recency. A library last updated in 2024 is NOT "recent" if today is 2026.
 Always compare against today's actual date, not your training cutoff.
