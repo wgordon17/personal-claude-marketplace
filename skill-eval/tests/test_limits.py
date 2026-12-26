@@ -411,6 +411,19 @@ class TestCompositionStopAndResume:
         saved = json.loads((world.folder / "comp.base.trial-1.json").read_text())
         assert saved["scores"] == {"r1": 0.8, "r2": 0.8}
 
+    def test_second_interrupt_keeps_finished_scores(self, world):
+        """It escapes the wait for the slower calls, but what is known is still saved."""
+        real_score = runner._score_trial
+
+        def interrupted_twice(*args):
+            real_score(*args)
+            raise KeyboardInterrupt
+
+        with patch("skill_eval.runner._score_trial", side_effect=interrupted_twice):
+            assert world.run() == 1
+        saved = json.loads((world.folder / "comp.base.trial-1.json").read_text())
+        assert saved["scores"] == {"r1": 0.8, "r2": 0.8}
+
     def test_refused_preflight_keeps_the_resume_command(self, world, capsys):
         world.fail_chain = {2: AccountError("no credit")}
         world.run()
@@ -571,17 +584,33 @@ class TestRunEvalStops:
         judge = MagicMock()
         judge.generate.side_effect = KeyboardInterrupt
         cases = [{"id": i, "prompt": "p"} for i in range(50)]
-        with pytest.raises(KeyboardInterrupt):
+        with (
+            patch("skill_eval.runner.build_metrics", return_value=[]),
+            pytest.raises(KeyboardInterrupt),
+        ):
             runner.run_eval("s", "# bundle", cases, ["r"], judge)
         judge.stop.assert_called_once()
 
     def test_broken_skill_does_not_stop_the_judge(self):
         """The skills after it still have to be evaluated."""
         judge = MagicMock()
-        judge.generate.return_value = "answer"
-        with pytest.raises(ValueError, match="Unknown rubric"):
-            runner.run_eval("s", "# b", [{"id": 1, "prompt": "p"}], ["no-such-rubric"], judge)
+        with (
+            patch("skill_eval.runner.build_metrics", return_value=[]),
+            patch("skill_eval.runner.build_assertion_metrics", side_effect=ValueError("broken")),
+            pytest.raises(ValueError, match="broken"),
+        ):
+            runner.run_eval("s", "# b", [{"id": 1, "prompt": "p"}], ["r"], judge)
         judge.stop.assert_not_called()
+
+    def test_unknown_rubric_is_found_before_any_paid_call(self):
+        from skill_eval.judge import ClaudeJudge
+
+        judge = ClaudeJudge()
+        judge.client = MagicMock()
+        cases = [{"id": 1, "prompt": "p"}, {"id": 2, "prompt": "p", "rubrics": ["typo"]}]
+        with pytest.raises(ValueError, match="Unknown rubric"):
+            runner.run_eval("s", "# b", cases, ["goal_attainment"], judge)
+        judge.client.messages.create.assert_not_called()
 
     def test_stopped_judge_makes_no_more_calls(self):
         from skill_eval.judge import ClaudeJudge

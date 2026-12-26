@@ -1462,8 +1462,8 @@ class TestMultiTrialAveraging:
             result = judge.generate("prompt", schema=FakeSchema)
             assert result.score == pytest.approx(8.0)  # 2 successes, both 8.0
 
-    def test_all_trials_fail_falls_back_to_single(self):
-        """If all K trials fail, fall back to one more call."""
+    def test_all_trials_fail_raises_without_another_call(self):
+        """Each trial already had its own retries, and a timed-out one may have been billed."""
         judge = self._make_judge(k_samples=3)
 
         class FakeSchema:
@@ -1475,14 +1475,14 @@ class TestMultiTrialAveraging:
 
         def mock_single_gen(prompt, schema=None):
             call_count["n"] += 1
-            if call_count["n"] <= 3:
-                raise RuntimeError("API error")
-            return FakeSchema(score=5.0, reason="fallback")
+            raise RuntimeError("API error")
 
-        with patch.object(judge, "_single_generate", side_effect=mock_single_gen):
-            result = judge.generate("prompt", schema=FakeSchema)
-            assert result.score == pytest.approx(5.0)
-            assert result.reason == "fallback"
+        with (
+            patch.object(judge, "_single_generate", side_effect=mock_single_gen),
+            pytest.raises(RuntimeError, match="API error"),
+        ):
+            judge.generate("prompt", schema=FakeSchema)
+        assert call_count["n"] == 3
 
     def test_no_schema_always_single_shot(self):
         """Skill execution (schema=None) should always use a single call."""

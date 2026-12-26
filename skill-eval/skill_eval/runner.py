@@ -75,6 +75,9 @@ _RE_MD_SIBLING_LINK = re.compile(r"\]\(\s*\./([a-zA-Z0-9_.-]+\.md)\s*\)")
 _PROGRESS_LOG_PATH = Path(__file__).parent.parent / ".cache" / "eval-progress.log"
 
 
+_INTERRUPT_NOTICE = "\nStopping: waiting for the judge calls already under way..."
+
+
 def reset_progress_log() -> None:
     """Truncate the progress log. Call once per invocation, before any run_eval() call."""
     try:
@@ -886,7 +889,7 @@ def run_eval(
             logger.warning("metric %s failed: %s", metric_name, exc)
             return metric_name, None, False
 
-    def _eval_tc(tc_idx: int, tc: dict) -> dict:
+    def _eval_tc(tc_idx: int, tc: dict, geval_metrics: list) -> dict:
         """Evaluate a single test case: execute skill, then score all metrics in parallel."""
         tc_id = tc.get("id", "?")
         prompt = tc.get("prompt", "")
@@ -916,10 +919,6 @@ def run_eval(
             return {"id": tc_id, "prompt": prompt, "scores": {}, "passed": False, "infra": True}
 
         # Step 2: Score all metrics in parallel.
-        # Per-case rubrics override config-level rubrics if present.
-        effective_rubrics = tc["rubrics"] if tc.get("rubrics") else rubric_names
-
-        geval_metrics = build_metrics(effective_rubrics, judge)
         contains = build_assertion_metrics(assertions)
         all_metrics = geval_metrics + [contains]
 
@@ -966,16 +965,23 @@ def run_eval(
     # calls via its connection pool backpressure — no explicit semaphore.
     _MAX_CONCURRENT_TCS = 4
     tc_results: list[dict] = []
+    # Built before any paid call, because an unknown rubric name fails the whole skill.
+    # Per-case rubrics override config-level rubrics if present.
+    case_metrics = [build_metrics(tc.get("rubrics") or rubric_names, judge) for tc in test_cases]
     with ThreadPoolExecutor(max_workers=min(total_tc, _MAX_CONCURRENT_TCS)) as tc_pool:
-        futures = [tc_pool.submit(_eval_tc, i, tc) for i, tc in enumerate(test_cases, 1)]
+        futures = [
+            tc_pool.submit(_eval_tc, i, tc, metrics)
+            for i, (tc, metrics) in enumerate(zip(test_cases, case_metrics, strict=True), 1)
+        ]
         try:
             for future in futures:
                 tc_results.append(future.result())
         except BaseException as exc:
-            # Leaving the pool waits for its work, which must not make more paid calls.
+            # Leaving the pool waits for the cases under way.
             tc_pool.shutdown(wait=False, cancel_futures=True)
             # An ordinary error only ends this skill. The next one still needs the judge.
             if isinstance(exc, KeyboardInterrupt):
+                print(_INTERRUPT_NOTICE, flush=True)
                 judge.stop("interrupted")  # type: ignore[attr-defined]
             raise
 
@@ -1674,23 +1680,24 @@ def _score_trial(
     """Add the scores a trial still lacks. Returns the error that ended the run, if any.
 
     An interrupt also ends the run, but keeps the scores of the calls already under way.
+    Each score is added as soon as it is known, so a second interrupt loses none of them.
     """
     from skill_eval.settings import StopRunError
 
     stops: list[StopRunError] = []
 
-    def _score_one(item: tuple[object, object]) -> tuple[str, float | None]:
+    def _score_one(item: tuple[object, object]) -> None:
         metric, tc = item
         m_name = getattr(metric, "name", type(metric).__name__)
         try:
             metric.measure(tc)  # type: ignore[union-attr]
-            return m_name, metric.score  # type: ignore[union-attr]
+            # A metric without a score is a judge failure, not a zero.
+            if metric.score is not None:  # type: ignore[union-attr]
+                trial["scores"][m_name] = metric.score  # type: ignore[union-attr]
         except StopRunError as exc:
             stops.append(exc)
-            return m_name, None
         except Exception as exc:
             logger.warning("Metric %s failed: %s", m_name, exc)
-            return m_name, None
 
     if metrics:
         with ThreadPoolExecutor(max_workers=len(metrics)) as metric_pool:
@@ -1698,13 +1705,9 @@ def _score_trial(
             try:
                 wait(futures)
             except KeyboardInterrupt:
+                print(_INTERRUPT_NOTICE, flush=True)
                 judge.stop("interrupted")  # type: ignore[attr-defined]
                 stops.append(StopRunError("interrupted"))
-        for future in futures:
-            name, score = future.result()
-            # A metric without a score is a judge failure, not a zero.
-            if score is not None:
-                trial["scores"][name] = score
     return stops[0] if stops else None
 
 
@@ -1784,9 +1787,12 @@ def _run_single_config(
         missing = [
             item for item, name in zip(metrics, names, strict=True) if name not in trial["scores"]
         ]
-        stop = _score_trial(trial, missing, judge)
-        if path:
-            write_json(path, trial)
+        try:
+            stop = _score_trial(trial, missing, judge)
+        finally:
+            if path:
+                # A copy, because a second interrupt can leave judge threads running.
+                write_json(path, trial | {"scores": dict(trial["scores"])})
         if stop:
             raise stop
 

@@ -183,9 +183,10 @@ class ClaudeJudge(DeepEvalBaseLLM):
         return RuntimeError(f"Judge call failed ({type(error).__name__}): {detail}")
 
     def _refuse_later_calls(self, error: StopRunError) -> StopRunError:
+        """Stop the judge. Returns the first reason it was stopped for, to report that one."""
         self._stopped = self._stopped or error
         self._stop_event.set()
-        return error
+        return self._stopped
 
     def stop(self, reason: str) -> None:
         """Refuse every later call, including the retries of those under way."""
@@ -220,8 +221,7 @@ class ClaudeJudge(DeepEvalBaseLLM):
                     )
                     charge.usd = token_cost_usd(model, input_tokens, usage.output_tokens)
         except SpendLimitError as e:
-            self._refuse_later_calls(e)
-            raise
+            raise self._refuse_later_calls(e) from None
 
         self._check_served_model(message.model)
 
@@ -290,6 +290,7 @@ class ClaudeJudge(DeepEvalBaseLLM):
         scores: list[float] = []
         best_reason = ""
         best_score = -1.0
+        errors: list[Exception] = []
 
         def _run_trial(trial_idx: int) -> BaseModel | None:
             try:
@@ -303,6 +304,7 @@ class ClaudeJudge(DeepEvalBaseLLM):
                     self.k_samples,
                     e,
                 )
+                errors.append(e)
                 return None
 
         with ThreadPoolExecutor(max_workers=self.k_samples) as pool:
@@ -317,12 +319,8 @@ class ClaudeJudge(DeepEvalBaseLLM):
                         best_reason = getattr(result, "reason", "")
 
         if not scores:
-            # All trials failed — fall back to a single call.
-            logger.warning(
-                "All %d multi-trial samples failed — falling back to single call",
-                self.k_samples,
-            )
-            return self._single_generate(prompt, schema=schema)
+            # Each sample has had its own retries, so another call would only cost more.
+            raise errors[-1] if errors else RuntimeError("The judge returned no scores")
 
         avg_score = sum(scores) / len(scores)
         logger.debug(

@@ -53,7 +53,8 @@ wording changes, the run treats them as ordinary failures and carries on.
 A run that did not finish everything exits non-zero and says `INCOMPLETE, not a regression`.
 
 A composition run prints its results folder and the command to resume it. Resuming skips finished
-trials, retries failed ones, and scores a finished chain without running it again. It is refused if
+trials, retries failed ones, and scores a finished chain without running it again. A rubric whose
+samples were cut off is scored again from the start. It is refused if
 the composition, a skill, a fixture, the rubrics or the model has changed. The route may change, so a
 run can continue on another account. A chain that stopped partway starts over, because its next step
 would need the trial repository exactly as the last one left it. The limit therefore has to cover the

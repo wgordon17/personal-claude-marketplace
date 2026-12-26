@@ -383,6 +383,24 @@ class TestJudgeRequests:
         assert len(fake_api.requests) == 1
         assert judge.spend.spent_usd == pytest.approx(128_000 * 15 / 1e6, abs=0.001)
 
+    def test_first_reason_to_stop_is_the_one_reported(self, fake_api):
+        """A call that waited for room must not blame the limit for a refused credential."""
+        from skill_eval.judge import ClaudeJudge
+        from skill_eval.limits import AccountError, SpendTracker
+
+        judge = ClaudeJudge(k_samples=1, spend=SpendTracker(1))
+        refusal = AccountError("no credit")
+
+        def refuse(*args):
+            judge._refuse_later_calls(refusal)
+            return 1000  # does not fit under the limit
+
+        with (
+            patch("skill_eval.judge.max_call_usd", side_effect=refuse),
+            pytest.raises(AccountError, match="no credit"),
+        ):
+            judge.generate("prompt")
+
     def test_stop_ends_a_retry_wait(self, fake_api):
         """An interrupt must not sit out a long retry-after, or resend the call."""
         import threading
