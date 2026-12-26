@@ -91,7 +91,7 @@ PASS 1:
   → Save pass1_result.agentId
   → Fix ALL findings
 
-PASS 2 (MANDATORY — do not skip):
+PASS 2 (run both passes — catches Pass 1 blind spots and fix regressions):
   SendMessage(
     to=<agentId from Pass 1>,    ← MUST be agentId, not agent name
     message="Here are the fixes I made: {summary_of_fixes}.
@@ -115,7 +115,7 @@ PASS 1:
   → Save pass1_result.agentId
   → Fix ALL findings
 
-PASS 2 (MANDATORY — do not skip):
+PASS 2 (run both passes — catches Pass 1 blind spots and fix regressions):
   SendMessage(
     to=<agentId from Pass 1>,    ← MUST be agentId, not agent name
     message="Here are the fixes: {summary_of_fixes}.
@@ -400,7 +400,7 @@ Layer 1.75 — Plan Adherence: [N/A (no plan) | COMPLETE]
 Layer 2 — Subagent Reviews:
   Subagent A (Completeness): [count] findings across 2 passes — agent ID: [id]
   Subagent B (Adversarial): [count] findings across 2 passes — agent ID: [id]
-  (Layer 2 MUST show agent IDs. "SUBSTITUTED" or "N/A" is NEVER valid here.)
+  (Layer 2 must show agent IDs — do not write "SUBSTITUTED" or "N/A" here; either indicates the layer was skipped.)
 
 Lifecycle Gate: [PASS / FAIL / SKIP (no plan) / SKIP (pre-feature plan)]
   (For SKIP variants, omit the sub-lines below — show only the top-level result)

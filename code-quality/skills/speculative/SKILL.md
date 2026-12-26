@@ -244,7 +244,7 @@ Write all structured outputs to `{run_dir}/`:
 | Phase | Skip When |
 |-------|-----------|
 | Phase 3.5: Hybrid | Judge does not set `hybrid_recommended: true`, OR user declines hybrid |
-| NEVER SKIP | Phase 0 (specification), Phase 1 (competitors), Phase 2 (judge), Phase 3 (selection) |
+| Required phases (always execute) | Phase 0 (specification), Phase 1 (competitors), Phase 2 (judge), Phase 3 (selection) |
 
 ---
 
@@ -272,13 +272,7 @@ This skill runs competing implementations in parallel. Match tool to task:
 
 ### Work Completion Principle
 
-Never defer, skip, or reduce the scope of work to save tokens or reduce agent count.
-If the task requires an agent, spawn the agent. If a finding needs fixing, fix it.
-The only valid reasons to skip work are: (1) the user explicitly opted out,
-(2) the skip condition in the phase table applies, or (3) the work is genuinely
-out of scope for the current task.
-
-"It would be expensive" is NEVER a valid reason to skip work.
+> Scope integrity, phase compliance, and cost framing rules: see `[{skill_dir}/../../references/anti-deferral-rules.md](../../references/anti-deferral-rules.md)`.
 
 ---
 
