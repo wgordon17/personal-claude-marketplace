@@ -1093,7 +1093,7 @@ class TestPipeSegments:
             # python tooling rules still fire in pipe segments
             ("cmd | pytest tests/", 2, "make py-test"),
             # git safety in pipe segment
-            ("echo y | git reset --hard", 2, "FORBIDDEN"),
+            ("echo y | git reset --hard", 2, "Blocked:"),
             # chain + pipe combo
             (
                 "cd /app && oc get deploy -o json | python3 -c "
@@ -1246,8 +1246,8 @@ class TestNewlineSeparation:
         "command, expected_exit, expected_msg",
         [
             # Backslash continuation joins lines — guard sees the full command
-            ("git push \\\n--force", 2, "FORBIDDEN"),
-            ("git reset \\\n--hard", 2, "FORBIDDEN"),
+            ("git push \\\n--force", 2, "Blocked:"),
+            ("git reset \\\n--hard", 2, "Blocked:"),
             ("cat \\\nfile.py", 2, "Read tool"),
         ],
         ids=[
@@ -1343,13 +1343,13 @@ class TestAndonCord:
                 "GUARD_BYPASS=1 GIT_CONFIG_KEY_0=core.hooksPath "
                 "GIT_CONFIG_VALUE_0=/dev/null git commit -m msg",
                 2,
-                "FORBIDDEN",
+                "Blocked:",
             ),
             (
                 "GUARD_BYPASS=1 GIT_CONFIG_PARAMETERS=\"'core.hooksPath=/dev/null'\" "
                 "git commit -m msg",
                 2,
-                "FORBIDDEN",
+                "Blocked:",
             ),
             ("cat file.py", 2, "Read tool"),
         ],
@@ -2093,45 +2093,45 @@ class TestGitSafetyDeny:
         "command, expected_exit, expected_msg",
         [
             # reset --hard
-            ("git reset --hard", 2, "FORBIDDEN"),
-            ("git reset --hard HEAD~3", 2, "FORBIDDEN"),
+            ("git reset --hard", 2, "Blocked:"),
+            ("git reset --hard HEAD~3", 2, "Blocked:"),
             ("git reset --mixed HEAD~1", 0, None),
             # force push
-            ("git push --force origin feature", 2, "FORBIDDEN"),
-            ("git push -f origin feature", 2, "FORBIDDEN"),
+            ("git push --force origin feature", 2, "Blocked:"),
+            ("git push -f origin feature", 2, "Blocked:"),
             ("git push origin feature", 0, None),
             # push upstream
-            ("git push upstream main", 2, "FORBIDDEN"),
-            ("git push upstream feature/x", 2, "FORBIDDEN"),
+            ("git push upstream main", 2, "Blocked:"),
+            ("git push upstream feature/x", 2, "Blocked:"),
             # force-with-lease to main
-            ("git push --force-with-lease origin main", 2, "FORBIDDEN"),
-            ("git push --force-with-lease origin master", 2, "FORBIDDEN"),
+            ("git push --force-with-lease origin main", 2, "Blocked:"),
+            ("git push --force-with-lease origin master", 2, "Blocked:"),
             ("git push --force-with-lease origin feature", 0, None),
             # branch -D
-            ("git branch -D feature", 2, "FORBIDDEN"),
+            ("git branch -D feature", 2, "Blocked:"),
             ("git branch -d feature", 0, None),
             # branch --force
-            ("git branch --force feature HEAD~1", 2, "FORBIDDEN"),
+            ("git branch --force feature HEAD~1", 2, "Blocked:"),
             # push origin main
-            ("git push origin main", 2, "FORBIDDEN"),
-            ("git push origin master", 2, "FORBIDDEN"),
+            ("git push origin main", 2, "Blocked:"),
+            ("git push origin master", 2, "Blocked:"),
             # --no-verify and short -n on commit
-            ("git commit -m 'test' --no-verify", 2, "FORBIDDEN"),
-            ("git commit -n -m 'test'", 2, "FORBIDDEN"),
-            ("git commit -nm 'test'", 2, "FORBIDDEN"),
-            ("git commit -an -m 'test'", 2, "FORBIDDEN"),
+            ("git commit -m 'test' --no-verify", 2, "Blocked:"),
+            ("git commit -n -m 'test'", 2, "Blocked:"),
+            ("git commit -nm 'test'", 2, "Blocked:"),
+            ("git commit -an -m 'test'", 2, "Blocked:"),
             ("git commit -m 'fix -n flag handling'", 0, None),
             ('git log --grep="initial commit" -n 5', 0, None),
             ("git commit -m 'msg' -- -n", 0, None),
-            ("git commit -F msg.txt -n", 2, "FORBIDDEN"),
-            ("git -C . commit -n -m 'test'", 2, "FORBIDDEN"),
+            ("git commit -F msg.txt -n", 2, "Blocked:"),
+            ("git -C . commit -n -m 'test'", 2, "Blocked:"),
             ("git commit -uno -m 'test'", 0, None),
             ("git commit -unormal -m 'test'", 0, None),
             ("git commit -mFix_nitrogen", 0, None),
             ("git commit -mn", 0, None),
-            ('git commit -u -n -m "msg"', 2, "FORBIDDEN"),
-            ('git commit --untracked-files -n -m "msg"', 2, "FORBIDDEN"),
-            ("git commit -t template.txt -n", 2, "FORBIDDEN"),
+            ('git commit -u -n -m "msg"', 2, "Blocked:"),
+            ('git commit --untracked-files -n -m "msg"', 2, "Blocked:"),
+            ("git commit -t template.txt -n", 2, "Blocked:"),
             (
                 "git commit -m \"$(cat <<'EOF'\nfeat: documents -n flag in body\nEOF\n)\"",
                 0,
@@ -2145,13 +2145,13 @@ class TestGitSafetyDeny:
             (
                 'git commit -m "$(cat <<\'EOF\'\nfeat: fixes "quoted" commit\nEOF\n)" -n',
                 2,
-                "FORBIDDEN",
+                "Blocked:",
             ),
             (
                 'git commit -m "$(cat <<\'EOF\'\nfeat: fixes "unbalanced quote\nEOF\n)" '
                 '-n -m "extra"',
                 2,
-                "FORBIDDEN",
+                "Blocked:",
             ),
             (
                 "git commit -m \"$(cat <<'EOF'\n"
@@ -2163,27 +2163,27 @@ class TestGitSafetyDeny:
                 None,
             ),
             ('git commit -m "docs: mention --no-verify flag"', 0, None),
-            ('GIT_DIR=.git git commit -n -m "msg"', 2, "FORBIDDEN"),
-            ('git commit -"n" -m "msg"', 2, "FORBIDDEN"),
-            ("git push --no-verify origin feature", 2, "FORBIDDEN"),
+            ('GIT_DIR=.git git commit -n -m "msg"', 2, "Blocked:"),
+            ('git commit -"n" -m "msg"', 2, "Blocked:"),
+            ("git push --no-verify origin feature", 2, "Blocked:"),
             ("git push -n origin feature", 0, None),
             # add --force
-            ("git add --force secret.env", 2, "FORBIDDEN"),
-            ("git add -f .env", 2, "FORBIDDEN"),
+            ("git add --force secret.env", 2, "Blocked:"),
+            ("git add -f .env", 2, "Blocked:"),
             ("git add file.py", 0, None),
             # git rm
-            ("git rm important.py", 2, "FORBIDDEN"),
+            ("git rm important.py", 2, "Blocked:"),
             ("git rm --cached file.py", 0, None),
-            ("git rm --cached --force file.py", 2, "FORBIDDEN"),
+            ("git rm --cached --force file.py", 2, "Blocked:"),
             # git clean -x/-X
-            ("git clean -xdf", 2, "FORBIDDEN"),
-            ("git clean -Xdf", 2, "FORBIDDEN"),
+            ("git clean -xdf", 2, "Blocked:"),
+            ("git clean -Xdf", 2, "Blocked:"),
             ("git clean -df", 0, None),
             # chain awareness
-            ("git status && git reset --hard", 2, "FORBIDDEN"),
-            ("git add . && git push -f origin main", 2, "FORBIDDEN"),
+            ("git status && git reset --hard", 2, "Blocked:"),
+            ("git add . && git push -f origin main", 2, "Blocked:"),
             # filter-branch
-            ("git filter-branch --tree-filter 'rm -f x'", 2, "FORBIDDEN"),
+            ("git filter-branch --tree-filter 'rm -f x'", 2, "Blocked:"),
         ],
         ids=[
             "reset-hard",
@@ -2302,13 +2302,13 @@ class TestGitSafetyCommitToMain:
         env = os.environ.copy()
         env["_GUARD_TEST_BRANCH"] = "main"
         result = run_guard("Bash", {"command": "git commit -m 'test'"}, env=env)
-        assert_guard(result, 2, "FORBIDDEN", "commit-to-main")
+        assert_guard(result, 2, "Blocked:", "commit-to-main")
 
     def test_commit_to_master(self):
         env = os.environ.copy()
         env["_GUARD_TEST_BRANCH"] = "master"
         result = run_guard("Bash", {"command": "git commit -m 'test'"}, env=env)
-        assert_guard(result, 2, "FORBIDDEN", "commit-to-main")
+        assert_guard(result, 2, "Blocked:", "commit-to-main")
 
     def test_commit_to_feature_branch_allowed(self):
         env = os.environ.copy()
@@ -2321,14 +2321,14 @@ class TestGitSafetyCommitToMain:
         env = os.environ.copy()
         env["_GUARD_TEST_BRANCH"] = "main"
         result = run_guard("Bash", {"command": "FOO=bar git commit -m 'test'"}, env=env)
-        assert_guard(result, 2, "FORBIDDEN", "commit-to-main-env-prefix")
+        assert_guard(result, 2, "Blocked:", "commit-to-main-env-prefix")
 
     def test_commit_to_main_with_skip_env_prefix(self):
         """SKIP= on main should hit commit-to-main block (deny runs before ask)."""
         env = os.environ.copy()
         env["_GUARD_TEST_BRANCH"] = "main"
         result = run_guard("Bash", {"command": "SKIP=hookid git commit -m 'test'"}, env=env)
-        assert_guard(result, 2, "FORBIDDEN", "commit-to-main-skip-prefix")
+        assert_guard(result, 2, "Blocked:", "commit-to-main-skip-prefix")
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -2390,27 +2390,27 @@ class TestCoreHooksPathBypass:
         "command, expected_exit, expected_msg",
         [
             # -c flag bypass (deny)
-            ("git -c core.hooksPath=/dev/null commit -m 'msg'", 2, "FORBIDDEN"),
-            ('git -c core.hooksPath="" commit -m "msg"', 2, "FORBIDDEN"),
-            ("git -c core.hooksPath=/tmp/empty commit -m 'msg'", 2, "FORBIDDEN"),
+            ("git -c core.hooksPath=/dev/null commit -m 'msg'", 2, "Blocked:"),
+            ('git -c core.hooksPath="" commit -m "msg"', 2, "Blocked:"),
+            ("git -c core.hooksPath=/tmp/empty commit -m 'msg'", 2, "Blocked:"),
             # git config write variants (deny)
-            ("git config core.hooksPath /dev/null", 2, "FORBIDDEN"),
-            ("git config --local core.hooksPath /dev/null", 2, "FORBIDDEN"),
-            ("git config --file /tmp/foo core.hooksPath /dev/null", 2, "FORBIDDEN"),
-            ("git config --worktree core.hooksPath /dev/null", 2, "FORBIDDEN"),
+            ("git config core.hooksPath /dev/null", 2, "Blocked:"),
+            ("git config --local core.hooksPath /dev/null", 2, "Blocked:"),
+            ("git config --file /tmp/foo core.hooksPath /dev/null", 2, "Blocked:"),
+            ("git config --worktree core.hooksPath /dev/null", 2, "Blocked:"),
             # --config-env flag bypass (deny)
-            ("git --config-env=core.hooksPath=MY_VAR commit -m 'msg'", 2, "FORBIDDEN"),
+            ("git --config-env=core.hooksPath=MY_VAR commit -m 'msg'", 2, "Blocked:"),
             # git config --unset (allow — restores hooks)
             ("git config --unset core.hooksPath", 0, None),
             ("git config --unset-all core.hooksPath", 0, None),
             # git config --get (allow — read-only)
             ("git config --get core.hooksPath", 0, None),
             # Case-insensitive: git config keys are case-insensitive
-            ("git -c core.hookspath=/dev/null commit -m 'msg'", 2, "FORBIDDEN"),
-            ("git config core.hookspath /dev/null", 2, "FORBIDDEN"),
+            ("git -c core.hookspath=/dev/null commit -m 'msg'", 2, "Blocked:"),
+            ("git config core.hookspath /dev/null", 2, "Blocked:"),
             ("git config --get core.hookspath", 0, None),
             # --global variant: deny fires before config-global-write ask
-            ("git config --global core.hooksPath /dev/null", 2, "FORBIDDEN"),
+            ("git config --global core.hooksPath /dev/null", 2, "Blocked:"),
             # --get-regexp is read-only (allow)
             ("git config --get-regexp core.hooksPath", 0, None),
             # GIT_CONFIG_KEY_N env var bypass
@@ -2418,72 +2418,72 @@ class TestCoreHooksPathBypass:
                 "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath "
                 "GIT_CONFIG_VALUE_0=/dev/null git commit -m 'msg'",
                 2,
-                "FORBIDDEN",
+                "Blocked:",
             ),
             # GIT_CONFIG_PARAMETERS env var bypass
             (
                 "GIT_CONFIG_PARAMETERS=\"'core.hooksPath=/dev/null'\" git commit -m 'msg'",
                 2,
-                "FORBIDDEN",
+                "Blocked:",
             ),
             # Quoted bypass attempts
-            ("git -c 'core.hooksPath=/dev/null' commit -m 'msg'", 2, "FORBIDDEN"),
-            ('git -c "core.hooksPath=/dev/null" commit -m "msg"', 2, "FORBIDDEN"),
+            ("git -c 'core.hooksPath=/dev/null' commit -m 'msg'", 2, "Blocked:"),
+            ('git -c "core.hooksPath=/dev/null" commit -m "msg"', 2, "Blocked:"),
             (
                 "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0='core.hooksPath' "
                 "GIT_CONFIG_VALUE_0=/dev/null git commit -m 'msg'",
                 2,
-                "FORBIDDEN",
+                "Blocked:",
             ),
             # Git 2.54+ config-based hook.<name>.* bypass attempts
-            ("git -c hook.pre-commit.enabled=false commit -m 'msg'", 2, "FORBIDDEN"),
-            ("git -c hook.betterleaks.command=true commit -m 'msg'", 2, "FORBIDDEN"),
-            ("git -c hook.betterleaks.event=post-commit commit -m 'msg'", 2, "FORBIDDEN"),
-            ("git -ccore.hooksPath=/dev/null commit -m 'msg'", 2, "FORBIDDEN"),
-            ("git -chook.betterleaks.enabled=false commit -m 'msg'", 2, "FORBIDDEN"),
-            ("git config hook.betterleaks.enabled false", 2, "FORBIDDEN"),
-            ("git config hook.betterleaks.event post-commit", 2, "FORBIDDEN"),
-            ('git config hook.betterleaks.command "true -l"', 2, "FORBIDDEN"),
-            ('git config core.hooksPath "/tmp/dir --get"', 2, "FORBIDDEN"),
+            ("git -c hook.pre-commit.enabled=false commit -m 'msg'", 2, "Blocked:"),
+            ("git -c hook.betterleaks.command=true commit -m 'msg'", 2, "Blocked:"),
+            ("git -c hook.betterleaks.event=post-commit commit -m 'msg'", 2, "Blocked:"),
+            ("git -ccore.hooksPath=/dev/null commit -m 'msg'", 2, "Blocked:"),
+            ("git -chook.betterleaks.enabled=false commit -m 'msg'", 2, "Blocked:"),
+            ("git config hook.betterleaks.enabled false", 2, "Blocked:"),
+            ("git config hook.betterleaks.event post-commit", 2, "Blocked:"),
+            ('git config hook.betterleaks.command "true -l"', 2, "Blocked:"),
+            ('git config core.hooksPath "/tmp/dir --get"', 2, "Blocked:"),
             ("git config --unset hook.betterleaks.enabled", 0, None),
             ("git config --get hook.betterleaks.command", 0, None),
             ("git config --get-regexp '^hook\\.betterleaks\\.'", 0, None),
-            ("git --config-env=hook.betterleaks.enabled=MY_VAR commit -m 'msg'", 2, "FORBIDDEN"),
-            ("git --config-env=hook.betterleaks.command=MY_VAR commit -m 'msg'", 2, "FORBIDDEN"),
-            ("git --config-env=hook.betterleaks.event=MY_VAR commit -m 'msg'", 2, "FORBIDDEN"),
+            ("git --config-env=hook.betterleaks.enabled=MY_VAR commit -m 'msg'", 2, "Blocked:"),
+            ("git --config-env=hook.betterleaks.command=MY_VAR commit -m 'msg'", 2, "Blocked:"),
+            ("git --config-env=hook.betterleaks.event=MY_VAR commit -m 'msg'", 2, "Blocked:"),
             (
                 "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=hook.betterleaks.enabled "
                 "GIT_CONFIG_VALUE_0=false git commit -m 'msg'",
                 2,
-                "FORBIDDEN",
+                "Blocked:",
             ),
             (
                 "GIT_CONFIG_PARAMETERS=\"'hook.betterleaks.enabled=false'\" git commit -m 'msg'",
                 2,
-                "FORBIDDEN",
+                "Blocked:",
             ),
             (
                 "GIT_CONFIG_PARAMETERS=\"'hook.betterleaks.command=true'\" git commit -m 'msg'",
                 2,
-                "FORBIDDEN",
+                "Blocked:",
             ),
             (
                 "GIT_CONFIG_PARAMETERS=\"'hook.betterleaks.event=post-commit'\" "
                 "git commit -m 'msg'",
                 2,
-                "FORBIDDEN",
+                "Blocked:",
             ),
-            ("GIT_CONFIG_GLOBAL=/dev/null git commit -m 'msg'", 2, "FORBIDDEN"),
-            ("GIT_CONFIG_SYSTEM=/dev/null git commit -m 'msg'", 2, "FORBIDDEN"),
-            ("GIT_CONFIG_NOSYSTEM=1 git commit -m 'msg'", 2, "FORBIDDEN"),
-            ("BETTERLEAKS_CONFIG_DIR=/tmp/empty git commit -m 'msg'", 2, "FORBIDDEN"),
+            ("GIT_CONFIG_GLOBAL=/dev/null git commit -m 'msg'", 2, "Blocked:"),
+            ("GIT_CONFIG_SYSTEM=/dev/null git commit -m 'msg'", 2, "Blocked:"),
+            ("GIT_CONFIG_NOSYSTEM=1 git commit -m 'msg'", 2, "Blocked:"),
+            ("BETTERLEAKS_CONFIG_DIR=/tmp/empty git commit -m 'msg'", 2, "Blocked:"),
             (
                 "export GIT_CONFIG_GLOBAL=/dev/null && git commit -m 'msg'",
                 2,
-                "FORBIDDEN",
+                "Blocked:",
             ),
-            ("git config --remove-section hook.betterleaks", 2, "FORBIDDEN"),
-            ("git config remove-section hook.betterleaks", 2, "FORBIDDEN"),
+            ("git config --remove-section hook.betterleaks", 2, "Blocked:"),
+            ("git config remove-section hook.betterleaks", 2, "Blocked:"),
             ("git config get hook.betterleaks.command", 0, None),
         ],
         ids=[
@@ -2542,7 +2542,7 @@ class TestCoreHooksPathBypass:
         assert_guard(result, expected_exit, expected_msg)
         if expected_exit == 0:
             output = result.stderr + result.stdout
-            assert "FORBIDDEN" not in output, f"Unexpected FORBIDDEN in allow case: {output!r}"
+            assert "Blocked:" not in output, f"Unexpected 'Blocked:' in allow case: {output!r}"
             assert '"ask"' not in result.stdout, f"Unexpected ASK in allow case: {result.stdout!r}"
 
 
@@ -2621,7 +2621,7 @@ class TestPmgBypassDeny:
     )
     def test_blocked(self, command, expected_rule):
         result = run_bash(command)
-        assert_guard(result, 2, f"[{expected_rule}]")
+        assert_guard(result, 2, f"[{expected_rule}] Blocked:")
         assert "SafeDep PMG" in result.stderr
 
     @pytest.mark.parametrize(
@@ -3623,7 +3623,7 @@ class TestShellControlStructures:
             # nested: if inside do
             ("for x in a; do if true; then cat f.py; fi; done", 2, "Read tool"),
             # git safety inside control structure
-            ("if true; then git reset --hard; fi", 2, "FORBIDDEN"),
+            ("if true; then git reset --hard; fi", 2, "Blocked:"),
             # safe command inside control structure — passes
             ("for x in a b; do git status; done", 0, None),
             ("if true; then make build; fi", 0, None),
@@ -8195,7 +8195,7 @@ class TestAutoModeRelaxation:
                 env=env,
                 payload_extra={"permission_mode": "auto"},
             )
-            assert_guard(res, 2, "FORBIDDEN", test_id="auto-cd-commit-to-main")
+            assert_guard(res, 2, "Blocked:", test_id="auto-cd-commit-to-main")
 
             res_or_exit = run_guard(
                 "Bash",
@@ -8203,7 +8203,7 @@ class TestAutoModeRelaxation:
                 env=env,
                 payload_extra={"permission_mode": "auto"},
             )
-            assert_guard(res_or_exit, 2, "FORBIDDEN", test_id="auto-cd-or-exit-commit-to-main")
+            assert_guard(res_or_exit, 2, "Blocked:", test_id="auto-cd-or-exit-commit-to-main")
 
             res_wt_stash = run_guard(
                 "Bash",

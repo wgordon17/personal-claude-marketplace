@@ -268,7 +268,7 @@ git sl
 
 ## Pull Request Description Guidelines
 
-CRITICAL: Always include this section in CONTRIBUTING.md:
+Always include this section in CONTRIBUTING.md, because it keeps PR descriptions brief and free of details the diff and CI already show:
 
 ```markdown
 ### PR Description Guidelines

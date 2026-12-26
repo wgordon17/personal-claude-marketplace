@@ -2528,18 +2528,17 @@ GIT_DENY_RULES: list[GitRule] = [
     GitRule(
         "reset-hard",
         lambda cmd: bool(re.search(r"git\s+reset\s+--hard", cmd)),
-        "git reset --hard is FORBIDDEN. "
-        "Use 'git reset --mixed' or 'git stash' to preserve changes.",
+        "Blocked: git reset --hard. Use 'git reset --mixed' or 'git stash' to preserve changes.",
     ),
     GitRule(
         "push-force",
         lambda cmd: bool(re.search(r"git\s+push", cmd)) and _has_force_flag(cmd),
-        "Force push (--force/-f) is FORBIDDEN. Use --force-with-lease for safer force pushing.",
+        "Blocked: force push (--force/-f). Use --force-with-lease for safer force pushing.",
     ),
     GitRule(
         "push-upstream",
         lambda cmd: bool(re.search(r"git\s+push", cmd)) and _get_push_target(cmd)[0] == "upstream",
-        "Pushing to upstream is FORBIDDEN. Push to origin and create a PR instead.",
+        "Blocked: pushing to upstream. Push to origin and create a PR instead.",
     ),
     GitRule(
         "fwl-main",
@@ -2548,7 +2547,7 @@ GIT_DENY_RULES: list[GitRule] = [
             and _has_force_with_lease(cmd)
             and _get_push_target(cmd)[1] in _PROTECTED_BRANCHES
         ),
-        "--force-with-lease to main/master is FORBIDDEN. Use feature branches for rebasing.",
+        "Blocked: --force-with-lease to main/master. Use feature branches for rebasing.",
     ),
     GitRule(
         "branch-D",
@@ -2556,36 +2555,35 @@ GIT_DENY_RULES: list[GitRule] = [
             bool(re.search(r"git\s+branch", cmd))
             and bool(re.search(r"(^|\s)-[a-zA-Z]*D[a-zA-Z]*(\s|$)", cmd))
         ),
-        "git branch -D is FORBIDDEN. Use 'git branch -d' for safe deletion of merged branches.",
+        "Blocked: git branch -D. Use 'git branch -d' for safe deletion of merged branches.",
     ),
     GitRule(
         "branch-force",
         lambda cmd: bool(re.search(r"git\s+branch.*--force", cmd)),
-        "git branch --force is FORBIDDEN. Force operations on branches must be done manually.",
+        "Blocked: git branch --force. Force operations on branches must be done manually.",
     ),
     GitRule(
         "push-origin-main",
         lambda cmd: bool(re.search(r"git\s+push.*origin\s+(main|master)(\s|$)", cmd)),
-        "Pushing directly to origin/main or origin/master is FORBIDDEN. "
-        "Use feature branches and PRs.",
+        "Blocked: pushing directly to origin/main or origin/master. Use feature branches and PRs.",
     ),
     GitRule(
         "no-verify",
         lambda cmd: bool(re.search(r"git\s+", cmd)) and _has_git_no_verify(cmd),
-        "--no-verify / -n flag is FORBIDDEN. Git hooks must run for all commits and pushes.",
+        "Blocked: the --no-verify / -n flag. Git hooks must run for all commits and pushes.",
     ),
     GitRule(
         "hookspath-c",
         lambda cmd: bool(
             re.search(rf"git\s+.*(?<!\S)-c\s*['\"]?{_HOOK_CONFIG_KEY_RE}\b", cmd, re.IGNORECASE)
         ),
-        "git -c core.hooksPath=... or hook.<name>.* is FORBIDDEN. "
+        "Blocked: git -c core.hooksPath=... or hook.<name>.* settings. "
         "Overriding git hook configuration disables git hooks.",
     ),
     GitRule(
         "hookspath-config",
         _is_hookspath_config_write,
-        "git config core.hooksPath or hook.<name>.* is FORBIDDEN. "
+        "Blocked: git config core.hooksPath or hook.<name>.* settings. "
         "Modifying git hook configuration disables or overrides git hooks. "
         "Use --unset to restore hooks.",
     ),
@@ -2605,9 +2603,9 @@ GIT_DENY_RULES: list[GitRule] = [
                 and re.search(r"\b(?:git|export)\b", cmd)
             )
         ),
-        "GIT_CONFIG_KEY_N=core.hooksPath / hook.<name>.* or global git/hook config "
+        "Blocked: GIT_CONFIG_KEY_N=core.hooksPath / hook.<name>.* or global git/hook config "
         "env override (GIT_CONFIG_GLOBAL, GIT_CONFIG_SYSTEM, GIT_CONFIG_NOSYSTEM, "
-        "BETTERLEAKS_CONFIG_DIR) is FORBIDDEN. "
+        "BETTERLEAKS_CONFIG_DIR). "
         "Setting hook config via environment variables bypasses git hook enforcement.",
     ),
     GitRule(
@@ -2619,7 +2617,7 @@ GIT_DENY_RULES: list[GitRule] = [
                 re.IGNORECASE,
             )
         ),
-        "git --config-env=core.hooksPath=... or hook.<name>.* is FORBIDDEN. "
+        "Blocked: git --config-env=core.hooksPath=... or hook.<name>.* settings. "
         "Overriding git hook configuration via env var disables git hooks.",
     ),
     GitRule(
@@ -2631,18 +2629,18 @@ GIT_DENY_RULES: list[GitRule] = [
                 re.IGNORECASE,
             )
         ),
-        "GIT_CONFIG_PARAMETERS containing core.hooksPath or hook.<name>.* is FORBIDDEN. "
+        "Blocked: GIT_CONFIG_PARAMETERS containing core.hooksPath or hook.<name>.* settings. "
         "Setting hook config via GIT_CONFIG_PARAMETERS bypasses git hook enforcement.",
     ),
     GitRule(
         "filter-branch",
         lambda cmd: bool(re.search(r"git\s+filter-branch", cmd)),
-        "git filter-branch is FORBIDDEN. It is deprecated — use git-filter-repo instead.",
+        "Blocked: git filter-branch. It is deprecated — use git-filter-repo instead.",
     ),
     GitRule(
         "add-force",
         lambda cmd: bool(re.search(r"git\s+add", cmd)) and _has_force_flag(cmd),
-        "git add --force is FORBIDDEN. Files are gitignored for a reason.",
+        "Blocked: git add --force. Files are gitignored for a reason.",
     ),
     GitRule(
         "rm-cached-force",
@@ -2651,19 +2649,19 @@ GIT_DENY_RULES: list[GitRule] = [
             and "--cached" in cmd
             and (_has_force_flag(cmd) or "--force" in cmd)
         ),
-        "git rm --cached --force is FORBIDDEN. Use 'git rm --cached' without --force.",
+        "Blocked: git rm --cached --force. Use 'git rm --cached' without --force.",
     ),
     GitRule(
         "rm-unsafe",
         lambda cmd: bool(re.search(r"git\s+rm", cmd)) and "--cached" not in cmd,
-        "git rm is FORBIDDEN (deletes files). Use 'git rm --cached' to unstage only.",
+        "Blocked: git rm (deletes files). Use 'git rm --cached' to unstage only.",
     ),
     GitRule(
         "clean-ignored",
         lambda cmd: (
             bool(re.search(r"git\s+clean", cmd)) and bool(re.search(r"-[a-zA-Z]*[xX]", cmd))
         ),
-        "git clean with -x or -X is FORBIDDEN. These delete ignored/untracked files irreversibly.",
+        "Blocked: git clean with -x or -X. These delete ignored/untracked files irreversibly.",
     ),
     GitRule(
         "branch-no-base",
@@ -3074,19 +3072,19 @@ PMG_DENY_RULES: list[GitRule] = [
     GitRule(
         "pmg-insecure-env",
         lambda cmd: _sets_pmg_env(cmd, "PMG_INSECURE_INSTALLATION"),
-        "Setting PMG_INSECURE_INSTALLATION is FORBIDDEN — it puts PMG in insecure mode "
+        "Blocked: setting PMG_INSECURE_INSTALLATION — it puts PMG in insecure mode "
         "and installs packages without malware checks." + _PMG_GUIDANCE_SUFFIX,
     ),
     GitRule(
         "pmg-config-dir-env",
         lambda cmd: _sets_pmg_env(cmd, "PMG_CONFIG_DIR"),
-        "Setting PMG_CONFIG_DIR is FORBIDDEN — it loads an alternate PMG config "
+        "Blocked: setting PMG_CONFIG_DIR — it loads an alternate PMG config "
         "that can disable protections." + _PMG_GUIDANCE_SUFFIX,
     ),
     GitRule(
         "pmg-env-override",
         _overrides_pmg_env,
-        "Setting PMG_* environment variables is FORBIDDEN — PMG reads every config key "
+        "Blocked: setting PMG_* environment variables — PMG reads every config key "
         "(dependency_cooldown.*, proxy.*, sandbox.*, ...) from them, so they can turn its "
         "checks off. Only PMG_PARANOID=true and PMG_PROXY_INSTALL_ONLY=false (which make "
         "PMG stricter) are allowed." + _PMG_GUIDANCE_SUFFIX,
@@ -3094,28 +3092,28 @@ PMG_DENY_RULES: list[GitRule] = [
     GitRule(
         "pmg-skip-cooldown",
         _has_pmg_skip_cooldown,
-        "--skip-dependency-cooldown is FORBIDDEN — it disables PMG's dependency "
+        "Blocked: --skip-dependency-cooldown — it disables PMG's dependency "
         "cooldown for freshly published (unvetted) versions." + _PMG_GUIDANCE_SUFFIX,
     ),
     GitRule(
         "pip-unshimmed",
         _is_unshimmed_pip_install,
-        "Running pip via `python -m pip`, a path (e.g. `.venv/bin/pip`), a versioned "
-        "name (e.g. `pip3.12`), or `uv run pip` is FORBIDDEN for install/download/wheel "
+        "Blocked: pip install/download/wheel via `python -m pip`, a path (e.g. "
+        "`.venv/bin/pip`), a versioned name (e.g. `pip3.12`), or `uv run pip` "
         "— PMG's shim only intercepts the bare `pip`/`pip3` commands." + _PMG_GUIDANCE_SUFFIX,
     ),
     GitRule(
         "pm-unshimmed-path",
         _runs_unshimmed_package_manager,
-        "Running a package manager by path (e.g. `/opt/homebrew/bin/uv`) or with PATH "
-        "overridden is FORBIDDEN — only the bare name resolves to the PMG shim or the "
+        "Blocked: running a package manager by path (e.g. `/opt/homebrew/bin/uv`) or with PATH "
+        "overridden — only the bare name resolves to the PMG shim or the "
         "wrapper that routes through it." + _PMG_GUIDANCE_SUFFIX,
     ),
     GitRule(
         "pmg-teardown",
         _pmg_disables_protection,
-        "`pmg remove`, `pmg setup remove`, `pmg setup cert uninstall`, and "
-        "`pmg config set|edit` are FORBIDDEN — they remove PMG's shims or CA, or rewrite "
+        "Blocked: `pmg remove`, `pmg setup remove`, `pmg setup cert uninstall`, and "
+        "`pmg config set|edit` — they remove PMG's shims or CA, or rewrite "
         "the config that enables its checks. Ask the user to make PMG changes."
         + _PMG_GUIDANCE_SUFFIX,
     ),
@@ -3420,7 +3418,7 @@ def check_git_safety(cmd: str, fetch_seen: bool = False) -> bool:
             for branch in candidate_branches:
                 if branch in _PROTECTED_BRANCHES:
                     msg = (
-                        f"Committing directly to {branch} is FORBIDDEN. "
+                        f"Blocked: committing directly to {branch}. "
                         "Create a feature branch: git switch -c feature/name"
                     )
                     _exit_with_decision(

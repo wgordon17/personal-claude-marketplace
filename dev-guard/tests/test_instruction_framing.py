@@ -26,6 +26,11 @@ REFRAMED_FILES: list[str] = [
     "code-quality/skills/quality-gate/SKILL.md",
     "code-quality/skills/quality-gate/references/gate-specifications.md",
     "code-quality/skills/test-runner/SKILL.md",
+    "dev-guard/hooks/tool-selection-guard.py",
+    "dev-guard/references/shared-feedback.md",
+    "git-tools/commands/contributing.md",
+    "git-tools/commands/review-commits.md",
+    "git-tools/skills/git-history/SKILL.md",
 ]
 
 ANTI_DEFERRAL_SKILLS = ("map-reduce", "speculative", "swarm", "quality-gate")
@@ -166,6 +171,23 @@ class TestTier1SecurityPreservation:
             )
             for marker in delimiters:
                 assert marker in text, f"Missing nonce delimiter {marker!r} in {rel_path}"
+
+
+class TestBehavioralProhibitions:
+    """Pins behavioral prohibitions that rewording must not drop."""
+
+    def test_shared_feedback_start_work_prohibitions(self) -> None:
+        text = _read_text("dev-guard/references/shared-feedback.md")
+        assert 'Do not ask "want me to scope this?"' in text
+        assert "should I open a follow-up?" in text
+        assert "not with version labels" in text
+        assert "No action deferral" in text
+        assert "never pose blocking questions as prose" in text
+
+    def test_review_commits_manual_review_prohibition(self) -> None:
+        text = _read_text("git-tools/commands/review-commits.md")
+        assert "Review each commit individually and manually" in text
+        assert "Do not use scripts or automation" in text
 
 
 class TestAntiDeferralReferenceIntegrity:

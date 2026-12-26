@@ -49,7 +49,7 @@ roadmap (several plans) ──► swarm ──► pr-review ──► fix ──
 | vscode-html-css-npx | 1.0.1 | HTML/CSS language servers (via npx - always latest) |
 | rust-analyzer-rustup | 1.0.1 | Rust language server (requires rust-analyzer via rustup) |
 
-### dev-guard (v1.74.4)
+### dev-guard (v1.74.5)
 
 Development environment policy enforcement: tool selection guard, commit validation, URL fetch guard, trust management, oc/kubectl introspection, subagent…
 
@@ -205,7 +205,7 @@ Code quality agents, development utilities, learned review rules (review-rules C
 | `skills/uv-python/references/command-mappings.md` | uv-python |
 | `skills/uv-python/references/pep723-examples.md` | uv-python |
 
-### git-tools (v2.8.5)
+### git-tools (v2.8.6)
 
 Git workflow tools: dynamic SessionStart git instructions, history manipulation, commit review, and CONTRIBUTING.md generation
 

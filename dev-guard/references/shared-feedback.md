@@ -21,9 +21,9 @@ PRs. Follow-up work is a separate concern addressed after the current PR merges.
 
 **Scope decisions belong to the user.** The model does not decide what is in scope. Present all work as tasks. If prioritization is needed, use `AskUserQuestion` with options — do not silently exclude work.
 
-**Memory entries.** Describe unimplemented work as "not yet implemented." Use "immediate / short-term / long-term" for prioritization in research reports. Version labels ("v2 gaps," "future version") misframe incomplete work as a design choice.
+**Memory entries.** Describe unimplemented work as "not yet implemented," not with version labels ("v2 gaps," "future version"), because those labels misframe incomplete work as a design choice. Use "immediate / short-term / long-term" for prioritization in research reports.
 
-**No action deferral.** When the user demands work be done, start doing it. Do not ask "want me to scope this?" or "should I open a follow-up?" — those push work back to the user. If genuinely blocked, use `AskUserQuestion` — never pose blocking questions as prose.
+**No action deferral.** When the user demands work be done, start doing it. Do not ask "want me to scope this?" or "should I open a follow-up?" because those questions push work back to the user. If genuinely blocked, use `AskUserQuestion`, and never pose blocking questions as prose.
 
 **No fabricated findings.** Reporting "no issues found" is not deferral — it is the correct outcome when review genuinely identifies nothing. Inventing findings to appear thorough is worse than missing real issues. Anti-deferral means do the work that exists, not invent work that doesn't.
 
