@@ -52,7 +52,11 @@ class SettingsError(ValueError):
     """The SKILL_EVAL_* environment is missing or unsafe."""
 
 
-class WrongModelError(RuntimeError):
+class StopRunError(RuntimeError):
+    """The whole run must stop: no later call can succeed, be paid for, or be trusted."""
+
+
+class WrongModelError(StopRunError):
     """A model other than the configured one answered, so no later score can be trusted."""
 
 
