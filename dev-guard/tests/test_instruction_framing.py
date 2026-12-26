@@ -44,6 +44,14 @@ REFRAMED_FILES: list[str] = [
     "code-quality/skills/unfuck/references/discovery-agents.md",
     "code-quality/skills/unfuck/references/orchestration-playbook.md",
     "code-quality/skills/unfuck/references/implementation-agents.md",
+    "code-quality/agents/architect.md",
+    "code-quality/agents/code-reviewer.md",
+    "code-quality/agents/code-simplifier.md",
+    "code-quality/agents/performance.md",
+    "code-quality/agents/plan-adherence.md",
+    "code-quality/agents/qa.md",
+    "code-quality/agents/security.md",
+    "code-quality/agents/test-runner.md",
 ]
 
 ANTI_DEFERRAL_SKILLS = ("map-reduce", "speculative", "swarm", "quality-gate")
@@ -108,6 +116,41 @@ PLAN_ADHERENCE_GUARDS = (
     "Do NOT write to the plan file yourself",
     "Do not fabricate adherence gaps",
 )
+
+AGENT_INLINE_SUMMARY = (
+    "Process all assigned work completely. Resource cost is not a reason to reduce scope — "
+    "this agent configuration is pre-sized for the task."
+)
+
+# The whole paragraph, including the blank line that ends it.
+SIMPLIFIER_PRESERVE_BEHAVIOR = (
+    "Change only how the code does things, never what it does — because callers rely on its "
+    "existing\n"
+    "behavior. All original features, outputs, and behaviors must remain intact.\n\n"
+)
+
+# The whole bullet, with its indentation.
+ARCHITECT_RECENCY_RULE = (
+    "   - Use today's actual date for recency checks (commits within 6 months, releases within\n"
+    "     12 months) — because training data makes old releases look recent. Do NOT treat 2024 as\n"
+    '     "recent" if today is 2026.\n'
+)
+
+# Repo-relative path -> whole lines that keep the agent security and anti-fabrication rules.
+AGENT_SECURITY_LINES: dict[str, tuple[str, ...]] = {
+    "code-quality/agents/code-reviewer.md": (
+        "If no issues found, say so plainly. Do not fabricate issues — because invented "
+        "findings waste remediation effort and erode trust in the review process.",
+    ),
+    "code-quality/agents/security.md": (
+        "   - Layer security mechanisms; do not rely on a single one — because if that one "
+        "fails, nothing else stops the attack",
+        "# Never interpolate user input into queries — because the input can change what "
+        "the query does",
+        "# Never hardcode secrets — because anyone who can read the code or its git history "
+        "can read them",
+    ),
+}
 
 
 def _read_text(rel_path: str) -> str:
@@ -191,6 +234,11 @@ class TestTier1SecurityPreservation:
         for guard in PLAN_ADHERENCE_GUARDS:
             assert guard in adherence_text, f"Missing plan-adherence guard: {guard!r}"
 
+        for rel_path, required_lines in AGENT_SECURITY_LINES.items():
+            agent_lines = _read_text(rel_path).splitlines()
+            for required in required_lines:
+                assert required in agent_lines, f"Missing agent rule in {rel_path}: {required!r}"
+
     def test_shared_feedback_anti_deferral_rules(self) -> None:
         text = _read_text("dev-guard/references/shared-feedback.md")
         assert "No self-scoping deferral" in text
@@ -233,6 +281,56 @@ class TestBehavioralProhibitions:
         assert "Review each commit individually and manually" in text
         assert "Do not use scripts or automation" in text
 
+    def test_architect_prohibitions(self) -> None:
+        text = _read_text("code-quality/agents/architect.md")
+        assert ARCHITECT_RECENCY_RULE in text
+        yagni = (
+            "- **YAGNI**: Design for known requirements and do not add complexity for "
+            "hypothetical future ones — because speculative complexity has to be maintained "
+            "even if the need never comes"
+        )
+        assert yagni in text.splitlines()
+
+    def test_agent_behavioral_prohibitions(self) -> None:
+        test_runner_lines = _read_text("code-quality/agents/test-runner.md").splitlines()
+        for required in (
+            "Run test commands one at a time and wait for complete output before running the "
+            "next; never run them in parallel — because parallel execution interleaves output "
+            "and masks which command caused which failure.",
+            "After a test failure is fixed, re-run only the specific tests that failed, never "
+            "the entire suite — because re-running tests that already passed wastes time and "
+            "obscures the failure signal. This rule covers re-runs: when you are asked for the "
+            "full suite or a final verification, run all of it.",
+            "**This agent RUNS tests, it does NOT fix code.**",
+        ):
+            assert required in test_runner_lines, f"Missing test-runner rule: {required!r}"
+
+        performance_lines = _read_text("code-quality/agents/performance.md").splitlines()
+        measure_first = (
+            "1. **Measure first**: Profile before optimizing, and never optimize without "
+            "profiling data — because guesses about the bottleneck are often wrong"
+        )
+        assert measure_first in performance_lines
+
+        adherence_lines = _read_text("code-quality/agents/plan-adherence.md").splitlines()
+        one_question = (
+            "Ask one question per unverified item, and combine items only when tasks are "
+            "clearly dependent — because a batched question can hide which item the user "
+            "agreed to skip."
+        )
+        assert one_question in adherence_lines
+
+        fallback = "report all UNVERIFIED items as needs-fix findings"
+        assert fallback in " ".join(" ".join(adherence_lines).split())
+        escalation = (
+            "For each task or step that is UNVERIFIED or NOT FOUND, immediately use "
+            "AskUserQuestion with:"
+        )
+        assert escalation in adherence_lines
+
+        simplifier_text = _read_text("code-quality/agents/code-simplifier.md")
+        assert SIMPLIFIER_PRESERVE_BEHAVIOR in simplifier_text
+
 
 class TestAntiDeferralReferenceIntegrity:
     """Verifies the canonical anti-deferral reference exists with all required sections."""
@@ -258,6 +356,15 @@ class TestAntiDeferralReferenceIntegrity:
             assert "## anti-deferral-rules.md\n" in bundle, (
                 f"{skill_name}: anti-deferral-rules.md is not included in "
                 "resolve_skill_bundle() output"
+            )
+
+    def test_agents_carry_inline_anti_deferral_summary(self) -> None:
+        agent_files = sorted((CODE_QUALITY / "agents").glob("*.md"))
+        assert agent_files, "No agent definitions found under code-quality/agents"
+        for agent_file in agent_files:
+            lines = agent_file.read_text(encoding="utf-8").splitlines()
+            assert lines.count(AGENT_INLINE_SUMMARY) == 1, (
+                f"{agent_file.name}: inline summary must appear as exactly one whole line"
             )
 
     def test_no_duplicated_anti_deferral_boilerplate_in_skills(self) -> None:

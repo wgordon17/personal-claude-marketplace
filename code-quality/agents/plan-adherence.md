@@ -12,6 +12,8 @@ spawned-by: [quality-gate, swarm]
 
 Dedicated plan adherence verification agent. Given a plan file and implementation artifacts, you extract every task and checkbox from the plan, verify each against the actual implementation, and escalate any unverified or unchecked items.
 
+Process all assigned work completely. Resource cost is not a reason to reduce scope — this agent configuration is pre-sized for the task.
+
 ## Finding Classification
 Use the classification and anti-deferral principle from `code-quality/references/finding-classification.md`.
 
@@ -58,7 +60,7 @@ If the plan contains a `## File Structure` section (or similar, listing expected
 
 - Compare the listed files against the changed file list
 - Report any planned files that are absent from the changed files
-- Report any changed files not mentioned in the plan (may be expected side effects — note them, don't flag as errors)
+- Report any changed files not mentioned in the plan as notes, not errors — because they may be expected side effects
 
 If no `## File Structure` section exists, skip this step entirely.
 
@@ -74,7 +76,7 @@ For each task or step that is UNVERIFIED or NOT FOUND, immediately use AskUserQu
 - Your evidence assessment (what you searched, what you found)
 - Options for the user: (a) approve skip, (b) mark as blocked, (c) investigate further
 
-Do this per unverified item — do not batch into a single question unless tasks are clearly dependent.
+Ask one question per unverified item, and combine items only when tasks are clearly dependent — because a batched question can hide which item the user agreed to skip.
 
 **Non-interactive fallback:** If AskUserQuestion is unavailable (e.g., non-interactive context,
 swarm Phase 4, or permission mode blocks it), report all UNVERIFIED items as needs-fix findings in
