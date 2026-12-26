@@ -1,7 +1,7 @@
 {
   "python": {
-    "command": "uvx",
-    "args": ["--from", "pyright", "pyright-langserver", "--stdio"],
+    "command": "pyright-langserver",
+    "args": ["--stdio"],
     "extensionToLanguage": {
       ".py": "python",
       ".pyi": "python"

@@ -1,15 +1,15 @@
 # vtsls-npx
 
-TypeScript/JavaScript language server (via npx - always latest).
+TypeScript/JavaScript language server (requires vtsls on PATH).
 
 ## Purpose
 
-Provides TypeScript and JavaScript Language Server Protocol (LSP) intelligence (`.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs`) for Claude Code using `@vtsls/language-server` executed on-demand via `npx`.
+Provides TypeScript and JavaScript Language Server Protocol (LSP) intelligence (`.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs`) for Claude Code using `@vtsls/language-server` installed as a global npm package.
 
 ## Prerequisites & Command
 
-- **Prerequisite:** [Node.js / npm](https://nodejs.org/) (`npx` on `PATH`)
-- **LSP Command (`.lsp.json`):** `npx -y @vtsls/language-server --stdio`
+- **Prerequisite:** `vtsls` on `PATH` (`npm install -g @vtsls/language-server`; update with `npm update -g`)
+- **LSP Command (`.lsp.json`):** `vtsls --stdio`
 
 ## Installation
 
@@ -20,6 +20,6 @@ claude plugin install vtsls-npx@personal-claude-marketplace
 ## Verification
 
 ```bash
-npx -y @vtsls/language-server --version
+vtsls --version
 ```
 

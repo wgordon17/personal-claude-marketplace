@@ -68,7 +68,7 @@ Need to find something in code?
 
 ## Language-Specific Notes
 
-### Python (pyright via uvx)
+### Python (pyright)
 
 - Best for type-aware navigation
 - Works with type hints, stubs, and PEP 484/526/604 annotations
@@ -81,7 +81,7 @@ Need to find something in code?
 - Resolves `TYPE_CHECKING` imports
 - Understands dataclasses, Pydantic models, etc.
 
-### TypeScript/JavaScript (vtsls via npx)
+### TypeScript/JavaScript (vtsls)
 
 - Excellent JSDoc support
 - Works across `.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs`
@@ -105,7 +105,7 @@ Need to find something in code?
 - Understands struct embedding
 - Works with Go modules
 
-### HTML/CSS (vscode-langservers via npx)
+### HTML/CSS (vscode-langservers-extracted)
 
 - Element and attribute completion
 - CSS selector navigation
@@ -207,8 +207,9 @@ All LSP operations require:
 
 2. **Verify prerequisites are installed:**
    ```bash
-   uvx --version          # For Python
-   npx --version          # For TypeScript/HTML
+   pyright --version      # For Python
+   vtsls --version        # For TypeScript/JavaScript
+   command -v vscode-html-language-server vscode-css-language-server  # For HTML/CSS
    gopls version          # For Go
    ```
 

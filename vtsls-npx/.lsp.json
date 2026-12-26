@@ -1,7 +1,7 @@
 {
   "typescript": {
-    "command": "npx",
-    "args": ["-y", "@vtsls/language-server", "--stdio"],
+    "command": "vtsls",
+    "args": ["--stdio"],
     "extensionToLanguage": {
       ".ts": "typescript",
       ".tsx": "typescriptreact",
