@@ -1,8 +1,8 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "vtsls-npx",
-  "version": "1.0.1",
-  "description": "TypeScript/JavaScript language server (via npx - always latest)",
+  "version": "1.1.0",
+  "description": "TypeScript/JavaScript language server (requires vtsls on PATH)",
   "author": {
     "name": "wgordon17"
   }

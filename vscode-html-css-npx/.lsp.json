@@ -1,7 +1,7 @@
 {
   "html": {
-    "command": "npx",
-    "args": ["-y", "--package=vscode-langservers-extracted", "vscode-html-language-server", "--stdio"],
+    "command": "/bin/sh",
+    "args": ["${CLAUDE_PLUGIN_ROOT}/launch.sh", "vscode-html-language-server", "--stdio"],
     "extensionToLanguage": {
       ".html": "html",
       ".htm": "html"
@@ -12,8 +12,8 @@
     "maxRestarts": 3
   },
   "css": {
-    "command": "npx",
-    "args": ["-y", "--package=vscode-langservers-extracted", "vscode-css-language-server", "--stdio"],
+    "command": "/bin/sh",
+    "args": ["${CLAUDE_PLUGIN_ROOT}/launch.sh", "vscode-css-language-server", "--stdio"],
     "extensionToLanguage": {
       ".css": "css",
       ".scss": "scss",

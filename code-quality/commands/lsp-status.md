@@ -32,23 +32,25 @@ jq '.enabledPlugins | to_entries | map(select(.value == true)) | map(.key) | map
 Check that required tools are installed:
 
 ```bash
-echo "=== Python LSP (pyright via uvx) ==="
-if command -v uvx &> /dev/null; then
-    echo "✓ uvx available: $(uvx --version 2>&1 | head -1)"
-    echo "  Testing pyright..."
-    uvx --from pyright pyright-langserver --version 2>&1 | head -1 || echo "  ⚠ pyright not cached yet (will download on first use)"
+echo "=== Python LSP (pyright) ==="
+if command -v pyright-langserver &> /dev/null && command -v node &> /dev/null; then
+    echo "✓ pyright-langserver available: $(command -v pyright-langserver)"
+elif command -v pyright-langserver &> /dev/null; then
+    echo "⚠ pyright-langserver installed, but node is missing: Pyright will try to download its own copy"
 else
-    echo "✗ uvx NOT installed - Python LSP unavailable"
-    echo "  Install with: brew install uv"
+    echo "✗ pyright NOT installed - Python LSP unavailable"
+    echo "  Install with: uv tool install pyright"
 fi
 
 echo ""
-echo "=== TypeScript/JS LSP (vtsls via npx) ==="
-if command -v npx &> /dev/null; then
-    echo "✓ npx available: $(npx --version)"
+echo "=== TypeScript/JS LSP (vtsls) ==="
+if ! command -v node &> /dev/null; then
+    echo "✗ node NOT installed - TypeScript LSP unavailable"
+elif command -v vtsls &> /dev/null; then
+    echo "✓ vtsls available: $(command -v vtsls)"
 else
-    echo "✗ npx NOT installed - TypeScript LSP unavailable"
-    echo "  Install Node.js to get npx"
+    echo "✗ vtsls NOT installed - TypeScript LSP unavailable"
+    echo "  Install with: npm install -g @vtsls/language-server"
 fi
 
 echo ""
@@ -61,11 +63,14 @@ else
 fi
 
 echo ""
-echo "=== HTML/CSS LSP (vscode-langservers via npx) ==="
-if command -v npx &> /dev/null; then
-    echo "✓ npx available (HTML/CSS LSP will work)"
+echo "=== HTML/CSS LSP (vscode-langservers-extracted) ==="
+if ! command -v node &> /dev/null; then
+    echo "✗ node NOT installed - HTML/CSS LSP unavailable"
+elif command -v vscode-html-language-server &> /dev/null && command -v vscode-css-language-server &> /dev/null; then
+    echo "✓ HTML and CSS language servers available"
 else
-    echo "✗ npx NOT installed - HTML/CSS LSP unavailable"
+    echo "✗ vscode-langservers-extracted NOT installed - HTML/CSS LSP unavailable"
+    echo "  Install with: npm install -g vscode-langservers-extracted"
 fi
 
 echo ""
@@ -77,6 +82,8 @@ else
     echo "  Install with: rustup component add rust-analyzer"
 fi
 ```
+
+A path inside the open project (for example `node_modules/.bin` or `.venv/bin`) does not count as installed: the Python, TypeScript and HTML/CSS plugins skip those locations, so report the server as missing and give the install command.
 
 ### Step 4: List LSP Plugin Configurations
 
@@ -117,8 +124,8 @@ Language Servers:
 ┌───────────────────┬─────────┬────────────────────────┐
 │ Language          │ Status  │ Server                 │
 ├───────────────────┼─────────┼────────────────────────┤
-│ Python            │ ✓/✗     │ pyright (via uvx)      │
-│ TypeScript/JS     │ ✓/✗     │ vtsls (via npx)        │
+│ Python            │ ✓/✗     │ pyright                │
+│ TypeScript/JS     │ ✓/✗     │ vtsls                  │
 │ Go                │ ✓/✗     │ gopls                  │
 │ Rust              │ ✓/✗     │ rust-analyzer (rustup) │
 │ HTML/CSS          │ ✓/✗     │ vscode-langservers     │
@@ -150,9 +157,9 @@ Available Operations:
 
 1. Check debug logs: `tail -f ~/.claude/debug/latest`
 2. Test server manually (see Step 3 commands)
-3. Clear caches if needed:
-   - pyright: `uv cache clean pyright`
-   - npx tools: `rm -rf ~/.npm/_npx`
+3. Update or reinstall if needed:
+   - pyright: `uv tool upgrade pyright`
+   - npm-installed servers: `npm update -g`
 
 ### Missing Plugins
 

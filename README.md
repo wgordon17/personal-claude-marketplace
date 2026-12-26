@@ -25,10 +25,10 @@ All 16 plugins also ship dual manifests: Claude Code manifests in `<plugin>/.cla
 
 | Plugin | Description | Execution | Docs |
 |--------|-------------|-----------|------|
-| pyright-uvx | Python language server (via uvx - always latest) | `uvx` (always latest) | [README](pyright-uvx/README.md) |
-| vtsls-npx | TypeScript/JavaScript language server (via npx - always latest) | `npx` (always latest) | [README](vtsls-npx/README.md) |
+| pyright-uvx | Python language server (requires pyright on PATH) | `pyright-langserver` | [README](pyright-uvx/README.md) |
+| vtsls-npx | TypeScript/JavaScript language server (requires vtsls on PATH) | `vtsls` | [README](vtsls-npx/README.md) |
 | gopls-go | Go language server (requires gopls on PATH) | system `gopls` | [README](gopls-go/README.md) |
-| vscode-html-css-npx | HTML/CSS language servers (via npx - always latest) | `npx` (always latest) | [README](vscode-html-css-npx/README.md) |
+| vscode-html-css-npx | HTML/CSS language servers (requires vscode-langservers-extracted on PATH) | `vscode-html-language-server`, `vscode-css-language-server` | [README](vscode-html-css-npx/README.md) |
 | rust-analyzer-rustup | Rust language server (requires rust-analyzer via rustup) | `rustup` (always latest) | [README](rust-analyzer-rustup/README.md) |
 
 ### Code Quality
@@ -231,8 +231,8 @@ claude plugin install rust-analyzer-rustup@personal-claude-marketplace
 
 ### For LSP Plugins
 
-- **uv**: Required by pyright-uvx (`uvx`)
-- **Node.js/npm**: For npx-based servers (vtsls-npx, vscode-html-css-npx)
+- **pyright**: `uv tool install pyright` (for pyright-uvx). It also needs Node.js, and downloads its own copy on first launch if `node` is missing
+- **Node.js/npm**: `npm install -g @vtsls/language-server vscode-langservers-extracted` (for vtsls-npx and vscode-html-css-npx)
 - **Go**: `brew install go` (for gopls)
 - **Rust/rustup**: `brew install rustup` (for rust-analyzer)
 
@@ -246,8 +246,9 @@ claude plugin install rust-analyzer-rustup@personal-claude-marketplace
 
 ```bash
 uv --version           # uv (required for all non-LSP plugins)
-uvx --version          # uvx (for pyright-uvx)
-npx --version          # npm (for npx-based LSP servers)
+command -v pyright-langserver  # pyright (for pyright-uvx)
+node --version         # Node.js (for pyright-uvx, vtsls-npx, vscode-html-css-npx)
+vtsls --version        # vtsls (for vtsls-npx)
 go version             # go (for gopls)
 rustup --version       # rustup (for rust-analyzer)
 git branchless --help  # git-branchless (for git-tools)
@@ -256,12 +257,12 @@ pre-commit --version   # pre-commit (for git-tools hooks)
 
 ## LSP Benefits
 
-These plugins use `uvx` and `npx` to run language servers on-demand:
+These plugins start language servers that are already installed and on `PATH`:
 
-- **Always up-to-date**: Gets latest version on each run
-- **No global pollution**: No `npm install -g` or `pip install --user`
-- **Reproducible**: Same command works everywhere
-- **Clean environment**: Tools cached locally, not installed globally
+- **Idle sessions can close**: launchers such as `uvx` and `npx`, when wrapped by a package-security proxy, stay running with an open port for as long as the server does, and T3 Code keeps a session loaded while anything in it is listening
+- **Fewer processes**: no launcher stays running beside each server
+- **Safer in untrusted repositories**: the Python, TypeScript and HTML/CSS plugins skip `PATH` entries that belong to the open project, so a repository can't supply the server that runs
+- **Deliberate updates**: versions change when you run `uv tool upgrade pyright` or `npm update -g`, not when a session starts
 
 ## Troubleshooting
 
@@ -272,21 +273,19 @@ These plugins use `uvx` and `npx` to run language servers on-demand:
 tail -f ~/.claude/debug/latest
 
 # Test servers manually
-uvx --from pyright pyright-langserver --version
-npx -y @vtsls/language-server --version
+command -v pyright-langserver
+vtsls --version
 gopls version
-npx -y vscode-langservers-extracted vscode-html-language-server --version
+command -v vscode-html-language-server
+command -v vscode-css-language-server
 rust-analyzer --version
 ```
 
-### Clear Caches
+### Update Language Servers
 
 ```bash
-# uvx cache
-uv cache clean
-
-# npx cache
-rm -rf ~/.npm/_npx
+uv tool upgrade pyright
+npm update -g
 ```
 
 ## Ecosystem & Dependencies
@@ -306,7 +305,7 @@ Plugins in this marketplace have external tool requirements and optional MCP ser
 | Tool | Required By | Purpose |
 |------|------------|---------|
 | [`uv`](https://docs.astral.sh/uv/) | **All Python/MCP plugins** | dev-guard and chai-bot hooks (`uv run`), code-quality (`capture-prompt.py` hook via `uv run --script`, `review-rules` CLI via `uv run --frozen`, `test-runner`, `uv-python`), git-tools (hook installation), fetchaller-mcp (`uvx --from git+`), standup (`standup-tool` CLI via `uv run`), feature-delivery (`uv run --script` for `featctl`), tech-radar (`uv run --script --locked --isolated`) |
-| [`uv`](https://docs.astral.sh/uv/) | pyright-uvx | Runs Pyright via `uvx` |
+| [`uv`](https://docs.astral.sh/uv/) | pyright-uvx | Installs Pyright (`uv tool install pyright`) |
 | [`gh`](https://cli.github.com/) | code-quality | PR metadata in `/pr-review`, auth checks in `review-rules doctor`, merged-fix verification in `review-rules merge-check`, and PR review thread ingest in `review-rules ingest github` |
 | [`gh`](https://cli.github.com/) | tech-radar | Read-only GitHub REST/GraphQL queries (`procs.gh`) for releases, advisories, repo metadata, and discovery |
 | [`git-branchless`](https://github.com/arxanas/git-branchless) | git-tools | `/git-history` skill, `/git-tools:review-commits` command |
@@ -314,7 +313,7 @@ Plugins in this marketplace have external tool requirements and optional MCP ser
 | [`pre-commit`](https://pre-commit.com/) | git-tools | Defense-in-depth git hook scripts |
 | [Chrome / Chromium](https://www.google.com/chrome/) | fetchaller-mcp | Dedicated logged-out browser (`BROWSER_EXECUTABLE_PATH`) for bot-protected site fallback |
 | [draw.io Desktop CLI](https://www.drawio.com/) | drawio (optional) | Optional PNG/SVG/PDF export from generated `.drawio` files |
-| [Node.js/npm](https://nodejs.org/) | vtsls-npx, vscode-html-css-npx | Runs LSP servers via `npx` |
+| [Node.js/npm](https://nodejs.org/) | pyright-uvx, vtsls-npx, vscode-html-css-npx | Runs the language servers, and installs the npm ones |
 | [Go](https://go.dev/) | gopls-go | Runs gopls language server |
 | [Rust/rustup](https://rustup.rs/) | rust-analyzer-rustup | Runs rust-analyzer |
 | T3 Code | feature-delivery | Multi-thread orchestration, schedules, pending requests, and inline tracker rendering |
@@ -370,7 +369,7 @@ Rows = plugins, columns = dependencies. **HARD** = breaks without it. **soft** =
 | **tech-radar** | -- | -- | -- | -- | -- | HARD | -- | -- | -- |
 | **LSP plugins** | -- | -- | -- | -- | -- | HARD* | -- | -- | -- |
 
-*pyright-uvx requires uv/uvx; other LSP plugins require npm/npx, Go, or Rust toolchains.
+*LSP plugins require their language server on `PATH`; see each plugin's README.
 
 ## License
 
