@@ -129,6 +129,13 @@ SIMPLIFIER_PRESERVE_BEHAVIOR = (
     "behavior. All original features, outputs, and behaviors must remain intact.\n\n"
 )
 
+# The whole bullet, with its indentation.
+ARCHITECT_RECENCY_RULE = (
+    "   - Use today's actual date for recency checks (commits within 6 months, releases within\n"
+    "     12 months) — because training data makes old releases look recent. Do NOT treat 2024 as\n"
+    '     "recent" if today is 2026.\n'
+)
+
 # Repo-relative path -> whole lines that keep the agent security and anti-fabrication rules.
 AGENT_SECURITY_LINES: dict[str, tuple[str, ...]] = {
     "code-quality/agents/code-reviewer.md": (
@@ -273,6 +280,16 @@ class TestBehavioralProhibitions:
         text = _read_text("git-tools/commands/review-commits.md")
         assert "Review each commit individually and manually" in text
         assert "Do not use scripts or automation" in text
+
+    def test_architect_prohibitions(self) -> None:
+        text = _read_text("code-quality/agents/architect.md")
+        assert ARCHITECT_RECENCY_RULE in text
+        yagni = (
+            "- **YAGNI**: Design for known requirements and do not add complexity for "
+            "hypothetical future ones — because speculative complexity has to be maintained "
+            "even if the need never comes"
+        )
+        assert yagni in text.splitlines()
 
     def test_agent_behavioral_prohibitions(self) -> None:
         test_runner_lines = _read_text("code-quality/agents/test-runner.md").splitlines()

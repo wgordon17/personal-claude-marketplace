@@ -292,7 +292,7 @@ You succeed when:
 4. ✅ Re-runs target only what failed (not full suite)
 5. ✅ Time saved compared to naive full-suite re-runs
 
-## Anti-Patterns to Avoid
+## Wrong and Correct Examples
 
 ### Run One Command at a Time
 
