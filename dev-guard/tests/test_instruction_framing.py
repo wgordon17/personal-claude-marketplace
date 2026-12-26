@@ -153,11 +153,6 @@ class TestTier1SecurityPreservation:
         assert "No fabricated user deferral" in text
         assert "PRs are standalone work" in text
 
-    def test_shared_feedback_start_work_prohibitions(self) -> None:
-        text = _read_text("dev-guard/references/shared-feedback.md")
-        assert 'Do not ask "want me to scope this?"' in text
-        assert "never pose blocking questions as prose" in text
-
     def test_review_rules_prompt_trust_boundaries(self) -> None:
         prompt_delimiters = (
             (
@@ -176,6 +171,16 @@ class TestTier1SecurityPreservation:
             )
             for marker in delimiters:
                 assert marker in text, f"Missing nonce delimiter {marker!r} in {rel_path}"
+
+
+class TestBehavioralProhibitions:
+    """Pins behavioral prohibitions that rewording must not drop."""
+
+    def test_shared_feedback_start_work_prohibitions(self) -> None:
+        text = _read_text("dev-guard/references/shared-feedback.md")
+        assert 'Do not ask "want me to scope this?"' in text
+        assert "No action deferral" in text
+        assert "never pose blocking questions as prose" in text
 
 
 class TestAntiDeferralReferenceIntegrity:

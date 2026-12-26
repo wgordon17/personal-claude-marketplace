@@ -2621,7 +2621,7 @@ class TestPmgBypassDeny:
     )
     def test_blocked(self, command, expected_rule):
         result = run_bash(command)
-        assert_guard(result, 2, f"[{expected_rule}]")
+        assert_guard(result, 2, f"[{expected_rule}] Blocked:")
         assert "SafeDep PMG" in result.stderr
 
     @pytest.mark.parametrize(
