@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "pyright-uvx",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "Python language server (requires pyright on PATH)",
   "author": {
     "name": "wgordon17"

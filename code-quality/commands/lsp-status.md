@@ -55,8 +55,11 @@ fi
 
 echo ""
 echo "=== Go LSP (gopls) ==="
-if command -v gopls &> /dev/null; then
-    echo "✓ gopls available: $(gopls version 2>&1 | head -1)"
+if ! command -v go &> /dev/null; then
+    echo "✗ go NOT installed - Go LSP unavailable"
+    echo "  Install from: https://go.dev/dl/"
+elif command -v gopls &> /dev/null; then
+    echo "✓ gopls available: $(command -v gopls) (go: $(command -v go))"
 else
     echo "✗ gopls NOT installed - Go LSP unavailable"
     echo "  Install with: go install golang.org/x/tools/gopls@latest"
@@ -83,7 +86,7 @@ else
 fi
 ```
 
-A path inside the open project (for example `node_modules/.bin` or `.venv/bin`) does not count as installed: the Python, TypeScript and HTML/CSS plugins skip those locations, so report the server as missing and give the install command.
+A path inside the open project (for example `node_modules/.bin` or `.venv/bin`) does not count as installed: the Python, TypeScript, Go and HTML/CSS plugins skip those locations, so report the server as missing and give the install command. The same applies to the `go` that `gopls` runs: if the `go` path shown is inside the project, run `type -a go`, and report Go as unavailable (✗) only when none of the listed paths is outside the project.
 
 ### Step 4: List LSP Plugin Configurations
 

@@ -6,9 +6,9 @@
 # A project's node_modules/.bin or .venv/bin can come first in PATH, and opening
 # an untrusted repository would then run its binary. This drops such entries
 # before looking up the server. The server inherits the same PATH, so its own
-# lookups (node, python) skip them too.
+# lookups (node, python, go) skip them too.
 #
-# pyright-uvx, vtsls-npx and vscode-html-css-npx each ship an identical copy,
+# Each language server plugin that uses this script ships an identical copy,
 # because plugins install separately.
 set -uf
 
