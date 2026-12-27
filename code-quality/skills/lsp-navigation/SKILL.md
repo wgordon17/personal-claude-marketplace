@@ -212,7 +212,8 @@ All LSP operations require:
    command -v vtsls                        # For TypeScript/JavaScript
    command -v vscode-html-language-server  # For HTML
    command -v vscode-css-language-server   # For CSS
-   gopls version          # For Go
+   command -v go                           # For Go
+   command -v gopls                        # For Go
    ```
 
 3. **Check debug logs:**
@@ -251,12 +252,12 @@ Pyright is installed as a `uv` tool, separate from any project environment:
 
 ## Available Language Servers
 
-Current configuration (installed from `personal-claude-marketplace`). Each server must be installed first; see the plugin's README. The Python, TypeScript and HTML/CSS plugins ignore copies inside the open project.
+Current configuration (installed from `personal-claude-marketplace`). Each server must be installed first; see the plugin's README. The Python, TypeScript, Go and HTML/CSS plugins ignore copies inside the open project.
 
 | Plugin | Language | Command |
 |--------|----------|---------|
 | pyright-uvx | Python | `pyright-langserver --stdio` |
 | vtsls-npx | TypeScript/JS | `vtsls --stdio` |
-| gopls-go | Go | `gopls serve` |
+| gopls-go | Go | `gopls` |
 | vscode-html-css-npx | HTML/CSS | `vscode-html-language-server --stdio`, `vscode-css-language-server --stdio` |
 
