@@ -21,7 +21,7 @@ HOOKS = Path(__file__).resolve().parent.parent / "hooks"
 SCRIPT = HOOKS / "tool-selection-guard.py"
 ASK_RULE = "kill-non-claude-process"
 BLOCK_RULE = "kill-target-unclear"
-SESSION = "11111111-2222-3333-4444-555555555555"
+SESSION = "1a2b3c4d-2222-3333-4444-5555aaaabbbb"
 OTHER_SESSION = "99999999-8888-7777-6666-555555555555"
 # Above every real PID on macOS and Linux, so the verdict never depends on the machine.
 GONE = "999999999"
@@ -121,7 +121,9 @@ class TestOwnership:
     def test_orphan_without_marker_asks(self, verdict, orphan):
         assert verdict(f"kill {orphan(None)}")[0] == "ask"
 
-    @pytest.mark.parametrize("marker", [SESSION + "0", SESSION[:-1], SESSION.upper() + "x", ""])
+    @pytest.mark.parametrize(
+        "marker", [SESSION + "0", SESSION[:-1], SESSION.upper(), " " + SESSION, ""]
+    )
     def test_only_an_exact_marker_counts(self, verdict, orphan, marker):
         assert verdict(f"kill {orphan(marker)}")[0] == "ask"
 
@@ -165,6 +167,15 @@ class TestOwnership:
         orphan(SESSION, args=(tag,))
         for command in (f"pkill -f {tag}", f'pkill -9 -f "{tag}"', f"pkill -f '{tag}'"):
             assert verdict(command)[0] == "silent", command
+
+    def test_shell_shorthand_in_a_pattern_finds_foreign_processes(self, verdict, orphan):
+        tag = f"kg-{uuid.uuid4().hex}"
+        orphan(OTHER_SESSION, args=(os.path.expanduser(f"~/{tag}/server"),))
+        for command in (
+            f"pkill -f ~/{tag}/server",
+            f"for n in {{no-such,{tag}}}; do pkill -f $n/server; done",
+        ):
+            assert verdict(command)[0] == "ask", command
 
     def test_pattern_matching_a_foreign_process_asks(self, verdict, orphan):
         tag = f"kg-{uuid.uuid4().hex}"
@@ -311,6 +322,39 @@ class TestReadingCommands:
             ("bash -euo pipefail -c 'kill 5'", [5]),
             ('env -S "kill 5"', [5]),
             ("kill() { :; }; kill 5", [5]),
+            ("NAME=${N//'\"'/}; kill 5", [5]),
+            ('y="${x//\'"\'/}"; kill 5', [5]),
+            ("y=${x%'}'}; kill 5", [5]),
+            ('y="${x:-it\'s}"; kill 5', [5]),
+            ('y="${x:-it\'s}"; z="${x#\'}\'}"; kill 5', [5]),
+            ("if [[ -d x ]] then\n true\nfi\nkill 5", [5]),
+            ("if [[ -d x ]] { kill 5 }", [5]),
+            ("if [[ $x == (#i)a(b|c) ]]; then kill 5; fi", [5]),
+            ("[[ $x =~ ^(a|b)$ ]] && kill 5 # kill 6", [5]),
+            ("(# kill 6\nkill 5)", [5]),
+            ("sudo -nu postgres kill 5", [5]),
+            ("sudo -iu postgres kill 5", [5]),
+            ("sudo --user root --group=wheel kill 5", [5]),
+            ("sudo -uroot kill 5", [5]),
+            ("$SUDO kill 5", [5]),
+            ("SUDO=$(command -v sudo); ${SUDO} -n kill 5", [5]),
+            ("su -c 'kill 5'", [5]),
+            ("su - bob -c 'kill 5'", [5]),
+            ("watch -n 1 'kill 5'", [5]),
+            ("flock -w 3 /x kill 5", [5]),
+            ("flock /x -c 'kill 5'", [5]),
+            ("rtk kill 5; rtk proxy kill 6", [5, 6]),
+            ("genv kill 5; gnohup gkill 6; gtimeout 1 kill 7", [5, 6, 7]),
+            ("fish --command 'kill 5'", [5]),
+            ("source /dev/stdin <<< 'kill 5'", [5]),
+            ("repeat 3 kill 5", [5]),
+            ("coproc W { kill 5; }", [5]),
+            ("parallel ::: 'kill 5' 'kill 6'", [5, 6]),
+            ("P=5; P=6 bash -c 'kill $P'", [5, 6]),
+            ("env P=6 bash -c 'kill $P'", [6]),
+            ("P=5; kill ${P:-}; kill ${P:?no pid}", [5, 5]),
+            (". ./x.env; P=5; kill $P", [5]),
+            ("kill {5,6}", [5, 6]),
             ("echo a\\;kill 5", []),
             ("echo '`kill 5`'", []),
             ("awk '/kill/ {print}' f | sort", []),
@@ -334,6 +378,19 @@ class TestReadingCommands:
             "kill ٥",
             "kill 5*",
             "pkill -Zf foo",
+            'NAME=web; . ./.env; pkill -f "$NAME"',
+            "NAME=web; source .env && pkill $NAME",
+            "NAME=web; export $(cat .env); pkill $NAME",
+            'NAME=web; eval "$(cat .env)"; pkill $NAME',
+            "pkill -f ~bob/server",
+            "pkill -f {a,b{c,d}}",
+            "pkill -f x{1..3}",
+            'pkill -f {a,"$b"}',
+            "pgrep x | parallel kill",
+            "parallel -j 4 kill ::: 5 6",
+            "bash <(echo 'kill 5')",
+            "pgrep x | xargs -0n1 kill",
+            "pgrep x | xargs -0I{} sh -c 'kill {}'",
         ],
     )
     def test_unclear(self, kg, command):
@@ -344,7 +401,14 @@ class TestReadingCommands:
         [
             ("pkill node", ("node",)),
             ("pkill -9 -f 'a b'", ("-f", "a b")),
-            ("pkill -xf foo -n", ("-x", "-f", "foo", "-n")),
+            ("pkill -xf foo -n", ("-x", "-f", "foo")),
+            ("pkill -no --newest foo", ("foo",)),
+            ("pkill --echo -$SIG foo", ("foo",)),
+            ("pkill -f ~/bin/server", ("-f", os.path.expanduser("~/bin/server"))),
+            ('APP=~/bin/x; pkill -f "$APP"', ("-f", os.path.expanduser("~/bin/x"))),
+            ('pkill -f "$HOME/x"', ("-f", os.path.expanduser("~/x"))),
+            ("pkill -f '~/x'", ("-f", "~/x")),
+            ("gpkill foo", ("foo",)),
             ("pkill -SIGTERM -P 5", ("-P", "5")),
             ("pkill -- -x", ("--", "-x")),
             ("pkill --signal HUP --full x", ("--full", "x")),
@@ -357,6 +421,21 @@ class TestReadingCommands:
     def test_killall_names_are_literal_and_cut_like_process_names(self, kg):
         (call,) = kg.find_kills("killall -9 node.js 'Google Chrome Helper'")
         assert [s[-1] for s in call.searches] == [r"node\.js", "Google Chrome H"]
+        # killall can hit the processes above it, which pgrep on macOS leaves out by default.
+        assert all(("-a" in s) == (sys.platform == "darwin") for s in call.searches)
+
+    def test_killall_ignoring_case(self, kg):
+        for option in ("-I", "--ignore-case"):
+            (call,) = kg.find_kills(f"killall {option} Node")
+            assert "-i" in call.searches[0]
+
+    def test_braces_make_several_searches(self, kg):
+        for command in (
+            "killall -9 {node,python3}",
+            "for n in {node,python3}; do pkill $n; done",
+            "for n in x{,y}; do pkill ${n}z; done",
+        ):
+            assert len({s[-1] for c in kg.find_kills(command) for s in c.searches}) == 2
 
 
 class TestKnownTargetsAsk:
@@ -610,6 +689,13 @@ class TestMustNotTouch:
             'for i in 1 2; do sleep 5 & PIDS="$PIDS $!"; done; kill $PIDS',
             "setsid sleep 5 & kill -- -$!",
             "kill $$",
+            "sleep 60 & PID=$!; sleep 1; kill $PID; unset PID",
+            'sleep 60 & P=$!; kill "${P:-}"',
+            "coproc sleep 5; kill $COPROC_PID",
+            "bash -n <<'EOF'\nkill 1\nEOF",
+            "sudo docker exec web kill 1",
+            "echo {kill,1}",
+            "ls ~/kill {a,b}",
             "pkill -P $$",
             "pkill -0 node",
             "pkill -f no-such-process-7c1f0a",
@@ -638,6 +724,29 @@ class TestRulesAndTrust:
     def test_custom_allow_rule_covers_only_what_it_matches(self, verdict):
         assert verdict(f"kill {GONE}; pkill -u nobody", rules=self.ALLOW)[0] == "ask"
         assert verdict("echo $p | xargs kill", rules=self.ALLOW)[0] == "block"
+
+    def test_custom_rule_respects_its_exception(self, verdict):
+        rules = [self.ALLOW[0] | {"exception": "-9"}]
+        assert verdict(f"kill {GONE}; kill -9 999999998", rules=rules)[0] == "ask"
+        assert verdict(f"kill {GONE} && kill -9 $(pgrep x)", rules=rules)[0] == "block"
+
+    def test_trusted_kill_approves_nothing_else(self, verdict, tmp_path):
+        env = os.environ | {"GUARD_DB_PATH": str(tmp_path / "guard.db")}
+        subprocess.run(
+            [sys.executable, str(SCRIPT), "--trust", "add", ASK_RULE, "--scope", "always"],
+            env=env,
+            check=True,
+            capture_output=True,
+        )
+        for command in (
+            f"find . -name x -exec rm -rf {{}} \\; -exec kill {GONE} \\;",
+            f"find . -exec kill {GONE} ';' -delete",
+            f"sudo kill {GONE}",
+            f"kill {GONE} > notes.txt",
+            f"kill {GONE} && rm -rf x",
+            f"kill {GONE} | tee x",
+        ):
+            assert verdict(command)[0] == "silent", command
 
     def test_trusted_rule_allows(self, verdict, tmp_path):
         assert verdict(f"kill {GONE}")[0] == "ask"
@@ -736,6 +845,8 @@ class TestCost:
             + "kill $b1; done",
             "eval " * 15_000 + "kill 1",
             "kill <<A " * 9_000 + "\n",
+            "true " + "| sh " * 24_000 + "| kill 5",
+            "kill 1 " + "{a," * 30_000,
         ],
         ids=[
             "many-kills",
@@ -749,6 +860,8 @@ class TestCost:
             "product",
             "eval-chain",
             "heredocs",
+            "long-pipeline",
+            "open-braces",
         ],
     )
     def test_hostile_input_is_quick_and_never_silent_by_crash(self, kg, command):

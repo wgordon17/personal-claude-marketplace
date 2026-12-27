@@ -410,16 +410,16 @@ The session ID doesn't count for `claude` and T3 processes, for helpers that sev
 - Programs started with a cleaned environment (`env -i`).
 - Programs started before `/clear`, or by the session that this one was forked from, because the session has another ID now.
 
-**How commands are read:** the guard follows quotes, variables, `for` loops, pipes, subshells, functions, `eval`, `trap`, `sh -c`, here-documents fed to a shell, `find -exec`, `xargs`, and wrappers such as `command`, `env`, `nohup`, `time`, `timeout`, `nice` and `sudo`. A variable counts with every value that the command gives it anywhere. Nothing in the command is run to find its value.
+**How commands are read:** the guard follows quotes, variables, `for` loops, pipes, subshells, functions, `eval`, `trap`, `sh -c`, here-documents fed to a shell, `find -exec`, `xargs`, `parallel`, `su -c`, `watch`, and wrappers such as `command`, `env`, `nohup`, `time`, `timeout`, `nice`, `flock` and `sudo`. A variable counts with every value that the command gives it anywhere, and as unknown if a sourced file may have changed it. `~` and `$HOME` are your home folder. Nothing in the command is run to find a value.
 
-**What it can't see:** a command's text shows only the kills that are written in it. These pass without a check:
+**What it can't see:** a command's text shows only the kills that are written in it. Everything else passes without a check, for example:
 - Kills inside another program or language, such as `os.kill` in Python, `process.kill` in Node, or `kill` in Perl.
 - Scripts, `make` targets and aliases that kill.
 - Tools that kill under another name, such as `fuser -k`, `npx kill-port`, `launchctl kill` or `docker kill`.
 - Commands for other machines and containers (`ssh host 'kill 1'`, `docker exec web kill 1`), which don't touch local processes.
-- Commands whose program comes from a variable set elsewhere (`$RUN kill 1`), or that are put together so that no `kill` appears in the text.
+- Commands whose program comes from a variable set elsewhere (`$RUN kill 1`, though `$SUDO kill 1` is understood), that run through a wrapper not named above, or that are put together so that no `kill` appears in the text.
 
-**Custom rules:** your own command rule that matches a kill command takes the place of this check. The ask can be trusted (`kill-non-claude-process`); the block (`kill-target-unclear`) can't. `GUARD_BYPASS=1` skips both.
+**Custom rules:** a command rule that matches a kill command, and whose exception doesn't, takes the place of this check. The ask can be trusted (`kill-non-claude-process`); the block (`kill-target-unclear`) can't. `GUARD_BYPASS=1` skips both.
 
 ## Trustable Rule Names
 

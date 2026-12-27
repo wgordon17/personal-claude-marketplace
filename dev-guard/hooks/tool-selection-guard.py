@@ -4044,7 +4044,7 @@ def _list_trust() -> list[dict[str, str]]:
 
 # ── Kill command guard ──
 
-_KILL_WORD_RE = re.compile(r"(?<!\w)[pg]?kill(?:all)?(?!\w)")
+_KILL_WORD_RE = re.compile(r"(?<!\w)(?:g?p|g)?kill(?:all)?(?!\w)")
 
 
 def _check_kills(command: str) -> set[str]:
@@ -4055,7 +4055,7 @@ def _check_kills(command: str) -> set[str]:
     """
     if not _KILL_WORD_RE.search(command):
         return set()
-    # A user's own rule that already spoke for a kill command takes its place.
+    # A command rule that already spoke for a kill command takes the place of this check.
     matched = {d.rule_name for d in _pending_decisions}
     rules = [rule for rule in RULES if rule.name in matched]
     try:
@@ -4064,7 +4064,10 @@ def _check_kills(command: str) -> set[str]:
         decisions = kill_guard.review(
             command,
             _session_id if isinstance(_session_id, str) else None,
-            skip=lambda text: any(rule.pattern.search(text) for rule in rules),
+            skip=lambda text: any(
+                rule.pattern.search(text) and not (rule.exception and rule.exception.search(text))
+                for rule in rules
+            ),
         )
     except Exception as e:  # a crash would let the command through unchecked
         _exit_with_decision(
@@ -5406,8 +5409,12 @@ def _handle_bash_command(command: str) -> NoReturn:
         _exit_cwd_scopes(subshell_closes, cwd_state)
 
     asked_kills = _check_kills(command)
-    # A plain kill command that was asked about is reviewed as a whole.
-    covered_subcmds += sum(s in asked_kills and not re.search(r"[$`<>]", s) for s in uncovered)
+    # A subcommand that is nothing but a kill that was asked about is reviewed as a whole.
+    # `find -exec kill` or `sudo kill` do more than that.
+    covered_subcmds += sum(
+        s in asked_kills and re.fullmatch(r"(?:p?kill|killall)\s[^$`<>]*", s) is not None
+        for s in uncovered
+    )
 
     all_subcmds_covered = bool(subcmds) and (covered_subcmds == len(subcmds))
     had_pending = bool(_pending_decisions)
