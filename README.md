@@ -261,7 +261,7 @@ These plugins start language servers that are already installed and on `PATH`:
 
 - **Idle sessions can close**: launchers such as `uvx` and `npx`, when wrapped by a package-security proxy, stay running with an open port for as long as the server does, and T3 Code keeps a session loaded while anything in it is listening
 - **Fewer processes**: no launcher stays running beside each server
-- **Safer in untrusted repositories**: the Python, TypeScript, Go and HTML/CSS plugins skip `PATH` entries that belong to the open project, so a repository can't supply the server that runs
+- **Safer in untrusted repositories**: the plugins skip `PATH` entries that belong to the open project, so those can't supply the server that runs (Rust projects can still run code in other ways; see the [plugin's README](rust-analyzer-rustup/README.md))
 - **Deliberate updates**: versions change when you run `uv tool upgrade pyright` or `npm update -g`, not when a session starts
 
 ## Troubleshooting

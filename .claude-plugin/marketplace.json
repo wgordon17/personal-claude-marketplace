@@ -11,7 +11,7 @@
   "plugins": [
     {
       "name": "pyright-uvx",
-      "version": "1.1.1",
+      "version": "1.1.2",
       "source": "./pyright-uvx",
       "description": "Python language server (requires pyright on PATH)",
       "category": "development",
@@ -22,7 +22,7 @@
     },
     {
       "name": "vtsls-npx",
-      "version": "1.1.1",
+      "version": "1.1.2",
       "source": "./vtsls-npx",
       "description": "TypeScript/JavaScript language server (requires vtsls on PATH)",
       "category": "development",
@@ -33,7 +33,7 @@
     },
     {
       "name": "gopls-go",
-      "version": "1.1.0",
+      "version": "1.1.1",
       "source": "./gopls-go",
       "description": "Go language server (requires gopls on PATH)",
       "category": "development",
@@ -44,7 +44,7 @@
     },
     {
       "name": "vscode-html-css-npx",
-      "version": "1.1.1",
+      "version": "1.1.2",
       "source": "./vscode-html-css-npx",
       "description": "HTML/CSS language servers (requires vscode-langservers-extracted on PATH)",
       "category": "development",
@@ -55,7 +55,7 @@
     },
     {
       "name": "rust-analyzer-rustup",
-      "version": "1.0.1",
+      "version": "1.1.0",
       "source": "./rust-analyzer-rustup",
       "description": "Rust language server (requires rust-analyzer via rustup)",
       "category": "development",
@@ -77,7 +77,7 @@
     },
     {
       "name": "code-quality",
-      "version": "3.39.11",
+      "version": "3.39.12",
       "source": "./code-quality",
       "description": "Code quality agents, development utilities, learned review rules (review-rules CLI, UserPromptSubmit prompt capture hook, local history and GitHub review thread ingest, and batch classifier), and orchestration skills: architecture, security, QA, performance, test execution, code review, code simplification, plan adherence, LSP navigation, uv-python, incremental planning (with issue tracking and PR boundary markers), roadmap lifecycle management, session management, deep-research (with Bridged mode), business-panel (multi-agent deliberation), file-audit, bug-investigation, unfuck, swarm, quality-gate, pr-review, plan-review, map-reduce, speculative, reflect, fix, index-repo, summarize, and test-plan",
       "category": "quality",
