@@ -1,7 +1,7 @@
 {
   "name": "vtsls-npx",
   "description": "TypeScript/JavaScript language server (requires vtsls on PATH)",
-  "version": "1.1.1",
+  "version": "1.1.2",
   "author": {
     "name": "wgordon17"
   }

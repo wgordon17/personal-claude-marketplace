@@ -78,15 +78,25 @@ fi
 
 echo ""
 echo "=== Rust LSP (rust-analyzer via rustup) ==="
-if command -v rust-analyzer &> /dev/null; then
-    echo "✓ rust-analyzer available: $(rust-analyzer --version 2>&1 | head -1)"
+# rust-analyzer finds cargo in Cargo's home, then $CARGO if set, then PATH,
+# but rustc through $RUSTC if set, then PATH, then Cargo's home.
+cargo_bin="${CARGO_HOME:-$HOME/.cargo}/bin"
+cargo=$(command -v "$cargo_bin/cargo" || command -v "${CARGO-cargo}")
+rustc=$(command -v "${RUSTC-rustc}" || { [ -z "${RUSTC+set}" ] && command -v "$cargo_bin/rustc"; })
+if [ -z "$cargo" ] || [ -z "$rustc" ]; then
+    echo "✗ cargo or rustc NOT installed - Rust LSP unavailable"
+    echo "  Install from: https://rustup.rs/"
+elif command -v rust-analyzer &> /dev/null; then
+    echo "✓ rust-analyzer available: $(command -v rust-analyzer) (cargo: $cargo, rustc: $rustc)"
 else
     echo "✗ rust-analyzer NOT installed - Rust LSP unavailable"
     echo "  Install with: rustup component add rust-analyzer"
 fi
 ```
 
-A path inside the open project (for example `node_modules/.bin` or `.venv/bin`) does not count as installed: the Python, TypeScript, Go and HTML/CSS plugins skip those locations, so report the server as missing and give the install command. The same applies to the `go` that `gopls` runs: if the `go` path shown is inside the project, run `type -a go`, and report Go as unavailable (✗) only when none of the listed paths is outside the project.
+A path inside the open project (for example `node_modules/.bin` or `.venv/bin`) does not count as installed: the plugins skip those locations, so report the server as missing and give the install command. The same applies to the `go` that `gopls` runs: if the `go` path shown is inside the project, run `type -a go`, and report Go as unavailable (✗) only when none of the listed paths is outside the project. Check the `cargo` and `rustc` that `rust-analyzer` runs the same way, but also look in `~/.cargo/bin`, which need not be in `PATH`. The plugin drops a `CARGO`, `RUSTC` or `CARGO_HOME` that points into the project, so if one does, unset it and run the Rust check again.
+
+rustup puts a `rust-analyzer` proxy in `~/.cargo/bin` even when the component is not installed. If the path shown is that proxy, run `~/.cargo/bin/rustup which rust-analyzer`; if it fails, report Rust as unavailable (✗) and give the `rustup component add` command.
 
 ### Step 4: List LSP Plugin Configurations
 

@@ -43,11 +43,11 @@ roadmap (several plans) ──► swarm ──► pr-review ──► fix ──
 
 | Plugin | Version | Description |
 |---|---|---|
-| pyright-uvx | 1.1.1 | Python language server (requires pyright on PATH) |
-| vtsls-npx | 1.1.1 | TypeScript/JavaScript language server (requires vtsls on PATH) |
-| gopls-go | 1.1.0 | Go language server (requires gopls on PATH) |
-| vscode-html-css-npx | 1.1.1 | HTML/CSS language servers (requires vscode-langservers-extracted on PATH) |
-| rust-analyzer-rustup | 1.0.1 | Rust language server (requires rust-analyzer via rustup) |
+| pyright-uvx | 1.1.2 | Python language server (requires pyright on PATH) |
+| vtsls-npx | 1.1.2 | TypeScript/JavaScript language server (requires vtsls on PATH) |
+| gopls-go | 1.1.1 | Go language server (requires gopls on PATH) |
+| vscode-html-css-npx | 1.1.2 | HTML/CSS language servers (requires vscode-langservers-extracted on PATH) |
+| rust-analyzer-rustup | 1.1.0 | Rust language server (requires rust-analyzer via rustup) |
 
 ### dev-guard (v1.74.5)
 
@@ -81,7 +81,7 @@ Development environment policy enforcement: tool selection guard, commit validat
 | `references/token-efficiency.LICENSE` | token-efficiency.md |
 | `references/token-efficiency.md` | hooks.json, inject-reference.sh |
 
-### code-quality (v3.39.11)
+### code-quality (v3.39.12)
 
 Code quality agents, development utilities, learned review rules (review-rules CLI, UserPromptSubmit prompt capture hook, local history and GitHub review…
 
