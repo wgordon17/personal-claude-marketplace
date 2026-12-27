@@ -1,0 +1,1406 @@
+"""Kill command review for tool-selection-guard.py.
+
+`find_kills` reads a shell command, without running any of it, and lists every
+kill/pkill/killall in it with the targets it can be sure of. `review` turns that into
+decisions: nothing to say when all targets belong to this session, "ask" when a known
+target doesn't, "block" when the command doesn't show what it would kill.
+
+Imported only for commands that contain a kill word.
+"""
+
+import ctypes
+import itertools
+import os
+import re
+import signal
+import subprocess
+import sys
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, field
+from typing import NamedTuple
+
+ASK_RULE = "kill-non-claude-process"
+BLOCK_RULE = "kill-target-unclear"
+
+SESSION_MARKER = b"CLAUDE_CODE_SESSION_ID="
+KILL_WORD_RE = re.compile(r"(?<!\w)[pg]?kill(?:all)?(?!\w)")
+
+_MAX_TARGETS = 50
+_PROCESS_TIMEOUT_SEC = 5
+
+# Stand-ins inside word values. None of them can occur in a real command line.
+_UNKNOWN = "\x00"  # text the command doesn't show
+_OWN = "\x01"  # PID of something this command starts: $!, $$, $(jobs -p)
+_SPLIT = "\x02"  # word boundary from an unquoted expansion
+
+# Limits on work per command; anything beyond them counts as unknown.
+_MAX_VALUES = 1000
+_MAX_VALUE_LEN = 10_000
+_MAX_BUDGET = 200_000
+_MAX_ROUNDS = 6
+_MAX_DEPTH = 40
+
+
+# ── Reading the command ──
+
+
+@dataclass
+class KillCall:
+    """One kill/pkill/killall and what is known about its targets."""
+
+    text: str
+    pids: list[int] = field(default_factory=list)
+    groups: list[int] = field(default_factory=list)
+    searches: list[tuple[str, ...]] = field(default_factory=list)  # pgrep arguments
+    filtered: bool = False  # selects by user, group, session or terminal
+    everyone: bool = False  # kill -1
+    unclear: bool = False
+
+
+class _Part(NamedTuple):
+    kind: str  # "text", "var", "background", "own" or "unknown"
+    value: str = ""
+    quoted: bool = False
+
+
+class _Word(NamedTuple):
+    parts: tuple[_Part, ...]
+    raw: str
+
+
+@dataclass
+class _Heredoc:
+    delimiter: str = ""
+    strip_tabs: bool = False
+    literal: bool = False
+    body: str | None = None
+
+
+@dataclass
+class _Command:
+    start: int = -1
+    words: list[_Word] = field(default_factory=list)
+    assigns: list[_Word] = field(default_factory=list)
+    heredocs: list[_Heredoc] = field(default_factory=list)
+    text: str = ""
+    upstream: str = ""  # text of the earlier stages of its pipeline
+    upstream_docs: list[_Heredoc] = field(default_factory=list)
+
+    def is_fed_a_kill(self) -> bool:
+        """True if an earlier pipeline stage mentions a kill."""
+        texts = [self.upstream, *(d.body or "" for d in self.upstream_docs)]
+        return any(KILL_WORD_RE.search(t) for t in texts)
+
+
+_KILL_TOOLS = frozenset({"kill", "gkill", "pkill", "gpkill", "killall"})
+_SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ksh", "fish"})
+_AWKS = frozenset({"awk", "gawk", "mawk", "nawk"})
+_DECLARES = frozenset({"export", "declare", "typeset", "local", "readonly", "integer"})
+_SETS_VARIABLES = frozenset(
+    {"read", "mapfile", "readarray", "getopts", "printf", "let", "unset", "vared", "wait"}
+)
+# Programs that run the command after them, with their options that take an argument.
+_WRAPPERS: dict[str, frozenset[str]] = {
+    "arch": frozenset({"-e", "-d"}),
+    "builtin": frozenset(),
+    "caffeinate": frozenset({"-t", "-w"}),
+    "command": frozenset(),
+    "doas": frozenset({"-C", "-u"}),
+    "env": frozenset({"-u", "-C", "-P", "--unset", "--chdir"}),
+    "exec": frozenset({"-a"}),
+    "gtimeout": frozenset({"-s", "-k", "--signal", "--kill-after"}),
+    "ionice": frozenset({"-c", "-n", "--class", "--classdata"}),
+    "nice": frozenset({"-n", "--adjustment"}),
+    "nocorrect": frozenset(),
+    "noglob": frozenset(),
+    "nohup": frozenset(),
+    "setsid": frozenset(),
+    "stdbuf": frozenset({"-i", "-o", "-e"}),
+    "sudo": frozenset({"-u", "-g", "-C", "-D", "-h", "-p", "-R", "-r", "-T", "-t", "-U"}),
+    "time": frozenset({"-f", "-o"}),
+    "timeout": frozenset({"-s", "-k", "--signal", "--kill-after"}),
+}
+_XARGS_VALUE_OPTIONS = frozenset(
+    {"-a", "-d", "-E", "-I", "-J", "-L", "-n", "-P", "-R", "-S", "-s"}
+    | {"--arg-file", "--delimiter", "--max-args", "--max-procs", "--max-chars"}
+    | {"--process-slot-var"}
+)
+_KEYWORDS = frozenset(
+    {"if", "then", "elif", "else", "fi", "while", "until", "do", "done", "{", "}", "!"}
+)
+_INTERESTING = (
+    _KILL_TOOLS | _SHELLS | _AWKS | _SETS_VARIABLES | _WRAPPERS.keys() | {"eval", "trap"}
+) | {"xargs", "gxargs", "find", "gfind"}
+
+_NAME_RE = re.compile(r"[A-Za-z_]\w*")
+_ASSIGN_RE = re.compile(r"([A-Za-z_]\w*)(?:\[[^\]]*\])?(\+?)=")
+_PLAIN_RE = re.compile(r"[^\s;&|()<>\\'\"$`]+")
+_DQ_PLAIN_RE = re.compile(r"[^\\\"$`]+")
+_BRACE_VAR_RE = re.compile(r"\$\{(?:([A-Za-z_]\w*)(?:\[[^\]$`]*\])?|([!$]))\}")
+_BRACE_SETS_RE = re.compile(r"\$\{([A-Za-z_]\w*):?=")
+_ARITH_SETS_RE = re.compile(
+    r"([A-Za-z_]\w*)(?:\[[^\]]*\])?\s*(?:(?:[-+*/%&|^]|<<|>>)?=(?!=)|\+\+|--)"
+    r"|(?:\+\+|--)\s*([A-Za-z_]\w*)"
+)
+_OPERATOR_RE = re.compile(r";;&|;[;&|]|&&|\|\||\|&|[;&|]")
+_EMPTY_PARENS_RE = re.compile(r"\([ \t]*\)")
+_EXPANSION_RE = re.compile(r"[\\$`]")
+_ANSI_QUOTED_RE = re.compile(r"(?:[^'\\]|\\.)*", re.DOTALL)
+_BACKTICK_RE = re.compile(r"(?:[^`\\]|\\.)*", re.DOTALL)
+_REDIRECT_RE = re.compile(r"&>>?|<<<|<<-?|<>|<&|>>|>&|>\||<|>")
+_OWN_JOBS_RE = re.compile(r"\s*jobs\s+(?:-[rs]\s+)?-p[rs]?\s*")
+_AWK_KILL_RE = re.compile(
+    r"system\s*\([^)]*\b[pg]?kill(?:all)?\b"
+    r"|\bkill(?:all)?\b.*\|\s*&?\s*\"[^\"]*sh\b",
+    re.DOTALL,
+)
+
+_Values = dict[str, set[str]]
+
+
+class _TooComplexError(Exception):
+    """The command needs more work to read than any sensible command does."""
+
+
+class _Scan:
+    """What one reading of the whole command found; shared by all nested readers.
+
+    Variables are followed without regard to order: a variable may hold any value the
+    command assigns to it anywhere, so loops, branches, traps and functions need no
+    special treatment. `known` is the result of the reading before this one.
+    """
+
+    def __init__(self, known: _Values, unstable: set[str], runs_background: bool) -> None:
+        self.known = known
+        self.unstable = unstable
+        self.runs_background = runs_background
+        self.assigned: _Values = {}
+        self.calls: dict[tuple[int, int], KillCall] = {}
+        self.has_background = False
+        self.readers = 0
+        self.budget = _MAX_BUDGET
+
+    def assign(self, name: str, values: Iterable[str]) -> None:
+        held = self.assigned.setdefault(name, set())
+        held.update(v if len(v) <= _MAX_VALUE_LEN else _UNKNOWN for v in values)
+        if len(held) > _MAX_VALUES:
+            self.assigned[name] = {_UNKNOWN}
+
+    def lookup(self, name: str) -> list[str]:
+        if name in self.unstable:
+            return [_UNKNOWN]
+        return sorted(self.known.get(name, ())) or [_UNKNOWN]
+
+    def spend(self, amount: int) -> None:
+        self.budget -= amount
+        if self.budget < 0:
+            raise _TooComplexError
+
+
+class _Reader:
+    """Reads one piece of shell text: the command itself, or the text of an eval, trap,
+    `sh -c`, backtick or here-document inside it."""
+
+    def __init__(self, text: str, scan: _Scan, depth: int = 0) -> None:
+        self.s = text
+        self.n = len(text)
+        self.i = 0
+        self.scan = scan
+        self.depth = depth
+        self.pending: list[_Heredoc] = []
+        self.deferred: list[_Command] = []
+        self.id = scan.readers
+        scan.readers += 1
+
+    # Commands
+
+    def read_all(self) -> None:
+        while self.i < self.n:
+            self.commands("")
+        self.read_heredoc_bodies()
+
+    def commands(self, closer: str) -> None:
+        """Read commands up to and including `closer` (")" or nothing)."""
+        s, n = self.s, self.n
+        self.depth += 1
+        if self.depth > _MAX_DEPTH:
+            raise _TooComplexError
+        cmd = _Command()
+        stage_start = self.i  # where the current pipeline starts
+        stage_docs: list[_Heredoc] = []
+        case_depth = 0
+        in_pattern = False
+
+        def finish(end: int, *, piped: bool = False) -> None:
+            nonlocal cmd, stage_start
+            if cmd.start >= 0 or cmd.assigns:
+                cmd.text = s[max(cmd.start, 0) : end].strip()
+                cmd.upstream = s[stage_start : max(cmd.start, stage_start)]
+                cmd.upstream_docs = list(stage_docs)
+                stage_docs.extend(cmd.heredocs)
+                if self.pending:
+                    self.deferred.append(cmd)
+                else:
+                    self.run(cmd)
+            cmd = _Command()
+            if not piped:
+                stage_start = self.i
+                stage_docs.clear()
+
+        while self.i < n:
+            c = s[self.i]
+            if c in " \t\r":
+                self.i += 1
+                continue
+            if c == "\\" and s.startswith("\\\n", self.i):
+                self.i += 2
+                continue
+            if c == "#":
+                end = s.find("\n", self.i)
+                self.i = n if end < 0 else end
+                continue
+            if in_pattern:
+                if c == "\n" and self.pending:
+                    self.i += 1
+                    self.read_heredoc_bodies(closer)
+                    continue
+                in_pattern, case_depth = self.case_pattern(case_depth)
+                stage_start = self.i
+                continue
+            if cmd.words and cmd.words[0].raw == "[[" and cmd.words[-1].raw != "]]":
+                if c in "\n;&|()<>":
+                    self.i += 1
+                    continue
+            elif c == "\n":
+                end = self.i
+                self.i += 1
+                if self.pending:
+                    self.read_heredoc_bodies(closer)
+                finish(end)
+                continue
+            elif c in ";&|" and not s.startswith("&>", self.i):
+                end = self.i
+                op = _OPERATOR_RE.match(s, end)
+                assert op is not None
+                self.i = op.end()
+                if op[0] == "&":
+                    self.scan.has_background = True
+                finish(end, piped=op[0] in ("|", "|&"))
+                in_pattern = len(op[0]) > 1 and op[0][0] == ";" and case_depth > 0
+                continue
+            elif c == "(":
+                empty = _EMPTY_PARENS_RE.match(s, self.i)
+                if empty and cmd.words:
+                    self.i = empty.end()  # `name ()` starts a function
+                    cmd = _Command()
+                else:
+                    self.open_paren(cmd)
+                continue
+            elif c == ")":
+                end = self.i
+                self.i += 1
+                finish(end)
+                if closer:
+                    self.depth -= 1
+                    return
+                continue
+            elif c in "<>&" and s[self.i : self.i + 2] not in ("<(", ">("):
+                self.redirect(cmd)
+                continue
+
+            start = self.i
+            word = self.word()
+            if word.raw.isdigit() and self.i < n and s[self.i] in "<>":
+                self.redirect(cmd)
+                continue
+            assign = _ASSIGN_RE.match(word.raw)
+            if assign and assign.end() == len(word.raw) and s.startswith("(", self.i):
+                self.array(assign[1])
+                continue
+            if cmd.words:
+                cmd.words.append(word)
+                continue
+            if assign:
+                cmd.assigns.append(word)
+                continue
+            if word.raw in _KEYWORDS:
+                continue
+            if word.raw == "time":
+                self.skip_blanks()
+                if re.match(r"-p\s", s[self.i : self.i + 3]):
+                    self.i += 2
+                    continue
+                if not s.startswith("-", self.i):
+                    continue
+            if word.raw == "coproc":
+                self.scan.has_background = True
+                continue
+            if word.raw == "esac":
+                case_depth = max(0, case_depth - 1)
+                continue
+            if word.raw == "case":
+                self.skip_blanks(newlines=True)
+                self.optional_word()
+                self.skip_blanks(newlines=True)
+                self.optional_word()  # in
+                case_depth += 1
+                in_pattern = True
+                continue
+            if word.raw in ("for", "select"):
+                self.for_header()
+                continue
+            if word.raw == "function":
+                self.skip_blanks()
+                self.optional_word()
+                self.skip_blanks()
+                if s.startswith("()", self.i):
+                    self.i += 2
+                continue
+            cmd.start = start
+            cmd.words.append(word)
+
+        if self.pending:
+            self.read_heredoc_bodies(closer)
+        finish(n)
+        self.depth -= 1
+
+    def open_paren(self, cmd: _Command) -> None:
+        """Read `( … )`, or `(( … ))` where a command starts."""
+        if not cmd.words and self.s.startswith("((", self.i):
+            end = self.arithmetic_end(self.i + 2)
+            if end >= 0:
+                self.arithmetic(self.i + 2, end)
+                return
+        self.i += 1
+        self.commands(")")
+
+    def case_pattern(self, case_depth: int) -> tuple[bool, int]:
+        """Skip one piece of a case pattern. Returns (still in a pattern, case depth)."""
+        c = self.s[self.i]
+        if c == ")":
+            self.i += 1
+            return False, case_depth
+        if c in "\n(|;&<>":
+            self.i += 1
+            return True, case_depth
+        if self.word().raw == "esac":
+            return False, case_depth - 1
+        return True, case_depth
+
+    def for_header(self) -> None:
+        """Read `NAME in words`, `NAME (words)` or `((…))` after for/select."""
+        self.skip_blanks()
+        if self.s.startswith("((", self.i):
+            end = self.arithmetic_end(self.i + 2)
+            if end >= 0:
+                self.arithmetic(self.i + 2, end)
+                return
+        names: list[str] = []
+        while self.i < self.n and _NAME_RE.match(self.s, self.i):
+            start = self.i
+            raw = self.word().raw
+            self.skip_blanks(newlines=True)
+            if raw == "in" and names:
+                values = [v for w in self.words_until(";\n&|)") for v in self.fields(w)]
+                break
+            if raw == "do":
+                self.i = start
+                values = [_UNKNOWN]
+                break
+            names.append(raw)
+        else:
+            if names and self.s.startswith("(", self.i):
+                self.i += 1
+                values = [v for w in self.words_until(")") for v in self.fields(w)]
+                self.i += 1
+            else:
+                values = [_UNKNOWN]
+        for name in names:
+            self.scan.assign(name, values)
+
+    def words_until(self, stops: str) -> list[_Word]:
+        words: list[_Word] = []
+        while self.i < self.n and self.s[self.i] not in stops:
+            c = self.s[self.i]
+            if c == "#":
+                end = self.s.find("\n", self.i)
+                self.i = self.n if end < 0 else end
+            elif c in " \t\r\n" or self.s.startswith("\\\n", self.i):
+                self.i += 2 if c == "\\" else 1
+            elif c in ";&|()<>" and self.s[self.i : self.i + 2] not in ("<(", ">("):
+                self.i += 1
+            else:
+                words.append(self.word())
+        return words
+
+    def array(self, name: str) -> None:
+        self.i += 1
+        for word in self.words_until(")"):
+            self.scan.assign(name, self.fields(word))
+        self.i += 1
+        self.scan.assign(name, ())
+
+    def skip_blanks(self, *, newlines: bool = False) -> None:
+        blanks = " \t\r\n" if newlines else " \t\r"
+        while self.i < self.n and (self.s[self.i] in blanks or self.s.startswith("\\\n", self.i)):
+            self.i += 2 if self.s[self.i] == "\\" else 1
+
+    def optional_word(self) -> _Word | None:
+        if self.i < self.n and (
+            self.s[self.i] not in "\n;&|()<>" or self.s[self.i : self.i + 2] in ("<(", ">(")
+        ):
+            return self.word()
+        return None
+
+    # Redirections and here-documents
+
+    def redirect(self, cmd: _Command) -> None:
+        op = _REDIRECT_RE.match(self.s, self.i)
+        if op is None:
+            self.i += 1
+            return
+        self.i = op.end()
+        self.skip_blanks()
+        word = self.optional_word()
+        if word is None:
+            return
+        if op[0] in ("<<", "<<-"):
+            doc = _Heredoc(
+                delimiter=re.sub(r"\\(.)|['\"]", r"\1", word.raw),
+                strip_tabs=op[0] == "<<-",
+                literal=bool(re.search(r"['\"\\]", word.raw)),
+            )
+            self.pending.append(doc)
+            cmd.heredocs.append(doc)
+        elif op[0] == "<<<":
+            body = "\n".join(self.joined(word))
+            cmd.heredocs.append(_Heredoc(body=body))
+
+    def read_heredoc_bodies(self, closer: str = "") -> None:
+        """Read the bodies that start here, then run the commands that waited for them."""
+        docs, self.pending = self.pending, []
+        for doc in docs:
+            lines: list[str] = []
+            while self.i < self.n:
+                end = self.s.find("\n", self.i)
+                end = self.n if end < 0 else end
+                line = self.s[self.i : end].rstrip("\r")
+                if doc.strip_tabs:
+                    line = line.lstrip("\t")
+                if line == doc.delimiter:
+                    self.i = min(end + 1, self.n)
+                    break
+                if closer and re.match(re.escape(doc.delimiter) + r"[ \t]*\)", line):
+                    self.i = self.s.index(")", self.i)
+                    break
+                lines.append(line)
+                self.i = min(end + 1, self.n)
+            doc.body = "\n".join(lines)
+            if not doc.literal:
+                self.nested_reader(doc.body).expansions_only()
+        waiting, self.deferred = self.deferred, []
+        for cmd in waiting:
+            self.run(cmd)
+
+    def expansions_only(self) -> None:
+        """Read text in which only `$…` and backticks mean something."""
+        while self.i < self.n:
+            special = _EXPANSION_RE.search(self.s, self.i)
+            if special is None:
+                return
+            self.i = special.start()
+            c = self.s[self.i]
+            if c == "\\":
+                self.i += 2
+            elif c == "$":
+                self.dollar(quoted=True)
+            else:
+                self.backtick()
+
+    # Words
+
+    def word(self) -> _Word:
+        """Read one word; the caller made sure that one starts here."""
+        s, start = self.s, self.i
+        parts: list[_Part] = []
+        while self.i < self.n:
+            c = s[self.i]
+            if c in "<>" and s.startswith("(", self.i + 1):
+                self.i += 2
+                self.commands(")")
+                parts.append(_Part("unknown"))
+                continue
+            if c in " \t\r\n;&|()<>":
+                break
+            plain = _PLAIN_RE.match(s, self.i)
+            if plain:
+                parts.append(_Part("text", plain[0]))
+                self.i = plain.end()
+            elif c == "\\":
+                if s.startswith("\\\n", self.i):
+                    self.i += 2
+                    continue
+                parts.append(_Part("text", s[self.i + 1 : self.i + 2], quoted=True))
+                self.i += 2
+            elif c == "'":
+                end = s.find("'", self.i + 1)
+                end = self.n if end < 0 else end
+                parts.append(_Part("text", s[self.i + 1 : end], quoted=True))
+                self.i = end + 1
+            elif c == '"':
+                parts.extend(self.double_quoted())
+            elif c == "$":
+                parts.extend(self.dollar(quoted=False))
+            else:
+                parts.append(self.backtick())
+        self.i = min(self.i, self.n)
+        return _Word(tuple(parts), s[start : self.i])
+
+    def double_quoted(self) -> list[_Part]:
+        s = self.s
+        self.i += 1
+        parts = [_Part("text", "", quoted=True)]
+        while self.i < self.n:
+            c = s[self.i]
+            plain = _DQ_PLAIN_RE.match(s, self.i)
+            if plain:
+                parts.append(_Part("text", plain[0], quoted=True))
+                self.i = plain.end()
+            elif c == '"':
+                self.i += 1
+                break
+            elif c == "\\":
+                escaped = s[self.i + 1 : self.i + 2]
+                text = "" if escaped == "\n" else escaped
+                if escaped not in ("$", "`", '"', "\\", "\n"):
+                    text = "\\" + escaped
+                parts.append(_Part("text", text, quoted=True))
+                self.i += 2
+            elif c == "$":
+                parts.extend(self.dollar(quoted=True))
+            else:
+                parts.append(self.backtick())
+        return parts
+
+    def dollar(self, *, quoted: bool) -> list[_Part]:
+        s, i = self.s, self.i
+        follow = s[i + 1 : i + 2]
+        if follow == "(":
+            if s.startswith("((", i + 1):
+                end = self.arithmetic_end(i + 3)
+                if end >= 0:
+                    self.arithmetic(i + 3, end)
+                    return [_Part("unknown")]
+            self.i = i + 2
+            self.commands(")")
+            own = _OWN_JOBS_RE.fullmatch(s[i + 2 : self.i - 1])
+            return [_Part("own" if own else "unknown")]
+        if follow == "{":
+            simple = _BRACE_VAR_RE.match(s, i)
+            if simple:
+                self.i = simple.end()
+                if simple[2]:
+                    return [_Part("background" if simple[2] == "!" else "own")]
+                return [_Part("var", simple[1], quoted)]
+            sets = _BRACE_SETS_RE.match(s, i)
+            if sets:
+                self.scan.assign(sets[1], (_UNKNOWN,))
+            self.i = i + 2
+            self.braces()
+            return [_Part("unknown")]
+        name = _NAME_RE.match(s, i + 1)
+        if name:
+            self.i = name.end()
+            return [_Part("var", name[0], quoted)]
+        if follow == "!":
+            self.i = i + 2
+            return [_Part("background")]
+        if follow == "$":
+            self.i = i + 2
+            return [_Part("own")]
+        if follow and follow in "0123456789@*#?-":
+            self.i = i + 2
+            return [_Part("unknown")]
+        if follow == "'" and not quoted:
+            end = _ANSI_QUOTED_RE.match(s, i + 2)
+            assert end is not None
+            self.i = end.end() + 1
+            kind = "unknown" if "\\" in end[0] else "text"
+            return [_Part(kind, end[0], quoted=True)]
+        self.i = i + 1
+        if follow == '"' and not quoted:
+            return self.double_quoted()
+        return [_Part("text", "$", quoted=True)]
+
+    def braces(self) -> None:
+        """Skip the rest of `${…}`, reading the substitutions inside."""
+        self.depth += 1
+        if self.depth > _MAX_DEPTH:
+            raise _TooComplexError
+        while self.i < self.n:
+            c = self.s[self.i]
+            if c == "}":
+                self.i += 1
+                break
+            if c == "\\":
+                self.i += 2
+            elif c == "$":
+                self.dollar(quoted=True)
+            elif c == "`":
+                self.backtick()
+            elif c == '"':
+                self.double_quoted()
+            else:
+                self.i += 1
+        self.depth -= 1
+
+    def backtick(self) -> _Part:
+        body = _BACKTICK_RE.match(self.s, self.i + 1)
+        assert body is not None
+        self.i = min(body.end() + 1, self.n)
+        text = re.sub(r"\\([\\`$])", r"\1", body[0])
+        self.nested(text)
+        return _Part("own" if _OWN_JOBS_RE.fullmatch(text) else "unknown")
+
+    def arithmetic_end(self, start: int) -> int:
+        """Index of the `))` that closes arithmetic opened just before `start`, or -1."""
+        level = 0
+        for i in range(start, min(self.n - 1, start + 500)):
+            c = self.s[i]
+            if c == "(":
+                level += 1
+            elif c == ")":
+                if level == 0:
+                    return i if self.s[i + 1] == ")" else -1
+                level -= 1
+        return -1
+
+    def arithmetic(self, start: int, end: int) -> None:
+        text = self.s[start:end]
+        for m in _ARITH_SETS_RE.finditer(text):
+            self.scan.assign(m[1] or m[2], (_UNKNOWN,))
+        self.nested_reader(text).expansions_only()
+        self.i = end + 2
+
+    # Values
+
+    def expand(self, word: _Word, *, split: bool) -> list[str]:
+        """Every text the word can stand for."""
+        values = [""]
+        for part in word.parts:
+            if part.kind == "text":
+                options = [part.value]
+            elif part.kind == "var":
+                options = self.scan.lookup(part.value)
+                if split and not part.quoted:
+                    options = [re.sub(r"\s+", _SPLIT, v) for v in options]
+            elif part.kind == "own" or (part.kind == "background" and self.scan.runs_background):
+                options = [_OWN]
+            else:
+                options = [_UNKNOWN]
+            size = len(values) * len(options)
+            if size > _MAX_VALUES:
+                return [_UNKNOWN]
+            self.scan.spend(size)
+            values = [a + b for a in values for b in options]
+            if len(values[0]) > _MAX_VALUE_LEN:
+                return [_UNKNOWN]
+        return values
+
+    def joined(self, word: _Word) -> list[str]:
+        return self.expand(word, split=False)
+
+    def fields(self, word: _Word) -> list[str]:
+        """Like `expand`, as the separate words the shell would make of it."""
+        found = {f for v in self.expand(word, split=True) for f in v.split(_SPLIT) if f}
+        return sorted(found)
+
+    def assign(self, word: _Word) -> None:
+        """Record `NAME=value` or `NAME+=value`."""
+        m = _ASSIGN_RE.match(word.raw)
+        if m is None:
+            return
+        name, append = m[1], bool(m[2])
+        first = word.parts[0]
+        parts = [first._replace(value=first.value[m.end() :]), *word.parts[1:]]
+        parts = [p for p in parts if p.kind != "text" or p.value]
+        # `P="$P 5"` and `P+=" 5"` add a word to a list. The other words are recorded by
+        # their own assignments, so only the new one counts here.
+        for k, part in enumerate(parts):
+            if part.kind != "var" or part.value != name:
+                continue
+            before = k == 0 or (parts[k - 1].kind == "text" and parts[k - 1].value[-1:].isspace())
+            after = k + 1 == len(parts) or (
+                parts[k + 1].kind == "text" and parts[k + 1].value[:1].isspace()
+            )
+            parts[k] = _Part("text", "") if before and after else _Part("unknown")
+        if append and parts and not (parts[0].kind == "text" and parts[0].value[:1].isspace()):
+            parts = [_Part("unknown")]
+        self.scan.assign(name, self.joined(_Word(tuple(parts), word.raw)))
+
+    # Simple commands
+
+    def nested_reader(self, text: str) -> "_Reader":
+        self.scan.spend(1)
+        if self.depth >= _MAX_DEPTH:
+            raise _TooComplexError
+        return _Reader(text, self.scan, self.depth + 1)
+
+    def nested(self, text: str) -> None:
+        self.nested_reader(text).read_all()
+
+    def script(self, text: str, cmd: _Command) -> None:
+        """Read shell text handed to eval, trap or `sh -c`."""
+        if text.lstrip().startswith(_UNKNOWN) and KILL_WORD_RE.search(cmd.text):
+            self.unclear(cmd)  # eval "$(… kill …)"
+        self.nested(text)
+
+    def run(self, cmd: _Command) -> None:
+        if not cmd.words:
+            for word in cmd.assigns:
+                self.assign(word)
+            return
+        first = cmd.words[0]
+        if first.raw in _DECLARES or (
+            first.raw in ("command", "builtin")
+            and len(cmd.words) > 1
+            and cmd.words[1].raw in _DECLARES
+        ):
+            for word in cmd.words[1:]:
+                self.assign(word)
+            return
+        heads: set[str] = set()
+        for word in cmd.words:
+            heads |= {_basename(f) for f in self.fields(word)}
+            if "" not in self.expand(word, split=True):
+                break  # otherwise the next word can become the command
+        if not heads & _INTERESTING:
+            return
+        for argv in self.argument_lists(cmd.words):
+            self.invoke(argv, cmd)
+
+    def argument_lists(self, words: list[_Word]) -> list[list[str]]:
+        """Every argument list the words can stand for."""
+        options = [self.expand(w, split=True) for w in words]
+        total = 1
+        for values in options:
+            total *= len(values)
+            if total > _MAX_VALUES:
+                break
+        if total > _MAX_VALUES:
+            options = [v if len(v) == 1 else [_UNKNOWN] for v in options]
+        else:
+            self.scan.spend(total)
+        lists = []
+        for combination in itertools.product(*options):
+            argv: list[str] = []
+            for word, value in zip(words, combination, strict=True):
+                if value or any(p.quoted for p in word.parts):
+                    argv += [f for f in value.split(_SPLIT) if f] if _SPLIT in value else [value]
+            lists.append(argv)
+        return lists
+
+    def invoke(self, argv: list[str], cmd: _Command) -> None:
+        """Follow one argument list to the kill it runs, if any."""
+        while argv:
+            name, args = _basename(argv[0]), argv[1:]
+            if name in _KILL_TOOLS:
+                call = self.scan.calls.setdefault((self.id, cmd.start), KillCall(_shown(cmd.text)))
+                _PARSERS[name.removeprefix("g")](args, call)
+                return
+            if name in _WRAPPERS:
+                if name == "env" and args[:1] in (["-S"], ["--split-string"]):
+                    self.script(" ".join(args[1:]), cmd)
+                    return
+                argv = _unwrap(name, args)
+                continue
+            if name in ("xargs", "gxargs"):
+                argv = _unwrap_xargs(args)
+                continue
+            if name == "eval":
+                self.script(" ".join(args), cmd)
+            elif name == "trap":
+                args = args[1:] if args[:1] == ["--"] else args
+                if len(args) > 1 and args[0] not in ("-l", "-p", "-", ""):
+                    self.script(args[0], cmd)
+            elif name in _SHELLS:
+                self.shell(args, cmd)
+            elif name in ("find", "gfind"):
+                self.find(args, cmd)
+            elif name in _AWKS:
+                if any(_AWK_KILL_RE.search(a) for a in args):
+                    self.unclear(cmd)
+            elif name in _SETS_VARIABLES:
+                self.sets_variables(name, args)
+            return
+
+    def unclear(self, cmd: _Command) -> None:
+        call = self.scan.calls.setdefault((self.id, cmd.start), KillCall(_shown(cmd.text)))
+        call.unclear = True
+
+    def shell(self, args: list[str], cmd: _Command) -> None:
+        """`sh -c TEXT`, or a shell that reads its commands from stdin."""
+        inline = from_stdin = False
+        while args and args[0][:1] in ("-", "+") and len(args[0]) > 1:
+            option, args = args[0], args[1:]
+            if option == "--":
+                break
+            if option in ("--rcfile", "--init-file"):
+                args = args[1:]
+            elif not option.startswith("--"):
+                inline = inline or "c" in option
+                from_stdin = from_stdin or "s" in option
+                if option[-1] in "oO":
+                    args = args[1:]
+        if inline:
+            if args:
+                self.script(args[0], cmd)
+        elif not args or from_stdin or args[0] in ("-", "/dev/stdin"):
+            for doc in cmd.heredocs:
+                self.nested(doc.body or "")
+            if cmd.is_fed_a_kill():
+                self.unclear(cmd)
+
+    def find(self, args: list[str], cmd: _Command) -> None:
+        for k, arg in enumerate(args):
+            if arg in ("-exec", "-execdir", "-ok", "-okdir"):
+                rest = args[k + 1 :]
+                stop = next((j for j, a in enumerate(rest) if a in (";", "+")), len(rest))
+                self.invoke([a.replace("{}", _UNKNOWN) for a in rest[:stop]], cmd)
+
+    def sets_variables(self, name: str, args: list[str]) -> None:
+        if name in ("printf", "wait"):
+            flag = "-v" if name == "printf" else "-p"
+            args = [b for a, b in itertools.pairwise(args) if a == flag]
+        for arg in args:
+            m = _NAME_RE.match(arg)
+            if m:
+                self.scan.assign(m[0], (_UNKNOWN,))
+
+
+def _basename(path: str) -> str:
+    return path.rsplit("/", 1)[-1]
+
+
+def _shown(text: str) -> str:
+    return re.sub(r"[\x00-\x02]", "…", text)
+
+
+def _unwrap(name: str, args: list[str]) -> list[str]:
+    """Drop a wrapper's own options and arguments."""
+    value_options = _WRAPPERS[name]
+    while args and args[0].startswith("-") and len(args[0]) > 1:
+        option, args = args[0], args[1:]
+        if option == "--":
+            break
+        if name == "command" and re.fullmatch(r"-p?[vV]", option):
+            return []  # only looks the name up
+        if option in value_options:
+            args = args[1:]
+    if name in ("env", "sudo", "doas"):
+        while args and _ASSIGN_RE.match(args[0]):
+            args = args[1:]
+    if name in ("timeout", "gtimeout"):
+        args = args[1:]
+    return args
+
+
+def _unwrap_xargs(args: list[str]) -> list[str]:
+    """The command xargs runs, with unknown text where it puts its input."""
+    replace = None
+    while args and args[0].startswith("-") and len(args[0]) > 1:
+        option, args = args[0], args[1:]
+        if option == "--":
+            break
+        if option in ("-I", "-J", "--replace", "-i"):
+            replace = args[0] if option in ("-I", "-J") and args else "{}"
+        elif option[:2] in ("-I", "-i") or option.startswith("--replace="):
+            replace = option.split("=", 1)[1] if option.startswith("--") else option[2:]
+        if option in _XARGS_VALUE_OPTIONS:
+            args = args[1:]
+    if replace:
+        return [a.replace(replace, _UNKNOWN) for a in args]
+    return [*args, _UNKNOWN] if args else []
+
+
+# ── Reading the arguments of kill, pkill and killall ──
+
+_SIGNAL_NAMES = frozenset(s.name.removeprefix("SIG") for s in signal.Signals)
+
+
+def _is_signal(text: str) -> bool:
+    return text.isdigit() or text.upper().removeprefix("SIG") in _SIGNAL_NAMES
+
+
+def _parse_kill(args: list[str], call: KillCall) -> None:
+    if args and re.fullmatch(r"-(?:l.*|[LV])|--(?:list|table|version|help)\b.*", args[0]):
+        return
+    signals: list[str] = []
+    targets: list[str] = []
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--":
+            targets += args[i + 1 :]
+            break
+        if arg in ("-s", "-n", "--signal"):
+            signals += args[i + 1 : i + 2]
+            i += 2
+            continue
+        if not arg.startswith("-") or len(arg) == 1:
+            targets += args[i:]
+            break
+        # The first `-N` is a signal, any later one a process group. After signal 0 a
+        # small number may still be meant as a signal, so that isn't a mere check.
+        is_group = bool(signals) and (arg[1:2] in (_UNKNOWN, _OWN) or arg[1:].isdigit())
+        if is_group and signals == ["0"] and arg[1:].isdigit() and int(arg[1:]) <= 64:
+            is_group = False
+        if is_group:
+            targets.append(arg)
+        else:
+            signals.append(arg.removeprefix("--signal=").removeprefix("-"))
+        i += 1
+
+    if signals == ["0"]:
+        return  # signal 0 only checks that the process exists
+    if not targets and len(args) == 1:
+        # A lone `-N` that can't be a signal number is a group to some kill programs.
+        number = args[0][1:]
+        if number.startswith(_UNKNOWN) or (number.isdigit() and int(number) > 64):
+            targets = args
+    for target in targets:
+        if target in (_OWN, "-" + _OWN, "") or target.startswith("%"):
+            continue
+        if re.fullmatch(r"-0*1", target, re.ASCII):
+            call.everyone = True
+        elif re.fullmatch(r"-\d{1,18}", target, re.ASCII) and int(target):
+            call.groups.append(-int(target))
+        elif re.fullmatch(r"-?\d{1,18}", target, re.ASCII):
+            call.pids.append(abs(int(target)))
+        else:
+            call.unclear = True
+
+
+_LONG_FILTERS = ("--euid", "--uid", "--pgroup", "--group", "--session", "--terminal")
+_PGREP_LONG = frozenset({"--full", "--exact", "--newest", "--oldest", "--inverse", "--ignore-case"})
+
+
+def _parse_pkill(args: list[str], call: KillCall) -> None:
+    """Turn pkill arguments into the pgrep arguments that list the same processes."""
+    search: list[str] = []
+    signals: list[str] = []
+    selects = False
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        i += 1
+        if arg == "--":
+            search += ["--", *args[i:]]
+            selects = selects or i < len(args)
+            break
+        if not arg.startswith("-") or len(arg) == 1:
+            search.append(arg)
+            selects = True
+        elif arg.startswith("--"):
+            if arg == "--signal":
+                signals += args[i : i + 1]
+                i += 1
+            elif arg.startswith("--signal="):
+                signals.append(arg.split("=", 1)[1])
+            elif arg.split("=", 1)[0] in _LONG_FILTERS:
+                call.filtered = True
+                return
+            elif arg in ("--help", "--version"):
+                return
+            elif arg in _PGREP_LONG:
+                search.append(arg)
+            else:
+                call.unclear = True
+                return
+        elif _is_signal(arg[1:]):
+            signals.append(arg[1:])
+        else:
+            for k, letter in enumerate(arg[1:], start=2):
+                if letter in "uUgGst":
+                    call.filtered = True
+                    return
+                if letter == "P":
+                    parent = arg[k:] or "".join(args[i : i + 1])
+                    i += 0 if arg[k:] else 1
+                    if parent == _OWN:
+                        return  # children of this command's own shell
+                    search += ["-P", parent]
+                    selects = True
+                    break
+                if letter in "finovx" or (letter == "a" and sys.platform == "darwin"):
+                    search.append("-" + letter)
+                elif letter not in "IaceqlL":  # those change nothing about who is hit
+                    call.unclear = True
+                    return
+    if signals == ["0"] or not selects:
+        return
+    if any(_UNKNOWN in a or _OWN in a for a in search):
+        call.unclear = True
+    else:
+        call.searches.append(tuple(search))
+
+
+def _parse_killall(args: list[str], call: KillCall) -> None:
+    names: list[str] = []
+    signals: list[str] = []
+    is_regex = False
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        i += 1
+        if arg == "--":
+            names += args[i:]
+            break
+        if not arg.startswith("-") or len(arg) == 1:
+            names.append(arg)
+        elif re.fullmatch(r"-l|-V|-h|-help|--(?:list|version|help)", arg):
+            return
+        elif arg in ("-s", "--signal"):
+            # `-s NAME` is a signal on Linux; on macOS a bare -s only shows what would happen.
+            if i < len(args) and _is_signal(args[i]):
+                signals.append(args[i])
+                i += 1
+        elif arg.startswith("--signal="):
+            signals.append(arg.split("=", 1)[1])
+        elif _is_signal(arg[1:]):
+            signals.append(arg[1:])
+        elif arg == "-c":
+            names += args[i : i + 1]
+            i += 1
+        elif arg in ("--regexp", "--exact", "--ignore-case", "--quiet", "--verbose", "--wait"):
+            is_regex = is_regex or arg == "--regexp"
+        elif re.fullmatch(r"-[demvqzIirw]+", arg):
+            is_regex = is_regex or "m" in arg or "r" in arg
+        elif re.match(r"-[utgnZ]|--(?:user|process-group|ns|context)\b", arg):
+            call.filtered = True
+            return
+        else:
+            call.unclear = True
+            return
+    if signals == ["0"]:
+        return
+    for name in names:
+        if _UNKNOWN in name or _OWN in name:
+            call.unclear = True
+            continue
+        # Process lists cut names off at 15 characters.
+        pattern = (
+            name if is_regex else re.sub(r"([][.^$*+?(){}|\\])", r"\\\1", _basename(name)[:15])
+        )
+        # killall can hit its own ancestors; pgrep on macOS lists those only with -a.
+        ancestors = ("-a",) if sys.platform == "darwin" else ()
+        call.searches.append((*ancestors, "--", pattern))
+
+
+_PARSERS: dict[str, Callable[[list[str], KillCall], None]] = {
+    "kill": _parse_kill,
+    "pkill": _parse_pkill,
+    "killall": _parse_killall,
+}
+
+
+def find_kills(command: str) -> list[KillCall]:
+    """List every kill/pkill/killall the command runs, as far as its text shows."""
+    text = re.sub(r"[\x00-\x02]", "?", command)
+    known: _Values = {}
+    unstable: set[str] = set()
+    has_background = False
+    try:
+        for attempt in itertools.count():
+            scan = _Scan(known, unstable, has_background)
+            _Reader(text, scan).read_all()
+            if scan.assigned == known and scan.has_background == has_background:
+                return list(scan.calls.values())
+            if attempt >= _MAX_ROUNDS:
+                names = scan.assigned.keys() | known.keys()
+                unstable |= {n for n in names if scan.assigned.get(n) != known.get(n)}
+            known, has_background = scan.assigned, scan.has_background
+    except (_TooComplexError, RecursionError):
+        pass
+    return [KillCall(_shown(text[:200]), unclear=True)]
+
+
+# ── Whose process is it ──
+
+
+class Process(NamedTuple):
+    ppid: int
+    pgid: int
+    name: str
+
+
+class StartInfo(NamedTuple):
+    """What a process was started with."""
+
+    exe: str
+    argv: tuple[str, ...]
+    session_ids: tuple[str, ...]  # values of CLAUDE_CODE_SESSION_ID
+
+
+def _start_info(exe: bytes, argv: Iterable[bytes], env: Iterable[bytes]) -> StartInfo:
+    ids = [e.removeprefix(SESSION_MARKER) for e in env if e.startswith(SESSION_MARKER)]
+    return StartInfo(
+        exe.decode(errors="replace"),
+        tuple(a.decode(errors="replace") for a in argv),
+        tuple(i.decode(errors="replace") for i in ids),
+    )
+
+
+def _read_darwin(pid: int) -> StartInfo | None:
+    libc = ctypes.CDLL(None, use_errno=True)
+    mib = (ctypes.c_int * 3)(1, 49, pid)  # CTL_KERN, KERN_PROCARGS2
+    buffer = ctypes.create_string_buffer(os.sysconf("SC_ARG_MAX"))
+    size = ctypes.c_size_t(len(buffer))
+    if libc.sysctl(mib, 3, buffer, ctypes.byref(size), None, ctypes.c_size_t(0)) != 0:
+        return None
+    # Layout: int argc, program path, NUL padding, argc arguments, then the environment up
+    # to an empty string. The environment is missing for Apple's own programs.
+    data = buffer.raw[: size.value]
+    argc = int.from_bytes(data[:4], sys.byteorder)
+    exe, _, rest = data[4:].partition(b"\0")
+    strings = rest.lstrip(b"\0").split(b"\0")
+    env = itertools.takewhile(bool, strings[argc:])
+    return _start_info(exe, strings[:argc], env)
+
+
+def _read_linux(pid: int) -> StartInfo | None:
+    def strings(name: str) -> list[bytes]:
+        with open(f"/proc/{pid}/{name}", "rb") as f:
+            return f.read().split(b"\0")[:-1]
+
+    argv = strings("cmdline")
+    try:
+        return _start_info(os.readlink(f"/proc/{pid}/exe").encode(), argv, strings("environ"))
+    except OSError:
+        return _start_info(b"", argv, ())
+
+
+def read_start_info(pid: int) -> StartInfo | None:
+    """Program, arguments and session marker of a process, or None if unreadable."""
+    try:
+        return _read_darwin(pid) if sys.platform == "darwin" else _read_linux(pid)
+    except (OSError, ValueError):
+        return None
+
+
+def list_processes() -> dict[int, Process]:
+    """The running processes by PID; empty if `ps` fails."""
+    try:
+        result = subprocess.run(
+            ["ps", "-axo", "pid=,ppid=,pgid=,comm="],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=_PROCESS_TIMEOUT_SEC,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return {}
+    processes = {}
+    for line in result.stdout.splitlines():
+        columns = line.split(None, 3)
+        if len(columns) == 4:
+            pid, ppid, pgid = (int(c) for c in columns[:3])
+            processes[pid] = Process(ppid, pgid, columns[3])
+    return processes
+
+
+# Started once and then used by every session, whichever one happened to start them.
+_SHARED_HELPERS = re.compile(
+    r"(?:gpg-agent|dirmngr|keyboxd|scdaemon|ssh-agent|tmux|screen|zellij|adb|dockerd|containerd"
+    r"|com\.docker|docker desktop|colima|limactl|watchman|gradle)(?![a-z])",
+    re.IGNORECASE,
+)
+_CLAUDE_OR_T3 = re.compile(r"(?:claude|t3)(?![a-z0-9])|t3code", re.IGNORECASE)
+_CLAUDE_T3_OR_SHARED_PATH = re.compile(
+    r"/claude/versions/|/\.t3/runtime/|/Docker\.app/Contents/MacOS/|@anthropic-ai/claude"
+)
+_INTERPRETERS = frozenset({"node", "bun", "deno", "java"})
+_SHARED_JVM_RE = re.compile(r"GradleDaemon|KotlinCompileDaemon")
+
+
+class Session:
+    """Tells which processes belong to one Claude Code session."""
+
+    def __init__(
+        self,
+        session_id: str | None,
+        processes: Mapping[int, Process],
+        *,
+        own_pid: int,
+        read_info: Callable[[int], StartInfo | None] = read_start_info,
+    ) -> None:
+        self.session_id = session_id
+        self.processes = processes
+        self.read_info = read_info
+        self.claude_pid = next((p for p in self.lineage(own_pid) if self._runs_claude(p)), None)
+
+    def lineage(self, pid: int) -> list[int]:
+        """The process and its ancestors, nearest first, without PID 1.
+
+        Empty when the process or one of its ancestors isn't in the list.
+        """
+        chain: list[int] = []
+        while pid > 1:
+            if pid not in self.processes or pid in chain:
+                return []
+            chain.append(pid)
+            pid = self.processes[pid].ppid
+        return chain
+
+    def _runs_claude(self, pid: int) -> bool:
+        name = _basename(self.processes[pid].name)
+        if name == "claude":
+            return True
+        info = self.read_info(pid) if name in ("node", "node.exe", "bun") else None
+        return info is not None and "claude" in " ".join(info.argv).lower()
+
+    def _is_shared(self, pid: int) -> bool:
+        """True for Claude Code, T3 and helpers that serve more than one session."""
+        info = self.read_info(pid)
+        paths = [self.processes[pid].name]
+        if info is not None:
+            paths += [info.exe, *info.argv[:1]]
+        names = {_basename(p).lstrip("-") for p in paths}
+        if names & _INTERPRETERS and info is not None:
+            if _SHARED_JVM_RE.search(" ".join(info.argv)):
+                return True
+            script = next((a for a in info.argv[1:] if not a.startswith("-")), "")
+            paths.append(script)
+            names.add(_basename(script))
+        return any(_CLAUDE_T3_OR_SHARED_PATH.search(p) for p in paths) or any(
+            _CLAUDE_OR_T3.match(n) or _SHARED_HELPERS.match(n) for n in names
+        )
+
+    def owns(self, pid: int) -> bool:
+        """True only if this session certainly started the process.
+
+        That is a descendant of the session's `claude`, or a process whose start
+        environment names exactly this session and that has no shared program above it.
+        """
+        chain = self.lineage(pid)
+        if not chain or pid == self.claude_pid:
+            return False
+        if self.claude_pid in chain:
+            return True
+        info = self.read_info(pid)
+        if not self.session_id or info is None or set(info.session_ids) != {self.session_id}:
+            return False
+        return not any(self._is_shared(p) for p in chain)
+
+    def group_members(self, pgid: int) -> list[int]:
+        return [pid for pid, p in self.processes.items() if p.pgid == pgid]
+
+    def owns_group(self, pgid: int) -> bool:
+        members = self.group_members(pgid)
+        return bool(members) and all(self.owns(pid) for pid in members)
+
+    def describe(self, pid: int) -> str:
+        if pid == 0:
+            return "PID 0 (every process in the calling shell's group)"
+        if pid not in self.processes:
+            return f"PID {pid} (not running)"
+        info = self.read_info(pid)
+        text = " ".join(info.argv) if info and info.argv else self.processes[pid].name
+        text = "".join(c if c.isprintable() else " " for c in text)
+        return f"PID {pid} ({text[:100] + '...' if len(text) > 100 else text})"
+
+
+def _pgrep(args: tuple[str, ...]) -> list[int] | None:
+    """PIDs that match, or None if that can't be found out."""
+    try:
+        result = subprocess.run(
+            ["pgrep", *args],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=_PROCESS_TIMEOUT_SEC,
+        )
+    except (subprocess.TimeoutExpired, OSError, ValueError):
+        return None
+    if result.returncode > 1:
+        return None
+    return [int(line) for line in result.stdout.split() if line.isdigit()]
+
+
+# ── Decisions ──
+
+
+class Decision(NamedTuple):
+    action: str  # "ask" or "block"
+    rule: str
+    message: str
+    text: str
+
+
+def _unclear_message(text: str) -> str:
+    return (
+        f"Can't tell from the command which process this kills: `{text[:120]}`. "
+        "Look up the PID first (for example `pgrep -fl <name>` or `lsof -ti :<port>`), check "
+        "that it is the process you mean, then run `kill <number>` with the number written "
+        "out. To stop something that the same command starts, use `kill $!`. Shell variables "
+        "don't carry over from earlier commands."
+    )
+
+
+def _ask_reason(call: KillCall, session: Session) -> str | None:
+    """Why the user has to decide about this call, or None if all targets are ours."""
+    if call.everyone:
+        return "kill -1 signals every process of this user, including Claude Code itself."
+    if call.filtered:
+        return "This selects processes by user, group, session or terminal, not by name or PID."
+    pids = list(call.pids)
+    for search in call.searches:
+        found = _pgrep(search)
+        if found is None:
+            return "Can't list the processes that this would kill."
+        pids += found
+    pids = list(dict.fromkeys(pids))
+    groups = list(dict.fromkeys(call.groups))
+    if len(pids) + len(groups) > _MAX_TARGETS:
+        return f"This targets {len(pids) + len(groups)} processes, too many to check one by one."
+
+    ours = [p for p in pids if session.owns(p)]
+    others = [p for p in pids if p not in ours]
+    foreign_groups = [g for g in groups if not session.owns_group(g)]
+    if not others and not foreign_groups:
+        return None
+    lines = ["This targets processes that aren't known to belong to this Claude session."]
+    if ours:
+        lines.append("  This session's: " + ", ".join(map(session.describe, ours[:5])))
+    if others:
+        lines.append("  Not this session's: " + ", ".join(map(session.describe, others[:5])))
+    for group in foreign_groups[:5]:
+        members = session.group_members(group)
+        shown = ", ".join(map(session.describe, members[:5])) or "no running process"
+        lines.append(f"  Process group {group}: {shown}")
+    if call.searches:
+        lines.append("  Approving signals ALL matching processes.")
+    return "\n".join(lines)
+
+
+def review(
+    command: str, session_id: str | None, *, skip: Callable[[str], bool] = lambda _: False
+) -> list[Decision]:
+    """Decide about every kill in the command. An empty list means there is no objection.
+
+    `skip` gets the text of one kill command and says whether another rule covers it.
+    """
+    calls = [c for c in find_kills(command) if not skip(c.text)]
+    for call in calls:
+        if call.unclear:
+            return [Decision("block", BLOCK_RULE, _unclear_message(call.text), call.text)]
+    calls = [c for c in calls if c.everyone or c.filtered or c.pids or c.groups or c.searches]
+    if not calls:
+        return []
+    session = Session(session_id, list_processes(), own_pid=os.getpid())
+    decisions: dict[tuple[str, str], Decision] = {}
+    for call in calls:
+        reason = _ask_reason(call, session)
+        if reason is not None:
+            decisions.setdefault((call.text, reason), Decision("ask", ASK_RULE, reason, call.text))
+    return list(decisions.values())

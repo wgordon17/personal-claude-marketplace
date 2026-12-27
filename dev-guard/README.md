@@ -306,6 +306,7 @@ stdin JSON → parse → session state → hook dispatch (PreToolUse or PostTool
   WebFetch URL check → Bash command analysis →
     split_commands (&&, ||, ;, newline) →
     per-subcmd: pipes → subshells → command rules → oc introspection →
+    kill check on the whole command →
   passthrough exit(0)
 ```
 
@@ -324,8 +325,8 @@ stdin JSON → parse → session state → hook dispatch (PreToolUse or PostTool
    - Check subshells recursively
    - Check full subcommand against all rules
    - Introspect oc/kubectl commands for resource risk
-   - Validate kill/killall/pkill targets against Claude session process tree
-8. **Logging:** Audit events recorded to SQLite with category, action, rule, command
+8. **Kill check:** kill/killall/pkill anywhere in the command, checked against this session's processes
+9. **Logging:** Audit events recorded to SQLite with category, action, rule, command
 
 ## RTK Compression
 
@@ -383,34 +384,42 @@ Mutating `oc` and `kubectl` commands receive automatic risk assessment based on 
 
 ## Kill Command Guard
 
-Validates `kill`, `killall`, and `pkill` commands against the Claude Code session process tree. Commands targeting Claude-spawned child processes are allowed silently. Commands targeting external processes or unresolvable targets trigger an ask prompt with process context.
-
-**Covered commands:**
-- `kill <PID>` — Single PID termination
-- `killall <name>` — Kill by process name
-- `pkill <pattern>` — Kill by pattern match
-
-**Behavior matrix:**
+Checks every `kill`, `killall` and `pkill` in a command before it runs. Killing this session's own processes needs no question. If the command doesn't show what it would kill, the agent has to look up the PID first. The user is asked only about processes that aren't known to be this session's.
 
 | Scenario | Behavior |
 |----------|----------|
-| PID is Claude-spawned child | Allow silently |
-| PID is external (not Claude child) | Ask prompt with context |
-| Job reference (`kill %1`) | Allow silently (always Claude-spawned) |
-| Informational flags (`kill -l`, `kill -L`) | Allow silently |
-| Signal-0 liveness checks (`kill -0`, `kill -s 0`, `kill -n 0`) | Allow silently |
-| `xargs kill` or pipe-to-kill | Ask prompt (can't verify statically) |
-| 50+ resolved PIDs | Ask prompt (DoS protection) |
-| Mixed ownership (some Claude, some external) | Ask prompt showing both lists |
+| All targets belong to this session | Allow silently |
+| `$!` after `&`, `$$`, `$(jobs -p)`, `pkill -P $$`, job references (`kill %1`) | Allow silently (started by the same command) |
+| Informational flags (`kill -l`, `kill -L`) and signal 0 (`kill -0`, `kill -s 0`, `kill -n 0`), with any target | Allow silently |
+| A known target isn't this session's, or can't be identified | Ask, listing the processes |
+| `kill -1` (every process of the user), `kill 0`, more than 50 targets | Ask |
+| Filters by user, group, session or terminal (`pkill -u`, `pkill -g`, `killall -u`, ...) | Ask |
+| The target can't be told from the command: `kill $(...)`, `xargs kill`, `kill $PID` with a PID from elsewhere, `pkill "$NAME"` | Block, with the advice to look up the PID and run `kill <number>` |
 
-**Process tree validation:**
-- Uses `ps` to walk the OS process tree — no state tracking needed
-- Resolves job references and named patterns to PIDs via `pgrep`
-- Shows Claude vs. external process lists in ask prompts
+One target that can't be told decides for the whole command.
 
-**Custom rule interaction:**
-- Custom command rules take priority (checked earlier in `_check_rules()`)
-- Users can trust the ask rule for auto-approval
+**Which processes are this session's:**
+- Descendants of the session's `claude` process.
+- Processes whose parent is gone, if they were started with exactly this session's `CLAUDE_CODE_SESSION_ID`. Claude Code sets it for everything the Bash tool starts, subagents included.
+- A process group, if every member is this session's.
+
+The session ID doesn't count for `claude` and T3 processes, for helpers that several sessions share (`gpg-agent`, `dirmngr`, `ssh-agent`, `tmux`, `adb`, Docker, the Gradle daemon, ...), or for anything running below one of those. These need to be descendants. The session's own `claude` process always asks.
+
+**Processes of your own that still ask, once their parent is gone:**
+- On macOS, Apple's own programs (`/bin/sleep`, `/bin/sh` and the like), because macOS hides their environment.
+- Programs started with a cleaned environment (`env -i`).
+- Programs started before `/clear`, or by the session that this one was forked from, because the session has another ID now.
+
+**How commands are read:** the guard follows quotes, variables, `for` loops, pipes, subshells, functions, `eval`, `trap`, `sh -c`, here-documents fed to a shell, `find -exec`, `xargs`, and wrappers such as `command`, `env`, `nohup`, `time`, `timeout`, `nice` and `sudo`. A variable counts with every value that the command gives it anywhere. Nothing in the command is run to find its value.
+
+**What it can't see:** a command's text shows only the kills that are written in it. These pass without a check:
+- Kills inside another program or language, such as `os.kill` in Python, `process.kill` in Node, or `kill` in Perl.
+- Scripts, `make` targets and aliases that kill.
+- Tools that kill under another name, such as `fuser -k`, `npx kill-port`, `launchctl kill` or `docker kill`.
+- Commands for other machines and containers (`ssh host 'kill 1'`, `docker exec web kill 1`), which don't touch local processes.
+- Commands whose program comes from a variable set elsewhere (`$RUN kill 1`), or that are put together so that no `kill` appears in the text.
+
+**Custom rules:** your own command rule that matches a kill command takes the place of this check. The ask can be trusted (`kill-non-claude-process`); the block (`kill-target-unclear`) can't. `GUARD_BYPASS=1` skips both.
 
 ## Trustable Rule Names
 
@@ -433,7 +442,7 @@ Users can trust these built-in ask-type rules with `/dev-guard:trust add <rule-n
 - `oc-medium` — Medium-risk resource modifications
 
 **Kill command guard rules (ask actions):**
-- `kill-non-claude-process` — Killing processes not spawned by this Claude session
+- `kill-non-claude-process` — Killing processes that aren't known to be this Claude session's
 
 **MCP guard rules (ask actions):**
 - `fetchaller-fetch-mutating-call` — Mutating (`POST`) or custom-header/body calls to `fetchaller-mcp`'s `fetch` tool
