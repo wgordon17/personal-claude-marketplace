@@ -416,6 +416,7 @@ class TestOwnershipRules:
             ("/opt/bin/node", ("npm exec @x/mcp@latest --port 8000", "")),
             ("/opt/bin/node", ("node", "/x/.bin/docs-mcp", "--transport", "http")),
             ("/opt/bin/python", ("python", "/x/y", "start-mcp-server", "--port", "9000")),
+            ("/opt/bin/python", ("python", "/x/serve.py", "/x/docs-mcp/.mcp.json")),
             ("/usr/bin/ssh", ("ssh: /home/u/.ssh/cm-host [mux]",)),
             ("/opt/bin/node", ("node", "/x/node_modules/nx/src/daemon/server/start.js")),
             ("/opt/x", ("claude",)),
@@ -439,6 +440,7 @@ class TestOwnershipRules:
             ("node", "/x/src/daemon.js"),
             ("node", "/x/docs-mcp/node_modules/.bin/vite", "--port", "3000"),
             ("node", "/x/docs-mcp/build/mcp.js"),
+            ("vim", "/x/docs-mcp/README.md"),
             ("ssh", "-N", "-L", "3000:localhost:3000", "host"),
         ],
     )

@@ -1760,9 +1760,10 @@ _CLAUDE_T3_OR_SHARED_PATH = re.compile(
     r"/claude/versions/|/\.t3/runtime/|/Docker\.app/Contents/MacOS/|@anthropic-ai/claude"
     r"|/nx/src/daemon/"
 )
-# An MCP server with a port: a word whose last path part has "mcp" in it, and the option.
+# An MCP server with a port: a word whose last path part has "mcp" in it, and the option,
+# or the configuration file that names the port.
 _MCP_RE = re.compile(r"(?<![^\s/])[^\s/]*(?<![a-z0-9])mcp(?![a-z0-9])[^\s/]*(?!\S)", re.IGNORECASE)
-_LISTENS_RE = re.compile(r"\s--(?:port|transport)\b")
+_LISTENS_RE = re.compile(r"\s--(?:port|transport)\b|\.mcp\.json(?!\S)")
 _INTERPRETERS = frozenset({"node", "bun", "deno", "java"})
 _SHARED_JVM_RE = re.compile(r"GradleDaemon|KotlinCompileDaemon|org\.mvndaemon")
 
