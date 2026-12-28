@@ -41,7 +41,7 @@ _SPLIT = "\x02"  # word boundary from an unquoted expansion
 _MAX_VALUES = 1000
 _MAX_VALUE_LEN = 4_000
 _MAX_BUDGET = 200_000
-_ROUNDS_TO_SETTLE = 6  # a variable that still changes after them counts as unknown
+_ROUNDS_TO_SETTLE = 12  # a variable that still changes after them counts as unknown
 _MAX_ROUNDS = 25
 _MAX_LISTS = 50
 _MAX_DEPTH = 40
@@ -205,7 +205,10 @@ _OWN_JOBS_RE = re.compile(
     r"\s*jobs(?:\s+-[rs]+)*\s+-[rs]*p[rs]*(?:\s+-[rs]+)*(?:\s+2>\s*/dev/null)?\s*"
 )
 _AWK_STRING_RE = re.compile(r'"((?:[^"\\]|\\.)*)"', re.DOTALL)
-_AWK_RUNS_TEXT_RE = re.compile(r"\bsystem\s*\(|\|\s*(?:&\s*)?(?:getline\b|\"[^\"]*\bsh\b)")
+_AWK_RUNS_TEXT_RE = re.compile(
+    r"\bsystem\s*\(|\|\s*(?:&\s*)?(?:getline\b|\"[^\"]*\b(?:sh|g?p?kill|g?killall)\b)"
+)
+_KILL_OPTION_RE = re.compile(r"-(?:[A-Za-z]|\d\d?(?!\d))")
 _VARIABLE_USE_RE = re.compile(r"\$\{?([A-Za-z_]\w*)")
 _UNKNOWN_COMMAND_RE = re.compile(rf"(?:^|[;&|\n({{])[^\S\n]*{_UNKNOWN}")
 
@@ -959,12 +962,21 @@ class _Reader:
         # `P="$P 5"` and `P+=" 5"` add a word to a list. The other words are recorded by
         # their own assignments, so only the new one counts here.
         # `P+="$! "` does so too if every value of P ends in a space.
+        # Where the words before it matter, because they are a kill or its options, they count
+        # as unknown.
+        known = self.scan.known.values.get(name, ())
+        if any(KILL_WORD_RE.search(v) for v in known):
+            before_it = _Part("text", f"kill {_UNKNOWN}")
+        elif any(_KILL_OPTION_RE.match(v) for v in known):
+            before_it = _Part("unknown")
+        else:
+            before_it = _Part("text", "")
         last = parts[-1] if parts else None
         spaced = (
             last is not None
             and last.kind == "text"
             and last.value[-1:].isspace()
-            and all(not v or v[-1].isspace() for v in self.scan.known.values.get(name, ()))
+            and all(not v or v[-1].isspace() for v in known)
         )
         for k, part in enumerate(parts):
             if part.kind != "var" or part.value != name:
@@ -974,10 +986,10 @@ class _Reader:
                 parts[k + 1].kind == "text" and parts[k + 1].value[:1].isspace()
             )
             is_list = before and (after or (k == 0 and spaced)) and not part.tail
-            parts[k] = _Part("text", "") if is_list else _Part("unknown")
+            parts[k] = before_it if is_list else _Part("unknown")
         starts_a_word = not parts or (parts[0].kind == "text" and parts[0].value[:1].isspace())
-        if append and not starts_a_word and not spaced:
-            parts = [_Part("unknown")]
+        if append:
+            parts = [before_it, *parts] if starts_a_word or spaced else [_Part("unknown")]
         self.scan.assign(name, self.joined(_Word(tuple(parts), word.raw)))
 
     # Simple commands
@@ -1455,14 +1467,18 @@ def _parse_pkill(args: list[str], call: KillCall) -> None:
             selects = selects or i < len(args)
             break
         if not arg.startswith("-") or len(arg) == 1:
-            if sys.platform == "darwin" and any(re.match("-.", a) for a in args[i:]):
+            selects = True
+            if sys.platform != "darwin":
+                search.append(arg)
+                continue
+            if any(re.match("-.", a) for a in args[i:]):
                 # The macOS pkill would take `-9` in `pkill -f foo -9` as one more pattern
                 # and hit everything that has "-9" in its arguments.
                 call.unclear = True
                 call.advice = _PKILL_ORDER_ADVICE
                 return
-            search.append(arg)
-            selects = True
+            search += args[i - 1 :]
+            break
         elif arg.startswith("--"):
             if arg == "--signal":
                 signals += args[i : i + 1]

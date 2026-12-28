@@ -384,7 +384,7 @@ Mutating `oc` and `kubectl` commands receive automatic risk assessment based on 
 
 ## Kill Command Guard
 
-Checks every `kill`, `killall` and `pkill` in a command before it runs. Killing this session's own processes needs no question. If the command doesn't show what it would kill, the agent has to look up the PID first. The user is asked only about processes that aren't known to be this session's.
+Checks every `kill`, `killall` and `pkill` in a command before it runs. Killing this session's own processes needs no question. If the command doesn't show what it would kill, the agent has to look up the PID first. The user is asked about processes that aren't known to be this session's, and about kills too broad to check, such as `kill -1`.
 
 | Scenario | Behavior |
 |----------|----------|
@@ -404,7 +404,7 @@ One target that can't be told decides for the whole command.
 - Processes whose parent is gone, if they were started with exactly this session's `CLAUDE_CODE_SESSION_ID`. Claude Code sets it for everything the Bash tool starts, subagents included.
 - A process group, if every member is this session's.
 
-The session ID doesn't count for `claude` and T3 processes, for helpers that several sessions share (`gpg-agent`, `dirmngr`, `ssh-agent`, `tmux`, `adb`, Docker, `ollama`, the Gradle daemon, and anything started with the argument `daemon`, such as `op daemon`), or for anything running below one of those. These need to be descendants. The session's own `claude` process always asks.
+The session ID doesn't count for `claude` and T3 processes, for helpers that several sessions share, or for anything running below one of those. These need to be descendants. Such helpers are, for example, `gpg-agent`, `ssh-agent`, `tmux`, `screen`, `adb`, Docker, `podman`, `ollama`, `pm2`, `bazel`, the Gradle daemon, and anything started with the argument `daemon`, such as `op daemon`. The session's own `claude` process always asks.
 
 **Processes of your own that still ask,** once the Bash call that started them has ended:
 - On macOS, Apple's own programs (`/bin/sleep`, `/bin/sh` and the like), because macOS hides their environment. `npm run` keeps such an `sh` for a script with several commands (`tsc && node server.js`). A process group asks if one of these is in it.

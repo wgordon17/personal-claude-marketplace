@@ -72,6 +72,7 @@ def verdict(tmp_path):
         )
         if CANT_LIST in result.stdout and retries:  # a stalled machine, not a verdict
             return run(command, session_id=session_id, rules=rules, retries=retries - 1)
+        assert CANT_LIST not in result.stdout
         if result.returncode == 2:
             return "block", result.stderr
         assert result.returncode == 0, result.stderr
@@ -418,6 +419,10 @@ class TestOwnershipRules:
         rows, infos = {600: (1, 600, argv[0])}, {600: (f"/opt/bin/{argv[0]}", argv)}
         assert self.session(kg, rows, infos=infos).owns(600)
 
+    def test_a_loop_in_the_process_list_ends(self, kg):
+        table = {600: kg.Process(601, 600, "a"), 601: kg.Process(600, 600, "b")}
+        assert not kg.Session(SESSION, table, own_pid=1, read_info=lambda _: None).owns(600)
+
     def test_an_unreadable_orphan_does_not_count(self, kg):
         table = {600: kg.Process(1, 600, "/opt/bin/server")}
         assert not kg.Session(SESSION, table, own_pid=1, read_info=lambda _: None).owns(600)
@@ -519,6 +524,12 @@ class TestReadingCommands:
             ("sudo --user root --group=wheel kill 5", [5]),
             ("sudo -uroot kill 5", [5]),
             ("sudo X=1 kill 5", [5]),
+            ("kill -0 -9 1234", [1234]),
+            ("kill -9 -0 1234", [0, 1234]),
+            ("kill -s 0 -s 9 1234; kill -00 1235", [1234, 1235]),
+            ('MSG="kill it"; MSG="$MSG now"; git commit -m "$MSG"; kill 5', [5]),
+            ('P=5; P="$P 6"; P+=" 7"; kill -9 $P', [5, 6, 7]),
+            ("A=5; B=$A; C=$B; D=$C; E=$D; F=$E; G=$F; H=$G; kill $H", [5]),
             ("cat <<-EOF\n\tkill 7\n\tEOF\nkill 5", [5]),
             ("sudo -s <<EOF\nkill 5\nEOF", [5]),
             ("sudo su - bob <<EOF\nkill 5\nEOF", [5]),
@@ -603,6 +614,12 @@ class TestReadingCommands:
             "kill ٥",
             "kill 5*",
             "pkill -Zf foo",
+            # a kill command or its options, put together in a variable
+            'CMD="kill -9"; for p in $(pgrep x); do CMD="$CMD $p"; done; $CMD',
+            'CMD="kill -9"; for p in $(pgrep x); do CMD+=" $p"; done; $CMD',
+            'CMD="sudo kill"; CMD="$CMD $(cat pid)"; eval "$CMD"',
+            'ARGS="-f"; ARGS="$ARGS vite"; pkill $ARGS',
+            'ARGS="-9"; ARGS+=" -f vite"; pkill $ARGS',
             "killall -k foo",
             "P=5; echo ${P:=6}; Q=${R:=7}; kill $R",
             'kill "\\$P"',
@@ -702,9 +719,20 @@ class TestReadingCommands:
         assert "in quotes" not in decision.message
 
     @pytest.mark.parametrize("failure", [OSError, subprocess.TimeoutExpired("x", 1), 2, -6])
-    @pytest.mark.parametrize("command", ["pkill -f foo", "killall foo", "kill 5", "kill -- -5"])
-    def test_failing_lookups_ask(self, kg, monkeypatch, failure, command):
+    @pytest.mark.parametrize(
+        "command, program",
+        [
+            ("pkill -f foo", "ps"),
+            ("pkill -f foo", "pgrep"),
+            ("killall foo", "pgrep"),
+            ("kill 5", "ps"),
+            ("kill -- -5", "ps"),
+        ],
+    )
+    def test_failing_lookups_ask(self, kg, monkeypatch, failure, command, program):
         def run(args, **_):
+            if args[0] != program:
+                return subprocess.CompletedProcess(args, 0, "1 0 1 init\n", "")
             if isinstance(failure, int):
                 return subprocess.CompletedProcess(args, failure, "", "")
             raise failure
@@ -1059,6 +1087,8 @@ class TestUnclearTargetsBlock:
             "echo 'kill 5' | sh",
             "ps ax | awk '/x/ {print \"kill \" $1}' | bash",
             "ps ax | awk '/x/ {system(\"kill \" $1)}'",
+            "ps ax | awk '/x/ {print $1 | \"xargs kill -9\"}'",
+            "ps ax | awk '/x/ {print $1 | \"xargs -n1 /bin/kill\"}'",
             # one target that can't be told decides for the whole command
             f"kill {GONE} $p",
             f"kill $p {GONE}",
@@ -1189,6 +1219,8 @@ class TestMustNotTouch:
             "{ true; } | sh",
             "kill -0 $$; curl -s x | sh",
             "awk '/kill/ {n++} END {system(\"date\")}' f",
+            "awk '/kill/ {print $1 | \"sort -u\"}' f",
+            'sleep 5 & P="-$!"; sleep 5 & P="$P -$!"; kill -- $P',
             "MSG='kill the bug'; git commit -m \"$MSG\"",
             'eval "$(ssh-agent)"; kill -0 $p',
             "sudo -u $USER docker kill web",
@@ -1366,6 +1398,7 @@ class TestCost:
             "kill 1; $" + "sudo" * 24_000 + "!",
             "find . " + "-exec find . " * 40 + "-exec kill {} ;",
             "sudo " * 19_000 + "kill 1",
+            "pkill " + "a " * 49_000,
             "".join(f"v{n}=1; " for n in range(5000)) + "eval $x; " * 4_400 + "kill $v1",
             "a=(1); " * 7_000 + "a+=(2); " * 6_000 + 'kill "${a[@]}"',
             "".join(f"V{n}=$V{n + 1}; " for n in range(5000)) + "V5000=kill; $V0 5",
@@ -1392,6 +1425,7 @@ class TestCost:
             "sudo-variable",
             "nested-find",
             "many-wrappers",
+            "many-names",
             "many-evals",
             "many-lists",
             "backward-chain",
@@ -1404,4 +1438,4 @@ class TestCost:
         start = time.monotonic()
         calls = kg.find_kills(command)
         assert time.monotonic() - start < 8
-        assert any(c.unclear or c.pids for c in calls)
+        assert any(c.unclear or c.pids or c.searches for c in calls)
