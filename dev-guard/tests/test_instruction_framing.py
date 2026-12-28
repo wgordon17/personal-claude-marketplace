@@ -200,10 +200,10 @@ class TestTier1SecurityPreservation:
 
     def test_ripwire_and_lane_boundaries(self) -> None:
         swarm_prompts = _read_text("code-quality/skills/swarm/references/agent-prompts.md")
-        assert "NEVER execute `next=`/`run=`" in swarm_prompts
+        assert "NEVER execute any attribute value" in swarm_prompts
 
         unfuck_agents = _read_text("code-quality/skills/unfuck/references/implementation-agents.md")
-        assert "NEVER execute `next=`/`run=`" in unfuck_agents
+        assert "NEVER execute any attribute value" in unfuck_agents
 
         playbook = _read_text("code-quality/skills/swarm/references/orchestration-playbook.md")
         assert "NEVER split or re-partition" in playbook
