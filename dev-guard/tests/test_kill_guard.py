@@ -12,6 +12,7 @@ import signal
 import subprocess
 import sys
 import time
+import tracemalloc
 import uuid
 from pathlib import Path
 
@@ -392,6 +393,7 @@ class TestOwnershipRules:
             "/Applications/Docker.app/Contents/MacOS/com.docker.backend",
             # `open` hands the session ID on to an app, and that to all it starts.
             "/Applications/iTerm.app/Contents/MacOS/iTerm2",
+            "/home/u/Library/Application Support/iTerm2/iTermServer-3.7.10",
             "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal",
             "/home/u/Applications/Some Editor.app/Contents/MacOS/editor",
         ],
@@ -572,6 +574,11 @@ class TestReadingCommands:
             ("sudo --user root --group=wheel kill 5", [5]),
             ("sudo -uroot kill 5", [5]),
             ("sudo X=1 kill 5", [5]),
+            ("bash - <<E\nkill 5\nE", [5]),
+            ("sh /dev/stdin <<< 'kill 5'", [5]),
+            ("${RUNNER:-sudo -n} kill 5", [5]),
+            ("su bob --command 'kill 5'", [5]),
+            ("cat <<E\r\nx\r\nE\r\nkill 5", [5]),
             ('cmd=(kill); cmd+=(-9 5); "${cmd[@]}"', [5]),
             # programs that the command looks up, or takes from a variable with a default
             ("$(which kill) 5; `command -v kill` 6", [5, 6]),
@@ -621,6 +628,9 @@ class TestReadingCommands:
             ("kill 12345 2>/dev/null; kill 12346 1>&2", [12345, 12346]),
             ("fish -c 'test -f x; and kill 5; or kill 6'", [5, 6]),
             ("fish -c 'not kill 5'", [5]),
+            ("fish -c 'set p 5; kill $p'", [5]),
+            ("fish -c 'set -gx p 5 6; set --append p 7; kill -9 $p'", [5, 6, 7]),
+            ("set -euo pipefail; set -- a b; set -x; P=5; kill $P", [5]),
             ("fish -c 'for p in 5 6; kill $p; end'", [5, 6]),
             ("case $x in a) true;; b) kill 5\nesac; kill 6", [5, 6]),
             ("bash --rcfile x -c 'kill 5'", [5]),
@@ -782,6 +792,11 @@ class TestReadingCommands:
         (call,) = kg.find_kills(command)
         assert call.searches == [search]
 
+    def test_the_advised_lookup_shows_no_environment(self, kg):
+        # On macOS `pgrep -l` prints variables of programs that set their own title.
+        (decision,) = kg.review("kill $p", SESSION)
+        assert "pgrep" not in decision.message and "ps -axo pid,args" in decision.message
+
     def test_glob_advice(self, kg):
         (decision,) = kg.review("pkill -f scripts/*.sh", SESSION)
         assert "in quotes" in decision.message
@@ -821,6 +836,12 @@ class TestReadingCommands:
         decisions = kg.review("; ".join(many), SESSION)
         assert [d.text for d in decisions] == many
         assert "every process" in decisions[-1].message
+
+    def test_reads_process_names_with_spaces(self, kg, monkeypatch):
+        name = "/Applications/Some App.app/Contents/MacOS/Some App"
+        listed = subprocess.CompletedProcess([], 0, f"600 1 600 {name}\n", "")
+        monkeypatch.setattr(kg.subprocess, "run", lambda *_, **__: listed)
+        assert kg.list_processes() == {600: kg.Process(1, 600, name)}
 
     def test_waits_for_a_stuck_lookup_only_once(self, kg, monkeypatch):
         searched = []
@@ -1286,8 +1307,13 @@ class TestUnclearTargetsBlock:
             "fish -c 'kill (pgrep -f vite)'",
             "fish -c 'kill -9 (lsof -ti :3000)'",
             "fish -c 'pkill (basename x)'",
+            "fish -c 'set -l p (pgrep x); kill $p'",
+            "fish -c 'set -l p 5; set p $argv; kill $p'",
             "printf 'cd x\\nkill 5\\n' | sh",
             "jobs -l | xargs kill",
+            "echo 'kill 5' | bash -",
+            "echo 'kill 5' | bash /dev/stdin",
+            "ps ax | awk --assign=c=kill '{system(c \" \" $1)}'",
             "pkill -P $PID",
             "pkill -TERM -P $(cat server.pid)",
             'cmds=("kill 123"); printf "%s\\n" "${cmds[@]}" | sh',
@@ -1400,6 +1426,10 @@ class TestMustNotTouch:
             'for i in 1 2; do sleep 5 & P+="$! "; done; for p in $P; do kill $p; done',
             'for i in 1 2; do sleep 5 & P="$P$! "; done; kill $P',
             "fd kill -x true",
+            'printf -v PY "%s/bin/python" "$V"; $PY -m pytest -k kill',
+            "pkill -hup NO_SUCH",
+            "fish -c 'sleep 5 &; set -l p $last_pid; kill $p'",
+            "fish -c 'sleep 5 &; set -g P $last_pid; kill -TERM -- \"-$P\"; wait $P'",
             "sleep 5 & kill $(jobs -p 2>/dev/null)",
             "sleep 5 & jobs -p 2>/dev/null | xargs kill",
             "P=(); sleep 5 & P+=($!); trap 'kill \"${P[@]:-}\"' EXIT",
@@ -1567,8 +1597,9 @@ class TestRulesAndTrust:
     def test_bypass_prefix(self, verdict):
         assert verdict("GUARD_BYPASS=1 kill $p")[0] == "silent"
 
-    def test_crash_asks(self, tmp_path):
-        """If the kill guard breaks, the user decides."""
+    def test_crash_asks(self, tmp_path, trust):
+        """If the kill guard breaks, the user decides, also when its question is trusted."""
+        trust()
         probe = (
             "import runpy, sys, types\n"
             "broken = types.ModuleType('kill_guard')\n"
@@ -1578,7 +1609,7 @@ class TestRulesAndTrust:
             f"runpy.run_path({str(SCRIPT)!r}, run_name='__main__')\n"
         )
         env = os.environ | {
-            "GUARD_DB_PATH": str(tmp_path / "g.db"),
+            "GUARD_DB_PATH": str(tmp_path / "guard.db"),
             "DEV_GUARD_CONFIG": str(tmp_path / "none.json"),
         }
         out = subprocess.run(
@@ -1592,6 +1623,13 @@ class TestRulesAndTrust:
 
 
 class TestCost:
+    def test_waiting_assignments_copy_no_text(self, kg):
+        tracemalloc.start()
+        kg.find_kills("cat <<E; " + "a=1;" * 6_000 + "\nE\nkill 5")
+        _, peak = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+        assert peak < 50_000_000
+
     def test_no_process_and_no_import_without_kill(self, tmp_path):
         """A command without a kill word starts nothing and doesn't load the parser."""
         probe = (

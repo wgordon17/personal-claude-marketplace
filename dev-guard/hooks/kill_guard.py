@@ -167,10 +167,13 @@ _INTERESTING = (
     | _AWKS
     | _SETS_VARIABLES
     | _WRAPPERS.keys()
-    | {"eval", "trap", "xargs", "find", "parallel", "fd", "su", "watch", "source", "."}
+    | {"eval", "trap", "set", "xargs", "find", "parallel", "fd", "su", "watch", "source", "."}
 )
 
 _NAME_RE = re.compile(r"[A-Za-z_]\w*")
+_FISH_SET_OPTION_RE = re.compile(
+    r"-[lgxUfau]+|--(?:local|global|export|universal|function|append|prepend|unexport)"
+)
 _KEY = r"\[(?:[^\[\]]|\[[^\]]*\])*\]"
 _ASSIGN_RE = re.compile(rf"([A-Za-z_]\w*)(?:{_KEY})?(\+?)=")
 _ELEMENT_RE = re.compile(rf"{_KEY}\+?=")  # in NAME=([key]=value)
@@ -390,7 +393,8 @@ class _Reader:
         def finish(end: int, *, piped: bool = False) -> None:
             nonlocal cmd, stage_start, after_pipe, previous_stage
             if cmd.start >= 0 or cmd.assigns:
-                cmd.text = s[max(cmd.start, 0) : end].strip()
+                if cmd.start >= 0:
+                    cmd.text = s[cmd.start : end].strip()
                 k = bisect.bisect_left(self.kill_words, stage_start)
                 cmd.upstream_kill = k < len(self.kill_words) and self.kill_words[k] < cmd.start
                 cmd.upstream_docs = list(stage_docs)
@@ -1186,6 +1190,11 @@ class _Reader:
             elif name in _AWKS:
                 if _awk_runs_kill(args):
                     self.unclear(cmd)
+            elif name == "set":  # fish: set -l NAME value …
+                options = itertools.takewhile(_FISH_SET_OPTION_RE.fullmatch, args)
+                variable, *values = args[len(list(options)) :] or [""]
+                if values and _NAME_RE.fullmatch(variable):
+                    self.scan.assign(variable, values)
             elif name in _SETS_VARIABLES:
                 self.sets_variables(name, args)
             return
@@ -1785,7 +1794,7 @@ def list_processes() -> dict[int, Process]:
 _SHARED_HELPERS = re.compile(
     r"(?:gpg-agent|dirmngr|keyboxd|scdaemon|ssh-agent|tmux|screen|zellij|adb|dockerd|containerd"
     r"|com\.docker|docker desktop|colima|limactl|watchman|gradle"
-    r"|podman|gvproxy|vfkit|bazel|buck2d|pm2|sccache|ollama|orbstack|ssh:)(?![a-z])",
+    r"|podman|gvproxy|vfkit|bazel|buck2d|pm2|sccache|ollama|orbstack|itermserver|ssh:)(?![a-z])",
     re.IGNORECASE,
 )
 _CLAUDE_OR_T3 = re.compile(r"(?:claude|t3)(?![a-z0-9])|t3code", re.IGNORECASE)
@@ -1793,7 +1802,7 @@ _CLAUDE_T3_OR_SHARED_PATH = re.compile(
     r"/claude/versions/|/\.t3/runtime/|(?:^|/)Applications/.*\.app/Contents/MacOS/|@anthropic-ai/claude"
     r"|/nx/src/daemon/"
 )
-# An MCP server with a port: a word whose last path part has "mcp" in it, and the option,
+# An MCP server with a port: a word whose last path part has a part "mcp", and the option,
 # or the configuration file that names the port.
 _MCP_RE = re.compile(r"(?<![a-z0-9])mcp(?![a-z0-9])", re.IGNORECASE)
 _LISTENS_RE = re.compile(r"\s--(?:port|transport|http)\b|\.mcp\.json(?!\S)")
@@ -1938,10 +1947,11 @@ def _unclear_message(call: KillCall) -> str:
     return (
         f"Can't tell from the command which process this kills: `{call.text[:120]}`. "
         f"{call.advice}{' ' if call.advice else ''}"
-        "Look up the PID first (for example `pgrep -fl <name>` or `lsof -ti :<port>`), check "
-        "that it is the process you mean, then run `kill <number>` with the number written "
-        "out. To stop something that the same command starts, use `kill $!`. Shell variables "
-        "don't carry over from earlier commands, and a sourced file or `eval` can change them."
+        "Look up the PID first (for example `ps -axo pid,args | grep '[n]ame'` or "
+        "`lsof -ti :<port>`), check that it is the process you mean, then run `kill <number>` "
+        "with the number written out. To stop something that the same command starts, use "
+        "`kill $!` (`$last_pid` in fish). Shell variables don't carry over from earlier "
+        "commands, and a sourced file or `eval` can change them."
         f"{glob_advice}"
     )
 
