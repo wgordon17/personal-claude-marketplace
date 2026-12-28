@@ -1034,7 +1034,7 @@ class _Reader:
         self.nested_reader(text).read_all()
 
     def script(self, text: str, cmd: _Command) -> None:
-        """Read shell text handed to eval, trap or `sh -c`."""
+        """Read text that a shell will run: from eval, trap, `sh -c`, here-documents, …"""
         if _UNKNOWN_PROGRAM_RE.match(text.lstrip()) and (
             self.scan.mentions_kill(cmd.text) or cmd.is_fed_a_kill()
         ):
@@ -1790,7 +1790,7 @@ _SHARED_HELPERS = re.compile(
 )
 _CLAUDE_OR_T3 = re.compile(r"(?:claude|t3)(?![a-z0-9])|t3code", re.IGNORECASE)
 _CLAUDE_T3_OR_SHARED_PATH = re.compile(
-    r"/claude/versions/|/\.t3/runtime/|/Docker\.app/Contents/MacOS/|@anthropic-ai/claude"
+    r"/claude/versions/|/\.t3/runtime/|(?:^|/)Applications/.*\.app/Contents/MacOS/|@anthropic-ai/claude"
     r"|/nx/src/daemon/"
 )
 # An MCP server with a port: a word whose last path part has "mcp" in it, and the option,
@@ -2000,8 +2000,6 @@ def review(
         if call.unclear:
             return [Decision("block", BLOCK_RULE, _unclear_message(call), call.text)]
     calls = [c for c in calls if c.everyone or c.filtered or c.pids or c.groups or c.searches]
-    if not calls:
-        return []
     problem = None  # why nothing can be looked up
     processes: dict[int, Process] = {}
     if len({search for call in calls for search in call.searches}) > _MAX_SEARCHES:

@@ -323,7 +323,7 @@ class TestOwnershipRules:
 
     def test_a_description_shows_no_environment(self, kg):
         # A title that fills the place of the arguments makes the environment look like more.
-        argv = ("next-server", "API_KEY=secret words", "--token", "x")
+        argv = ("next-server", "API_KEY=secret\nwords", "--token", "x")
         s = self.session(kg, {600: (1, 600, "node")}, infos={600: ("/opt/bin/node", argv)})
         assert s.describe(600) == "PID 600 (next-server API_KEY=... --token x)"
 
@@ -390,6 +390,10 @@ class TestOwnershipRules:
             "com.docker.backend",
             "Docker Desktop Helper",
             "/Applications/Docker.app/Contents/MacOS/com.docker.backend",
+            # `open` hands the session ID on to an app, and that to all it starts.
+            "/Applications/iTerm.app/Contents/MacOS/iTerm2",
+            "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal",
+            "/home/u/Applications/Some Editor.app/Contents/MacOS/editor",
         ],
     )
     def test_marker_never_counts_for_claude_t3_or_shared_helpers(self, kg, name):
@@ -446,6 +450,8 @@ class TestOwnershipRules:
             ("node", "/x/docs-mcp/node_modules/.bin/vite", "--port", "3000"),
             ("node", "/x/docs-mcp/build/mcp.js"),
             ("vim", "/x/docs-mcp/README.md"),
+            ("/x/Python.framework/Versions/3/Resources/Python.app/Contents/MacOS/Python", "a.py"),
+            ("/x/Caches/ms-playwright/Chromium.app/Contents/MacOS/Chromium", "--headless"),
             ("ssh", "-N", "-L", "3000:localhost:3000", "host"),
         ],
     )
@@ -566,6 +572,7 @@ class TestReadingCommands:
             ("sudo --user root --group=wheel kill 5", [5]),
             ("sudo -uroot kill 5", [5]),
             ("sudo X=1 kill 5", [5]),
+            ('cmd=(kill); cmd+=(-9 5); "${cmd[@]}"', [5]),
             # programs that the command looks up, or takes from a variable with a default
             ("$(which kill) 5; `command -v kill` 6", [5, 6]),
             ('K=$(which kill 2>/dev/null)\n"$K" -9 5', [5]),
@@ -574,6 +581,8 @@ class TestReadingCommands:
             ("S=${S:-sudo -n}; $S kill 5", [5]),
             (f"timeout 9 bash -c '{'make x; ' * 900}kill 5'", [5]),
             ("kill -0 -9 1234", [1234]),
+            ("kill -- 1234; kill -9 -- 1235 1236", [1234, 1235, 1236]),
+            ("kill -- -0 1234", [0, 1234]),
             ("kill -9 -0 1234", [0, 1234]),
             ("kill -s 0 -s 9 1234; kill -00 1235", [1234, 1235]),
             ('MSG="kill it"; MSG="$MSG now"; git commit -m "$MSG"; kill 5', [5]),
@@ -761,6 +770,9 @@ class TestReadingCommands:
             ("pkill --signal=HUP --older 5 foo", ("foo",)),
             ("pkill -SIGTERM -P 5", ("-P", "5")),
             ("pkill -- -x", ("--", "-x")),
+            ('args=(-f); args+=("vite --port 1"); pkill "${args[@]}"', ("-f", "vite --port 1")),
+            ('args=(-f); args=("${args[@]}" vite); pkill "${args[@]}"', ("-f", "vite")),
+            ("pkill --older=60 -f vite", ("-f", "vite")),
             ('"$(command -v pkill)" -f foo', ("-f", "foo")),
             ("PK=$(command -v pkill || true); $PK -f vite", ("-f", "vite")),
             ("pkill --signal HUP --full x", ("--full", "x")),
@@ -1276,6 +1288,9 @@ class TestUnclearTargetsBlock:
             "fish -c 'pkill (basename x)'",
             "printf 'cd x\\nkill 5\\n' | sh",
             "jobs -l | xargs kill",
+            "pkill -P $PID",
+            "pkill -TERM -P $(cat server.pid)",
+            'cmds=("kill 123"); printf "%s\\n" "${cmds[@]}" | sh',
             "ps ax | awk -v c='kill -9' '/x/ {system(c \" \" $1)}'",
             "ps ax | awk -vc=pkill '/x/ {print c, $1 | \"sh\"}'",
             "ps ax | awk '/x/ {system(c \" \" $1)}' c=kill -",
@@ -1471,6 +1486,7 @@ class TestMustNotTouch:
         command = command.replace("NO_SUCH", f"no-{uuid.uuid4().hex[:12]}")
         action, message = verdict(command)
         # Rules other than the kill guard may speak up; the kill guard must not.
+        assert "kill guard failed" not in message
         assert ASK_RULE not in message and BLOCK_RULE not in message, (command, message)
         if action == "block":
             pytest.fail(f"{command!r} blocked: {message}")
