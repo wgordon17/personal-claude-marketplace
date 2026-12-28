@@ -107,7 +107,7 @@ Write results to `{run_dir}/available-tools.json` using the Write tool:
     "ruff": {"available": true, "version": "0.15.1"},
     "semgrep": {"available": false, "fallback": "agent-analysis"},
     "vulture": {"available": true, "version": "2.14"},
-    "ripwire": {"available": true, "version": "0.7.0"}
+    "ripwire": {"available": true, "version": "<from --version>"}
   }
 }
 ```

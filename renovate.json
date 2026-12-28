@@ -81,6 +81,19 @@
       ],
       "depNameTemplate": "mongodb/kingfisher",
       "datasourceTemplate": "github-tags"
+    },
+    {
+      "customType": "regex",
+      "description": "Track the Ripwire release that code-quality/references/ripwire-cli.md was checked against",
+      "managerFilePatterns": [
+        "/^code-quality/references/ripwire-cli\\.md$/"
+      ],
+      "matchStrings": [
+        "\\*\\*Tested Ripwire version:\\*\\* `(?<currentValue>\\d+\\.\\d+\\.\\d+)`"
+      ],
+      "depNameTemplate": "redhat-et/ripwire",
+      "datasourceTemplate": "github-releases",
+      "extractVersionTemplate": "^v(?<version>\\d+\\.\\d+\\.\\d+)$"
     }
   ],
   "packageRules": [
@@ -122,6 +135,17 @@
       ],
       "prBodyNotes": [
         "**Security audit required before merge (SHA-256 verification fails closed by design):** Review the upstream diff for `target/patterns/gitleaks/8.27.0` (`leaktk/patterns`) and `crates/kingfisher-rules/generated/rules/veles.yml` (`mongodb/kingfisher`), verify no curated rules in `CURATED_LEAKTK_RULE_IDS` / `CURATED_VELES_RULES` were weakened or dropped, update `LEAKTK_PUBLIC_SHA256` and/or `VELES_YAML_SHA256` in `git-tools/scripts/sync-betterleaks-overlay.py`, run `uv run --no-config git-tools/scripts/sync-betterleaks-overlay.py`, `uv run --no-project python -I .github/scripts/skillsaw_custom_rules.py --fix`, and `make all`."
+      ]
+    },
+    {
+      "description": "Open a separate, non-automerged PR for each Ripwire release, as a prompt to recheck the guide",
+      "matchPackageNames": [
+        "redhat-et/ripwire"
+      ],
+      "groupName": "ripwire-guide",
+      "automerge": false,
+      "prBodyNotes": [
+        "**Recheck the guide before merge:** this PR changes only the version number, so `code-quality/references/ripwire-cli.md` is not yet true for the new release. Read the release notes, install the new release, rerun every verb, flag, exit code and caveat in the guide plus the commands the skills use, and correct what changed in every file that repeats it. Push the corrections to this PR, or close it and open one that has both."
       ]
     },
     {
