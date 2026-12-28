@@ -403,7 +403,7 @@ One target that can't be told decides for the whole command.
 - Processes whose parent is gone, if they were started with exactly this session's `CLAUDE_CODE_SESSION_ID`. Claude Code sets it for everything the Bash tool starts, subagents included.
 - A process group, if every member is this session's.
 
-The session ID doesn't count for `claude` and T3 processes, for helpers that several sessions share (`gpg-agent`, `dirmngr`, `ssh-agent`, `tmux`, `adb`, Docker, the Gradle daemon, ...), or for anything running below one of those. These need to be descendants. The session's own `claude` process always asks.
+The session ID doesn't count for `claude` and T3 processes, for helpers that several sessions share (`gpg-agent`, `dirmngr`, `ssh-agent`, the 1Password CLI's daemon, `tmux`, `adb`, Docker, the Gradle daemon, ...), or for anything running below one of those. These need to be descendants. The session's own `claude` process always asks.
 
 **Processes of your own that still ask, once their parent is gone:**
 - On macOS, Apple's own programs (`/bin/sleep`, `/bin/sh` and the like), because macOS hides their environment.

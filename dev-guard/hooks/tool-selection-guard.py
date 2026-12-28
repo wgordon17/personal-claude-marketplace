@@ -4047,7 +4047,7 @@ def _list_trust() -> list[dict[str, str]]:
 # These are the same as KILL_WORD_RE and ASK_RULE in kill_guard.py, which is only imported
 # when a command contains a kill word.
 _KILL_ASK_RULE = "kill-non-claude-process"
-_KILL_WORD_RE = re.compile(r"(?<!\w)(?:g?p|g)?kill(?:all)?(?!\w)")
+_KILL_WORD_RE = re.compile(r"(?:(?<!\w)|(?<=\\n))(?:g?p|g)?kill(?:all)?(?!\w)")
 
 
 def _check_kills(command: str) -> set[str]:

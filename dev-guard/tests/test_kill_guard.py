@@ -94,13 +94,19 @@ def orphan(kg):
     """Start sleeping processes whose parent has exited; stop them, by PID, afterwards."""
     started: list[int] = []
 
-    def start(session_id: str | None, *, how: str = "", args: tuple[str, ...] = ()) -> int:
+    def start(
+        session_id: str | None,
+        *,
+        how: str = "",
+        args: tuple[str, ...] = (),
+        program: str = sys.executable,
+    ) -> int:
         env = {k: v for k, v in os.environ.items() if k != "CLAUDE_CODE_SESSION_ID"}
         if session_id is not None:
             env["CLAUDE_CODE_SESSION_ID"] = session_id
         launcher = (
             "import subprocess, sys\n"
-            "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)',"
+            f"p = subprocess.Popen([{program!r}, '-c', 'import time; time.sleep(120)',"
             f" *{args!r}], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,"
             f" stderr=subprocess.DEVNULL{how})\n"
             "print(p.pid)"
@@ -182,6 +188,19 @@ class TestOwnership:
         ):
             assert verdict(command)[0] in ("silent", "allow"), command
 
+    def test_names_are_looked_up_for_real(self, verdict, orphan, tmp_path):
+        name = f"kg{uuid.uuid4().hex[:10]}"
+        program = tmp_path / name
+        program.symlink_to(os.path.realpath(sys.executable))
+        orphan(SESSION, program=str(program))
+        commands = (f"killall {name}", f"pkill {name}", f"pkill -x {name}", f"killall -m '{name}'")
+        for command in commands:
+            if sys.platform == "darwin" or "-m" not in command:
+                assert verdict(command)[0] == "silent", command
+        orphan(OTHER_SESSION, program=str(program))
+        for command in commands:
+            assert verdict(command)[0] == "ask", command
+
     def test_pattern_matching_only_ours_is_silent(self, verdict, orphan):
         tag = f"kg-{uuid.uuid4().hex}"
         orphan(SESSION, args=(tag,))
@@ -257,6 +276,14 @@ class TestOwnershipRules:
         )
         assert s.claude_pid == self.CLAUDE
 
+    def test_without_a_claude_above_only_the_marker_counts(self, kg):
+        rows = {self.CLAUDE: (self.T3, 400, "make"), 600: (1, 600, "/x/a"), 601: (450, 601, "b")}
+        s = self.session(kg, rows, markers=())
+        assert s.claude_pid is None
+        assert not s.owns(600)
+        assert not s.owns(601)
+        assert self.session(kg, rows).owns(600)
+
     def test_describes_targets(self, kg):
         s = self.session(kg, {})
         assert "calling shell's group" in s.describe(0)
@@ -285,6 +312,7 @@ class TestOwnershipRules:
             "/Applications/T3 Code.app/Contents/MacOS/T3 Code",
             "T3Code Helper",
             "gpg-agent",
+            "/opt/homebrew/bin/op",
             "keyboxd",
             "scdaemon",
             "-screen",
@@ -405,6 +433,16 @@ class TestReadingCommands:
             ("sudo --user root --group=wheel kill 5", [5]),
             ("sudo -uroot kill 5", [5]),
             ("sudo X=1 kill 5", [5]),
+            ("kill 12345>/dev/null", [12345]),
+            ("kill -9 12345 12346>/dev/null 2>&1 || true", [12345, 12346]),
+            ("kill 12345>>log; kill 12346>&2; kill 12347<&-", [12345, 12346, 12347]),
+            ("kill 12345 2>/dev/null; kill 12346 1>&2", [12345, 12346]),
+            ("fish -c 'test -f x; and kill 5; or kill 6'", [5, 6]),
+            ("fish -c 'not kill 5'", [5]),
+            ("fish -c 'for p in 5 6; kill $p; end'", [5, 6]),
+            ("case $x in a) true;; b) kill 5\nesac; kill 6", [5, 6]),
+            ("bash --rcfile x -c 'kill 5'", [5]),
+            ('pids=(5 6); for i in 0 1; do kill "${pids[$i]}"; done', [5, 6]),
             ("jobs -p | xargs kill 5", [5]),
             ("$SUDO kill 5", [5]),
             ("SUDO=$(command -v sudo); ${SUDO} -n kill 5", [5]),
@@ -560,6 +598,27 @@ class TestReadingCommands:
         assert "Put the options first" in decision.message
         monkeypatch.setattr(kg.sys, "platform", "linux")
         assert not any(c.unclear for c in kg.find_kills(command))
+
+    def test_options_that_differ_per_platform(self, kg, monkeypatch):
+        for platform, command, searches in (
+            ("darwin", "pkill -a foo", [("-a", "foo")]),
+            ("linux", "pkill -a foo", [("foo",)]),
+            ("darwin", "pkill -q foo", [("foo",)]),
+            ("linux", "pkill -q 1 foo", [("foo",)]),
+            ("darwin", "killall -s foo", [("-a", "-x", "--", "foo")]),
+            ("linux", "killall -s TERM foo", [("-x", "--", "foo")]),
+        ):
+            monkeypatch.setattr(kg.sys, "platform", platform)
+            (call,) = kg.find_kills(command)
+            assert call.searches == searches, (platform, command)
+
+    def test_lookup_only_when_needed(self, kg, monkeypatch):
+        def fail():
+            raise AssertionError("listed the processes")
+
+        monkeypatch.setattr(kg, "list_processes", fail)
+        for command in ("kill -9 -1", "pkill -u me"):
+            assert [d.action for d in kg.review(command, SESSION)] == ["ask"]
 
     def test_killall_options_after_the_name(self, kg, monkeypatch):
         monkeypatch.setattr(kg.sys, "platform", "darwin")
@@ -787,6 +846,12 @@ class TestUnclearTargetsBlock:
             "kill {100..200}",
             "kill $!",
             "pgrep x | xargs kill",
+            "pgrep x | xargs -i kill {}",
+            "pgrep x | xargs --replace=% kill %",
+            "fish -c 'kill (pgrep -f vite)'",
+            "fish -c 'kill -9 (lsof -ti :3000)'",
+            "fish -c 'pkill (basename x)'",
+            "printf 'cd x\\nkill 5\\n' | sh",
             "jobs -l | xargs kill",
             "jobs -p | cat - pids | xargs kill",
             "pgrep x | xargs -r kill -9",
@@ -878,6 +943,9 @@ class TestMustNotTouch:
             "kill -9 %1 %2",
             "kill %%",
             "kill $(jobs -p)",
+            'a & pids+=($!); b & pids+=($!); for i in "${!pids[@]}"; do kill "${pids[$i]}"; done',
+            'declare -A P; a & P[web]=$!; for k in "${!P[@]}"; do kill "${P[$k]}"; done',
+            "fish -c 'sleep 5 &; kill $last_pid; kill $fish_pid'",
             "kill $(jobs -rp)",
             "kill $(jobs -r -p)",
             "sleep 5 & jobs -p | xargs kill",
@@ -968,6 +1036,19 @@ class TestRulesAndTrust:
             f"X=`touch${{IFS}}a` kill {GONE}",
         ):
             assert verdict(command)[0] == "silent", command
+
+    def test_trust_with_a_match(self, verdict, tmp_path):
+        subprocess.run(
+            [sys.executable, str(SCRIPT), "--trust", "add", ASK_RULE, "--match", GONE]
+            + ["--scope", "session", "--session-id", SESSION],
+            env=os.environ | {"GUARD_DB_PATH": str(tmp_path / "guard.db")},
+            check=True,
+            capture_output=True,
+        )
+        assert verdict(f"kill {GONE}")[0] == "allow"
+        assert verdict("kill 999999998")[0] == "ask"
+        assert verdict(f"kill {GONE}; kill 999999998")[0] == "ask"
+        assert verdict(f"kill {GONE}", session_id=OTHER_SESSION)[0] == "ask"
 
     def test_trusted_rule_allows(self, verdict, trust):
         assert verdict(f"kill {GONE}")[0] == "ask"

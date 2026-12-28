@@ -25,7 +25,7 @@ ASK_RULE = "kill-non-claude-process"
 BLOCK_RULE = "kill-target-unclear"
 
 SESSION_MARKER = b"CLAUDE_CODE_SESSION_ID="
-KILL_WORD_RE = re.compile(r"(?<!\w)(?:g?p|g)?kill(?:all)?(?!\w)")
+KILL_WORD_RE = re.compile(r"(?:(?<!\w)|(?<=\\n))(?:g?p|g)?kill(?:all)?(?!\w)")
 
 _MAX_TARGETS = 50
 _MAX_SEARCHES = 20
@@ -65,7 +65,7 @@ class KillCall:
 
 
 class _Part(NamedTuple):
-    # "text", "var", "array" (all elements), "joined" (all elements as one word),
+    # "text", "var", "array" (all elements), "joined" (all as one word), "element" (any one),
     # "choice" (one of several texts), "background", "own" or "unknown"
     kind: str
     value: str = ""
@@ -154,6 +154,7 @@ _XARGS_VALUE_OPTIONS = frozenset(
 )
 _KEYWORDS = frozenset(
     {"if", "then", "elif", "else", "fi", "while", "until", "do", "done", "{", "}", "!"}
+    | {"and", "or", "not"}  # fish
 )
 _INTERESTING = (
     _KILL_TOOLS
@@ -168,7 +169,9 @@ _NAME_RE = re.compile(r"[A-Za-z_]\w*")
 _ASSIGN_RE = re.compile(r"([A-Za-z_]\w*)(?:\[[^\]]*\])?(\+?)=")
 _PLAIN_RE = re.compile(r"[^\s;&|()<>\\'\"$`]+")
 _DQ_PLAIN_RE = re.compile(r"[^\\\"$`]+")
-_BRACE_VAR_RE = re.compile(r"\$\{(?:([A-Za-z_]\w*)(?:\[([^\]$`]*)\])?|([!$]))\}")
+_BRACE_VAR_RE = re.compile(
+    r"\$\{(?:([A-Za-z_]\w*)(?:\[((?:[^\]$`{}]|\$\w+|\$\{\w+\})*)\])?|([!$]))\}"
+)
 # ${P:-} and ${P:?message} stand for P where that has a value.
 _BRACE_GUARD_RE = re.compile(r"\$\{([A-Za-z_]\w*)(?::?-|:?\?[^}$`'\"\\]*)\}")
 _BRACE_SETS_RE = re.compile(r"\$\{([A-Za-z_]\w*):?=")
@@ -264,8 +267,17 @@ class _Scan:
             values += sorted(self.known.values.get(name, ()))
         if separator is not None:
             values += [separator.join(held) for held in lists]
-        default = os.environ.get("HOME") if name == "HOME" else None
-        return values or [default or _UNKNOWN]
+        return values or [self.preset(name) or _UNKNOWN]
+
+    def preset(self, name: str) -> str | None:
+        """Value of a variable that the shell itself sets."""
+        if name == "HOME":
+            return os.environ.get("HOME")
+        if name == "fish_pid" or (
+            name in ("last_pid", "COPROC_PID") and self.known.runs_background
+        ):
+            return _OWN
+        return None
 
     def has_list(self, name: str) -> bool:
         return name in self.known.lists and name not in self.unstable
@@ -413,6 +425,8 @@ class _Reader:
                     cmd = _Command()
                 else:
                     self.open_paren(cmd)
+                    if cmd.words:  # fish: kill (pgrep x)
+                        cmd.words.append(_Word((_Part("unknown"),), "()"))
                 continue
             elif c == ")":
                 end = self.i
@@ -428,7 +442,8 @@ class _Reader:
 
             start = self.i
             word = self.word()
-            if word.raw.isdigit() and self.i < n and s[self.i] in "<>":
+            if re.fullmatch(r"\d", word.raw) and self.i < n and s[self.i] in "<>":
+                # `2>file`. In zsh a longer number stays an argument: `kill 12345>/dev/null`.
                 self.redirect(cmd)
                 continue
             assign = _ASSIGN_RE.match(word.raw)
@@ -595,9 +610,7 @@ class _Reader:
 
     def redirect(self, cmd: _Command) -> None:
         op = _REDIRECT_RE.match(self.s, self.i)
-        if op is None:
-            self.i += 1
-            return
+        assert op is not None
         self.i = op.end()
         self.skip_blanks()
         word = self.optional_word()
@@ -744,11 +757,13 @@ class _Reader:
                     return [_Part("array", simple[1], quoted)]
                 if simple[2] == "*":
                     return [_Part("joined", simple[1], quoted)]
-                return [_variable(simple[1], quoted)]
+                if simple[2]:
+                    return [_Part("element", simple[1], quoted)]
+                return [_Part("var", simple[1], quoted)]
             guard = _BRACE_GUARD_RE.match(s, i)
             if guard:
                 self.i = guard.end()
-                return [_variable(guard[1], quoted)]
+                return [_Part("var", guard[1], quoted)]
             sets = _BRACE_SETS_RE.match(s, i)
             if sets:
                 self.scan.assign(sets[1], (_UNKNOWN,))
@@ -758,7 +773,7 @@ class _Reader:
         name = _NAME_RE.match(s, i + 1)
         if name:
             self.i = name.end()
-            return [_variable(name[0], quoted)]
+            return [_Part("var", name[0], quoted)]
         if follow == "!":
             self.i = i + 2
             return [_Part("background")]
@@ -862,6 +877,8 @@ class _Reader:
             elif part.kind in ("array", "joined"):
                 separator = _SPLIT if split and part.kind == "array" else " "
                 options = self.scan.lookup(part.value, separator)
+            elif part.kind == "element":
+                options = self.scan.lookup(part.value)
             elif part.kind == "var":
                 # zsh gives a list for `$NAME`, bash only its first element.
                 options = self.scan.lookup(part.value)
@@ -896,8 +913,7 @@ class _Reader:
     def assign_word(self, word: _Word) -> None:
         """Record `NAME=value` or `NAME+=value`."""
         m = _ASSIGN_RE.match(word.raw)
-        if m is None:
-            return
+        assert m is not None
         name, append = m[1], bool(m[2])
         self.note_kill_text(name, word)
         first = word.parts[0]
@@ -1145,10 +1161,6 @@ def _awk_runs_kill(program: str) -> bool:
     )
 
 
-def _variable(name: str, quoted: bool) -> _Part:
-    return _Part("background") if name == "COPROC_PID" else _Part("var", name, quoted)
-
-
 def _expand_braces(parts: list[_Part]) -> list[_Part]:
     """Expand an unquoted `{a,b}`; anything more complicated counts as unknown."""
     flat = "".join(p.value if p.kind == "text" and not p.quoted else "x" for p in parts)
@@ -1297,9 +1309,9 @@ _PKILL_ORDER_ADVICE = (
     "`-9` and other options. Put the options first, as in `pkill -9 -f <pattern>`."
 )
 _PGREP_LONG = frozenset({"--full", "--exact", "--inverse", "--ignore-case"})
-# Options that narrow the match down or change nothing about it. Leaving them out lists
-# too many processes at worst. That matters for -n and -o: which process is the newest can
-# change until the command runs.
+# Options that narrow the match down or change nothing about it. Without them the list can
+# only get longer, which is the safe side. For -n and -o it has to: which process is the
+# newest can change until the command runs.
 _PKILL_IGNORED = frozenset("IaceqlLnoHA")
 _PKILL_IGNORED_LONG = frozenset(
     {"--newest", "--oldest", "--echo", "--count", "--ignore-ancestors", "--require-handler"}
@@ -1565,7 +1577,7 @@ def list_processes() -> dict[int, Process]:
 
 # Started once and then used by every session, whichever one happened to start them.
 _SHARED_HELPERS = re.compile(
-    r"(?:gpg-agent|dirmngr|keyboxd|scdaemon|ssh-agent|tmux|screen|zellij|adb|dockerd|containerd"
+    r"(?:gpg-agent|op|dirmngr|keyboxd|scdaemon|ssh-agent|tmux|screen|zellij|adb|dockerd|containerd"
     r"|com\.docker|docker desktop|colima|limactl|watchman|gradle)(?![a-z])",
     re.IGNORECASE,
 )
@@ -1761,7 +1773,9 @@ def review(
     if len({search for call in calls for search in call.searches}) > _MAX_SEARCHES:
         message = "This has too many different pkill or killall searches to check one by one."
         return [Decision("ask", ASK_RULE, message, calls[0].text)]
-    session = Session(session_id, list_processes(), own_pid=os.getpid())
+    needs_list = any(call.pids or call.groups or call.searches for call in calls)
+    processes = list_processes() if needs_list else {}
+    session = Session(session_id, processes, own_pid=os.getpid())
     search = functools.cache(_pgrep)
     decisions: dict[tuple[str, str], Decision] = {}
     for call in calls:
