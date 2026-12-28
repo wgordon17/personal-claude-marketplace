@@ -392,6 +392,7 @@ Checks every `kill`, `killall` and `pkill` in a command before it runs. Killing 
 | `$!` after `&`, `$$`, `$(jobs -p)`, `jobs -p \| xargs kill`, `pkill -P $$`, job references (`kill %1`) | Allow silently (started by the same command) |
 | Informational flags (`kill -l`, `kill -L`) and signal 0 (`kill -0`, `kill -s 0`, `kill -n 0`), with any target | Allow silently |
 | A known target isn't this session's, or can't be identified | Ask, listing the processes |
+| The running processes can't be listed (`ps` or `pgrep` fails or takes more than 5 seconds) | Ask, saying so |
 | `kill -1` (every process of the user), `kill 0`, more than 50 targets or 20 different `pkill`/`killall` searches | Ask |
 | Filters by user, group, session or terminal (`pkill -u`, `pkill -g`, `killall -u`, ...), and `pkill -n` or `-o` without a name | Ask |
 | The target can't be told from the command: `kill $(...)`, `xargs kill`, `kill $PID` with a PID from elsewhere, `kill "$1"` in a function, `pkill "$NAME"`, and on macOS options after the name (`pkill -f vite -9`), which its `pkill` takes as more names | Block, with the advice to look up the PID and run `kill <number>` |
@@ -403,7 +404,7 @@ One target that can't be told decides for the whole command.
 - Processes whose parent is gone, if they were started with exactly this session's `CLAUDE_CODE_SESSION_ID`. Claude Code sets it for everything the Bash tool starts, subagents included.
 - A process group, if every member is this session's.
 
-The session ID doesn't count for `claude` and T3 processes, for helpers that several sessions share (`gpg-agent`, `dirmngr`, `ssh-agent`, the 1Password CLI's daemon, `tmux`, `adb`, Docker, the Gradle daemon, ...), or for anything running below one of those. These need to be descendants. The session's own `claude` process always asks.
+The session ID doesn't count for `claude` and T3 processes, for helpers that several sessions share (`gpg-agent`, `dirmngr`, `ssh-agent`, `tmux`, `adb`, Docker, `ollama`, the Gradle daemon, and anything started with the argument `daemon`, such as `op daemon`), or for anything running below one of those. These need to be descendants. The session's own `claude` process always asks.
 
 **Processes of your own that still ask,** once the Bash call that started them has ended:
 - On macOS, Apple's own programs (`/bin/sleep`, `/bin/sh` and the like), because macOS hides their environment. `npm run` keeps such an `sh` for a script with several commands (`tsc && node server.js`). A process group asks if one of these is in it.

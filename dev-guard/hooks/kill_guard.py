@@ -207,7 +207,7 @@ _OWN_JOBS_RE = re.compile(
 _AWK_STRING_RE = re.compile(r'"((?:[^"\\]|\\.)*)"', re.DOTALL)
 _AWK_RUNS_TEXT_RE = re.compile(r"\bsystem\s*\(|\|\s*(?:&\s*)?(?:getline\b|\"[^\"]*\bsh\b)")
 _VARIABLE_USE_RE = re.compile(r"\$\{?([A-Za-z_]\w*)")
-_UNKNOWN_COMMAND_RE = re.compile(rf"(?:^|[;&|\n({{])\s*{_UNKNOWN}")
+_UNKNOWN_COMMAND_RE = re.compile(rf"(?:^|[;&|\n({{])[^\S\n]*{_UNKNOWN}")
 
 
 @dataclass
@@ -1709,17 +1709,18 @@ def list_processes() -> dict[int, Process]:
 
 # Started once and then used by every session, whichever one happened to start them.
 _SHARED_HELPERS = re.compile(
-    r"(?:gpg-agent|op|dirmngr|keyboxd|scdaemon|ssh-agent|tmux|screen|zellij|adb|dockerd|containerd"
+    r"(?:gpg-agent|dirmngr|keyboxd|scdaemon|ssh-agent|tmux|screen|zellij|adb|dockerd|containerd"
     r"|com\.docker|docker desktop|colima|limactl|watchman|gradle"
-    r"|podman|gvproxy|vfkit|bazel|pm2)(?![a-z])",
+    r"|podman|gvproxy|vfkit|bazel|buck2d|pm2|sccache|ollama|orbstack)(?![a-z])",
     re.IGNORECASE,
 )
 _CLAUDE_OR_T3 = re.compile(r"(?:claude|t3)(?![a-z0-9])|t3code", re.IGNORECASE)
 _CLAUDE_T3_OR_SHARED_PATH = re.compile(
     r"/claude/versions/|/\.t3/runtime/|/Docker\.app/Contents/MacOS/|@anthropic-ai/claude"
+    r"|/nx/src/daemon/"
 )
 _INTERPRETERS = frozenset({"node", "bun", "deno", "java"})
-_SHARED_JVM_RE = re.compile(r"GradleDaemon|KotlinCompileDaemon")
+_SHARED_JVM_RE = re.compile(r"GradleDaemon|KotlinCompileDaemon|org\.mvndaemon")
 
 
 class Session:
@@ -1763,6 +1764,8 @@ class Session:
         info = self.read_info(pid)
         paths = [self.processes[pid].name]
         if info is not None:
+            if "daemon" in info.argv[1:]:  # `op daemon`, `sbx daemon start`, `turbo daemon`
+                return True
             paths += [info.exe, *info.argv[:1]]
         # The whole text too: a title such as "PM2 v5: daemon (/home/u/.pm2)" is no path.
         names = {n.lstrip("-") for p in paths for n in (p, _basename(p))}
@@ -1829,6 +1832,8 @@ def _pgrep(args: tuple[str, ...]) -> list[int] | None:
 
 # ── Decisions ──
 
+_CANT_LIST = "Can't list the processes that this would kill."
+
 
 class Decision(NamedTuple):
     action: str  # "ask" or "block"
@@ -1868,7 +1873,7 @@ def _ask_reason(
             arguments = ("-a", *arguments)
         found = search(arguments)
         if found is None:
-            return "Can't list the processes that this would kill."
+            return _CANT_LIST
         pids += found
     pids = list(dict.fromkeys(pids))
     groups = list(dict.fromkeys(call.groups))
@@ -1913,6 +1918,8 @@ def review(
         return [Decision("ask", ASK_RULE, message, calls[0].text)]
     needs_list = any(call.pids or call.groups or call.searches for call in calls)
     processes = list_processes() if needs_list else {}
+    if needs_list and not processes:
+        return [Decision("ask", ASK_RULE, _CANT_LIST, calls[0].text)]
     session = Session(session_id, processes, own_pid=os.getpid())
     failed = False
 

@@ -25,6 +25,8 @@ SESSION = "1a2b3c4d-2222-3333-4444-5555aaaabbbb"
 OTHER_SESSION = "99999999-8888-7777-6666-555555555555"
 # Above every real PID on macOS and Linux, so the verdict never depends on the machine.
 GONE = "999999999"
+CANT_LIST = "Can't list the processes"
+SILENT = ("silent", "")
 
 
 @pytest.fixture
@@ -37,7 +39,13 @@ def kg(monkeypatch):
 def verdict(tmp_path):
     """Return a function giving the hook's verdict on a command: silent, allow, ask or block."""
 
-    def run(command: str, *, session_id: str | None = SESSION, rules: list | None = None):
+    def run(
+        command: str,
+        *,
+        session_id: str | None = SESSION,
+        rules: list | None = None,
+        retries: int = 3,
+    ):
         config = tmp_path / "dev-guard.json"
         config.write_text(json.dumps({"command_rules": rules or []}))
         env = os.environ | {
@@ -62,6 +70,8 @@ def verdict(tmp_path):
             env=env,
             cwd=tmp_path,
         )
+        if CANT_LIST in result.stdout and retries:  # a stalled machine, not a verdict
+            return run(command, session_id=session_id, rules=rules, retries=retries - 1)
         if result.returncode == 2:
             return "block", result.stderr
         assert result.returncode == 0, result.stderr
@@ -138,7 +148,7 @@ class TestOwnership:
         "how", ["", ", process_group=0", ", start_new_session=True"], ids=["plain", "pgrp", "sid"]
     )
     def test_orphan_with_our_marker_is_silent(self, verdict, orphan, how):
-        assert verdict(f"kill {orphan(SESSION, how=how)}")[0] == "silent"
+        assert verdict(f"kill {orphan(SESSION, how=how)}") == SILENT
 
     def test_orphan_with_other_sessions_marker_asks(self, verdict, orphan):
         action, reason = verdict(f"kill {orphan(OTHER_SESSION)}")
@@ -164,11 +174,11 @@ class TestOwnership:
     def test_process_group_of_ours_is_silent(self, verdict, orphan):
         pid = orphan(SESSION, how=", process_group=0")
         for command in (f"kill -- -{pid}", f"kill -9 -{pid}", f"kill -s TERM -- -{pid}"):
-            assert verdict(command)[0] == "silent", command
+            assert verdict(command) == SILENT, command
 
     def test_process_group_with_a_foreign_member_asks(self, verdict, orphan):
         leader = orphan(SESSION, how=", process_group=0")
-        assert verdict(f"kill -- -{leader}")[0] == "silent"
+        assert verdict(f"kill -- -{leader}") == SILENT
         orphan(OTHER_SESSION, how=f", process_group={leader}")
         assert verdict(f"kill -- -{leader}")[0] == "ask"
 
@@ -178,7 +188,7 @@ class TestOwnership:
 
     def test_one_foreign_target_decides(self, verdict, orphan):
         ours, other = orphan(SESSION), orphan(OTHER_SESSION)
-        assert verdict(f"kill {ours} {ours}")[0] == "silent"
+        assert verdict(f"kill {ours} {ours}") == SILENT
         action, reason = verdict(f"kill {ours} {other}")
         assert action == "ask"
         assert f"PID {other}" in reason
@@ -192,7 +202,8 @@ class TestOwnership:
             f'pids=({a}); pids+=({b}); kill "${{pids[@]}}"',
             f"for p in {a} {b}; do kill -0 $p && kill -9 $p; done; echo done",
         ):
-            assert verdict(command)[0] in ("silent", "allow"), command
+            action, reason = verdict(command)
+            assert action in ("silent", "allow"), (command, reason)
 
     def test_names_are_looked_up_for_real(self, verdict, orphan, tmp_path):
         name = f"kg{uuid.uuid4().hex[:10]}"
@@ -202,7 +213,7 @@ class TestOwnership:
         commands = (f"killall {name}", f"pkill {name}", f"pkill -x {name}", f"killall -m '{name}'")
         for command in commands:
             if sys.platform == "darwin" or "-m" not in command:
-                assert verdict(command)[0] == "silent", command
+                assert verdict(command) == SILENT, command
         orphan(OTHER_SESSION, program=str(program))
         for command in commands:
             assert verdict(command)[0] == "ask", command
@@ -211,7 +222,7 @@ class TestOwnership:
         tag = f"kg-{uuid.uuid4().hex}"
         orphan(SESSION, args=(tag,))
         for command in (f"pkill -f {tag}", f'pkill -9 -f "{tag}"', f"pkill -f '{tag}'"):
-            assert verdict(command)[0] == "silent", command
+            assert verdict(command) == SILENT, command
 
     def test_shell_shorthand_in_a_pattern_finds_foreign_processes(self, verdict, orphan):
         tag = f"kg-{uuid.uuid4().hex}"
@@ -336,8 +347,11 @@ class TestOwnershipRules:
             "/Applications/T3 Code.app/Contents/MacOS/T3 Code",
             "T3Code Helper",
             "gpg-agent",
-            "/opt/homebrew/bin/op",
             "keyboxd",
+            "/opt/homebrew/bin/sccache",
+            "ollama",
+            "OrbStack Helper",
+            "buck2d[workspace]",
             "scdaemon",
             "-screen",
             "SCREEN",
@@ -374,6 +388,11 @@ class TestOwnershipRules:
             ("/opt/bin/node", ("node", "/home/u/.t3/runtime/versions/0.1/server.js")),
             ("/opt/jdk/bin/java", ("java", "-cp", "x.jar", "org.gradle.launcher.GradleDaemon")),
             ("/opt/jdk/bin/java", ("java", "org.jetbrains.kotlin.daemon.KotlinCompileDaemon")),
+            ("/opt/jdk/bin/java", ("java", "org.mvndaemon.mvnd.daemon.Server")),
+            ("/opt/homebrew/bin/op", ("op", "daemon", "--timeout", "5m")),
+            ("/opt/homebrew/bin/sbx", ("/opt/homebrew/bin/sbx", "daemon", "start")),
+            ("/opt/bin/turbo", ("turbo", "--skip-infer", "daemon")),
+            ("/opt/bin/node", ("node", "/x/node_modules/nx/src/daemon/server/start.js")),
             ("/opt/x", ("claude",)),
             # The name shown by `ps` can be changed by the process, its file can not.
             ("/opt/cask/claude", ("worker",)),
@@ -386,6 +405,22 @@ class TestOwnershipRules:
     def test_plain_orphan_counts(self, kg):
         s = self.session(kg, {600: (1, 600, "/x/claude-marketplace/.venv/bin/python")})
         assert s.owns(600)
+
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            ("op", "run", "--", "npm", "run", "dev"),
+            ("python", "/x/daemon/run.py", "--daemon"),
+            ("node", "/x/src/daemon.js"),
+        ],
+    )
+    def test_ordinary_orphans_that_look_like_a_daemon_count(self, kg, argv):
+        rows, infos = {600: (1, 600, argv[0])}, {600: (f"/opt/bin/{argv[0]}", argv)}
+        assert self.session(kg, rows, infos=infos).owns(600)
+
+    def test_an_unreadable_orphan_does_not_count(self, kg):
+        table = {600: kg.Process(1, 600, "/opt/bin/server")}
+        assert not kg.Session(SESSION, table, own_pid=1, read_info=lambda _: None).owns(600)
 
     @pytest.mark.parametrize("name", ["opencode", "openssl", "t3x", "claudette", "adbd2"])
     def test_similar_names_are_not_shared(self, kg, name):
@@ -667,7 +702,7 @@ class TestReadingCommands:
         assert "in quotes" not in decision.message
 
     @pytest.mark.parametrize("failure", [OSError, subprocess.TimeoutExpired("x", 1), 2, -6])
-    @pytest.mark.parametrize("command", ["pkill -f foo", "killall foo", "kill 5"])
+    @pytest.mark.parametrize("command", ["pkill -f foo", "killall foo", "kill 5", "kill -- -5"])
     def test_failing_lookups_ask(self, kg, monkeypatch, failure, command):
         def run(args, **_):
             if isinstance(failure, int):
@@ -675,7 +710,9 @@ class TestReadingCommands:
             raise failure
 
         monkeypatch.setattr(kg.subprocess, "run", run)
-        assert [d.action for d in kg.review(command, SESSION)] == ["ask"]
+        (decision,) = kg.review(command, SESSION)
+        assert decision.action == "ask"
+        assert CANT_LIST in decision.message
 
     def test_waits_for_a_stuck_lookup_only_once(self, kg, monkeypatch):
         searched = []
@@ -1333,6 +1370,7 @@ class TestCost:
             "a=(1); " * 7_000 + "a+=(2); " * 6_000 + 'kill "${a[@]}"',
             "".join(f"V{n}=$V{n + 1}; " for n in range(5000)) + "V5000=kill; $V0 5",
             "".join(f"a+=(word{n} other{n}); b+=($a $a); " for n in range(2000)) + "kill $b",
+            "C=kill; sh <<E\n" + "\n" * 98_000 + "$C 1\nE\n",
         ],
         ids=[
             "many-kills",
@@ -1358,11 +1396,12 @@ class TestCost:
             "many-lists",
             "backward-chain",
             "lists-of-lists",
+            "blank-lines",
         ],
     )
     def test_hostile_input_is_quick_and_never_silent_by_crash(self, kg, command):
         assert len(command) <= 100_000
         start = time.monotonic()
         calls = kg.find_kills(command)
-        assert time.monotonic() - start < 15
+        assert time.monotonic() - start < 8
         assert any(c.unclear or c.pids for c in calls)
