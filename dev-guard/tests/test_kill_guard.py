@@ -365,6 +365,10 @@ class TestOwnershipRules:
         s = self.session(kg, {600: (1, 600, "/x/claude-marketplace/.venv/bin/python")})
         assert s.owns(600)
 
+    @pytest.mark.parametrize("name", ["opencode", "openssl", "t3x", "claudette", "adbd2"])
+    def test_similar_names_are_not_shared(self, kg, name):
+        assert self.session(kg, {600: (1, 600, f"/opt/bin/{name}")}).owns(600)
+
     def test_child_of_a_vanished_parent_does_not_count(self, kg):
         assert not self.session(kg, {600: (599, 600, "/opt/bin/server")}).owns(600)
 
@@ -438,6 +442,16 @@ class TestReadingCommands:
             ("sudo --user root --group=wheel kill 5", [5]),
             ("sudo -uroot kill 5", [5]),
             ("sudo X=1 kill 5", [5]),
+            ("env - kill 5", [5]),
+            ("bash -noprofile -norc -c 'kill 5'", [5]),
+            ("foreach p (5 6) kill $p; end", [5, 6]),
+            ("for x\ndo\n kill 5\ndone", [5]),
+            ("p=(5 # one\n 6); kill ${p[@]}", [5, 6]),
+            ("x=$(cat <<E\nkill 7\nE)\nkill 5", [5]),
+            ("cat <<E\n\\$(kill 7) `kill 5`\nE", [5]),
+            ("ki\\\nll 5; echo a\\\nb; kill 6", [5, 6]),
+            ('echo "\\x `kill 5`"', [5]),
+            ('p=(5 6); kill "${p[@]:-}"; kill "${p[@]+"${p[@]}"}"', [5, 5, 6, 6]),
             ('declare -A p=([web]=5 [api]=6); kill "${p[@]}"', [5, 6]),
             ('p=([$i]=5 ["$s"]=6); kill ${p[@]}', [5, 6]),
             ("i=0; p[$i]=5; kill ${p[$i]}", [5]),
@@ -509,6 +523,17 @@ class TestReadingCommands:
             "P=5; echo ${P:=6}; Q=${R:=7}; kill $R",
             'kill "\\$P"',
             "source <(echo kill 5)",
+            "xargs -- kill < pids; sh -- script",
+            "bash < <(echo 'kill 5')",
+            "echo 'kill 5' | parallel",
+            "echo 'kill 5' | xargs -I{} sh -c '{}'",
+            'NAME=web; export "NAME=$X"; pkill "$NAME"',
+            'for f in scripts/*.sh; do pkill -f "$f"; done',
+            'a=(scripts/*.sh); for f in "${a[@]}"; do pkill -f "$f"; done',
+            'for f in x/worke?.sh; do pkill -f "$f"; done',
+            "pkill -f scripts/*.sh",
+            "killall [a-c]*",
+            "for a in " + "1 " * 40 + "; do for b in " + "2 " * 3 + "; do kill $a$b$c; done; done",
             "a=(1); kill $a[$(echo 1)]",
             'NAME=web; . ./.env; pkill -f "$NAME"',
             "NAME=web; source .env && pkill $NAME",
@@ -557,6 +582,8 @@ class TestReadingCommands:
             ('APP=~/bin/x; pkill -f "$APP"', ("-f", os.path.expanduser("~/bin/x"))),
             ('pkill -f "$HOME/x"', ("-f", os.path.expanduser("~/x"))),
             ("pkill -f '~/x'", ("-f", "~/x")),
+            ("pkill -f 'a.*b[0-9]?'", ("-f", "a.*b[0-9]?")),
+            ('NAME=x; export "NAME=x"; pkill $NAME', ("x",)),
             ("gpkill foo", ("foo",)),
             ("pkill -RTMIN+8 waybar", ("waybar",)),
             ("pkill --signal=HUP --older 5 foo", ("foo",)),
@@ -568,6 +595,12 @@ class TestReadingCommands:
     def test_pkill_is_looked_up_with_its_own_options(self, kg, command, search):
         (call,) = kg.find_kills(command)
         assert call.searches == [search]
+
+    def test_glob_advice(self, kg):
+        (decision,) = kg.review("pkill -f scripts/*.sh", SESSION)
+        assert "in quotes" in decision.message
+        (decision,) = kg.review("kill $p", SESSION)
+        assert "in quotes" not in decision.message
 
     @pytest.mark.parametrize("failure", [OSError, subprocess.TimeoutExpired("x", 1), 2])
     @pytest.mark.parametrize("command", ["pkill -f foo", "killall foo", "kill 5"])
@@ -826,6 +859,9 @@ class TestKnownTargetsAsk:
             "pkill -u nobody node",
             "pkill -U 501 node",
             "pkill -9 -g 1 node",
+            "pkill -G staff node",
+            "pkill -s 5 node",
+            "pkill -t ttys001 node",
             "pkill -fu nobody node",
             "pkill --euid nobody node",
             "pkill --uid=501 node",
@@ -987,6 +1023,10 @@ class TestMustNotTouch:
             "kill -9 %1 %2",
             "kill %%",
             "kill $(jobs -p)",
+            "sleep 5 & kill $(jobs -p 2>/dev/null)",
+            "sleep 5 & jobs -p 2>/dev/null | xargs kill",
+            "P=(); sleep 5 & P+=($!); trap 'kill \"${P[@]:-}\"' EXIT",
+            "for f in *.txt; do true $f; done; kill %?vite",
             'a & pids+=($!); b & pids+=($!); for i in "${!pids[@]}"; do kill "${pids[$i]}"; done',
             'declare -A P; a & P[web]=$!; for k in "${!P[@]}"; do kill "${P[$k]}"; done',
             "for s in api web; do sleep 5 & pids[$s]=$!; done; trap 'kill \"${pids[@]}\"' EXIT",
@@ -1203,6 +1243,9 @@ class TestCost:
             "true " + "| sh " * 18_000 + "| kill 5",
             "kill 1 " + "{a," * 30_000,
             "kill {" + "a," * 49_000,
+            "kill 1; echo ${a[" + "$aaaaaaaa " * 9_000,
+            "kill 1; echo ${m[" + "$host_name-" * 8_000 + "$(date)]}",
+            "kill 1; $" + "sudo" * 24_000 + "!",
             "find . " + "-exec find . " * 40 + "-exec kill {} ;",
             "sudo " * 19_000 + "kill 1",
             "".join(f"v{n}=1; " for n in range(5000)) + "eval $x; " * 4_400 + "kill $v1",
@@ -1225,6 +1268,9 @@ class TestCost:
             "long-pipeline",
             "open-braces",
             "commas",
+            "variables-in-an-open-key",
+            "variables-in-a-key",
+            "sudo-variable",
             "nested-find",
             "many-wrappers",
             "many-evals",

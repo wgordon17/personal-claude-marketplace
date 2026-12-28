@@ -25,6 +25,7 @@ ASK_RULE = "kill-non-claude-process"
 BLOCK_RULE = "kill-target-unclear"
 
 SESSION_MARKER = b"CLAUDE_CODE_SESSION_ID="
+# The second lookbehind is for a written-out newline, as in printf 'x\\nkill 5'.
 KILL_WORD_RE = re.compile(r"(?:(?<!\w)|(?<=\\n))(?:g?p|g)?kill(?:all)?(?!\w)")
 
 _MAX_TARGETS = 50
@@ -40,8 +41,8 @@ _SPLIT = "\x02"  # word boundary from an unquoted expansion
 _MAX_VALUES = 1000
 _MAX_VALUE_LEN = 4_000
 _MAX_BUDGET = 200_000
-_MAX_ROUNDS = 6
-_MAX_ALL_ROUNDS = 25
+_ROUNDS_TO_SETTLE = 6  # a variable that still changes after them counts as unknown
+_MAX_ROUNDS = 25
 _MAX_LISTS = 50
 _MAX_DEPTH = 40
 
@@ -175,16 +176,18 @@ _TAIL_RE = re.compile(r"\[[^\]\s\"'`()\\]*\]|:[a-zA-Z](?!\w)")
 _PLAIN_RE = re.compile(r"[^\s;&|()<>\\'\"$`]+")
 _DQ_PLAIN_RE = re.compile(r"[^\\\"$`]+")
 _BRACE_VAR_RE = re.compile(
-    r"\$\{(?:([A-Za-z_]\w*)(?:\[((?:[^\]$`{}]|\$\w+|\$\{\w+\})*)\])?|([!$]))\}"
+    r"\$\{(?:([A-Za-z_]\w*)(?:\[((?:[^\]$`{}]|\$(?=\w)|\$\{\w+\})*)\])?|([!$]))\}"
 )
-# ${P:-} and ${P:?message} stand for P where that has a value.
-_BRACE_GUARD_RE = re.compile(r"\$\{([A-Za-z_]\w*)(?::?-|:?\?[^}$`'\"\\]*)\}")
+# ${P:-} and ${P:?message} stand for P where that has a value, also with [@].
+_BRACE_GUARD_RE = re.compile(r"\$\{([A-Za-z_]\w*)(?:\[([@*])\])?(?::?-|:?\?[^}$`'\"\\]*)\}")
+_LIST_GUARD_RE = re.compile(r"\$\{([A-Za-z_]\w*)\[@\]:?\+\"?\$\{\1\[@\]\}\"?\}")
 _BRACE_SETS_RE = re.compile(r"\$\{([A-Za-z_]\w*):?=")
 _ARITH_SETS_RE = re.compile(
     r"([A-Za-z_]\w*)(?:\[[^\]]*\])?\s*(?:(?:[-+*/%&|^]|<<|>>)?=(?!=)|\+\+|--)"
     r"|(?:\+\+|--)\s*([A-Za-z_]\w*)"
 )
 _ALWAYS_RE = re.compile(r"\s*always\s*(?=\{)")  # zsh: { … } always { … }
+_GLOB_RE = re.compile(r"[*?\[]")
 _COPROC_NAME_RE = re.compile(r"\s*[A-Za-z_]\w*\s+(?=[{(])")
 _SUDO_VARIABLE_RE = re.compile(
     r"\"?\$\{?\w*(?:sudo|doas)\w*(?:\[[@*]\])?(?::?-)?\}?\"?", re.IGNORECASE
@@ -195,7 +198,9 @@ _EXPANSION_RE = re.compile(r"[\\$`]")
 _ANSI_QUOTED_RE = re.compile(r"(?:[^'\\]|\\.)*", re.DOTALL)
 _BACKTICK_RE = re.compile(r"(?:[^`\\]|\\.)*", re.DOTALL)
 _REDIRECT_RE = re.compile(r"&>>?|<<<|<<-?|<>|<&|>>|>&|>\||<|>")
-_OWN_JOBS_RE = re.compile(r"\s*jobs(?:\s+-[rs]+)*\s+-[rs]*p[rs]*(?:\s+-[rs]+)*\s*")
+_OWN_JOBS_RE = re.compile(
+    r"\s*jobs(?:\s+-[rs]+)*\s+-[rs]*p[rs]*(?:\s+-[rs]+)*(?:\s+2>\s*/dev/null)?\s*"
+)
 _AWK_STRING_RE = re.compile(r'"((?:[^"\\]|\\.)*)"', re.DOTALL)
 _AWK_RUNS_TEXT_RE = re.compile(r"\bsystem\s*\(|\|\s*&?\s*(?:getline\b|\"[^\"]*\bsh\b)")
 _VARIABLE_USE_RE = re.compile(r"\$\{?([A-Za-z_]\w*)")
@@ -500,7 +505,7 @@ class _Reader:
                 open_block()
                 in_pattern = True
                 continue
-            if word.raw in ("for", "select"):
+            if word.raw in ("for", "foreach", "select"):
                 open_block()
                 self.for_header()
                 continue
@@ -631,6 +636,8 @@ class _Reader:
             )
             self.pending.append(doc)
             cmd.heredocs.append(doc)
+        elif op[0] == "<" and word.raw.startswith("<("):
+            cmd.heredocs.append(_Heredoc(body=_UNKNOWN))  # sh < <(… kill …)
         elif op[0] == "<<<":
             body = "\n".join(self.joined(word))
             cmd.heredocs.append(_Heredoc(body=body))
@@ -760,17 +767,21 @@ class _Reader:
                 self.i = simple.end()
                 if simple[3]:
                     return [_Part("background" if simple[3] == "!" else "own")]
-                if simple[2] == "@" or (simple[2] == "*" and not quoted):
-                    return [_Part("array", simple[1], quoted)]
-                if simple[2] == "*":
-                    return [_Part("joined", simple[1], quoted)]
+                if simple[2] in ("@", "*"):
+                    return [_whole_list(simple[1], simple[2], quoted)]
                 if simple[2]:
                     return [_Part("element", simple[1], quoted)]
                 return [_Part("var", simple[1], quoted)]
             guard = _BRACE_GUARD_RE.match(s, i)
             if guard:
                 self.i = guard.end()
+                if guard[2]:
+                    return [_whole_list(guard[1], guard[2], quoted)]
                 return [_Part("var", guard[1], quoted)]
+            guard = _LIST_GUARD_RE.match(s, i)
+            if guard:
+                self.i = guard.end()
+                return [_Part("array", guard[1], quoted)]
             sets = _BRACE_SETS_RE.match(s, i)
             if sets:
                 self.scan.assign(sets[1], (_UNKNOWN,))
@@ -878,10 +889,10 @@ class _Reader:
         """Every text the word can stand for."""
         values = [""]
         for part in word.parts:
-            if part.kind == "text":
-                options = [part.value]
-            elif part.kind == "choice":
-                options = part.value.split(",")
+            if part.kind in ("text", "choice"):
+                options = part.value.split(",") if part.kind == "choice" else [part.value]
+                if split and not part.quoted:
+                    options = [_cut_at_glob(o) for o in options]
             elif part.kind in ("array", "joined"):
                 separator = _SPLIT if split and part.kind == "array" else " "
                 options = self.scan.lookup(part.value, separator)
@@ -959,8 +970,10 @@ class _Reader:
 
     def script(self, text: str, cmd: _Command) -> None:
         """Read shell text handed to eval, trap or `sh -c`."""
-        if text.lstrip().startswith(_UNKNOWN) and self.scan.mentions_kill(cmd.text):
-            self.unclear(cmd)  # eval "$(… kill …)"
+        if text.lstrip().startswith(_UNKNOWN) and (
+            self.scan.mentions_kill(cmd.text) or cmd.is_fed_a_kill()
+        ):
+            self.unclear(cmd)  # eval "$(… kill …)", or … kill … | xargs -I{} sh -c {}
         elif _UNKNOWN_COMMAND_RE.search(text) and any(
             m[1] in self.scan.known.kill_text for m in _VARIABLE_USE_RE.finditer(cmd.text)
         ):
@@ -988,11 +1001,20 @@ class _Reader:
             for word in cmd.words[1:]:
                 if _ASSIGN_RE.match(word.raw):
                     self.assign_word(word)
-                elif any(v.startswith(_UNKNOWN) for v in self.joined(word)):
-                    self.scan.lose_track()  # export $(cat .env)
+                    continue
+                for value in self.joined(word):
+                    m = _ASSIGN_RE.match(value)
+                    if m:
+                        self.scan.assign(m[1], (value[m.end() :],))  # export "NAME=value"
+                    elif value.startswith(_UNKNOWN):
+                        self.scan.lose_track()  # export $(cat .env)
             return
         words = cmd.words
-        if _SUDO_VARIABLE_RE.fullmatch(first.raw) and _UNKNOWN in self.joined(first):
+        if (
+            len(first.raw) < 100
+            and _SUDO_VARIABLE_RE.fullmatch(first.raw)
+            and _UNKNOWN in self.joined(first)
+        ):
             words = [_Word((_Part("text", "sudo"),), "sudo"), *words[1:]]
         if cmd.assigns and any(_tool(w.raw) in _SHELLS for w in words):
             for word in cmd.assigns:  # P=5 sh -c 'kill $P'
@@ -1099,6 +1121,8 @@ class _Reader:
             option, args = args[0], args[1:]
             if option == "--":
                 break
+            if option in ("-noprofile", "-norc"):
+                continue
             if option in ("--rcfile", "--init-file"):
                 args = args[1:]
             elif option.startswith("--command"):  # fish
@@ -1128,6 +1152,8 @@ class _Reader:
 
     def parallel(self, args: list[str], cmd: _Command) -> None:
         args = _drop_options(args, _PARALLEL_VALUE_OPTIONS)
+        if not args and cmd.is_fed_a_kill():
+            self.unclear(cmd)
         end = next((k for k, a in enumerate(args) if a.startswith(":::")), len(args))
         if end:
             command = " ".join(a.replace("{}", _UNKNOWN) for a in args[:end])
@@ -1172,6 +1198,16 @@ def _awk_runs_kill(program: str) -> bool:
     return _AWK_RUNS_TEXT_RE.search(program) is not None and any(
         KILL_WORD_RE.search(m[1]) for m in _AWK_STRING_RE.finditer(program)
     )
+
+
+def _whole_list(name: str, index: str, quoted: bool) -> _Part:
+    return _Part("joined" if index == "*" and quoted else "array", name, quoted)
+
+
+def _cut_at_glob(text: str) -> str:
+    """Unquoted text as an argument: a glob stands for file names that the command doesn't show."""
+    glob = _GLOB_RE.search(text)
+    return text[: glob.start()] + _UNKNOWN if glob else text
 
 
 def _after_key(parts: Iterable[_Part]) -> list[_Part]:
@@ -1249,6 +1285,8 @@ def _unwrap(name: str, args: list[str]) -> list[str]:
     if name == "command" and args and re.fullmatch(r"-p?[vV]", args[0]):
         return []  # only looks the name up
     args = _drop_options(args, _WRAPPERS[name])
+    if name == "env" and args[:1] == ["-"]:
+        args = args[1:]
     if name in ("env", "sudo", "doas"):
         while args and _ASSIGN_RE.match(args[0]):
             args = args[1:]
@@ -1350,8 +1388,8 @@ _PKILL_ORDER_ADVICE = (
 )
 _PGREP_LONG = frozenset({"--full", "--exact", "--inverse", "--ignore-case"})
 # Options that narrow the match down or change nothing about it. Without them the list can
-# only get longer, which is the safe side. For -n and -o it has to: which process is the
-# newest can change until the command runs.
+# only get longer, which is the safe side. For -n and -o that is needed: which process is the
+# newest can change before the command runs.
 _PKILL_IGNORED = frozenset("IaceqlLnoHA")
 _PKILL_IGNORED_LONG = frozenset(
     {"--newest", "--oldest", "--echo", "--count", "--ignore-ancestors", "--require-handler"}
@@ -1515,7 +1553,7 @@ def find_kills(command: str) -> list[KillCall]:
     known = _Facts()
     unstable: set[str] = set()
     try:
-        for attempt in range(_MAX_ALL_ROUNDS):
+        for attempt in range(_MAX_ROUNDS):
             scan = _Scan(known, unstable)
             _Reader(text, scan).read_all()
             if scan.found == known:
@@ -1523,7 +1561,7 @@ def find_kills(command: str) -> list[KillCall]:
                 for call in calls:
                     call.detached = known.runs_background
                 return calls
-            if attempt >= _MAX_ROUNDS:
+            if attempt >= _ROUNDS_TO_SETTLE:
                 unstable |= scan.found.changed_names(known)
             known = scan.found
     except (_TooComplexError, RecursionError):
@@ -1662,7 +1700,7 @@ class Session:
         name = _basename(self.processes[pid].name)
         if name == "claude":
             return True
-        info = self.read_info(pid) if name in ("node", "node.exe", "bun") else None
+        info = self.read_info(pid) if name in ("node", "bun") else None
         return info is not None and "claude" in " ".join(info.argv).lower()
 
     def _is_shared(self, pid: int) -> bool:
@@ -1744,13 +1782,17 @@ class Decision(NamedTuple):
 
 
 def _unclear_message(call: KillCall) -> str:
+    glob_advice = ""
+    if _GLOB_RE.search(call.text) and re.search(r"pkill|killall", call.text):
+        glob_advice = " Put a name pattern with `*`, `?` or `[` in quotes."
     return (
         f"Can't tell from the command which process this kills: `{call.text[:120]}`. "
         f"{call.advice}{' ' if call.advice else ''}"
         "Look up the PID first (for example `pgrep -fl <name>` or `lsof -ti :<port>`), check "
         "that it is the process you mean, then run `kill <number>` with the number written "
         "out. To stop something that the same command starts, use `kill $!`. Shell variables "
-        "don't carry over from earlier commands."
+        "don't carry over from earlier commands, and a sourced file or `eval` can change them."
+        f"{glob_advice}"
     )
 
 
