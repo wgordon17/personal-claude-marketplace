@@ -4077,7 +4077,6 @@ def _check_kills(command: str) -> set[str]:
         _exit_with_decision(
             f"The kill guard failed ({type(e).__name__}), so nothing checked what this kills.",
             "ask",
-            rule_name=_KILL_ASK_RULE,
             matched_segment=command[:200],
         )
         return set()
@@ -5413,7 +5412,7 @@ def _handle_bash_command(command: str) -> NoReturn:
         _exit_cwd_scopes(subshell_closes, cwd_state)
 
     asked_kills = _check_kills(command)
-    # A subcommand that is nothing but a kill that was asked about is reviewed as a whole.
+    # A subcommand that is nothing but a kill that was asked about counts as covered.
     # `find -exec kill` or `sudo kill` do more than that.
     covered_subcmds += sum(
         s in asked_kills and re.fullmatch(r"(?:p?kill|killall)\s[^$`<>]*", s) is not None

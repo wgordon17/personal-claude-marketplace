@@ -394,9 +394,13 @@ class TestOwnershipRules:
     )
     def test_marker_never_counts_for_claude_t3_or_shared_helpers(self, kg, name):
         # Neither for the process itself, nor for anything running below it.
-        s = self.session(kg, {600: (1, 600, name), 601: (600, 601, "/opt/bin/server")})
-        assert not s.owns(600)
-        assert not s.owns(601)
+        rows = {
+            600: (1, 600, name),
+            601: (600, 601, "/bin/zsh"),
+            602: (601, 602, "/opt/bin/server"),
+        }
+        s = self.session(kg, rows)
+        assert not any(map(s.owns, rows))
 
     @pytest.mark.parametrize(
         "exe, argv",
@@ -415,6 +419,7 @@ class TestOwnershipRules:
             ("/opt/bin/turbo", ("turbo", "--skip-infer", "daemon")),
             ("/opt/bin/node", ("npm exec @x/mcp@latest --port 8000", "")),
             ("/opt/bin/node", ("node", "/x/.bin/docs-mcp", "--transport", "http")),
+            ("/opt/bin/node", ("node", "/x/.bin/docs-mcp", "--http")),
             ("/opt/bin/python", ("python", "/x/y", "start-mcp-server", "--port", "9000")),
             ("/opt/bin/python", ("python", "/x/serve.py", "/x/docs-mcp/.mcp.json")),
             ("/usr/bin/ssh", ("ssh: /home/u/.ssh/cm-host [mux]",)),
@@ -561,6 +566,12 @@ class TestReadingCommands:
             ("sudo --user root --group=wheel kill 5", [5]),
             ("sudo -uroot kill 5", [5]),
             ("sudo X=1 kill 5", [5]),
+            # programs that the command looks up, or takes from a variable with a default
+            ("$(which kill) 5; `command -v kill` 6", [5, 6]),
+            ('K=$(which kill 2>/dev/null)\n"$K" -9 5', [5]),
+            ('K=$(which kill); eval "cd /x; $K 5"; eval "$K 6"', [5, 6]),
+            ("SH=$(command -v bash); $SH -c 'kill 5'", [5]),
+            ("S=${S:-sudo -n}; $S kill 5", [5]),
             (f"timeout 9 bash -c '{'make x; ' * 900}kill 5'", [5]),
             ("kill -0 -9 1234", [1234]),
             ("kill -9 -0 1234", [0, 1234]),
@@ -662,14 +673,15 @@ class TestReadingCommands:
             "P=5; echo ${P:=6}; Q=${R:=7}; kill $R",
             'kill "\\$P"',
             "source <(echo kill 5)",
-            "$(which kill) 5",
-            "PK=$(command -v pkill || true); $PK -f vite",
-            'K=$(which kill)\n"$K" -9 5',
+            "$(which -a kill | head -1) 5",
+            "PK=$(type -a pkill | cut -c10-); $PK -f vite",
+            "X=$(command -v gxargs || echo xargs); pgrep x | $X -r kill",
+            "P=${P:-5}; kill $P",
             'c="sudo "; c+="kill 5"; $c',
+            "K=$(dirname $(which kill)); $K/$TOOL 5",
             'printf -v c "kill %s" 5; $c',
             "pgrep x | xargs $OPTS kill",
             "pgrep x | xargs -r $SUDO kill -9",
-            '"$(command -v pkill)" -f foo',
             "cat <<-EOF\n\tbody\n\tEOF\nkill $p",
             "cat <<-'EOF'\n\tbody\n\tEOF\nkill $p",
             'bash <<EOF\npkill -f "\\$(cat name)"\nEOF',
@@ -749,6 +761,8 @@ class TestReadingCommands:
             ("pkill --signal=HUP --older 5 foo", ("foo",)),
             ("pkill -SIGTERM -P 5", ("-P", "5")),
             ("pkill -- -x", ("--", "-x")),
+            ('"$(command -v pkill)" -f foo', ("-f", "foo")),
+            ("PK=$(command -v pkill || true); $PK -f vite", ("-f", "vite")),
             ("pkill --signal HUP --full x", ("--full", "x")),
         ],
     )
@@ -786,6 +800,16 @@ class TestReadingCommands:
         assert decision.action == "ask"
         assert CANT_LIST in decision.message
 
+    def test_every_kill_asks_for_itself_when_nothing_can_be_looked_up(self, kg, monkeypatch):
+        # Trust that covers one of them must not cover the others.
+        monkeypatch.setattr(kg, "list_processes", dict)
+        kills = ["pkill -f vite", "kill 1", "kill -1"]
+        assert [d.text for d in kg.review("; ".join(kills), SESSION)] == kills
+        many = [f"pkill x{n}" for n in range(21)] + ["kill 1", "kill -1"]
+        decisions = kg.review("; ".join(many), SESSION)
+        assert [d.text for d in decisions] == many
+        assert "every process" in decisions[-1].message
+
     def test_waits_for_a_stuck_lookup_only_once(self, kg, monkeypatch):
         searched = []
         monkeypatch.setattr(kg, "list_processes", lambda: {1: kg.Process(0, 1, "init")})
@@ -801,7 +825,7 @@ class TestReadingCommands:
         assert kg.review("pkill a; pkill a; pkill b", SESSION) == []
         assert searched == [("a",), ("b",)]
         many = "; ".join(f"pkill x{n}" for n in range(21))
-        assert [d.action for d in kg.review(many, SESSION)] == ["ask"]
+        assert [d.action for d in kg.review(many, SESSION)] == ["ask"] * 21
         assert len(searched) == 2
 
     def test_killall_names_are_literal_and_cut_like_process_names(self, kg, monkeypatch):
@@ -915,6 +939,89 @@ class TestReadingCommands:
             assert call.pids == [5], command
         (call,) = kg.find_kills(f"cat <<'E' | {shell} -s -- x\nkill 5\nE")
         assert call.unclear
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "if x; then true; else kill 5; fi",
+            "if x; then true; elif kill 5; then true; fi",
+            "if kill 5; then true; fi",
+            "while kill 5; do true; done",
+            "until kill 5; do true; done",
+            "{ kill 5; }",
+            "! kill 5",
+            "trap -- 'kill 5' EXIT",
+            "S=$(command -v sudo || true); $S kill 5",
+            "TO=$(command -v gtimeout || command -v timeout); $TO 9 kill 5",
+            "${SUDO:+sudo} kill 5",
+            "${DRY_RUN:+echo} kill 5",
+            "find . -okdir kill 5 ';'",
+            "gfind . -exec kill 5 ';'",
+            "gstdbuf -oL kill 5",
+            "env -S'kill 5'",
+            "env --split-string='kill 5'",
+            "fish --command='kill 5'",
+            "sudo P=5 bash -c 'kill $P'",
+            "doas P=5 bash -c 'kill $P'",
+        ],
+    )
+    def test_places_where_a_command_can_start(self, kg, command):
+        calls = kg.find_kills(command)
+        assert {p for c in calls for p in c.pids} == {5}
+        assert not any(c.unclear for c in calls)
+
+    @pytest.mark.parametrize(
+        "sets",
+        [
+            "read -r P < f",
+            "vared P",
+            "getopts ab P",
+            "printf -v P '%s' $x",
+            "let P=x+1",
+            "wait -n -p P",
+            ": ${P:=$(cat f)}",
+            "mapfile -t P < <(pgrep x)",
+            "readarray -t P < <(pgrep x)",
+            "export P=$(cat f)",
+            "declare P=$(cat f)",
+            "typeset P=$(cat f)",
+            "local P=$(cat f)",
+            "readonly P=$(cat f)",
+            "integer P=$(cat f)",
+            "for P in $(pgrep x); do true; done",
+            "((P = x))",
+        ],
+    )
+    def test_everything_that_sets_a_variable(self, kg, sets):
+        (call,) = kg.find_kills(f'P=5; {sets}; kill "${{P[@]}}"')
+        assert call.unclear
+
+    @pytest.mark.parametrize("declares", ["export", "declare", "typeset", "local", "readonly"])
+    def test_declared_variables_keep_their_value(self, kg, declares):
+        (call,) = kg.find_kills(f"f() {{ sleep 5 & {declares} p=$!; kill $p; }}; f")
+        assert not call.unclear and not call.pids
+
+    @pytest.mark.parametrize("awk", ["awk", "gawk", "mawk", "nawk"])
+    def test_awks(self, kg, awk):
+        (call,) = kg.find_kills(f"ps ax | {awk} '{{system(\"kill \" $1)}}'")
+        assert call.unclear
+
+    def test_input_that_the_command_does_not_show(self, kg):
+        for command in (
+            "pgrep x | gxargs kill",
+            "fd -e pid --exec kill {}",
+            "fd -e pid --exec-batch kill",
+        ):
+            (call,) = kg.find_kills(command)
+            assert call.unclear, command
+
+    def test_pkill_options_that_do_not_matter(self, kg, monkeypatch):
+        monkeypatch.setattr(kg.sys, "platform", "darwin")
+        for letter in "IceqlLnoHA":
+            (call,) = kg.find_kills(f"pkill -{letter}f vite")
+            assert call.searches == [("-f", "vite")], letter
+        (call,) = kg.find_kills("pkill -P5")
+        assert call.searches == [("-P", "5")]
 
     def test_xargs_options(self, kg):
         options = "-a -d -E -L -n -P -R -S -s --arg-file --delimiter --max-args --max-procs"
@@ -1326,6 +1433,15 @@ class TestMustNotTouch:
             "{ true; } | sh",
             "kill -0 $$; curl -s x | sh",
             "command -v pkill killall",
+            "DOCKER=$(command -v docker); $DOCKER kill web",
+            "KUBECTL=$(which kubectl); $KUBECTL exec pod -- kill 1",
+            # programs with a known name in a folder that isn't known
+            '"$(pwd)/tests/kill-test.sh"',
+            "$(git rev-parse --show-toplevel)/scripts/kill-port.sh 3000",
+            'WT=$PWD/worktrees/fix-kill-guard; "$WT/.venv/bin/pytest" -q',
+            "D=$(mktemp -d)/kill-demo; $D/run && timeout 60 $D/run",
+            'D=$(mktemp -d)/kill-test; trap "$D/cleanup.sh" EXIT',
+            'D=$(mktemp -d)/kill-test; eval "$D/run now"; eval "cd /x; $D/run"',
             "pkill --signal 0 node",
             "pkill --signal=0 node",
             "awk '{if (a || b) print \"kill \" $1}' f",

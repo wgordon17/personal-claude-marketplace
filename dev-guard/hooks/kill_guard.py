@@ -67,11 +67,12 @@ class KillCall:
 
 class _Part(NamedTuple):
     # "text", "var", "array" (all elements), "joined" (all as one word), "element" (any one),
-    # "choice" (one of several texts), "background", "own" or "unknown"
+    # "choice" (one of several texts), "default" (the variable or `tail`), "background",
+    # "own" or "unknown"
     kind: str
     value: str = ""
     quoted: bool = False
-    tail: str = ""  # `[1]` or `:t` after `$NAME`, which zsh reads as part of it
+    tail: str = ""  # `[1]` or `:t` after `$NAME`, which zsh reads as part of it, or a default
 
 
 _EMPTY_QUOTES = _Part("text", "", quoted=True)
@@ -182,6 +183,13 @@ _BRACE_VAR_RE = re.compile(
 )
 # ${P:-} and ${P:?message} stand for P where that has a value, also with [@].
 _BRACE_GUARD_RE = re.compile(r"\$\{([A-Za-z_]\w*)(?:\[([@*])\])?(?::?-|:?\?[^}$`'\"\\]*)\}")
+# ${NAME:-word} and ${NAME:+word}
+_BRACE_DEFAULT_RE = re.compile(r"\$\{([A-Za-z_]\w*):?([-+])([\w./+-][\w./ +-]*)\}")
+# $(command -v name), also with a second choice after `||`
+_LOOKUP_RE = re.compile(
+    r"\s*(?:(?:command\s+-v|which|type\s+-[pP])\s+([\w.+-]+)(?:\s+2>\s*/dev/null)?"
+    r"|echo\s+([\w./+-]+)|true|:)\s*"
+)
 _LIST_GUARD_RE = re.compile(r"\$\{([A-Za-z_]\w*)\[@\]:?\+\"?\$\{\1\[@\]\}\"?\}")
 _BRACE_SETS_RE = re.compile(r"\$\{([A-Za-z_]\w*):?=")
 _ARITH_SETS_RE = re.compile(
@@ -216,7 +224,11 @@ _AWK_RUNS_TEXT_RE = re.compile(
 )
 _KILL_OPTION_RE = re.compile(r"-(?:[A-Za-z]|\d\d?(?!\d))")
 _VARIABLE_USE_RE = re.compile(r"\$\{?([A-Za-z_]\w*)")
-_UNKNOWN_COMMAND_RE = re.compile(rf"(?:^|[;&|\n({{])[^\S\n]*{_UNKNOWN}")
+# Text that starts with something unknown and doesn't end in a known name (`$DIR/bin/node`).
+_UNKNOWN_PROGRAM_RE = re.compile(
+    rf"{_UNKNOWN}(?![^\s;&|({{]*/[^\s;&|({{/{_UNKNOWN}]+(?:[\s;&|]|\Z))"
+)
+_UNKNOWN_COMMAND_RE = re.compile(rf"(?:^|[;&|\n({{])[^\S\n]*{_UNKNOWN_PROGRAM_RE.pattern}")
 
 
 @dataclass
@@ -354,9 +366,7 @@ class _Reader:
     # Commands
 
     def read_all(self) -> None:
-        while self.i < self.n:
-            self.commands("")
-        self.read_heredoc_bodies()
+        self.commands("")
 
     def commands(self, closer: str) -> None:
         """Read commands up to and including `closer` (")" or nothing).
@@ -783,8 +793,7 @@ class _Reader:
                 return [_Part("unknown")]
             self.i = i + 2
             self.commands(")")
-            own = _OWN_JOBS_RE.fullmatch(s[i + 2 : self.i - 1])
-            return [_Part("own" if own else "unknown")]
+            return [_substitution(s[i + 2 : self.i - 1])]
         if follow == "{":
             simple = _BRACE_VAR_RE.match(s, i)
             if simple:
@@ -806,6 +815,11 @@ class _Reader:
             if guard:
                 self.i = guard.end()
                 return [_Part("array", guard[1], quoted)]
+            default = _BRACE_DEFAULT_RE.match(s, i)
+            if default:
+                self.i = default.end()
+                name = default[1] if default[2] == "-" else ""
+                return [_Part("default", name, quoted, default[3])]
             sets = _BRACE_SETS_RE.match(s, i)
             if sets:
                 self.scan.assign(sets[1], (_UNKNOWN,))
@@ -880,7 +894,7 @@ class _Reader:
         self.i = min(body.end() + 1, self.n)
         text = re.sub(r"\\([\\`$])", r"\1", body[0])
         self.nested(text)
-        return _Part("own" if _OWN_JOBS_RE.fullmatch(text) else "unknown")
+        return _substitution(text)
 
     def arithmetic_end(self, start: int) -> int:
         """Index of the `))` that closes arithmetic opened just before `start`, or -1."""
@@ -933,6 +947,11 @@ class _Reader:
                     options = [o for v in options for o in _with_tail(v, part.tail)]
                 elif self.scan.has_list(part.value):
                     options += self.scan.lookup(part.value, " ")
+                if split and not part.quoted:
+                    options = [re.sub(r"\s+", _SPLIT, v) for v in options]
+            elif part.kind == "default":
+                options = [_UNKNOWN, *self.scan.lookup(part.value)] if part.value else [""]
+                options.append(part.tail)
                 if split and not part.quoted:
                     options = [re.sub(r"\s+", _SPLIT, v) for v in options]
             elif part.kind == "own" or (
@@ -1016,7 +1035,7 @@ class _Reader:
 
     def script(self, text: str, cmd: _Command) -> None:
         """Read shell text handed to eval, trap or `sh -c`."""
-        if text.lstrip().startswith(_UNKNOWN) and (
+        if _UNKNOWN_PROGRAM_RE.match(text.lstrip()) and (
             self.scan.mentions_kill(cmd.text) or cmd.is_fed_a_kill()
         ):
             self.unclear(cmd)  # eval "$(… kill …)", or … kill … | xargs -I{} sh -c {}
@@ -1063,7 +1082,7 @@ class _Reader:
         if cmd.assigns and any(_tool(w.raw) in _SHELLS for w in words):
             for word in cmd.assigns:  # P=5 sh -c 'kill $P'
                 self.assign_word(word)
-        if any(v.startswith(_UNKNOWN) for v in self.joined(first)) and (
+        if any(map(_UNKNOWN_PROGRAM_RE.match, self.joined(first))) and (
             (re.search(r"[(`]", first.raw) and KILL_WORD_RE.search(first.raw))
             or self.scan.uses_kill_text(first.raw)
         ):
@@ -1132,7 +1151,7 @@ class _Reader:
                 continue
             if name == "eval":
                 text = " ".join(args)
-                if text.startswith(_UNKNOWN):
+                if _UNKNOWN_PROGRAM_RE.match(text):
                     self.scan.lose_track()
                 self.script(text, cmd)
             elif name == "trap":
@@ -1277,6 +1296,18 @@ def _awk_runs_kill(args: list[str]) -> bool:
     names = {m[1] for m in values if KILL_WORD_RE.search(m[2])}
     # Once is where it gets its value.
     return any(len(re.findall(rf"(?:\b|(?<=-v)){name}\b", code)) > 1 for name in names)
+
+
+def _substitution(text: str) -> _Part:
+    """What `$(text)` stands for, as far as that is known without running it."""
+    if _OWN_JOBS_RE.fullmatch(text):
+        return _Part("own")
+    found = [_LOOKUP_RE.fullmatch(t) for t in text.split("||")]
+    if not all(found) or not any(m[1] for m in found if m):
+        return _Part("unknown")
+    # The folder isn't known, but the name of the program is.
+    names = [f"{_UNKNOWN}/{m[1]}" if m[1] else m[2] or "" for m in found if m]
+    return _Part("choice", ",".join(names), quoted=True)
 
 
 def _whole_list(name: str, index: str, quoted: bool) -> _Part:
@@ -1602,7 +1633,9 @@ def _parse_killall(args: list[str], call: KillCall) -> None:
             i += 1  # only narrows the match down
         elif re.fullmatch(r"-[demvqzIirw]+", arg):
             is_regex = is_regex or "m" in arg or "r" in arg
-            if "I" in arg:  # on macOS it only asks before each kill
+            # Ignores case on Linux. On macOS it only asks before each kill, and there a wider
+            # search is the safe side.
+            if "I" in arg:
                 options.append("-i")
         elif re.match(r"-[utgnZ]|--(?:user|process-group|ns|context)\b", arg):
             call.filtered = True
@@ -1684,7 +1717,7 @@ def _start_info(exe: bytes, argv: Iterable[bytes], env: Iterable[bytes]) -> Star
 
 
 def _read_darwin(pid: int) -> StartInfo | None:
-    libc = ctypes.CDLL(None, use_errno=True)
+    libc = ctypes.CDLL(None)
     mib = (ctypes.c_int * 3)(1, 49, pid)  # CTL_KERN, KERN_PROCARGS2
     buffer = ctypes.create_string_buffer(os.sysconf("SC_ARG_MAX"))
     size = ctypes.c_size_t(len(buffer))
@@ -1762,8 +1795,8 @@ _CLAUDE_T3_OR_SHARED_PATH = re.compile(
 )
 # An MCP server with a port: a word whose last path part has "mcp" in it, and the option,
 # or the configuration file that names the port.
-_MCP_RE = re.compile(r"(?<![^\s/])[^\s/]*(?<![a-z0-9])mcp(?![a-z0-9])[^\s/]*(?!\S)", re.IGNORECASE)
-_LISTENS_RE = re.compile(r"\s--(?:port|transport)\b|\.mcp\.json(?!\S)")
+_MCP_RE = re.compile(r"(?<![a-z0-9])mcp(?![a-z0-9])", re.IGNORECASE)
+_LISTENS_RE = re.compile(r"\s--(?:port|transport|http)\b|\.mcp\.json(?!\S)")
 _INTERPRETERS = frozenset({"node", "bun", "deno", "java"})
 _SHARED_JVM_RE = re.compile(r"GradleDaemon|KotlinCompileDaemon|org\.mvndaemon")
 
@@ -1815,7 +1848,9 @@ class Session:
             if "daemon" in info.argv[1:]:  # `op daemon`, `sbx daemon start`, `turbo daemon`
                 return True
             text = " ".join(info.argv)
-            if _MCP_RE.search(text) and _LISTENS_RE.search(text):
+            if _LISTENS_RE.search(text) and any(
+                _MCP_RE.search(_basename(word)) for word in text.split()
+            ):
                 return True
             paths += [info.exe, *info.argv[:1]]
         # The whole text too: a title such as "PM2 v5: daemon (/home/u/.pm2)" is no path.
@@ -1834,7 +1869,7 @@ class Session:
         """True only if this session certainly started the process.
 
         That is a descendant of the session's `claude`, or a process whose start
-        environment names exactly this session and that has no shared program above it.
+        environment names exactly this session, unless it is a shared program or runs below one.
         """
         chain = self.lineage(pid)
         if not chain or pid == self.claude_pid:
@@ -1967,13 +2002,13 @@ def review(
     calls = [c for c in calls if c.everyone or c.filtered or c.pids or c.groups or c.searches]
     if not calls:
         return []
+    problem = None  # why nothing can be looked up
+    processes: dict[int, Process] = {}
     if len({search for call in calls for search in call.searches}) > _MAX_SEARCHES:
-        message = "This has too many different pkill or killall searches to check one by one."
-        return [Decision("ask", ASK_RULE, message, calls[0].text)]
-    needs_list = any(call.pids or call.groups or call.searches for call in calls)
-    processes = list_processes() if needs_list else {}
-    if needs_list and not processes:
-        return [Decision("ask", ASK_RULE, _CANT_LIST, calls[0].text)]
+        problem = "This has too many different pkill or killall searches to check one by one."
+    elif any(call.pids or call.groups or call.searches for call in calls):
+        processes = list_processes()
+        problem = None if processes else _CANT_LIST
     session = Session(session_id, processes, own_pid=os.getpid())
     failed = False
 
@@ -1986,7 +2021,8 @@ def review(
 
     decisions: dict[tuple[str, str], Decision] = {}
     for call in calls:
-        reason = _ask_reason(call, session, search)
+        broad = call.everyone or call.filtered
+        reason = problem if problem and not broad else _ask_reason(call, session, search)
         if reason is not None:
             decisions.setdefault((call.text, reason), Decision("ask", ASK_RULE, reason, call.text))
     return list(decisions.values())
