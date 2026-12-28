@@ -2577,24 +2577,21 @@ class TestRipwireCliIntegration:
 
     def test_ripwire_version_named_only_in_guide(self):
         """Renovate updates one line, so any other copy of the version would go stale."""
-        guide_lines = (REPO_ROOT / self.GUIDE_REL).read_text(encoding="utf-8").splitlines()
-        guide_versions = [ln for ln in guide_lines if re.search(r"\d+\.\d+\.\d+", ln)]
-        assert len(guide_versions) == 1, f"Expected 1 version line in the guide: {guide_versions}"
-
         tracked = subprocess.run(
             ["git", "ls-files", "-z"], cwd=REPO_ROOT, capture_output=True, text=True, check=True
         ).stdout.split("\0")
-        repeats = [
+        mentions = [
             f"{rel}:{ln_no}"
             for rel in tracked
-            if rel and rel != self.GUIDE_REL and "tests" not in PurePosixPath(rel).parts
-            if (REPO_ROOT / rel).is_file()
+            if rel and "tests" not in PurePosixPath(rel).parts and (REPO_ROOT / rel).is_file()
             for ln_no, line in enumerate(
                 (REPO_ROOT / rel).read_text(encoding="utf-8", errors="replace").splitlines(), 1
             )
             if self._RIPWIRE_VERSION_RE.search(line)
         ]
-        assert not repeats, f"Link to {self.GUIDE_REL} instead of naming a version: {repeats}"
+        assert [m.rpartition(":")[0] for m in mentions] == [self.GUIDE_REL], (
+            f"Only one line in {self.GUIDE_REL} may name a Ripwire version, found: {mentions}"
+        )
 
     def test_target_skills_bundle_ripwire_reference(self):
         runner_path = REPO_ROOT / "skill-eval" / "skill_eval" / "runner.py"
