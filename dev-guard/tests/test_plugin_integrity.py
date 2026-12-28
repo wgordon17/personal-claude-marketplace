@@ -2550,7 +2550,8 @@ class TestRipwireCliIntegration:
         assert ref_path.read_text(encoding="utf-8").strip(), f"{ref_path} is empty"
 
     _RIPWIRE_VERSION_RE = re.compile(
-        r"ripwire\W{1,4}v?\d+\.\d+|^(?=.*ripwire).*?(?<![\d.])\d+\.\d+\.\d+(?!\.?\d)",
+        r"ripwire\W{1,4}(?:version\W{1,3})?v?\d+\.\d+(?!\.?\d| ?[KM]B)"
+        r"|^(?=.*ripwire).*?(?<![\d.])\d+\.\d+\.\d+(?!\.?\d)",
         re.IGNORECASE,
     )
 
@@ -2560,12 +2561,14 @@ class TestRipwireCliIntegration:
             ("`ripwire` 9.8.7 parses this", True),
             ("known in ripwire v9.8", True),
             ("ripwire@9.8.7", True),
+            ("Ripwire version 9.8", True),
             ('"ripwire": {"available": true, "version": "9.8.7"}', True),
             ("since 9.8.7, Ripwire prints a verdict", True),
             ("Ripwire output, last checked on 9.8.7.", True),
             ('"ripwire": {"available": true, "version": "<from --version>"}', False),
             ("ripwire . --top-k=25 --legend=dict", False),
             ("schema ripwire.for/v1, up to 4.5 KB", False),
+            ("ripwire 4.5 KB cap", False),
             ('"ruff": {"available": true, "version": "9.8.7"}', False),
         ],
     )

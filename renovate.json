@@ -138,14 +138,14 @@
       ]
     },
     {
-      "description": "Open a separate, non-automerged PR for each Ripwire release, as a prompt to recheck the guide",
+      "description": "Keep Ripwire releases in their own non-automerged PR, as a prompt to recheck the guide",
       "matchPackageNames": [
         "redhat-et/ripwire"
       ],
       "groupName": "ripwire-guide",
       "automerge": false,
       "prBodyNotes": [
-        "**Recheck the guide before merge:** this PR changes only the version number, so `code-quality/references/ripwire-cli.md` is not yet true for the new release. Read the release notes, install the new release, rerun every verb, flag, exit code and caveat in the guide plus the commands the skills use, and correct what changed in every file that repeats it. Push the corrections to this PR, or close it and open one that has both."
+        "**Recheck the guide before merge:** this PR changes only the tested version (plus the automatic plugin version bump), so `code-quality/references/ripwire-cli.md` is not yet true for the new release. Read the release notes, install the new release, rerun every verb, flag, exit code and caveat in the guide plus the commands the skills use, and correct what changed in every file that repeats it. Push the corrections to this PR, or close it and open one that has both."
       ]
     },
     {
