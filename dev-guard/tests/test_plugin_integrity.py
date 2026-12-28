@@ -2593,6 +2593,20 @@ class TestRipwireCliIntegration:
             f"Only one line in {self.GUIDE_REL} may name a Ripwire version, found: {mentions}"
         )
 
+    def test_ripwire_safety_rules_stated_in_full(self):
+        """Each prompt must carry the whole rule, because its reader may never see the guide."""
+        sidecar = '"${CDUP:-.}/.ripwire_quality_baseline"'
+        guards = 0
+        for path in sorted((REPO_ROOT / "code-quality").rglob("*.md")):
+            for ln_no, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                loc = f"{path.relative_to(REPO_ROOT)}:{ln_no}"
+                if re.search(r"next=`?/`?run=", line):
+                    assert re.search(r"run=`?/`?fix=", line), f"{loc}: data-only rule omits fix="
+                if re.search(r"test ! -[eL] \S*\.ripwire_quality_baseline", line):
+                    guards += 1
+                    assert f"test ! -e {sidecar} && test ! -L {sidecar}" in line, loc
+        assert guards == 2, "Expected the sidecar guard in the guide and gate-specifications.md"
+
     def test_target_skills_bundle_ripwire_reference(self):
         runner_path = REPO_ROOT / "skill-eval" / "skill_eval" / "runner.py"
         spec = importlib.util.spec_from_file_location("skill_eval_runner", runner_path)
