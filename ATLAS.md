@@ -81,7 +81,7 @@ Development environment policy enforcement: tool selection guard, commit validat
 | `references/token-efficiency.LICENSE` | token-efficiency.md |
 | `references/token-efficiency.md` | hooks.json, inject-reference.sh |
 
-### code-quality (v3.39.13)
+### code-quality (v3.39.14)
 
 Code quality agents, development utilities, learned review rules (review-rules CLI, UserPromptSubmit prompt capture hook, local history and GitHub review…
 
@@ -280,7 +280,7 @@ Jira integration for issue tracking, querying, and management — OSAC defaults 
 | `references/jql-reference.md` | jira, jira-agent (agent) |
 | `references/osac-conventions.md` | jira, jira-agent (agent), jira-formatting.md |
 
-### drawio (v1.0.4)
+### drawio (v1.0.5)
 
 Draw.io diagram generation skill — creates native .drawio files with optional PNG/SVG/PDF export via draw.io Desktop CLI. Vendored from jgraph/drawio-mcp…
 
@@ -329,7 +329,7 @@ Advisory SessionStart nudge (for OSAC repos) and unrestricted /chai-bot command 
 |---|---|
 | `references/chai-guidance.md` | /chai-bot, session-start.sh |
 
-### standup (v0.1.2)
+### standup (v0.1.3)
 
 Daily standup digest from git, PRs, Jira, Slack, Google Workspace, and project memory, with config-driven collectors and a Slack-ready draft
 
