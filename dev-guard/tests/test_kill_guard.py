@@ -404,6 +404,8 @@ class TestReadingCommands:
             ("sudo -iu postgres kill 5", [5]),
             ("sudo --user root --group=wheel kill 5", [5]),
             ("sudo -uroot kill 5", [5]),
+            ("sudo X=1 kill 5", [5]),
+            ("jobs -p | xargs kill 5", [5]),
             ("$SUDO kill 5", [5]),
             ("SUDO=$(command -v sudo); ${SUDO} -n kill 5", [5]),
             ("su -c 'kill 5'", [5]),
@@ -490,7 +492,7 @@ class TestReadingCommands:
         [
             ("pkill node", ("node",)),
             ("pkill -9 -f 'a b'", ("-f", "a b")),
-            ("pkill -xf foo -n", ("-x", "-f", "foo")),
+            ("pkill -xfn foo", ("-x", "-f", "foo")),
             ("pkill -no --newest foo", ("foo",)),
             ("pkill --echo -$SIG foo", ("foo",)),
             ("pkill -f ~/bin/server", ("-f", os.path.expanduser("~/bin/server"))),
@@ -534,7 +536,55 @@ class TestReadingCommands:
         for platform, options in (("darwin", ("-a", "--")), ("linux", ("--",))):
             monkeypatch.setattr(kg.sys, "platform", platform)
             (call,) = kg.find_kills("killall foo")
-            assert call.searches == [(*options, "foo")]
+            assert call.searches == [(*options[:-1], "-x", "--", "foo")]
+            (long,) = kg.find_kills("killall a-very-long-name")
+            assert long.searches == [(*options, "a-very-long-nam")]
+            (regex,) = kg.find_kills("killall -m 'foo.*'")
+            assert regex.searches == [(*options, "foo.*")]
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "pkill -f foo -9",
+            "pkill -f 'foo bar' -KILL",
+            "pkill -f foo -0",
+            "pkill -f foo --signal 9",
+            "pkill foo -n",
+            "pkill foo -u me",
+        ],
+    )
+    def test_pkill_options_after_the_name(self, kg, monkeypatch, command):
+        monkeypatch.setattr(kg.sys, "platform", "darwin")
+        (decision,) = kg.review(command, SESSION)
+        assert decision.action == "block"
+        assert "Put the options first" in decision.message
+        monkeypatch.setattr(kg.sys, "platform", "linux")
+        assert not any(c.unclear for c in kg.find_kills(command))
+
+    def test_killall_options_after_the_name(self, kg, monkeypatch):
+        monkeypatch.setattr(kg.sys, "platform", "darwin")
+        (call,) = kg.find_kills("killall foo -0")
+        assert [s[-1] for s in call.searches] == ["foo", "-0"]
+        monkeypatch.setattr(kg.sys, "platform", "linux")
+        (call,) = kg.find_kills("killall foo -0")
+        assert call.searches == []
+
+    def test_background_pkill_can_hit_its_ancestors(self, kg, monkeypatch):
+        searched = []
+        monkeypatch.setattr(kg, "_pgrep", lambda args: searched.append(args) or [])
+        monkeypatch.setattr(kg.sys, "platform", "darwin")
+        kg.review("(sleep 2; pkill -x t3) &", SESSION)
+        kg.review("sleep 2; pkill -x t3", SESSION)
+        assert searched == [("-a", "-x", "t3"), ("-x", "t3")]
+
+    def test_every_wrapper_and_shell(self, kg):
+        extra = {"timeout": "5 ", "flock": "/x "}
+        for wrapper in kg._WRAPPERS:
+            (call,) = kg.find_kills(f"{wrapper} {extra.get(wrapper, '')}kill 5")
+            assert call.pids == [5], wrapper
+        for shell in kg._SHELLS:
+            (call,) = kg.find_kills(f"{shell} -c 'kill 5'")
+            assert call.pids == [5], shell
 
     def test_killall_ignoring_case(self, kg):
         for option in ("-I", "--ignore-case"):
@@ -635,6 +685,7 @@ class TestKnownTargetsAsk:
             f"kill -0 --unknown-flag {GONE}",
             f"kill -s 0 -n 9 {GONE}",
             "kill -9 -01",
+            "kill -1",
             "kill -65",
             f"find . -maxdepth 0 -execdir kill {GONE} \\;",
             f"find . -maxdepth 0 -ok kill {GONE} \\;",
@@ -736,6 +787,8 @@ class TestUnclearTargetsBlock:
             "kill {100..200}",
             "kill $!",
             "pgrep x | xargs kill",
+            "jobs -l | xargs kill",
+            "jobs -p | cat - pids | xargs kill",
             "pgrep x | xargs -r kill -9",
             "pgrep x | xargs -n 1 -P4 kill -TERM",
             "pgrep x | xargs -I{} kill {}",
@@ -825,6 +878,11 @@ class TestMustNotTouch:
             "kill -9 %1 %2",
             "kill %%",
             "kill $(jobs -p)",
+            "kill $(jobs -rp)",
+            "kill $(jobs -r -p)",
+            "sleep 5 & jobs -p | xargs kill",
+            "trap 'jobs -pr | xargs -r kill -9' EXIT; sleep 5 &",
+            "sleep 5 & jobs -p | xargs -I{} kill {}",
             "trap 'kill $(jobs -p)' EXIT",
             "trap - EXIT; trap '' INT; true kill",
             "sleep 5 & kill $!",
@@ -917,6 +975,12 @@ class TestRulesAndTrust:
         assert verdict(f"kill {GONE}")[0] == "allow"
         assert verdict("kill $p")[0] == "block"
 
+    def test_hook_and_module_agree(self, kg):
+        """The hook repeats what it needs before it imports the module."""
+        assert f'_KILL_ASK_RULE = "{kg.ASK_RULE}"' in SCRIPT.read_text()
+        assert (kg.ASK_RULE, kg.BLOCK_RULE) == (ASK_RULE, BLOCK_RULE)
+        assert f're.compile(r"{kg.KILL_WORD_RE.pattern}")' in SCRIPT.read_text()
+
     def test_bypass_prefix(self, verdict):
         assert verdict("GUARD_BYPASS=1 kill $p")[0] == "silent"
 
@@ -945,10 +1009,6 @@ class TestRulesAndTrust:
 
 
 class TestCost:
-    def test_hook_and_module_agree(self, kg):
-        assert (kg.ASK_RULE, kg.BLOCK_RULE) == (ASK_RULE, BLOCK_RULE)
-        assert f're.compile(r"{kg.KILL_WORD_RE.pattern}")' in SCRIPT.read_text()
-
     def test_no_process_and_no_import_without_kill(self, tmp_path):
         """A command without a kill word starts nothing and doesn't load the parser."""
         probe = (
@@ -1006,6 +1066,9 @@ class TestCost:
             "true " + "| sh " * 18_000 + "| kill 5",
             "kill 1 " + "{a," * 30_000,
             "kill {" + "a," * 49_000,
+            "find . " + "-exec find . " * 40 + "-exec kill {} ;",
+            "sudo " * 19_000 + "kill 1",
+            "".join(f"v{n}=1; " for n in range(5000)) + "eval $x; " * 4_400 + "kill $v1",
             "a=(1); " * 7_000 + "a+=(2); " * 6_000 + 'kill "${a[@]}"',
             "".join(f"V{n}=$V{n + 1}; " for n in range(5000)) + "V5000=kill; $V0 5",
             "".join(f"a+=(word{n} other{n}); b+=($a $a); " for n in range(2000)) + "kill $b",
@@ -1025,6 +1088,9 @@ class TestCost:
             "long-pipeline",
             "open-braces",
             "commas",
+            "nested-find",
+            "many-wrappers",
+            "many-evals",
             "many-lists",
             "backward-chain",
             "lists-of-lists",

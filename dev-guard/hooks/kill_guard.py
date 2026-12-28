@@ -60,6 +60,8 @@ class KillCall:
     filtered: bool = False  # selects by user, group, session, terminal or age alone
     everyone: bool = False  # kill -1
     unclear: bool = False
+    advice: str = ""  # added to the message when unclear
+    detached: bool = False  # may outlive the Bash call, in a background job
 
 
 class _Part(NamedTuple):
@@ -95,6 +97,7 @@ class _Command:
     text: str = ""
     upstream_kill: bool = False  # an earlier stage of its pipeline mentions a kill
     upstream_docs: list[_Heredoc] = field(default_factory=list)
+    fed_own_jobs: bool = False  # `jobs -p | …`
 
     def is_fed_a_kill(self) -> bool:
         return self.upstream_kill or any(
@@ -153,8 +156,13 @@ _KEYWORDS = frozenset(
     {"if", "then", "elif", "else", "fi", "while", "until", "do", "done", "{", "}", "!"}
 )
 _INTERESTING = (
-    _KILL_TOOLS | _SHELLS | _AWKS | _SETS_VARIABLES | _WRAPPERS.keys() | {"eval", "trap"}
-) | {"xargs", "find", "parallel", "su", "watch", "source", "."}
+    _KILL_TOOLS
+    | _SHELLS
+    | _AWKS
+    | _SETS_VARIABLES
+    | _WRAPPERS.keys()
+    | {"eval", "trap", "xargs", "find", "parallel", "su", "watch", "source", "."}
+)
 
 _NAME_RE = re.compile(r"[A-Za-z_]\w*")
 _ASSIGN_RE = re.compile(r"([A-Za-z_]\w*)(?:\[[^\]]*\])?(\+?)=")
@@ -179,7 +187,7 @@ _EXPANSION_RE = re.compile(r"[\\$`]")
 _ANSI_QUOTED_RE = re.compile(r"(?:[^'\\]|\\.)*", re.DOTALL)
 _BACKTICK_RE = re.compile(r"(?:[^`\\]|\\.)*", re.DOTALL)
 _REDIRECT_RE = re.compile(r"&>>?|<<<|<<-?|<>|<&|>>|>&|>\||<|>")
-_OWN_JOBS_RE = re.compile(r"\s*jobs\s+(?:-[rs]\s+)?-p[rs]?\s*")
+_OWN_JOBS_RE = re.compile(r"\s*jobs(?:\s+-[rs]+)*\s+-[rs]*p[rs]*(?:\s+-[rs]+)*\s*")
 _AWK_STRING_RE = re.compile(r'"((?:[^"\\]|\\.)*)"', re.DOTALL)
 _AWK_RUNS_TEXT_RE = re.compile(r"\bsystem\s*\(|\|\s*&?\s*(?:getline\b|\"[^\"]*\bsh\b)")
 _VARIABLE_USE_RE = re.compile(r"\$\{?([A-Za-z_]\w*)")
@@ -264,6 +272,7 @@ class _Scan:
 
     def lose_track(self) -> None:
         """Other code ran in this shell: what was assigned so far may have changed."""
+        self.spend(len(self.found.values))
         for name in list(self.found.values):
             self.assign(name, (_UNKNOWN,))
 
@@ -306,7 +315,11 @@ class _Reader:
         self.read_heredoc_bodies()
 
     def commands(self, closer: str) -> None:
-        """Read commands up to and including `closer` (")" or nothing)."""
+        """Read commands up to and including `closer` (")" or nothing).
+
+        `cmd` is the simple command being read, `stage_start` the start of its pipeline,
+        and `blocks` holds the pipelines around it: in `x | { a; b; }`, the one of `x`.
+        """
         s, n = self.s, self.n
         self.depth += 1
         if self.depth > _MAX_DEPTH:
@@ -316,21 +329,24 @@ class _Reader:
         stage_docs: list[_Heredoc] = []
         blocks: list[tuple[int, list[_Heredoc]]] = []  # pipeline starts outside { …, do … etc.
         after_pipe = False
+        previous_stage = ""
         case_depth = 0
         in_pattern = False
 
         def finish(end: int, *, piped: bool = False) -> None:
-            nonlocal cmd, stage_start, after_pipe
+            nonlocal cmd, stage_start, after_pipe, previous_stage
             if cmd.start >= 0 or cmd.assigns:
                 cmd.text = s[max(cmd.start, 0) : end].strip()
                 k = bisect.bisect_left(self.kill_words, stage_start)
                 cmd.upstream_kill = k < len(self.kill_words) and self.kill_words[k] < cmd.start
                 cmd.upstream_docs = list(stage_docs)
+                cmd.fed_own_jobs = _OWN_JOBS_RE.fullmatch(previous_stage) is not None
                 stage_docs.extend(cmd.heredocs)
                 if self.pending:
                     self.deferred.append(cmd)
                 else:
                     self.run(cmd)
+            previous_stage = cmd.text if piped else ""
             cmd = _Command()
             after_pipe = piped
             if not piped:
@@ -485,11 +501,8 @@ class _Reader:
 
     def open_paren(self, cmd: _Command) -> None:
         """Read `( … )`, or `(( … ))` where a command starts."""
-        if not cmd.words and self.s.startswith("((", self.i):
-            end = self.arithmetic_end(self.i + 2)
-            if end >= 0:
-                self.arithmetic(self.i + 2, end)
-                return
+        if not cmd.words and self.arithmetic_at(self.i):
+            return
         self.i += 1
         self.commands(")")
 
@@ -509,11 +522,8 @@ class _Reader:
     def for_header(self) -> None:
         """Read `NAME in words`, `NAME (words)` or `((…))` after for/select."""
         self.skip_blanks()
-        if self.s.startswith("((", self.i):
-            end = self.arithmetic_end(self.i + 2)
-            if end >= 0:
-                self.arithmetic(self.i + 2, end)
-                return
+        if self.arithmetic_at(self.i):
+            return
         names: list[str] = []
         while self.i < self.n and _NAME_RE.match(self.s, self.i):
             start = self.i
@@ -718,11 +728,8 @@ class _Reader:
         s, i = self.s, self.i
         follow = s[i + 1 : i + 2]
         if follow == "(":
-            if s.startswith("((", i + 1):
-                end = self.arithmetic_end(i + 3)
-                if end >= 0:
-                    self.arithmetic(i + 3, end)
-                    return [_Part("unknown")]
+            if self.arithmetic_at(i + 1):
+                return [_Part("unknown")]
             self.i = i + 2
             self.commands(")")
             own = _OWN_JOBS_RE.fullmatch(s[i + 2 : self.i - 1])
@@ -830,12 +837,17 @@ class _Reader:
                 level -= 1
         return -1
 
-    def arithmetic(self, start: int, end: int) -> None:
-        text = self.s[start:end]
+    def arithmetic_at(self, start: int) -> bool:
+        """Read `((…))` if it is at `start`."""
+        end = self.arithmetic_end(start + 2) if self.s.startswith("((", start) else -1
+        if end < 0:
+            return False
+        text = self.s[start + 2 : end]
         for m in _ARITH_SETS_RE.finditer(text):
             self.scan.assign(m[1] or m[2], (_UNKNOWN,))
         self.nested_reader(text).expansions_only()
         self.i = end + 2
+        return True
 
     # Values
 
@@ -990,6 +1002,7 @@ class _Reader:
     def invoke(self, argv: list[str], cmd: _Command) -> None:
         """Follow one argument list to the kill it runs, if any."""
         while argv:
+            self.scan.spend(len(argv))
             name, args = _tool(argv[0]), argv[1:]
             if name in _KILL_TOOLS:
                 _PARSERS[name](args, self.call_for(cmd))
@@ -1009,7 +1022,7 @@ class _Reader:
                     argv = list(itertools.dropwhile(lambda a: _tool(a) not in _KILL_TOOLS, args))
                 continue
             if name == "xargs":
-                argv = _unwrap_xargs(args)
+                argv = _unwrap_xargs(args, _OWN if cmd.fed_own_jobs else _UNKNOWN)
                 continue
             if name == "eval":
                 text = " ".join(args)
@@ -1097,6 +1110,7 @@ class _Reader:
         for k, arg in enumerate(args):
             if arg in ("-exec", "-execdir", "-ok", "-okdir"):
                 rest = args[k + 1 :]
+                self.scan.spend(len(rest))
                 stop = next((j for j, a in enumerate(rest) if a in (";", "+")), len(rest))
                 self.invoke([a.replace("{}", _UNKNOWN) for a in rest[:stop]], cmd)
 
@@ -1198,8 +1212,8 @@ def _unwrap(name: str, args: list[str]) -> list[str]:
     return args
 
 
-def _unwrap_xargs(args: list[str]) -> list[str]:
-    """The command xargs runs, with unknown text where it puts its input."""
+def _unwrap_xargs(args: list[str], given: str) -> list[str]:
+    """The command xargs runs, with `given` where it puts its input."""
     replace = None
     while args and args[0].startswith("-") and len(args[0]) > 1:
         option, args = args[0], args[1:]
@@ -1215,8 +1229,8 @@ def _unwrap_xargs(args: list[str]) -> list[str]:
             if flag in ("-I", "-J"):
                 replace = value
     if replace:
-        return [a.replace(replace, _UNKNOWN) for a in args]
-    return [*args, _UNKNOWN] if args else []
+        return [a.replace(replace, given) for a in args]
+    return [*args, given] if args else []
 
 
 # ── Reading the arguments of kill, pkill and killall ──
@@ -1260,9 +1274,9 @@ def _parse_kill(args: list[str], call: KillCall) -> None:
     if signals == ["0"]:
         return  # signal 0 only checks that the process exists
     if not targets and len(args) == 1:
-        # A lone `-N` that can't be a signal number is a group to some kill programs.
+        # A lone `-N` is a process group to some kill programs, and `-1` is every process.
         number = args[0][1:]
-        if number.startswith(_UNKNOWN) or (number.isdigit() and int(number) > 64):
+        if number.startswith(_UNKNOWN) or (number.isdigit() and not 2 <= int(number) <= 64):
             targets = args
     for target in targets:
         if target in (_OWN, "-" + _OWN, "", "}") or target.startswith("%"):  # zsh: { kill 5 }
@@ -1278,6 +1292,10 @@ def _parse_kill(args: list[str], call: KillCall) -> None:
 
 
 _LONG_FILTERS = ("--euid", "--uid", "--pgroup", "--group", "--session", "--terminal")
+_PKILL_ORDER_ADVICE = (
+    "The pkill of macOS takes everything after the first pattern as more patterns, also "
+    "`-9` and other options. Put the options first, as in `pkill -9 -f <pattern>`."
+)
 _PGREP_LONG = frozenset({"--full", "--exact", "--inverse", "--ignore-case"})
 # Options that narrow the match down or change nothing about it. Leaving them out lists
 # too many processes at worst. That matters for -n and -o: which process is the newest can
@@ -1304,6 +1322,12 @@ def _parse_pkill(args: list[str], call: KillCall) -> None:
             selects = selects or i < len(args)
             break
         if not arg.startswith("-") or len(arg) == 1:
+            if sys.platform == "darwin" and any(re.match("-.", a) for a in args[i:]):
+                # The macOS pkill would take `-9` in `pkill -f foo -9` as one more pattern
+                # and hit everything that has "-9" in its arguments.
+                call.unclear = True
+                call.advice = _PKILL_ORDER_ADVICE
+                return
             search.append(arg)
             selects = True
         elif arg.startswith("--"):
@@ -1379,6 +1403,9 @@ def _parse_killall(args: list[str], call: KillCall) -> None:
             break
         if not arg.startswith("-") or len(arg) == 1:
             names.append(arg)
+            if sys.platform == "darwin":
+                names += args[i:]  # its killall takes no options after a name
+                break
         elif re.fullmatch(r"-l|-V|-h|-help|--(?:list|version|help)", arg):
             return
         elif arg in ("-s", "--signal"):
@@ -1395,12 +1422,14 @@ def _parse_killall(args: list[str], call: KillCall) -> None:
             i += 1
         elif arg in ("--regexp", "--exact", "--ignore-case", "--quiet", "--verbose", "--wait"):
             is_regex = is_regex or arg == "--regexp"
-            options += ["-i"] if arg == "--ignore-case" else []
+            if arg == "--ignore-case":
+                options.append("-i")
         elif arg in ("-o", "-y", "--older-than", "--younger-than"):
             i += 1  # only narrows the match down
         elif re.fullmatch(r"-[demvqzIirw]+", arg):
             is_regex = is_regex or "m" in arg or "r" in arg
-            options += ["-i"] if "I" in arg else []  # on macOS it only asks before each kill
+            if "I" in arg:  # on macOS it only asks before each kill
+                options.append("-i")
         elif re.match(r"-[utgnZ]|--(?:user|process-group|ns|context)\b", arg):
             call.filtered = True
             return
@@ -1417,7 +1446,8 @@ def _parse_killall(args: list[str], call: KillCall) -> None:
         pattern = (
             name if is_regex else re.sub(r"([][.^$*+?(){}|\\])", r"\\\1", _basename(name)[:15])
         )
-        call.searches.append((*options, "--", pattern))
+        exact = () if is_regex or len(_basename(name)) >= 15 else ("-x",)
+        call.searches.append((*options, *exact, "--", pattern))
 
 
 _PARSERS: dict[str, Callable[[list[str], KillCall], None]] = {
@@ -1437,7 +1467,10 @@ def find_kills(command: str) -> list[KillCall]:
             scan = _Scan(known, unstable)
             _Reader(text, scan).read_all()
             if scan.found == known:
-                return list(scan.calls.values())
+                calls = list(scan.calls.values())
+                for call in calls:
+                    call.detached = known.runs_background
+                return calls
             if attempt >= _MAX_ROUNDS:
                 unstable |= scan.found.changed_names(known)
             known = scan.found
@@ -1658,9 +1691,10 @@ class Decision(NamedTuple):
     text: str
 
 
-def _unclear_message(text: str) -> str:
+def _unclear_message(call: KillCall) -> str:
     return (
-        f"Can't tell from the command which process this kills: `{text[:120]}`. "
+        f"Can't tell from the command which process this kills: `{call.text[:120]}`. "
+        f"{call.advice}{' ' if call.advice else ''}"
         "Look up the PID first (for example `pgrep -fl <name>` or `lsof -ti :<port>`), check "
         "that it is the process you mean, then run `kill <number>` with the number written "
         "out. To stop something that the same command starts, use `kill $!`. Shell variables "
@@ -1678,6 +1712,10 @@ def _ask_reason(
         return "This selects processes by something else than a name or PID, such as their user."
     pids = list(call.pids)
     for arguments in call.searches:
+        # pgrep and pkill on macOS leave out their own ancestors. A background job can lose
+        # its ancestors before its pkill runs, and then T3 and `claude` can be hit.
+        if call.detached and sys.platform == "darwin" and "-a" not in arguments:
+            arguments = ("-a", *arguments)
         found = search(arguments)
         if found is None:
             return "Can't list the processes that this would kill."
@@ -1716,7 +1754,7 @@ def review(
     calls = [c for c in find_kills(command) if not skip(c.text)]
     for call in calls:
         if call.unclear:
-            return [Decision("block", BLOCK_RULE, _unclear_message(call.text), call.text)]
+            return [Decision("block", BLOCK_RULE, _unclear_message(call), call.text)]
     calls = [c for c in calls if c.everyone or c.filtered or c.pids or c.groups or c.searches]
     if not calls:
         return []

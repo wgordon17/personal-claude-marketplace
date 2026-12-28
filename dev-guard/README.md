@@ -122,7 +122,7 @@ The guard includes approximately 90 built-in rules across several categories:
 - **Git ask rules** (8): Stash drop, filter-repo, reflog delete/expire, remote removal, config modifications (can be trusted)
 - **oc/kubectl introspection** (~4): Critical, high, medium, low risk assessments (dynamic)
 
-All rule names and guidance messages are defined in the source file `dev-guard/hooks/tool-selection-guard.py`.
+All rule names and guidance messages are defined in the source file `dev-guard/hooks/tool-selection-guard.py`, those of the kill guard in `dev-guard/hooks/kill_guard.py`.
 
 ## Customization
 
@@ -389,12 +389,12 @@ Checks every `kill`, `killall` and `pkill` in a command before it runs. Killing 
 | Scenario | Behavior |
 |----------|----------|
 | All targets belong to this session | Allow silently |
-| `$!` after `&`, `$$`, `$(jobs -p)`, `pkill -P $$`, job references (`kill %1`) | Allow silently (started by the same command) |
+| `$!` after `&`, `$$`, `$(jobs -p)`, `jobs -p \| xargs kill`, `pkill -P $$`, job references (`kill %1`) | Allow silently (started by the same command) |
 | Informational flags (`kill -l`, `kill -L`) and signal 0 (`kill -0`, `kill -s 0`, `kill -n 0`), with any target | Allow silently |
 | A known target isn't this session's, or can't be identified | Ask, listing the processes |
 | `kill -1` (every process of the user), `kill 0`, more than 50 targets or 20 different `pkill`/`killall` searches | Ask |
 | Filters by user, group, session or terminal (`pkill -u`, `pkill -g`, `killall -u`, ...), and `pkill -n` or `-o` without a name | Ask |
-| The target can't be told from the command: `kill $(...)`, `xargs kill`, `kill $PID` with a PID from elsewhere, `pkill "$NAME"` | Block, with the advice to look up the PID and run `kill <number>` |
+| The target can't be told from the command: `kill $(...)`, `xargs kill`, `kill $PID` with a PID from elsewhere, `kill "$1"` in a function, `pkill "$NAME"`, and on macOS options after the name (`pkill -f vite -9`), which its `pkill` takes as more names | Block, with the advice to look up the PID and run `kill <number>` |
 
 One target that can't be told decides for the whole command.
 
@@ -416,6 +416,7 @@ The session ID doesn't count for `claude` and T3 processes, for helpers that sev
 - Kills inside another program or language, such as `os.kill` in Python, `process.kill` in Node, or `kill` in Perl.
 - Scripts, `make` targets and aliases that kill.
 - Tools that kill under another name, such as `fuser -k`, `npx kill-port`, `launchctl kill` or `docker kill`.
+- Processes that appear later: `sleep 600; pkill vite` is checked against what runs now, not in ten minutes.
 - Commands for other machines and containers (`ssh host 'kill 1'`, `docker exec web kill 1`), which don't touch local processes.
 - Commands whose program comes from a variable set elsewhere (`$RUN kill 1`, though `$SUDO kill 1` is understood), that run through a wrapper not named above, or that are put together while the command runs, such as lines that a `while read` loop hands to `eval`.
 

@@ -4044,7 +4044,9 @@ def _list_trust() -> list[dict[str, str]]:
 
 # ── Kill command guard ──
 
-# Same as KILL_WORD_RE in kill_guard.py, which is only imported when this matches.
+# These are the same as KILL_WORD_RE and ASK_RULE in kill_guard.py, which is only imported
+# when a command contains a kill word.
+_KILL_ASK_RULE = "kill-non-claude-process"
 _KILL_WORD_RE = re.compile(r"(?<!\w)(?:g?p|g)?kill(?:all)?(?!\w)")
 
 
@@ -4074,7 +4076,7 @@ def _check_kills(command: str) -> set[str]:
         _exit_with_decision(
             f"The kill guard failed ({type(e).__name__}), so nothing checked what this kills.",
             "ask",
-            rule_name="kill-non-claude-process",
+            rule_name=_KILL_ASK_RULE,
             matched_segment=command[:200],
         )
         return set()
@@ -4568,7 +4570,7 @@ def _get_askable_rule_names() -> set[str]:
             names.add(rule.name)
     # oc introspection rules (dynamic)
     names.update(["oc-critical", "oc-high", "oc-medium"])
-    names.add("kill-non-claude-process")
+    names.add(_KILL_ASK_RULE)
     # Branch-needs-fetch (dynamic git ask)
     names.add("branch-needs-fetch")
     # MCP fetchaller mutating call ask rule
