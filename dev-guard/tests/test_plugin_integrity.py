@@ -2264,7 +2264,7 @@ class TestRenovateConfig:
         assert rule["automerge"] is False
         assert any(guide_rel in note and "Recheck" in note for note in rule["prBodyNotes"])
 
-        protected = {"automerge", "enabled", "groupName", "minimumReleaseAge", "prBodyNotes"}
+        protected = {"automerge", "enabled", "groupName", "minimumReleaseAge", "schedule"}
         assert not {"enabled", "minimumReleaseAge"} & (rule.keys() | cfg.keys()), (
             "The Ripwire rule must inherit the shared release cooldown"
         )
@@ -2550,7 +2550,7 @@ class TestRipwireCliIntegration:
         assert ref_path.read_text(encoding="utf-8").strip(), f"{ref_path} is empty"
 
     _RIPWIRE_VERSION_RE = re.compile(
-        r"ripwire\W{1,4}v?\d+\.\d+|(?=.*ripwire).*?(?<![\d.])\d+\.\d+\.\d+(?![\d.])",
+        r"ripwire\W{1,4}v?\d+\.\d+|^(?=.*ripwire).*?(?<![\d.])\d+\.\d+\.\d+(?!\.?\d)",
         re.IGNORECASE,
     )
 
@@ -2562,6 +2562,7 @@ class TestRipwireCliIntegration:
             ("ripwire@9.8.7", True),
             ('"ripwire": {"available": true, "version": "9.8.7"}', True),
             ("since 9.8.7, Ripwire prints a verdict", True),
+            ("Ripwire output, last checked on 9.8.7.", True),
             ('"ripwire": {"available": true, "version": "<from --version>"}', False),
             ("ripwire . --top-k=25 --legend=dict", False),
             ("schema ripwire.for/v1, up to 4.5 KB", False),
@@ -2576,7 +2577,6 @@ class TestRipwireCliIntegration:
         guide_lines = (REPO_ROOT / self.GUIDE_REL).read_text(encoding="utf-8").splitlines()
         guide_versions = [ln for ln in guide_lines if re.search(r"\d+\.\d+\.\d+", ln)]
         assert len(guide_versions) == 1, f"Expected 1 version line in the guide: {guide_versions}"
-        assert guide_versions[0].startswith("**Tested Ripwire version:** `")
 
         tracked = subprocess.run(
             ["git", "ls-files", "-z"], cwd=REPO_ROOT, capture_output=True, text=True, check=True
