@@ -206,7 +206,8 @@ _OWN_JOBS_RE = re.compile(
 )
 _AWK_STRING_RE = re.compile(r'"((?:[^"\\]|\\.)*)"', re.DOTALL)
 _AWK_RUNS_TEXT_RE = re.compile(
-    r"\bsystem\s*\(|\|\s*(?:&\s*)?(?:getline\b|\"[^\"]*\b(?:sh|g?p?kill|g?killall)\b)"
+    # a pipe, but not `||` or the `|` of a pattern such as /vite|next/
+    r"\bsystem\s*\(|(?<!\|)\|&?(?:\s*(?:\"|getline\b)|\s+[A-Za-z_(])"
 )
 _KILL_OPTION_RE = re.compile(r"-(?:[A-Za-z]|\d\d?(?!\d))")
 _VARIABLE_USE_RE = re.compile(r"\$\{?([A-Za-z_]\w*)")
@@ -315,9 +316,10 @@ class _Scan:
 
     def mentions_kill(self, text: str) -> bool:
         """True for a kill word, or a variable that was given one."""
-        return KILL_WORD_RE.search(text) is not None or any(
-            m[1] in self.known.kill_text for m in _VARIABLE_USE_RE.finditer(text)
-        )
+        return KILL_WORD_RE.search(text) is not None or self.uses_kill_text(text)
+
+    def uses_kill_text(self, text: str) -> bool:
+        return any(m[1] in self.known.kill_text for m in _VARIABLE_USE_RE.finditer(text))
 
     def spend(self, amount: int) -> None:
         self.budget -= amount
@@ -1009,9 +1011,7 @@ class _Reader:
             self.scan.mentions_kill(cmd.text) or cmd.is_fed_a_kill()
         ):
             self.unclear(cmd)  # eval "$(… kill …)", or … kill … | xargs -I{} sh -c {}
-        elif _UNKNOWN_COMMAND_RE.search(text) and any(
-            m[1] in self.scan.known.kill_text for m in _VARIABLE_USE_RE.finditer(cmd.text)
-        ):
+        elif _UNKNOWN_COMMAND_RE.search(text) and self.scan.uses_kill_text(cmd.text):
             self.unclear(cmd)  # sh -c "cd x; $COMMANDS"
         self.nested(text)
 
@@ -1054,12 +1054,11 @@ class _Reader:
         if cmd.assigns and any(_tool(w.raw) in _SHELLS for w in words):
             for word in cmd.assigns:  # P=5 sh -c 'kill $P'
                 self.assign_word(word)
-        if (
-            self.joined(first) == [_UNKNOWN]
-            and re.search(r"[(`]", first.raw)
-            and KILL_WORD_RE.search(first.raw)
+        if any(v.startswith(_UNKNOWN) for v in self.joined(first)) and (
+            (re.search(r"[(`]", first.raw) and KILL_WORD_RE.search(first.raw))
+            or self.scan.uses_kill_text(first.raw)
         ):
-            self.unclear(cmd)  # $(which kill) 5
+            self.unclear(cmd)  # `$(which kill) 5`, or `K=$(which kill); $K 5`
         heads: set[str] = set()
         for word in words:
             heads |= {_tool(f) for f in self.fields(word)}
@@ -1117,6 +1116,8 @@ class _Reader:
                 continue
             if name == "xargs":
                 argv = _unwrap_xargs(args, _OWN if cmd.fed_own_jobs else _UNKNOWN)
+                # xargs $OPTIONS kill
+                argv = list(itertools.dropwhile(lambda a: a == _UNKNOWN, argv))
                 continue
             if name == "eval":
                 text = " ".join(args)
@@ -1226,7 +1227,10 @@ class _Reader:
     def sets_variables(self, name: str, args: list[str]) -> None:
         if name in ("printf", "wait"):
             flag = "-v" if name == "printf" else "-p"
+            has_kill = any(map(KILL_WORD_RE.search, args))
             args = [b for a, b in itertools.pairwise(args) if a == flag]
+            if has_kill:
+                self.scan.found.kill_text.update(args)
         for arg in args:
             m = _NAME_RE.match(arg)
             if m:
@@ -1758,15 +1762,18 @@ class Session:
     def lineage(self, pid: int) -> list[int]:
         """The process and its ancestors, nearest first, without PID 1.
 
-        Empty when the process or one of its ancestors isn't in the list.
+        Empty when the process or one of its ancestors isn't in the list, or when the
+        ancestors go round in a circle.
         """
         chain: list[int] = []
-        while pid > 1:
-            if pid not in self.processes or pid in chain:
+        for _ in range(len(self.processes) + 1):
+            if pid <= 1:
+                return chain
+            if pid not in self.processes:
                 return []
             chain.append(pid)
             pid = self.processes[pid].ppid
-        return chain
+        return []
 
     def _runs_claude(self, pid: int) -> bool:
         name = _basename(self.processes[pid].name)

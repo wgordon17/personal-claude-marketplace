@@ -420,7 +420,15 @@ class TestOwnershipRules:
         assert self.session(kg, rows, infos=infos).owns(600)
 
     def test_a_loop_in_the_process_list_ends(self, kg):
-        table = {600: kg.Process(601, 600, "a"), 601: kg.Process(600, 600, "b")}
+        class Table(dict):
+            lookups = 0
+
+            def __getitem__(self, pid):
+                self.lookups += 1
+                assert self.lookups < 100, "went round in a circle"  # instead of filling the memory
+                return super().__getitem__(pid)
+
+        table = Table({600: kg.Process(601, 600, "a"), 601: kg.Process(600, 600, "b")})
         assert not kg.Session(SESSION, table, own_pid=1, read_info=lambda _: None).owns(600)
 
     def test_an_unreadable_orphan_does_not_count(self, kg):
@@ -625,6 +633,12 @@ class TestReadingCommands:
             'kill "\\$P"',
             "source <(echo kill 5)",
             "$(which kill) 5",
+            "PK=$(command -v pkill || true); $PK -f vite",
+            'K=$(which kill)\n"$K" -9 5',
+            'c="sudo "; c+="kill 5"; $c',
+            'printf -v c "kill %s" 5; $c',
+            "pgrep x | xargs $OPTS kill",
+            "pgrep x | xargs -r $SUDO kill -9",
             '"$(command -v pkill)" -f foo',
             "cat <<-EOF\n\tbody\n\tEOF\nkill $p",
             "cat <<-'EOF'\n\tbody\n\tEOF\nkill $p",
@@ -744,6 +758,7 @@ class TestReadingCommands:
 
     def test_waits_for_a_stuck_lookup_only_once(self, kg, monkeypatch):
         searched = []
+        monkeypatch.setattr(kg, "list_processes", lambda: {1: kg.Process(0, 1, "init")})
         monkeypatch.setattr(kg, "_pgrep", lambda args: searched.append(args))
         decisions = kg.review("pkill a; pkill b; pkill c", SESSION)
         assert [d.action for d in decisions] == ["ask"] * 3
@@ -751,6 +766,7 @@ class TestReadingCommands:
 
     def test_searches_are_shared_and_limited(self, kg, monkeypatch):
         searched = []
+        monkeypatch.setattr(kg, "list_processes", lambda: {1: kg.Process(0, 1, "init")})
         monkeypatch.setattr(kg, "_pgrep", lambda args: searched.append(args) or [])
         assert kg.review("pkill a; pkill a; pkill b", SESSION) == []
         assert searched == [("a",), ("b",)]
@@ -821,6 +837,7 @@ class TestReadingCommands:
 
     def test_background_pkill_can_hit_its_ancestors(self, kg, monkeypatch):
         searched = []
+        monkeypatch.setattr(kg, "list_processes", lambda: {1: kg.Process(0, 1, "init")})
         monkeypatch.setattr(kg, "_pgrep", lambda args: searched.append(args) or [])
         monkeypatch.setattr(kg.sys, "platform", "darwin")
         kg.review("(sleep 2; pkill -x t3) &", SESSION)
@@ -1088,6 +1105,9 @@ class TestUnclearTargetsBlock:
             "ps ax | awk '/x/ {print \"kill \" $1}' | bash",
             "ps ax | awk '/x/ {system(\"kill \" $1)}'",
             "ps ax | awk '/x/ {print $1 | \"xargs kill -9\"}'",
+            'ps ax | awk \'/x/ {print "kill -9 " $1 | "bash"}\'',
+            'ps ax | awk \'/x/ {print "kill " $1 |& "/bin/zsh -s"}\'',
+            'ps ax | awk \'/x/ {sh="sh"; print "kill " $1 | sh}\'',
             "ps ax | awk '/x/ {print $1 | \"xargs -n1 /bin/kill\"}'",
             # one target that can't be told decides for the whole command
             f"kill {GONE} $p",
@@ -1220,6 +1240,12 @@ class TestMustNotTouch:
             "kill -0 $$; curl -s x | sh",
             "awk '/kill/ {n++} END {system(\"date\")}' f",
             "awk '/kill/ {print $1 | \"sort -u\"}' f",
+            "awk '{if ($1 || $2) print \"kill\"}' f",
+            "ps ax | awk '/vite|next/ {print \"kill \" $1}'",
+            "awk '{print \"to kill: \" $1}' f | sort | tee out",
+            'NODE=$(which node); $NODE kill.js; LOG=$(grep kill f); echo "$LOG"',
+            'printf -v NOTE "kill %s" 5; echo "$NOTE"',
+            "ls | xargs $OPTS echo kill",
             'sleep 5 & P="-$!"; sleep 5 & P="$P -$!"; kill -- $P',
             "MSG='kill the bug'; git commit -m \"$MSG\"",
             'eval "$(ssh-agent)"; kill -0 $p',
@@ -1255,6 +1281,12 @@ class TestRulesAndTrust:
         rules = [{"name": "ssh-kill", "pattern": "^ssh .*kill|kill 9{9}", "action": "allow"}]
         rules[0] |= {"message": "ok", "exception": "."}
         assert verdict(f"kill {GONE}", rules=rules)[0] == "ask"
+        # These rules match the text of the kill, but not the commands that it is part of.
+        starts_with_kill = [self.ALLOW[0] | {"pattern": "^kill"}]
+        assert verdict(f"(kill {GONE})", rules=starts_with_kill)[0] == "ask"
+        assert verdict(f"eval 'kill {GONE}'", rules=starts_with_kill)[0] == "ask"
+        not_in_eval = [self.ALLOW[0] | {"exception": "^eval"}]
+        assert verdict(f"eval 'kill {GONE}'", rules=not_in_eval)[0] == "ask"
 
     def test_custom_rule_respects_its_exception(self, verdict):
         rules = [self.ALLOW[0] | {"exception": "-9"}]
