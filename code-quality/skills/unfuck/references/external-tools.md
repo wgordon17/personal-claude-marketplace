@@ -359,7 +359,7 @@ Write `{run_dir}/available-tools.json` using the Write tool:
     "vulture": {"available": true, "version": "2.14"},
     "semgrep": {"available": false, "fallback": "agent-analysis"},
     "ruff": {"available": true, "version": "0.15.1"},
-    "ripwire": {"available": true, "version": "0.7.0"}
+    "ripwire": {"available": true, "version": "<from --version>"}
   },
   "test_runner": "make test",
   "formatter": "make format"

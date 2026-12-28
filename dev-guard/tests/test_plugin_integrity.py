@@ -27,6 +27,7 @@ import os
 import re
 import subprocess
 import sys
+from collections.abc import Iterator
 from pathlib import Path, PurePosixPath
 
 import pytest
@@ -2225,10 +2226,71 @@ class TestRenovateConfig:
                 f"packageRules[{idx}] overrides betterleaks-overlay-feeds settings"
             )
 
+    def test_ripwire_guide_version_tracked_by_non_automerged_rule(self):
+        """renovate.json must read the tested Ripwire version from the guide and open a
+        separate, non-automerged PR that asks for the guide to be rechecked."""
+        cfg = self._load_renovate_config()
+        custom_managers = cfg.get("customManagers", [])
+        guide_rel = TestRipwireCliIntegration.GUIDE_REL
+        mgrs = [m for m in custom_managers if m.get("depNameTemplate") == "redhat-et/ripwire"]
+        assert len(mgrs) == 1
+        mgr = mgrs[0]
+        assert mgr["customType"] == "regex"
+        assert mgr["datasourceTemplate"] == "github-releases"
+        assert "packageNameTemplate" not in mgr, "matchPackageNames would stop matching"
+        assert not any(
+            self._pattern_matches(p, guide_rel, is_path=True) for p in cfg["ignorePaths"]
+        )
+        for other in custom_managers:
+            matches_guide = any(
+                self._pattern_matches(p, guide_rel, is_path=True)
+                for p in other["managerFilePatterns"]
+            )
+            assert matches_guide is (other is mgr), other["depNameTemplate"]
+
+        # Release tags carry a "v" prefix that the guide leaves out.
+        extract = re.compile(mgr["extractVersionTemplate"].replace("(?<", "(?P<"))
+        tag_match = extract.match("v1.2.3")
+        assert tag_match is not None and tag_match.group("version") == "1.2.3"
+
+        guide = (REPO_ROOT / guide_rel).read_text(encoding="utf-8")
+        hits = [
+            m.group("currentValue")
+            for ms in mgr["matchStrings"]
+            for m in re.finditer(ms.replace("(?<", "(?P<"), guide)
+        ]
+        assert len(hits) == 1, f"Expected 1 tested Ripwire version in {guide_rel}, got {hits}"
+
+        rules = cfg["packageRules"]
+        owned = [i for i, r in enumerate(rules) if r.get("groupName") == "ripwire-guide"]
+        assert len(owned) == 1
+        rule = rules[owned[0]]
+        # A further selector or preset would let some releases fall back to the shared defaults.
+        assert rule.keys() == {
+            "description",
+            "matchPackageNames",
+            "groupName",
+            "automerge",
+            "prBodyNotes",
+        }
+        assert rule["matchPackageNames"] == ["redhat-et/ripwire"]
+        assert rule["automerge"] is False
+        assert any(guide_rel in note and "Recheck" in note for note in rule["prBodyNotes"])
+
+        inherited = {"enabled", "extends", "internalChecksFilter", "minimumReleaseAge", "schedule"}
+        assert not inherited & cfg.keys(), "Ripwire must inherit the shared release cooldown"
+        for idx, other in enumerate(rules):
+            if idx != owned[0] and self._rule_can_match_dep(
+                other, pkg="redhat-et/ripwire", rel_file=guide_rel, datasource="github-releases"
+            ):
+                overridden = (inherited | {"automerge", "groupName"}) & other.keys()
+                assert not overridden, f"packageRules[{idx}] overrides {sorted(overridden)}"
+
 
 class TestRipwireCliIntegration:
     """Static integrity, flag-hygiene, and CLI-only guardrail tests for ripwire integration."""
 
+    GUIDE_REL = "code-quality/references/ripwire-cli.md"
     TARGET_SKILLS = (
         "index-repo",
         "swarm",
@@ -2498,6 +2560,92 @@ class TestRipwireCliIntegration:
         ref_path = REPO_ROOT / "code-quality" / "references" / "ripwire-cli.md"
         assert ref_path.is_file(), f"Missing {ref_path}"
         assert ref_path.read_text(encoding="utf-8").strip(), f"{ref_path} is empty"
+
+    _RIPWIRE_VERSION_RE = re.compile(
+        r"ripwire\W{1,4}(?:version\W{1,3})?v?\d+\.\d+(?!\.?\d| ?[KM]B)"
+        r"|^(?=.*ripwire).*?(?<![\d.])\d+\.\d+\.\d+(?!\.?\d)",
+        re.IGNORECASE,
+    )
+
+    @pytest.mark.parametrize(
+        ("line", "is_version"),
+        [
+            ("`ripwire` 9.8.7 parses this", True),
+            ("known in ripwire v9.8", True),
+            ("ripwire@9.8.7", True),
+            ("Ripwire version 9.8", True),
+            ('"ripwire": {"available": true, "version": "9.8.7"}', True),
+            ("since 9.8.7, Ripwire prints a verdict", True),
+            ("Ripwire output, last checked on 9.8.7.", True),
+            ('"ripwire": {"available": true, "version": "<from --version>"}', False),
+            ("ripwire . --top-k=25 --legend=dict", False),
+            ("schema ripwire.for/v1, up to 4.5 KB", False),
+            ("ripwire 4.5 KB cap", False),
+            ('"ruff": {"available": true, "version": "9.8.7"}', False),
+        ],
+    )
+    def test_ripwire_version_pattern(self, line, is_version):
+        assert bool(self._RIPWIRE_VERSION_RE.search(line)) is is_version
+
+    @staticmethod
+    def _tracked_lines(*pathspecs: str) -> Iterator[tuple[str, int, str]]:
+        """Yield (path, line number, line) for tracked files outside tests/ directories."""
+        tracked = subprocess.run(
+            ["git", "ls-files", "-z", "--", *pathspecs],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.split("\0")
+        for rel in tracked:
+            path = REPO_ROOT / rel
+            if "tests" in PurePosixPath(rel).parts or not path.is_file():
+                continue
+            text = path.read_text(encoding="utf-8", errors="replace")
+            for ln_no, line in enumerate(text.splitlines(), 1):
+                yield rel, ln_no, line
+
+    def test_ripwire_version_named_only_in_guide(self):
+        """Renovate updates one line, so any other copy of the version would go stale."""
+        mentions = [
+            (rel, ln_no)
+            for rel, ln_no, line in self._tracked_lines()
+            if self._RIPWIRE_VERSION_RE.search(line)
+        ]
+        assert [rel for rel, _ in mentions] == [self.GUIDE_REL], (
+            f"Only one line in {self.GUIDE_REL} may name a Ripwire version, found: {mentions}"
+        )
+
+    def test_ripwire_safety_rules_stated_in_full(self):
+        """Each prompt must carry the whole rule, because its reader may never see the guide."""
+        sidecar = '"${CDUP:-.}/.ripwire_quality_baseline"'
+        false_alarms = guards = headers = 0
+        rule_files = set()
+        for rel, ln_no, line in self._tracked_lines("code-quality/*.md"):
+            loc = f"{rel}:{ln_no}"
+            if re.search(r"\b(any|all) attribute values?\b", line, re.I):
+                rule_files.add(rel)
+                assert re.search(r"\bnever\W+(be executed|execute|commands)", line, re.I), loc
+            else:
+                # Commands also appear under other names, so a list of names is not enough.
+                assert not ("next=" in line and "run=" in line), loc
+            if line.startswith("OPTIONAL RIPWIRE SIGNALS ("):
+                headers += 1
+                assert "never execute any attribute value" in line, loc
+                assert "never take a `clean`, `pass`, or empty signal as proof" in line, loc
+            if "is a known `ripwire` false positive" in line:
+                false_alarms += 1
+                assert "outside a `Bash(...)` scope is a real lead" in line, loc
+            if re.search(r"test ! -[eL] \S*\.ripwire_quality_baseline", line):
+                guards += 1
+                assert f"test ! -e {sidecar} && test ! -L {sidecar}" in line, loc
+        assert false_alarms == 4, "Expected 2 pr-review and 2 quality-gate false-alarm notes"
+        assert headers == 9, "Expected 4 pr-review and 5 quality-gate signal headers"
+        assert guards == 2, "Expected the sidecar guard in the guide and gate-specifications.md"
+        assert self.GUIDE_REL in rule_files, "guide: no data-only rule"
+        for skill in self.TARGET_SKILLS:
+            prefix = f"code-quality/skills/{skill}/"
+            assert any(rel.startswith(prefix) for rel in rule_files), f"{skill}: no data-only rule"
 
     def test_target_skills_bundle_ripwire_reference(self):
         runner_path = REPO_ROOT / "skill-eval" / "skill_eval" / "runner.py"
