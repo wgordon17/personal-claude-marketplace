@@ -10,6 +10,7 @@ Imported only for commands that contain a kill word.
 
 import bisect
 import ctypes
+import functools
 import itertools
 import os
 import re
@@ -27,6 +28,7 @@ SESSION_MARKER = b"CLAUDE_CODE_SESSION_ID="
 KILL_WORD_RE = re.compile(r"(?<!\w)(?:g?p|g)?kill(?:all)?(?!\w)")
 
 _MAX_TARGETS = 50
+_MAX_SEARCHES = 20
 _PROCESS_TIMEOUT_SEC = 5
 
 # Stand-ins inside word values. None of them can occur in a real command line.
@@ -36,9 +38,11 @@ _SPLIT = "\x02"  # word boundary from an unquoted expansion
 
 # Limits on work per command; anything beyond them counts as unknown.
 _MAX_VALUES = 1000
-_MAX_VALUE_LEN = 10_000
+_MAX_VALUE_LEN = 4_000
 _MAX_BUDGET = 200_000
 _MAX_ROUNDS = 6
+_MAX_ALL_ROUNDS = 25
+_MAX_LISTS = 50
 _MAX_DEPTH = 40
 
 
@@ -53,16 +57,20 @@ class KillCall:
     pids: list[int] = field(default_factory=list)
     groups: list[int] = field(default_factory=list)
     searches: list[tuple[str, ...]] = field(default_factory=list)  # pgrep arguments
-    filtered: bool = False  # selects by user, group, session or terminal
+    filtered: bool = False  # selects by user, group, session, terminal or age alone
     everyone: bool = False  # kill -1
     unclear: bool = False
 
 
 class _Part(NamedTuple):
-    # "text", "var", "choice" (one of several texts), "background", "own" or "unknown"
+    # "text", "var", "array" (all elements), "joined" (all elements as one word),
+    # "choice" (one of several texts), "background", "own" or "unknown"
     kind: str
     value: str = ""
     quoted: bool = False
+
+
+_EMPTY_QUOTES = _Part("text", "", quoted=True)
 
 
 class _Word(NamedTuple):
@@ -152,7 +160,7 @@ _NAME_RE = re.compile(r"[A-Za-z_]\w*")
 _ASSIGN_RE = re.compile(r"([A-Za-z_]\w*)(?:\[[^\]]*\])?(\+?)=")
 _PLAIN_RE = re.compile(r"[^\s;&|()<>\\'\"$`]+")
 _DQ_PLAIN_RE = re.compile(r"[^\\\"$`]+")
-_BRACE_VAR_RE = re.compile(r"\$\{(?:([A-Za-z_]\w*)(?:\[[^\]$`]*\])?|([!$]))\}")
+_BRACE_VAR_RE = re.compile(r"\$\{(?:([A-Za-z_]\w*)(?:\[([^\]$`]*)\])?|([!$]))\}")
 # ${P:-} and ${P:?message} stand for P where that has a value.
 _BRACE_GUARD_RE = re.compile(r"\$\{([A-Za-z_]\w*)(?::?-|:?\?[^}$`'\"\\]*)\}")
 _BRACE_SETS_RE = re.compile(r"\$\{([A-Za-z_]\w*):?=")
@@ -160,9 +168,11 @@ _ARITH_SETS_RE = re.compile(
     r"([A-Za-z_]\w*)(?:\[[^\]]*\])?\s*(?:(?:[-+*/%&|^]|<<|>>)?=(?!=)|\+\+|--)"
     r"|(?:\+\+|--)\s*([A-Za-z_]\w*)"
 )
-_CHOICE_RE = re.compile(r"([^{}]*)\{([^{}]*,[^{}]*)\}([^{}]*)")
+_ALWAYS_RE = re.compile(r"\s*always\s*(?=\{)")  # zsh: { … } always { … }
 _COPROC_NAME_RE = re.compile(r"\s*[A-Za-z_]\w*\s+(?=[{(])")
-_SUDO_VARIABLE_RE = re.compile(r"\"?\$\{?\w*(?:sudo|doas)\w*\}?\"?", re.IGNORECASE)
+_SUDO_VARIABLE_RE = re.compile(
+    r"\"?\$\{?\w*(?:sudo|doas)\w*(?:\[[@*]\])?(?::?-)?\}?\"?", re.IGNORECASE
+)
 _OPERATOR_RE = re.compile(r";;&|;[;&|]|&&|\|\||\|&|[;&|]")
 _EMPTY_PARENS_RE = re.compile(r"\([ \t]*\)")
 _EXPANSION_RE = re.compile(r"[\\$`]")
@@ -170,13 +180,29 @@ _ANSI_QUOTED_RE = re.compile(r"(?:[^'\\]|\\.)*", re.DOTALL)
 _BACKTICK_RE = re.compile(r"(?:[^`\\]|\\.)*", re.DOTALL)
 _REDIRECT_RE = re.compile(r"&>>?|<<<|<<-?|<>|<&|>>|>&|>\||<|>")
 _OWN_JOBS_RE = re.compile(r"\s*jobs\s+(?:-[rs]\s+)?-p[rs]?\s*")
-_AWK_KILL_RE = re.compile(
-    r"system\s*\([^)]*\b[pg]?kill(?:all)?\b"
-    r"|\bkill(?:all)?\b.*\|\s*&?\s*\"[^\"]*sh\b",
-    re.DOTALL,
-)
+_AWK_STRING_RE = re.compile(r'"((?:[^"\\]|\\.)*)"', re.DOTALL)
+_AWK_RUNS_TEXT_RE = re.compile(r"\bsystem\s*\(|\|\s*&?\s*(?:getline\b|\"[^\"]*\bsh\b)")
+_VARIABLE_USE_RE = re.compile(r"\$\{?([A-Za-z_]\w*)")
+_UNKNOWN_COMMAND_RE = re.compile(rf"(?:^|[;&|\n({{])\s*{_UNKNOWN}")
 
-_Values = dict[str, set[str]]
+
+@dataclass
+class _Facts:
+    """What a reading of the command learned about its variables."""
+
+    values: dict[str, set[str]] = field(default_factory=dict)
+    lists: dict[str, list[list[str]]] = field(default_factory=dict)  # NAME=(…)
+    not_only_lists: set[str] = field(default_factory=set)
+    kill_text: set[str] = field(default_factory=set)  # variables that are given a kill word
+    runs_background: bool = False
+
+    def changed_names(self, other: "_Facts") -> set[str]:
+        names = self.values.keys() | other.values.keys() | self.lists.keys() | other.lists.keys()
+        return {
+            n
+            for n in names
+            if self.values.get(n) != other.values.get(n) or self.lists.get(n) != other.lists.get(n)
+        }
 
 
 class _TooComplexError(Exception):
@@ -191,32 +217,61 @@ class _Scan:
     special treatment. `known` is the result of the reading before this one.
     """
 
-    def __init__(self, known: _Values, unstable: set[str], runs_background: bool) -> None:
+    def __init__(self, known: _Facts, unstable: set[str]) -> None:
         self.known = known
         self.unstable = unstable
-        self.runs_background = runs_background
-        self.assigned: _Values = {}
+        self.found = _Facts()
         self.calls: dict[tuple[int, int], KillCall] = {}
-        self.has_background = False
         self.readers = 0
         self.budget = _MAX_BUDGET
 
     def assign(self, name: str, values: Iterable[str]) -> None:
-        held = self.assigned.setdefault(name, set())
+        self.found.not_only_lists.add(name)
+        self._add_values(name, values)
+
+    def assign_list(self, name: str, elements: list[str], *, append: bool) -> None:
+        self._add_values(name, elements)
+        lists = self.found.lists.setdefault(name, [])
+        if append and lists:
+            for held in lists:
+                held.extend(elements)
+        else:
+            lists.append(list(elements))
+        if len(lists) > _MAX_LISTS or len(lists[0]) > _MAX_VALUES:
+            self.found.lists[name] = [[_UNKNOWN]]
+
+    def _add_values(self, name: str, values: Iterable[str]) -> None:
+        held = self.found.values.setdefault(name, set())
         held.update(v if len(v) <= _MAX_VALUE_LEN else _UNKNOWN for v in values)
         if len(held) > _MAX_VALUES:
-            self.assigned[name] = {_UNKNOWN}
+            self.found.values[name] = {_UNKNOWN}
 
-    def lookup(self, name: str) -> list[str]:
+    def lookup(self, name: str, separator: str | None = None) -> list[str]:
+        """Every value `$NAME` can have; with a separator also whole lists, joined by it."""
         if name in self.unstable:
             return [_UNKNOWN]
+        lists = self.known.lists.get(name, [])
+        values: list[str] = []
+        if not lists or separator is None or name in self.known.not_only_lists:
+            values += sorted(self.known.values.get(name, ()))
+        if separator is not None:
+            values += [separator.join(held) for held in lists]
         default = os.environ.get("HOME") if name == "HOME" else None
-        return sorted(self.known.get(name, ())) or [default or _UNKNOWN]
+        return values or [default or _UNKNOWN]
+
+    def has_list(self, name: str) -> bool:
+        return name in self.known.lists and name not in self.unstable
 
     def lose_track(self) -> None:
         """Other code ran in this shell: what was assigned so far may have changed."""
-        for held in self.assigned.values():
-            held.add(_UNKNOWN)
+        for name in list(self.found.values):
+            self.assign(name, (_UNKNOWN,))
+
+    def mentions_kill(self, text: str) -> bool:
+        """True for a kill word, or a variable that was given one."""
+        return KILL_WORD_RE.search(text) is not None or any(
+            m[1] in self.known.kill_text for m in _VARIABLE_USE_RE.finditer(text)
+        )
 
     def spend(self, amount: int) -> None:
         self.budget -= amount
@@ -236,7 +291,10 @@ class _Reader:
         self.depth = depth
         self.pending: list[_Heredoc] = []
         self.deferred: list[_Command] = []
-        self.kill_words = [m.start() for m in KILL_WORD_RE.finditer(text)]
+        self.kill_words = sorted(
+            [m.start() for m in KILL_WORD_RE.finditer(text)]
+            + [m.start() for m in _VARIABLE_USE_RE.finditer(text) if m[1] in scan.known.kill_text]
+        )
         self.id = scan.readers
         scan.readers += 1
 
@@ -256,11 +314,13 @@ class _Reader:
         cmd = _Command()
         stage_start = self.i  # where the current pipeline starts
         stage_docs: list[_Heredoc] = []
+        blocks: list[tuple[int, list[_Heredoc]]] = []  # pipeline starts outside { …, do … etc.
+        after_pipe = False
         case_depth = 0
         in_pattern = False
 
         def finish(end: int, *, piped: bool = False) -> None:
-            nonlocal cmd, stage_start
+            nonlocal cmd, stage_start, after_pipe
             if cmd.start >= 0 or cmd.assigns:
                 cmd.text = s[max(cmd.start, 0) : end].strip()
                 k = bisect.bisect_left(self.kill_words, stage_start)
@@ -272,9 +332,18 @@ class _Reader:
                 else:
                     self.run(cmd)
             cmd = _Command()
+            after_pipe = piped
             if not piped:
                 stage_start = self.i
                 stage_docs.clear()
+
+        def open_block() -> None:
+            blocks.append((stage_start, list(stage_docs)))
+
+        def close_block() -> None:
+            nonlocal stage_start
+            if blocks:
+                stage_start, stage_docs[:] = blocks.pop()
 
         while self.i < n:
             c = s[self.i]
@@ -293,8 +362,11 @@ class _Reader:
                     self.i += 1
                     self.read_heredoc_bodies(closer)
                     continue
+                depth_before = case_depth
                 in_pattern, case_depth = self.case_pattern(case_depth)
                 stage_start = self.i
+                if case_depth < depth_before:
+                    close_block()
                 continue
             if cmd.words and cmd.words[0].raw == "[[":
                 if c in "\n;&|()<>":
@@ -305,7 +377,8 @@ class _Reader:
                 self.i += 1
                 if self.pending:
                     self.read_heredoc_bodies(closer)
-                finish(end)
+                if not (after_pipe and cmd.start < 0 and not cmd.assigns):
+                    finish(end)
                 continue
             elif c in ";&|" and not s.startswith("&>", self.i):
                 end = self.i
@@ -313,7 +386,7 @@ class _Reader:
                 assert op is not None
                 self.i = op.end()
                 if op[0] == "&":
-                    self.scan.has_background = True
+                    self.scan.found.runs_background = True
                 finish(end, piped=op[0] in ("|", "|&"))
                 in_pattern = len(op[0]) > 1 and op[0][0] == ";" and case_depth > 0
                 continue
@@ -344,7 +417,7 @@ class _Reader:
                 continue
             assign = _ASSIGN_RE.match(word.raw)
             if assign and assign.end() == len(word.raw) and s.startswith("(", self.i):
-                self.array(assign[1])
+                self.array(assign[1], append=bool(assign[2]))
                 continue
             if cmd.words:
                 cmd.words.append(word)
@@ -355,6 +428,12 @@ class _Reader:
                 cmd.assigns.append(word)
                 continue
             if word.raw in _KEYWORDS:
+                if word.raw in ("{", "if", "while", "until"):
+                    open_block()
+                elif word.raw in ("}", "fi", "done"):
+                    close_block()
+                    always = _ALWAYS_RE.match(s, self.i) if word.raw == "}" else None
+                    self.i = always.end() if always else self.i
                 continue
             if word.raw == "time":
                 self.skip_blanks()
@@ -364,7 +443,7 @@ class _Reader:
                 if not s.startswith("-", self.i):
                     continue
             if word.raw == "coproc":
-                self.scan.has_background = True
+                self.scan.found.runs_background = True
                 name = _COPROC_NAME_RE.match(s, self.i)
                 self.i = name.end() if name else self.i
                 continue
@@ -374,6 +453,7 @@ class _Reader:
                 continue
             if word.raw == "esac":
                 case_depth = max(0, case_depth - 1)
+                close_block()
                 continue
             if word.raw == "case":
                 self.skip_blanks(newlines=True)
@@ -381,9 +461,11 @@ class _Reader:
                 self.skip_blanks(newlines=True)
                 self.optional_word()  # in
                 case_depth += 1
+                open_block()
                 in_pattern = True
                 continue
             if word.raw in ("for", "select"):
+                open_block()
                 self.for_header()
                 continue
             if word.raw == "function":
@@ -470,12 +552,22 @@ class _Reader:
                 words.append(self.word())
         return words
 
-    def array(self, name: str) -> None:
+    def array(self, name: str, *, append: bool) -> None:
         self.i += 1
+        elements: list[str] = []
         for word in self.words_until(")"):
-            self.scan.assign(name, self.fields(word))
+            if [(p.kind, p.value) for p in word.parts if p != _EMPTY_QUOTES] == [("array", name)]:
+                append = True  # NAME=("${NAME[@]}" more)
+                continue
+            for value in self.expand(word, split=True):
+                elements += [f for f in value.split(_SPLIT) if f]
+            self.note_kill_text(name, word)
         self.i += 1
-        self.scan.assign(name, ())
+        self.scan.assign_list(name, elements, append=append)
+
+    def note_kill_text(self, name: str, word: _Word) -> None:
+        if self.scan.mentions_kill(word.raw):
+            self.scan.found.kill_text.add(name)
 
     def skip_blanks(self, *, newlines: bool = False) -> None:
         blanks = " \t\r\n" if newlines else " \t\r"
@@ -599,7 +691,7 @@ class _Reader:
     def double_quoted(self) -> list[_Part]:
         s = self.s
         self.i += 1
-        parts = [_Part("text", "", quoted=True)]
+        parts = [_EMPTY_QUOTES]
         while self.i < self.n:
             c = s[self.i]
             plain = _DQ_PLAIN_RE.match(s, self.i)
@@ -639,8 +731,12 @@ class _Reader:
             simple = _BRACE_VAR_RE.match(s, i)
             if simple:
                 self.i = simple.end()
-                if simple[2]:
-                    return [_Part("background" if simple[2] == "!" else "own")]
+                if simple[3]:
+                    return [_Part("background" if simple[3] == "!" else "own")]
+                if simple[2] == "@" or (simple[2] == "*" and not quoted):
+                    return [_Part("array", simple[1], quoted)]
+                if simple[2] == "*":
+                    return [_Part("joined", simple[1], quoted)]
                 return [_variable(simple[1], quoted)]
             guard = _BRACE_GUARD_RE.match(s, i)
             if guard:
@@ -705,7 +801,10 @@ class _Reader:
                 self.double_quoted()
             elif c == "'" and single_quotes:
                 end = self.s.find("'", self.i + 1)
-                self.i = self.n if end < 0 else end + 1
+                # In "${x%'}" zsh takes the quote literally, where bash would look for
+                # another one. Nobody quotes `}"`, so that tells the two apart.
+                literal = end < 0 or (quoted and '}"' in self.s[self.i : end])
+                self.i = self.i + 1 if literal else end + 1
             else:
                 self.i += 1
         self.depth -= 1
@@ -748,20 +847,29 @@ class _Reader:
                 options = [part.value]
             elif part.kind == "choice":
                 options = part.value.split(",")
+            elif part.kind in ("array", "joined"):
+                separator = _SPLIT if split and part.kind == "array" else " "
+                options = self.scan.lookup(part.value, separator)
             elif part.kind == "var":
+                # zsh gives a list for `$NAME`, bash only its first element.
                 options = self.scan.lookup(part.value)
+                options += (
+                    self.scan.lookup(part.value, " ") if self.scan.has_list(part.value) else []
+                )
                 if split and not part.quoted:
                     options = [re.sub(r"\s+", _SPLIT, v) for v in options]
-            elif part.kind == "own" or (part.kind == "background" and self.scan.runs_background):
+            elif part.kind == "own" or (
+                part.kind == "background" and self.scan.known.runs_background
+            ):
                 options = [_OWN]
             else:
                 options = [_UNKNOWN]
             size = len(values) * len(options)
             if size > _MAX_VALUES:
                 return [_UNKNOWN]
-            self.scan.spend(size)
             values = [a + b for a in values for b in options]
-            if len(values[0]) > _MAX_VALUE_LEN:
+            self.scan.spend(size + sum(map(len, values)) // 50)
+            if max(map(len, values)) > _MAX_VALUE_LEN:
                 return [_UNKNOWN]
         return values
 
@@ -773,12 +881,13 @@ class _Reader:
         found = {f for v in self.expand(word, split=True) for f in v.split(_SPLIT) if f}
         return sorted(found)
 
-    def assign(self, word: _Word) -> None:
+    def assign_word(self, word: _Word) -> None:
         """Record `NAME=value` or `NAME+=value`."""
         m = _ASSIGN_RE.match(word.raw)
         if m is None:
             return
         name, append = m[1], bool(m[2])
+        self.note_kill_text(name, word)
         first = word.parts[0]
         parts = [first._replace(value=first.value[m.end() :]), *word.parts[1:]]
         parts = _expand_tilde([p for p in parts if p.kind != "text" or p.value])
@@ -809,21 +918,25 @@ class _Reader:
 
     def script(self, text: str, cmd: _Command) -> None:
         """Read shell text handed to eval, trap or `sh -c`."""
-        if text.lstrip().startswith(_UNKNOWN) and KILL_WORD_RE.search(cmd.text):
+        if text.lstrip().startswith(_UNKNOWN) and self.scan.mentions_kill(cmd.text):
             self.unclear(cmd)  # eval "$(… kill …)"
+        elif _UNKNOWN_COMMAND_RE.search(text) and any(
+            m[1] in self.scan.known.kill_text for m in _VARIABLE_USE_RE.finditer(cmd.text)
+        ):
+            self.unclear(cmd)  # sh -c "cd x; $COMMANDS"
         self.nested(text)
 
     def nested_docs(self, cmd: _Command) -> None:
         """Read here-documents and here-strings that a shell takes as commands."""
         for doc in cmd.heredocs:
-            self.nested(doc.body or "")
+            self.script(doc.body or "", cmd)
         if cmd.is_fed_a_kill():
             self.unclear(cmd)
 
     def run(self, cmd: _Command) -> None:
         if not cmd.words:
             for word in cmd.assigns:
-                self.assign(word)
+                self.assign_word(word)
             return
         first = cmd.words[0]
         if first.raw in _DECLARES or (
@@ -833,7 +946,7 @@ class _Reader:
         ):
             for word in cmd.words[1:]:
                 if _ASSIGN_RE.match(word.raw):
-                    self.assign(word)
+                    self.assign_word(word)
                 elif any(v.startswith(_UNKNOWN) for v in self.joined(word)):
                     self.scan.lose_track()  # export $(cat .env)
             return
@@ -842,7 +955,7 @@ class _Reader:
             words = [_Word((_Part("text", "sudo"),), "sudo"), *words[1:]]
         if cmd.assigns and any(_tool(w.raw) in _SHELLS for w in words):
             for word in cmd.assigns:  # P=5 sh -c 'kill $P'
-                self.assign(word)
+                self.assign_word(word)
         heads: set[str] = set()
         for word in words:
             heads |= {_tool(f) for f in self.fields(word)}
@@ -879,8 +992,7 @@ class _Reader:
         while argv:
             name, args = _tool(argv[0]), argv[1:]
             if name in _KILL_TOOLS:
-                call = self.scan.calls.setdefault((self.id, cmd.start), KillCall(_shown(cmd.text)))
-                _PARSERS[name](args, call)
+                _PARSERS[name](args, self.call_for(cmd))
                 return
             if name in _WRAPPERS:
                 if name == "env" and args and re.match(r"-S|--split-string", args[0]):
@@ -891,6 +1003,10 @@ class _Reader:
                     for m in filter(None, map(_ASSIGN_RE.match, args)):
                         self.scan.assign(m[1], (m.string[m.end() :],))
                 argv = _unwrap(name, args)
+                options_end = _drop_options(args, _WRAPPERS[name])
+                if options_end[:1] == [_UNKNOWN] and not (argv and _tool(argv[0]) in _INTERESTING):
+                    # `timeout $OPTIONS 5 kill 1`: can't tell where the command starts.
+                    argv = list(itertools.dropwhile(lambda a: _tool(a) not in _KILL_TOOLS, args))
                 continue
             if name == "xargs":
                 argv = _unwrap_xargs(args)
@@ -919,15 +1035,20 @@ class _Reader:
             elif name == "watch":
                 self.script(" ".join(_drop_options(args, _WATCH_VALUE_OPTIONS)), cmd)
             elif name in _AWKS:
-                if any(_AWK_KILL_RE.search(a) for a in args):
+                if any(map(_awk_runs_kill, args)):
                     self.unclear(cmd)
             elif name in _SETS_VARIABLES:
                 self.sets_variables(name, args)
             return
 
+    def call_for(self, cmd: _Command) -> KillCall:
+        key = (self.id, cmd.start)
+        if key not in self.scan.calls:
+            self.scan.calls[key] = KillCall(_shown(cmd.text))
+        return self.scan.calls[key]
+
     def unclear(self, cmd: _Command) -> None:
-        call = self.scan.calls.setdefault((self.id, cmd.start), KillCall(_shown(cmd.text)))
-        call.unclear = True
+        self.call_for(cmd).unclear = True
 
     def shell(self, args: list[str], cmd: _Command) -> None:
         """`sh -c TEXT`, or a shell that reads its commands from stdin."""
@@ -1003,6 +1124,13 @@ def _shown(text: str) -> str:
     return re.sub(r"[\x00-\x02]", "…", text)
 
 
+def _awk_runs_kill(program: str) -> bool:
+    """True if awk code has a kill in a string and hands strings to a shell."""
+    return _AWK_RUNS_TEXT_RE.search(program) is not None and any(
+        KILL_WORD_RE.search(m[1]) for m in _AWK_STRING_RE.finditer(program)
+    )
+
+
 def _variable(name: str, quoted: bool) -> _Part:
     return _Part("background") if name == "COPROC_PID" else _Part("var", name, quoted)
 
@@ -1014,10 +1142,11 @@ def _expand_braces(parts: list[_Part]) -> list[_Part]:
     inside = flat[start:end]
     if start < 0 or not ("," in inside or ".." in inside):
         return parts
-    simple = _CHOICE_RE.fullmatch(flat) if len(parts) == 1 else None
-    if simple is None:
+    before, _, rest = flat.partition("{")
+    options, _, after = rest.partition("}")
+    if len(parts) > 1 or "," not in options or any(b in options + after for b in "{}"):
         return [_Part("unknown")]
-    return [_Part("text", simple[1]), _Part("choice", simple[2]), _Part("text", simple[3])]
+    return [_Part("text", before), _Part("choice", options), _Part("text", after)]
 
 
 def _expand_tilde(parts: list[_Part]) -> list[_Part]:
@@ -1043,14 +1172,15 @@ def _value_option(option: str, value_options: frozenset[str]) -> tuple[str, str 
 
 
 def _drop_options(args: list[str], value_options: frozenset[str]) -> list[str]:
-    while args and args[0].startswith("-") and len(args[0]) > 1:
-        option, args = args[0], args[1:]
-        if option == "--":
+    i = 0
+    while i < len(args) and args[i].startswith("-") and len(args[i]) > 1:
+        i += 1
+        if args[i - 1] == "--":
             break
-        found = _value_option(option, value_options)
+        found = _value_option(args[i - 1], value_options)
         if found is not None and found[1] is None:
-            args = args[1:]
-    return args
+            i += 1
+    return args[i:]
 
 
 def _unwrap(name: str, args: list[str]) -> list[str]:
@@ -1164,6 +1294,7 @@ def _parse_pkill(args: list[str], call: KillCall) -> None:
     search: list[str] = []
     signals: list[str] = []
     selects = False
+    any_newest = False  # -n or -o, which need no pattern
     i = 0
     while i < len(args):
         arg = args[i]
@@ -1189,7 +1320,7 @@ def _parse_pkill(args: list[str], call: KillCall) -> None:
             elif arg in _PGREP_LONG:
                 search.append(arg)
             elif arg in _PKILL_IGNORED_LONG:
-                pass
+                any_newest = any_newest or arg in ("--newest", "--oldest")
             elif arg.split("=", 1)[0] in _PKILL_IGNORED_WITH_VALUE:
                 selects = True
                 i += "=" not in arg
@@ -1200,6 +1331,7 @@ def _parse_pkill(args: list[str], call: KillCall) -> None:
             signals.append(arg[1:])
         else:
             for k, letter in enumerate(arg[1:], start=2):
+                any_newest = any_newest or letter in "no"
                 if letter in "uUgGst":
                     call.filtered = True
                     return
@@ -1220,7 +1352,10 @@ def _parse_pkill(args: list[str], call: KillCall) -> None:
                 elif letter not in _PKILL_IGNORED:
                     call.unclear = True
                     return
-    if signals == ["0"] or not selects:
+    if signals == ["0"]:
+        return
+    if not selects:
+        call.filtered = any_newest
         return
     if any(_UNKNOWN in a or _OWN in a for a in search):
         call.unclear = True
@@ -1295,22 +1430,20 @@ _PARSERS: dict[str, Callable[[list[str], KillCall], None]] = {
 def find_kills(command: str) -> list[KillCall]:
     """List every kill/pkill/killall the command runs, as far as its text shows."""
     text = re.sub(r"[\x00-\x02]", "?", command)
-    known: _Values = {}
+    known = _Facts()
     unstable: set[str] = set()
-    has_background = False
     try:
-        for attempt in itertools.count():
-            scan = _Scan(known, unstable, has_background)
+        for attempt in range(_MAX_ALL_ROUNDS):
+            scan = _Scan(known, unstable)
             _Reader(text, scan).read_all()
-            if scan.assigned == known and scan.has_background == has_background:
+            if scan.found == known:
                 return list(scan.calls.values())
             if attempt >= _MAX_ROUNDS:
-                names = scan.assigned.keys() | known.keys()
-                unstable |= {n for n in names if scan.assigned.get(n) != known.get(n)}
-            known, has_background = scan.assigned, scan.has_background
+                unstable |= scan.found.changed_names(known)
+            known = scan.found
     except (_TooComplexError, RecursionError):
         pass
-    return [KillCall(_shown(text[:200]), unclear=True)]
+    return [KillCall(text[:200], unclear=True)]
 
 
 # ── Whose process is it ──
@@ -1535,15 +1668,17 @@ def _unclear_message(text: str) -> str:
     )
 
 
-def _ask_reason(call: KillCall, session: Session) -> str | None:
+def _ask_reason(
+    call: KillCall, session: Session, search: Callable[[tuple[str, ...]], list[int] | None]
+) -> str | None:
     """Why the user has to decide about this call, or None if all targets are ours."""
     if call.everyone:
         return "kill -1 signals every process of this user, including Claude Code itself."
     if call.filtered:
-        return "This selects processes by user, group, session or terminal, not by name or PID."
+        return "This selects processes by something else than a name or PID, such as their user."
     pids = list(call.pids)
-    for search in call.searches:
-        found = _pgrep(search)
+    for arguments in call.searches:
+        found = search(arguments)
         if found is None:
             return "Can't list the processes that this would kill."
         pids += found
@@ -1585,10 +1720,14 @@ def review(
     calls = [c for c in calls if c.everyone or c.filtered or c.pids or c.groups or c.searches]
     if not calls:
         return []
+    if len({search for call in calls for search in call.searches}) > _MAX_SEARCHES:
+        message = "This has too many different pkill or killall searches to check one by one."
+        return [Decision("ask", ASK_RULE, message, calls[0].text)]
     session = Session(session_id, list_processes(), own_pid=os.getpid())
+    search = functools.cache(_pgrep)
     decisions: dict[tuple[str, str], Decision] = {}
     for call in calls:
-        reason = _ask_reason(call, session)
+        reason = _ask_reason(call, session, search)
         if reason is not None:
             decisions.setdefault((call.text, reason), Decision("ask", ASK_RULE, reason, call.text))
     return list(decisions.values())

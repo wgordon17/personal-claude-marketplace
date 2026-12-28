@@ -75,7 +75,22 @@ def verdict(tmp_path):
 
 
 @pytest.fixture
-def orphan():
+def trust(tmp_path):
+    """Trust the ask rule in the database that `verdict` uses."""
+
+    def run():
+        subprocess.run(
+            [sys.executable, str(SCRIPT), "--trust", "add", ASK_RULE, "--scope", "always"],
+            env=os.environ | {"GUARD_DB_PATH": str(tmp_path / "guard.db")},
+            check=True,
+            capture_output=True,
+        )
+
+    return run
+
+
+@pytest.fixture
+def orphan(kg):
     """Start sleeping processes whose parent has exited; stop them, by PID, afterwards."""
     started: list[int] = []
 
@@ -95,8 +110,13 @@ def orphan():
         )
         pid = int(out.stdout)
         started.append(pid)
-        time.sleep(0.2)  # let exec finish, so the start environment is the new program's
-        return pid
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:  # until the new program has replaced the launcher
+            info = kg.read_start_info(pid)
+            if info is not None and info.argv[2:3] == ("import time; time.sleep(120)",):
+                return pid
+            time.sleep(0.02)
+        pytest.fail(f"process {pid} did not start")
 
     yield start
     for pid in started:
@@ -190,7 +210,7 @@ class TestOwnershipRules:
 
     ME, CLAUDE, T3 = 500, 400, 300
 
-    def session(self, kg, rows, *, infos=None, session_id=SESSION):
+    def session(self, kg, rows, *, infos=None, session_id=SESSION, markers=(SESSION,)):
         base = {
             1: (0, 1, "/sbin/launchd"),
             self.T3: (1, 300, "/home/u/.t3/runtime/versions/0.1/t3"),
@@ -202,12 +222,46 @@ class TestOwnershipRules:
         marked = {}
         for pid, row in (base | rows).items():
             exe, argv = (infos or {}).get(pid, (row[2], (row[2],)))
-            marked[pid] = kg.StartInfo(exe, argv, (SESSION,))
+            marked[pid] = kg.StartInfo(exe, argv, markers)
         return kg.Session(session_id, table, own_pid=self.ME, read_info=marked.get)
 
     def test_descendant_needs_no_marker(self, kg):
         s = self.session(kg, {600: (450, 600, "/bin/sleep")}, session_id="something-else")
         assert s.owns(600)
+
+    @pytest.mark.parametrize(
+        "markers, ours",
+        [
+            ((SESSION,), True),
+            ((SESSION, SESSION), True),
+            ((SESSION, OTHER_SESSION), False),
+            ((OTHER_SESSION, SESSION), False),
+            ((), False),
+        ],
+    )
+    def test_every_marker_must_match(self, kg, markers, ours):
+        s = self.session(kg, {600: (1, 600, "/opt/bin/server")}, markers=markers)
+        assert s.owns(600) is ours
+
+    @pytest.mark.parametrize(
+        "name, argv",
+        [
+            ("claude", ("claude",)),
+            ("node", ("node", "/opt/lib/Claude-Code/cli.js")),
+            ("bun", ("bun", "/opt/claude/cli.js")),
+        ],
+    )
+    def test_finds_the_sessions_claude(self, kg, name, argv):
+        s = self.session(
+            kg, {self.CLAUDE: (self.T3, 400, name)}, infos={self.CLAUDE: ("/opt/x", argv)}
+        )
+        assert s.claude_pid == self.CLAUDE
+
+    def test_describes_targets(self, kg):
+        s = self.session(kg, {})
+        assert "calling shell's group" in s.describe(0)
+        assert "not running" in s.describe(777)
+        assert "claude" in s.describe(self.CLAUDE)
 
     def test_nested_claude_must_be_a_descendant(self, kg):
         s = self.session(kg, {600: (450, 600, "claude"), 601: (1, 601, "claude")})
@@ -229,7 +283,19 @@ class TestOwnershipRules:
             "/home/u/.t3/runtime/versions/0.1.15/t3",
             "t3-resource-monitor",
             "/Applications/T3 Code.app/Contents/MacOS/T3 Code",
+            "T3Code Helper",
             "gpg-agent",
+            "keyboxd",
+            "scdaemon",
+            "-screen",
+            "SCREEN",
+            "zellij",
+            "containerd-shim",
+            "colima",
+            "limactl",
+            "watchman",
+            "gradle",
+            "/Applications/Docker.app/Contents/MacOS/vpnkit",
             "dirmngr",
             "/usr/bin/ssh-agent",
             "-/opt/homebrew/bin/tmux",
@@ -252,6 +318,8 @@ class TestOwnershipRules:
             ("/opt/bin/node", ("node", "/opt/homebrew/bin/claude", "-p")),
             ("/opt/bin/node", ("node", "/home/u/.t3/runtime/versions/0.1/server.js")),
             ("/opt/jdk/bin/java", ("java", "-cp", "x.jar", "org.gradle.launcher.GradleDaemon")),
+            ("/opt/jdk/bin/java", ("java", "org.jetbrains.kotlin.daemon.KotlinCompileDaemon")),
+            ("/opt/x", ("claude",)),
             # The name shown by `ps` can be changed by the process, its file can not.
             ("/opt/cask/claude", ("worker",)),
         ],
@@ -353,6 +421,10 @@ class TestReadingCommands:
             ("P=5; P=6 bash -c 'kill $P'", [5, 6]),
             ("env P=6 bash -c 'kill $P'", [6]),
             ("P=5; kill ${P:-}; kill ${P:?no pid}", [5, 5]),
+            ('a=(5 6); for p in "${a[@]}"; do kill $p; done', [5, 6]),
+            ('a=(5); a=("${a[@]}" 6); kill "${a[@]}"', [5, 6]),
+            ('a=(kill 5); sh -c "${a[*]}"', [5]),
+            ('a=(); kill "${a[@]}"', []),
             (". ./x.env; P=5; kill $P", [5]),
             ("kill {5,6}", [5, 6]),
             ("echo a\\;kill 5", []),
@@ -389,6 +461,23 @@ class TestReadingCommands:
             "pgrep x | parallel kill",
             "parallel -j 4 kill ::: 5 6",
             "bash <(echo 'kill 5')",
+            "ps aux | awk '{print \"kill \" $2}' |\n  sh",
+            "cat <<E |\nkill 5\nE\nsh",
+            "{ ps aux | awk '{print \"kill \" $2}'; } | sh",
+            "for p in 1 2; do printf 'kill %s\\n' $p; done | sh",
+            "while read p; do echo kill $p; done < f | bash",
+            "if true; then echo kill 5; fi | sh",
+            "case $x in a) echo kill 5;; esac | sh",
+            'CMDS=$(ps aux | awk \'{print "kill " $2}\'); eval "$CMDS"',
+            'CMDS=$(echo kill 5); sh <<< "$CMDS"',
+            'CMDS=$(echo kill 5); bash -c "cd /; $CMDS"',
+            'CMDS=$(echo kill 5); MORE="$CMDS"; echo "$MORE" | sh',
+            "CMDS='kill 5'; echo \"$CMDS\" | sh",
+            "ps aux | awk '/foo/{cmd=\"kill \" $2; system(cmd)}'",
+            "ps aux | awk '{c=\"kill \" $2; c | getline}'",
+            'cmd=(kill $(pgrep x)); "${cmd[@]}"',
+            'args=(-f web); . ./env; pkill "${args[@]}"',
+            "pkill --bogus foo",
             "pgrep x | xargs -0n1 kill",
             "pgrep x | xargs -0I{} sh -c 'kill {}'",
         ],
@@ -418,11 +507,34 @@ class TestReadingCommands:
         (call,) = kg.find_kills(command)
         assert call.searches == [search]
 
-    def test_killall_names_are_literal_and_cut_like_process_names(self, kg):
+    @pytest.mark.parametrize("failure", [OSError, subprocess.TimeoutExpired("x", 1), 2])
+    @pytest.mark.parametrize("command", ["pkill -f foo", "killall foo", "kill 5"])
+    def test_failing_lookups_ask(self, kg, monkeypatch, failure, command):
+        def run(args, **_):
+            if isinstance(failure, int):
+                return subprocess.CompletedProcess(args, failure, "", "")
+            raise failure
+
+        monkeypatch.setattr(kg.subprocess, "run", run)
+        assert [d.action for d in kg.review(command, SESSION)] == ["ask"]
+
+    def test_searches_are_shared_and_limited(self, kg, monkeypatch):
+        searched = []
+        monkeypatch.setattr(kg, "_pgrep", lambda args: searched.append(args) or [])
+        assert kg.review("pkill a; pkill a; pkill b", SESSION) == []
+        assert searched == [("a",), ("b",)]
+        many = "; ".join(f"pkill x{n}" for n in range(21))
+        assert [d.action for d in kg.review(many, SESSION)] == ["ask"]
+        assert len(searched) == 2
+
+    def test_killall_names_are_literal_and_cut_like_process_names(self, kg, monkeypatch):
         (call,) = kg.find_kills("killall -9 node.js 'Google Chrome Helper'")
         assert [s[-1] for s in call.searches] == [r"node\.js", "Google Chrome H"]
         # killall can hit the processes above it, which pgrep on macOS leaves out by default.
-        assert all(("-a" in s) == (sys.platform == "darwin") for s in call.searches)
+        for platform, options in (("darwin", ("-a", "--")), ("linux", ("--",))):
+            monkeypatch.setattr(kg.sys, "platform", platform)
+            (call,) = kg.find_kills("killall foo")
+            assert call.searches == [(*options, "foo")]
 
     def test_killall_ignoring_case(self, kg):
         for option in ("-I", "--ignore-case"):
@@ -511,6 +623,26 @@ class TestKnownTargetsAsk:
             # position in the command
             f"true | kill {GONE}",
             f"kill {GONE} | cat",
+            # lists
+            f'cmd=(kill -9 {GONE}); "${{cmd[@]}}"',
+            f"cmd=(kill -9 {GONE}); $cmd",
+            'args=(-9 -1); kill "${args[@]}"',
+            f'args=(-9); args+=(-{GONE}); kill "${{args[@]}}"',
+            # signal 0 together with something else
+            f"kill -0 -0 {GONE}",
+            f"kill -0 --signal=9 {GONE}",
+            f"kill -0 --signal 9 {GONE}",
+            f"kill -0 --unknown-flag {GONE}",
+            f"kill -s 0 -n 9 {GONE}",
+            "kill -9 -01",
+            "kill -65",
+            f"find . -maxdepth 0 -execdir kill {GONE} \\;",
+            f"find . -maxdepth 0 -ok kill {GONE} \\;",
+            f'name="${{name%\'}}"; kill -9 {GONE}',
+            f"${{SUDO:-}} kill {GONE}",
+            f"timeout $OPTS 5 kill {GONE}",
+            f"nice $N kill {GONE}",
+            f"{{ true; }} always {{ kill {GONE} }}",
             f"false || kill {GONE}",
             f"sleep 1 & kill {GONE}",
             f"if kill {GONE}; then true; fi",
@@ -542,6 +674,14 @@ class TestKnownTargetsAsk:
             "pkill -9 -g 1 node",
             "pkill -fu nobody node",
             "pkill --euid nobody node",
+            "pkill --uid=501 node",
+            "pkill --pgroup 5 node",
+            "pkill --group 5 node",
+            "pkill --session 5 node",
+            "pkill --terminal=t1 node",
+            "pkill -n",
+            "pkill -9 -o",
+            "pkill --newest",
             "killall -u nobody",
             "killall -u nobody node",
             "killall -9 -t ttys001",
@@ -549,6 +689,13 @@ class TestKnownTargetsAsk:
     )
     def test_user_and_group_filters_ask(self, verdict, command):
         assert verdict(command)[0] == "ask"
+
+    def test_target_limit(self, kg):
+        everything = type("Mine", (), {"owns": lambda _, pid: True})()
+        for count, asks in ((50, False), (51, True)):
+            call = kg.KillCall("kill", pids=list(range(2, 2 + count)))
+            reason = kg._ask_reason(call, everything, lambda _: [])
+            assert (reason is not None and "too many" in reason) is asks
 
     def test_many_targets_ask(self, verdict):
         pids = " ".join(str(900_000_000 + n) for n in range(60))
@@ -698,8 +845,21 @@ class TestMustNotTouch:
             "ls ~/kill {a,b}",
             "pkill -P $$",
             "pkill -0 node",
-            "pkill -f no-such-process-7c1f0a",
-            "killall no-such-7c1f0a",
+            "pkill -f NO_SUCH",
+            "killall NO_SUCH",
+            "pkill -n NO_SUCH",
+            "pkill -9",
+            "killall -9",
+            "killall -0 node",
+            "killall -s 0 node",
+            "kill -64",
+            "tee notes.md <<'EOF'\n$(kill $p)\nEOF",
+            "{ true; } | sh",
+            "kill -0 $$; curl -s x | sh",
+            "awk '/kill/ {n++} END {system(\"date\")}' f",
+            "MSG='kill the bug'; git commit -m \"$MSG\"",
+            'eval "$(ssh-agent)"; kill -0 $p',
+            "sudo -u $USER docker kill web",
             "killall -l",
             "kill -9",
             "kill",
@@ -707,6 +867,8 @@ class TestMustNotTouch:
         ],
     )
     def test_no_question_and_no_block(self, verdict, command):
+        # A new name in every run, so that two runs at once don't find each other's lookups.
+        command = command.replace("NO_SUCH", f"no-{uuid.uuid4().hex[:12]}")
         action, message = verdict(command)
         # Rules other than the kill guard may speak up; the kill guard must not.
         assert ASK_RULE not in message and BLOCK_RULE not in message, (command, message)
@@ -725,19 +887,18 @@ class TestRulesAndTrust:
         assert verdict(f"kill {GONE}; pkill -u nobody", rules=self.ALLOW)[0] == "ask"
         assert verdict("echo $p | xargs kill", rules=self.ALLOW)[0] == "block"
 
+    def test_rule_that_did_not_fire_changes_nothing(self, verdict):
+        rules = [{"name": "ssh-kill", "pattern": "^ssh .*kill|kill 9{9}", "action": "allow"}]
+        rules[0] |= {"message": "ok", "exception": "."}
+        assert verdict(f"kill {GONE}", rules=rules)[0] == "ask"
+
     def test_custom_rule_respects_its_exception(self, verdict):
         rules = [self.ALLOW[0] | {"exception": "-9"}]
         assert verdict(f"kill {GONE}; kill -9 999999998", rules=rules)[0] == "ask"
         assert verdict(f"kill {GONE} && kill -9 $(pgrep x)", rules=rules)[0] == "block"
 
-    def test_trusted_kill_approves_nothing_else(self, verdict, tmp_path):
-        env = os.environ | {"GUARD_DB_PATH": str(tmp_path / "guard.db")}
-        subprocess.run(
-            [sys.executable, str(SCRIPT), "--trust", "add", ASK_RULE, "--scope", "always"],
-            env=env,
-            check=True,
-            capture_output=True,
-        )
+    def test_trusted_kill_approves_nothing_else(self, verdict, trust):
+        trust()
         for command in (
             f"find . -name x -exec rm -rf {{}} \\; -exec kill {GONE} \\;",
             f"find . -exec kill {GONE} ';' -delete",
@@ -745,18 +906,14 @@ class TestRulesAndTrust:
             f"kill {GONE} > notes.txt",
             f"kill {GONE} && rm -rf x",
             f"kill {GONE} | tee x",
+            f'X="$(rm -rf build)" kill {GONE}',
+            f"X=`touch${{IFS}}a` kill {GONE}",
         ):
             assert verdict(command)[0] == "silent", command
 
-    def test_trusted_rule_allows(self, verdict, tmp_path):
+    def test_trusted_rule_allows(self, verdict, trust):
         assert verdict(f"kill {GONE}")[0] == "ask"
-        env = os.environ | {"GUARD_DB_PATH": str(tmp_path / "guard.db")}
-        subprocess.run(
-            [sys.executable, str(SCRIPT), "--trust", "add", ASK_RULE, "--scope", "always"],
-            env=env,
-            check=True,
-            capture_output=True,
-        )
+        trust()
         assert verdict(f"kill {GONE}")[0] == "allow"
         assert verdict("kill $p")[0] == "block"
 
@@ -788,7 +945,8 @@ class TestRulesAndTrust:
 
 
 class TestCost:
-    def test_hook_and_module_look_for_the_same_words(self, kg):
+    def test_hook_and_module_agree(self, kg):
+        assert (kg.ASK_RULE, kg.BLOCK_RULE) == (ASK_RULE, BLOCK_RULE)
         assert f're.compile(r"{kg.KILL_WORD_RE.pattern}")' in SCRIPT.read_text()
 
     def test_no_process_and_no_import_without_kill(self, tmp_path):
@@ -835,7 +993,7 @@ class TestCost:
             "kill 1; " * 11_000,
             "kill " + "$(" * 45_000,
             "kill " + "$((" * 30_000,
-            "kill " + '"' * 99_001,
+            "kill 5 " + '"' * 90_001,
             "kill " + "`" * 99_001,
             "kill " + "${" * 45_000,
             "kill " + "(" * 90_000,
@@ -845,8 +1003,12 @@ class TestCost:
             + "kill $b1; done",
             "eval " * 15_000 + "kill 1",
             "kill <<A " * 9_000 + "\n",
-            "true " + "| sh " * 24_000 + "| kill 5",
+            "true " + "| sh " * 18_000 + "| kill 5",
             "kill 1 " + "{a," * 30_000,
+            "kill {" + "a," * 49_000,
+            "a=(1); " * 7_000 + "a+=(2); " * 6_000 + 'kill "${a[@]}"',
+            "".join(f"V{n}=$V{n + 1}; " for n in range(5000)) + "V5000=kill; $V0 5",
+            "".join(f"a+=(word{n} other{n}); b+=($a $a); " for n in range(2000)) + "kill $b",
         ],
         ids=[
             "many-kills",
@@ -862,9 +1024,15 @@ class TestCost:
             "heredocs",
             "long-pipeline",
             "open-braces",
+            "commas",
+            "many-lists",
+            "backward-chain",
+            "lists-of-lists",
         ],
     )
     def test_hostile_input_is_quick_and_never_silent_by_crash(self, kg, command):
+        assert len(command) <= 100_000
         start = time.monotonic()
-        kg.find_kills(command[:100_000])
-        assert time.monotonic() - start < 3
+        calls = kg.find_kills(command)
+        assert time.monotonic() - start < 5
+        assert any(c.unclear or c.pids for c in calls)

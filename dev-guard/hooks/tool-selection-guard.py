@@ -4044,6 +4044,7 @@ def _list_trust() -> list[dict[str, str]]:
 
 # ── Kill command guard ──
 
+# Same as KILL_WORD_RE in kill_guard.py, which is only imported when this matches.
 _KILL_WORD_RE = re.compile(r"(?<!\w)(?:g?p|g)?kill(?:all)?(?!\w)")
 
 
@@ -5405,7 +5406,7 @@ def _handle_bash_command(command: str) -> NoReturn:
         if subcmd_covered:
             covered_subcmds += 1
         else:
-            uncovered.append(strip_env_prefix(strip_shell_keyword(subcmd)).strip())
+            uncovered.append(strip_shell_keyword(subcmd).strip())
         _exit_cwd_scopes(subshell_closes, cwd_state)
 
     asked_kills = _check_kills(command)

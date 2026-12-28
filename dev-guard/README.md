@@ -392,8 +392,8 @@ Checks every `kill`, `killall` and `pkill` in a command before it runs. Killing 
 | `$!` after `&`, `$$`, `$(jobs -p)`, `pkill -P $$`, job references (`kill %1`) | Allow silently (started by the same command) |
 | Informational flags (`kill -l`, `kill -L`) and signal 0 (`kill -0`, `kill -s 0`, `kill -n 0`), with any target | Allow silently |
 | A known target isn't this session's, or can't be identified | Ask, listing the processes |
-| `kill -1` (every process of the user), `kill 0`, more than 50 targets | Ask |
-| Filters by user, group, session or terminal (`pkill -u`, `pkill -g`, `killall -u`, ...) | Ask |
+| `kill -1` (every process of the user), `kill 0`, more than 50 targets or 20 different `pkill`/`killall` searches | Ask |
+| Filters by user, group, session or terminal (`pkill -u`, `pkill -g`, `killall -u`, ...), and `pkill -n` or `-o` without a name | Ask |
 | The target can't be told from the command: `kill $(...)`, `xargs kill`, `kill $PID` with a PID from elsewhere, `pkill "$NAME"` | Block, with the advice to look up the PID and run `kill <number>` |
 
 One target that can't be told decides for the whole command.
@@ -417,7 +417,7 @@ The session ID doesn't count for `claude` and T3 processes, for helpers that sev
 - Scripts, `make` targets and aliases that kill.
 - Tools that kill under another name, such as `fuser -k`, `npx kill-port`, `launchctl kill` or `docker kill`.
 - Commands for other machines and containers (`ssh host 'kill 1'`, `docker exec web kill 1`), which don't touch local processes.
-- Commands whose program comes from a variable set elsewhere (`$RUN kill 1`, though `$SUDO kill 1` is understood), that run through a wrapper not named above, or that are put together so that no `kill` appears in the text.
+- Commands whose program comes from a variable set elsewhere (`$RUN kill 1`, though `$SUDO kill 1` is understood), that run through a wrapper not named above, or that are put together while the command runs, such as lines that a `while read` loop hands to `eval`.
 
 **Custom rules:** a command rule that matches a kill command, and whose exception doesn't, takes the place of this check. The ask can be trusted (`kill-non-claude-process`); the block (`kill-target-unclear`) can't. `GUARD_BYPASS=1` skips both.
 
