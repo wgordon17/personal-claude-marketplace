@@ -2625,6 +2625,7 @@ class TestRipwireCliIntegration:
             loc = f"{rel}:{ln_no}"
             if re.search(r"\b(any|all) attribute values?\b", line, re.I):
                 rule_files.add(rel)
+                assert re.search(r"\bnever\W+(be executed|execute|commands)", line, re.I), loc
             else:
                 # Commands also appear under other names, so a list of names is not enough.
                 assert not ("next=" in line and "run=" in line), loc
