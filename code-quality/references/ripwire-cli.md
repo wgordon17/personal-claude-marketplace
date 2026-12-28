@@ -113,7 +113,7 @@ Signal exits are advisory leads, never hard blockers:
 ## Interpretation Caveats
 
 - **A quiet answer is never proof:** `clean`, `pass`, exit `0`, and missing rows only cover what `ripwire` read.
-  - **Skill scans:** `--scan-skills` does not enter folders such as `build/`, `dist/`, `vendor/`, and `node_modules/`, and still prints `verdict="clean"`. Only stderr says so (`denylisted subtree(s) not descended`), so keep that line and run `--scan-skill` on every changed skill `.md`/`.sh` file, even after a directory scan. `code_not_flow_scanned=N` counts code files (such as `.py` and `.js`) whose network use was not checked: review those natively. `files="0"` = no signal.
+  - **Skill scans:** `--scan-skills` does not enter folders such as `.claude/`, `build/`, `dist/`, `vendor/`, and `node_modules/`, and still prints `verdict="clean"`. Only stderr says so (`denylisted subtree(s) not descended`), so keep that line and run `--scan-skill` on every changed skill `.md`/`.sh` file, even after a directory scan. `code_not_flow_scanned=N` counts code files (such as `.py` and `.js`) whose network use was not checked: review those natively. `files="0"` = no signal.
   - **`--plan-lanes`:** Some files that two lanes share (such as `Makefile`) never appear in `conflicts[]` or `same_file_risk[]`, so compare the declared file lists as well.
   - **`--quality-panel`:** `eligible="0"` = no signal, and families in `unavailable=` were not measured.
 - **`counts_floor="1"` / `count="0"`:** `counts_floor="1"` marks an answer whose counts are minimums. Framework routes (`@app.get`, decorators, dynamically dispatched handlers) often report `count="0"`. Never treat these as proof of dead code without `Read` / `LSP` verification.

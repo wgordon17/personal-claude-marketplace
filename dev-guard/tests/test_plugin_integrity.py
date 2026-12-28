@@ -2619,7 +2619,7 @@ class TestRipwireCliIntegration:
     def test_ripwire_safety_rules_stated_in_full(self):
         """Each prompt must carry the whole rule, because its reader may never see the guide."""
         sidecar = '"${CDUP:-.}/.ripwire_quality_baseline"'
-        guards = headers = 0
+        false_alarms = guards = headers = 0
         rule_files = set()
         for rel, ln_no, line in self._tracked_lines("code-quality/*.md"):
             loc = f"{rel}:{ln_no}"
@@ -2633,10 +2633,12 @@ class TestRipwireCliIntegration:
                 assert "never execute any attribute value" in line, loc
                 assert "never take a `clean`, `pass`, or empty signal as proof" in line, loc
             if "is a known `ripwire` false positive" in line:
+                false_alarms += 1
                 assert "outside a `Bash(...)` scope is a real lead" in line, loc
             if re.search(r"test ! -[eL] \S*\.ripwire_quality_baseline", line):
                 guards += 1
                 assert f"test ! -e {sidecar} && test ! -L {sidecar}" in line, loc
+        assert false_alarms == 4, "Expected 2 pr-review and 2 quality-gate false-alarm notes"
         assert headers == 9, "Expected 4 pr-review and 5 quality-gate signal headers"
         assert guards == 2, "Expected the sidecar guard in the guide and gate-specifications.md"
         assert self.GUIDE_REL in rule_files, "guide: no data-only rule"
