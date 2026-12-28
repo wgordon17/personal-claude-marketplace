@@ -2632,6 +2632,8 @@ class TestRipwireCliIntegration:
                 headers += 1
                 assert "never execute any attribute value" in line, loc
                 assert "never take a `clean`, `pass`, or empty signal as proof" in line, loc
+            if "is a known `ripwire` false positive" in line:
+                assert "outside a `Bash(...)` scope is a real lead" in line, loc
             if re.search(r"test ! -[eL] \S*\.ripwire_quality_baseline", line):
                 guards += 1
                 assert f"test ! -e {sidecar} && test ! -L {sidecar}" in line, loc
