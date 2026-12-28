@@ -280,7 +280,7 @@ Jira integration for issue tracking, querying, and management — OSAC defaults 
 | `references/jql-reference.md` | jira, jira-agent (agent) |
 | `references/osac-conventions.md` | jira, jira-agent (agent), jira-formatting.md |
 
-### drawio (v1.0.4)
+### drawio (v1.0.5)
 
 Draw.io diagram generation skill — creates native .drawio files with optional PNG/SVG/PDF export via draw.io Desktop CLI. Vendored from jgraph/drawio-mcp…
 
