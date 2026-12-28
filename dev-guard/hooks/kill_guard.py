@@ -123,6 +123,7 @@ _WRAPPERS: dict[str, frozenset[str]] = {
     "arch": frozenset({"-e", "-d"}),
     "builtin": frozenset(),
     "caffeinate": frozenset({"-t", "-w"}),
+    "chronic": frozenset(),
     "command": frozenset(),
     "doas": frozenset({"-C", "-u"}),
     "env": frozenset({"-u", "-C", "-P", "--unset", "--chdir"}),
@@ -134,6 +135,7 @@ _WRAPPERS: dict[str, frozenset[str]] = {
     "noglob": frozenset(),
     "nohup": frozenset(),
     "rtk": frozenset(),
+    "runuser": frozenset({"-u", "-g", "-G", "--user", "--group"}),
     "setsid": frozenset(),
     "stdbuf": frozenset({"-i", "-o", "-e", "--input", "--output", "--error"}),
     "sudo": frozenset(
@@ -164,7 +166,7 @@ _INTERESTING = (
     | _AWKS
     | _SETS_VARIABLES
     | _WRAPPERS.keys()
-    | {"eval", "trap", "xargs", "find", "parallel", "su", "watch", "source", "."}
+    | {"eval", "trap", "xargs", "find", "parallel", "fd", "su", "watch", "source", "."}
 )
 
 _NAME_RE = re.compile(r"[A-Za-z_]\w*")
@@ -194,6 +196,7 @@ _SUDO_VARIABLE_RE = re.compile(
 )
 _OPERATOR_RE = re.compile(r";;&|;[;&|]|&&|\|\||\|&|[;&|]")
 _EMPTY_PARENS_RE = re.compile(r"\([ \t]*\)")
+_HEREDOC_ESCAPE_RE = re.compile(r"\\(?:([\\$`])|\n)")
 _EXPANSION_RE = re.compile(r"[\\$`]")
 _ANSI_QUOTED_RE = re.compile(r"(?:[^'\\]|\\.)*", re.DOTALL)
 _BACKTICK_RE = re.compile(r"(?:[^`\\]|\\.)*", re.DOTALL)
@@ -202,7 +205,7 @@ _OWN_JOBS_RE = re.compile(
     r"\s*jobs(?:\s+-[rs]+)*\s+-[rs]*p[rs]*(?:\s+-[rs]+)*(?:\s+2>\s*/dev/null)?\s*"
 )
 _AWK_STRING_RE = re.compile(r'"((?:[^"\\]|\\.)*)"', re.DOTALL)
-_AWK_RUNS_TEXT_RE = re.compile(r"\bsystem\s*\(|\|\s*&?\s*(?:getline\b|\"[^\"]*\bsh\b)")
+_AWK_RUNS_TEXT_RE = re.compile(r"\bsystem\s*\(|\|\s*(?:&\s*)?(?:getline\b|\"[^\"]*\bsh\b)")
 _VARIABLE_USE_RE = re.compile(r"\$\{?([A-Za-z_]\w*)")
 _UNKNOWN_COMMAND_RE = re.compile(rf"(?:^|[;&|\n({{])\s*{_UNKNOWN}")
 
@@ -238,9 +241,11 @@ class _Scan:
     special treatment. `known` is the result of the reading before this one.
     """
 
-    def __init__(self, known: _Facts, unstable: set[str]) -> None:
+    def __init__(self, known: _Facts, unstable: set[str], settled: bool) -> None:
         self.known = known
         self.unstable = unstable
+        self.settled = settled
+        self.runs_other_code = False
         self.found = _Facts()
         self.calls: dict[tuple[int, int], KillCall] = {}
         self.readers = 0
@@ -293,7 +298,14 @@ class _Scan:
         return name in self.known.lists and name not in self.unstable
 
     def lose_track(self) -> None:
-        """Other code ran in this shell: what was assigned so far may have changed."""
+        """Other code ran in this shell: what was assigned so far may have changed.
+
+        Counts only once all values are known, because `eval "$COMMAND"` looks like other
+        code as long as COMMAND isn't.
+        """
+        self.runs_other_code = True
+        if not self.settled:
+            return
         self.spend(len(self.found.values))
         for name in list(self.found.values):
             self.assign(name, (_UNKNOWN,))
@@ -664,6 +676,8 @@ class _Reader:
             doc.body = "\n".join(lines)
             if not doc.literal:
                 self.nested_reader(doc.body).expansions_only()
+                # A shell that reads this body gets `$X` where the command says `\$X`.
+                doc.body = _HEREDOC_ESCAPE_RE.sub(r"\1", doc.body)
         waiting, self.deferred = self.deferred, []
         for cmd in waiting:
             self.run(cmd)
@@ -944,6 +958,14 @@ class _Reader:
         parts = _expand_tilde([p for p in parts if p.kind != "text" or p.value])
         # `P="$P 5"` and `P+=" 5"` add a word to a list. The other words are recorded by
         # their own assignments, so only the new one counts here.
+        # `P+="$! "` does so too if every value of P ends in a space.
+        last = parts[-1] if parts else None
+        spaced = (
+            last is not None
+            and last.kind == "text"
+            and last.value[-1:].isspace()
+            and all(not v or v[-1].isspace() for v in self.scan.known.values.get(name, ()))
+        )
         for k, part in enumerate(parts):
             if part.kind != "var" or part.value != name:
                 continue
@@ -951,9 +973,10 @@ class _Reader:
             after = k + 1 == len(parts) or (
                 parts[k + 1].kind == "text" and parts[k + 1].value[:1].isspace()
             )
-            is_list = before and after and not part.tail
+            is_list = before and (after or (k == 0 and spaced)) and not part.tail
             parts[k] = _Part("text", "") if is_list else _Part("unknown")
-        if append and parts and not (parts[0].kind == "text" and parts[0].value[:1].isspace()):
+        starts_a_word = not parts or (parts[0].kind == "text" and parts[0].value[:1].isspace())
+        if append and not starts_a_word and not spaced:
             parts = [_Part("unknown")]
         self.scan.assign(name, self.joined(_Word(tuple(parts), word.raw)))
 
@@ -1090,6 +1113,11 @@ class _Reader:
                 self.source(args, cmd)
             elif name == "find":
                 self.find(args, cmd)
+            elif name == "fd":
+                command = itertools.dropwhile(
+                    lambda a: a not in ("-x", "-X", "--exec", "--exec-batch"), args
+                )
+                self.invoke([a.replace("{}", _UNKNOWN) for a in command][1:] + [_UNKNOWN], cmd)
             elif name == "parallel":
                 self.parallel(args, cmd)
             elif name == "su":
@@ -1552,10 +1580,14 @@ def find_kills(command: str) -> list[KillCall]:
     text = re.sub(r"[\x00-\x02]", "?", command)
     known = _Facts()
     unstable: set[str] = set()
+    settled = False
     try:
         for attempt in range(_MAX_ROUNDS):
-            scan = _Scan(known, unstable)
+            scan = _Scan(known, unstable, settled)
             _Reader(text, scan).read_all()
+            if scan.found == known and scan.runs_other_code and not settled:
+                settled = True
+                continue
             if scan.found == known:
                 calls = list(scan.calls.values())
                 for call in calls:
@@ -1602,14 +1634,21 @@ def _read_darwin(pid: int) -> StartInfo | None:
     size = ctypes.c_size_t(len(buffer))
     if libc.sysctl(mib, 3, buffer, ctypes.byref(size), None, ctypes.c_size_t(0)) != 0:
         return None
-    # Layout: int argc, program path, NUL padding, argc arguments, then the environment up
-    # to an empty string. The environment is missing for Apple's own programs.
-    data = buffer.raw[: size.value]
+    return _parse_procargs(buffer.raw[: size.value])
+
+
+def _parse_procargs(data: bytes) -> StartInfo:
+    """Read what KERN_PROCARGS2 returns.
+
+    That is int argc, program path, NUL padding, argc arguments, then the environment up to
+    an empty string. The environment is missing for Apple's own programs. A program that
+    sets its own title (npm, Next.js) leaves NULs between that title and the environment.
+    """
     argc = int.from_bytes(data[:4], sys.byteorder)
     exe, _, rest = data[4:].partition(b"\0")
     strings = rest.lstrip(b"\0").split(b"\0")
-    env = itertools.takewhile(bool, strings[argc:])
-    return _start_info(exe, strings[:argc], env)
+    after_padding = itertools.dropwhile(lambda string: not string, strings[argc:])
+    return _start_info(exe, strings[:argc], itertools.takewhile(bool, after_padding))
 
 
 def _read_linux(pid: int) -> StartInfo | None:
@@ -1698,7 +1737,7 @@ class Session:
 
     def _runs_claude(self, pid: int) -> bool:
         name = _basename(self.processes[pid].name)
-        if name == "claude":
+        if name == "claude" or "/claude/versions/" in self.processes[pid].name:
             return True
         info = self.read_info(pid) if name in ("node", "bun") else None
         return info is not None and "claude" in " ".join(info.argv).lower()
@@ -1766,7 +1805,7 @@ def _pgrep(args: tuple[str, ...]) -> list[int] | None:
         )
     except (subprocess.TimeoutExpired, OSError, ValueError):
         return None
-    if result.returncode > 1:
+    if result.returncode not in (0, 1):  # negative if a signal ended it
         return None
     return [int(line) for line in result.stdout.split() if line.isdigit()]
 
@@ -1803,7 +1842,7 @@ def _ask_reason(
     if call.everyone:
         return "kill -1 signals every process of this user, including Claude Code itself."
     if call.filtered:
-        return "This selects processes by something else than a name or PID, such as their user."
+        return "This selects processes by something other than a name or PID, such as their user."
     pids = list(call.pids)
     for arguments in call.searches:
         # pgrep and pkill on macOS leave out their own ancestors. A background job can lose
@@ -1858,7 +1897,15 @@ def review(
     needs_list = any(call.pids or call.groups or call.searches for call in calls)
     processes = list_processes() if needs_list else {}
     session = Session(session_id, processes, own_pid=os.getpid())
-    search = functools.cache(_pgrep)
+    failed = False
+
+    @functools.cache
+    def search(arguments: tuple[str, ...]) -> list[int] | None:
+        nonlocal failed
+        found = None if failed else _pgrep(arguments)  # don't wait for a stuck pgrep twice
+        failed = found is None
+        return found
+
     decisions: dict[tuple[str, str], Decision] = {}
     for call in calls:
         reason = _ask_reason(call, session, search)

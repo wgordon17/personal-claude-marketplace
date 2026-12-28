@@ -166,6 +166,12 @@ class TestOwnership:
         for command in (f"kill -- -{pid}", f"kill -9 -{pid}", f"kill -s TERM -- -{pid}"):
             assert verdict(command)[0] == "silent", command
 
+    def test_process_group_with_a_foreign_member_asks(self, verdict, orphan):
+        leader = orphan(SESSION, how=", process_group=0")
+        assert verdict(f"kill -- -{leader}")[0] == "silent"
+        orphan(OTHER_SESSION, how=f", process_group={leader}")
+        assert verdict(f"kill -- -{leader}")[0] == "ask"
+
     def test_process_group_of_others_asks(self, verdict, orphan):
         pid = orphan(OTHER_SESSION, how=", process_group=0")
         assert verdict(f"kill -TERM -{pid}")[0] == "ask"
@@ -268,6 +274,7 @@ class TestOwnershipRules:
             ("claude", ("claude",)),
             ("node", ("node", "/opt/lib/Claude-Code/cli.js")),
             ("bun", ("bun", "/opt/claude/cli.js")),
+            ("/home/u/.local/share/claude/versions/2.1.0", ("x",)),
         ],
     )
     def test_finds_the_sessions_claude(self, kg, name, argv):
@@ -386,6 +393,26 @@ class TestOwnershipRules:
         assert info.session_ids == (SESSION,)
         assert info.argv[-2:] == ("one", "")
 
+    @pytest.mark.parametrize(
+        "arguments, argv",
+        [
+            (b"node\0server.js\0", ("node", "server.js")),
+            # a title that the program set, with the rest of the old arguments blanked
+            (b"npm run dev\0\0\0\0\0", ("npm run dev", "")),
+            (b"next-server (v15.0.0)\0" + b"\0" * 40, ("next-server (v15.0.0)", "")),
+        ],
+    )
+    def test_reads_the_marker_behind_a_title(self, kg, arguments, argv):
+        environment = b"A=1\0CLAUDE_CODE_SESSION_ID=%s\0B=2\0" % SESSION.encode()
+        apple = b"\0executable_path=/x\0CLAUDE_CODE_SESSION_ID=no\0"
+        data = (2).to_bytes(4, sys.byteorder) + b"/opt/bin/node\0\0\0"
+        info = kg._parse_procargs(data + arguments + environment + apple)
+        assert info == kg.StartInfo("/opt/bin/node", argv, (SESSION,))
+
+    def test_keeps_every_marker(self, kg):
+        env = [b"CLAUDE_CODE_SESSION_ID=a", b"X=1", b"CLAUDE_CODE_SESSION_ID=b"]
+        assert kg._start_info(b"", [], env).session_ids == ("a", "b")
+
     def test_unreadable_process_gives_nothing(self, kg):
         assert kg.read_start_info(int(GONE)) is None
 
@@ -442,6 +469,10 @@ class TestReadingCommands:
             ("sudo --user root --group=wheel kill 5", [5]),
             ("sudo -uroot kill 5", [5]),
             ("sudo X=1 kill 5", [5]),
+            ('kill_cmd="kill 5"; eval $kill_cmd', [5]),
+            ('A=5; B="kill $A"; C="$B"; eval "$C"', [5]),
+            ("for i in 1 2; do P+=\"$i \"; done; P+='7 '; kill $P", [1, 2, 7]),
+            ("runuser -u bob -- kill 5; chronic kill 6", [5, 6]),
             ("env - kill 5", [5]),
             ("bash -noprofile -norc -c 'kill 5'", [5]),
             ("foreach p (5 6) kill $p; end", [5, 6]),
@@ -523,6 +554,12 @@ class TestReadingCommands:
             "P=5; echo ${P:=6}; Q=${R:=7}; kill $R",
             'kill "\\$P"',
             "source <(echo kill 5)",
+            'bash <<EOF\npkill -f "\\$(cat name)"\nEOF',
+            "bash <<EOF\nkillall \\$X\nEOF",
+            "fd -e pid -x sh -c 'kill $(cat {})'",
+            "fd -e pid -X pkill -F {}",
+            'P=12; P+="5 "; kill $P',
+            'A=x; NAME=web; eval "$A $(cat f)"; eval "$(cat .env)"; pkill $NAME',
             "xargs -- kill < pids; sh -- script",
             "bash < <(echo 'kill 5')",
             "echo 'kill 5' | parallel",
@@ -585,6 +622,8 @@ class TestReadingCommands:
             ("pkill -f 'a.*b[0-9]?'", ("-f", "a.*b[0-9]?")),
             ('NAME=x; export "NAME=x"; pkill $NAME', ("x",)),
             ("gpkill foo", ("foo",)),
+            ('bash <<EOF\nNAME=node\npkill -x "\\$NAME"\nEOF', ("-x", "node")),
+            ("sudo bash <<EOF\nfor n in node; do pkill -x \\$n; done\nEOF", ("-x", "node")),
             ("pkill -RTMIN+8 waybar", ("waybar",)),
             ("pkill --signal=HUP --older 5 foo", ("foo",)),
             ("pkill -SIGTERM -P 5", ("-P", "5")),
@@ -602,7 +641,7 @@ class TestReadingCommands:
         (decision,) = kg.review("kill $p", SESSION)
         assert "in quotes" not in decision.message
 
-    @pytest.mark.parametrize("failure", [OSError, subprocess.TimeoutExpired("x", 1), 2])
+    @pytest.mark.parametrize("failure", [OSError, subprocess.TimeoutExpired("x", 1), 2, -6])
     @pytest.mark.parametrize("command", ["pkill -f foo", "killall foo", "kill 5"])
     def test_failing_lookups_ask(self, kg, monkeypatch, failure, command):
         def run(args, **_):
@@ -612,6 +651,13 @@ class TestReadingCommands:
 
         monkeypatch.setattr(kg.subprocess, "run", run)
         assert [d.action for d in kg.review(command, SESSION)] == ["ask"]
+
+    def test_waits_for_a_stuck_lookup_only_once(self, kg, monkeypatch):
+        searched = []
+        monkeypatch.setattr(kg, "_pgrep", lambda args: searched.append(args))
+        decisions = kg.review("pkill a; pkill b; pkill c", SESSION)
+        assert [d.action for d in decisions] == ["ask"] * 3
+        assert searched == [("a",)]
 
     def test_searches_are_shared_and_limited(self, kg, monkeypatch):
         searched = []
@@ -1023,6 +1069,12 @@ class TestMustNotTouch:
             "kill -9 %1 %2",
             "kill %%",
             "kill $(jobs -p)",
+            "bash <<EOF\nsleep 5 & pid=\\$!\nkill \\$pid\nEOF",
+            'sleep 5 & P=$!\nCMD="true x"\neval "$CMD"\nkill $P',
+            'sleep 5 & P=$!; for c in "true a" "true b"; do eval "$c"; done; kill $P',
+            'for i in 1 2; do sleep 5 & P+="$! "; done; for p in $P; do kill $p; done',
+            'for i in 1 2; do sleep 5 & P="$P$! "; done; kill $P',
+            "fd kill -x true",
             "sleep 5 & kill $(jobs -p 2>/dev/null)",
             "sleep 5 & jobs -p 2>/dev/null | xargs kill",
             "P=(); sleep 5 & P+=($!); trap 'kill \"${P[@]:-}\"' EXIT",
