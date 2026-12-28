@@ -2600,8 +2600,8 @@ class TestRipwireCliIntegration:
         for path in sorted((REPO_ROOT / "code-quality").rglob("*.md")):
             for ln_no, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
                 loc = f"{path.relative_to(REPO_ROOT)}:{ln_no}"
-                if re.search(r"next=`?/`?run=", line):
-                    assert re.search(r"run=`?/`?fix=", line), f"{loc}: data-only rule omits fix="
+                if "next=" in line and "run=" in line:
+                    assert "fix=" in line, f"{loc}: data-only rule omits fix="
                 if re.search(r"test ! -[eL] \S*\.ripwire_quality_baseline", line):
                     guards += 1
                     assert f"test ! -e {sidecar} && test ! -L {sidecar}" in line, loc
