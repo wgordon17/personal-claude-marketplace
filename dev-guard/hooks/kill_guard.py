@@ -1042,6 +1042,12 @@ class _Reader:
         if cmd.assigns and any(_tool(w.raw) in _SHELLS for w in words):
             for word in cmd.assigns:  # P=5 sh -c 'kill $P'
                 self.assign_word(word)
+        if (
+            self.joined(first) == [_UNKNOWN]
+            and re.search(r"[(`]", first.raw)
+            and KILL_WORD_RE.search(first.raw)
+        ):
+            self.unclear(cmd)  # $(which kill) 5
         heads: set[str] = set()
         for word in words:
             heads |= {_tool(f) for f in self.fields(word)}
@@ -1090,6 +1096,8 @@ class _Reader:
                     for m in filter(None, map(_ASSIGN_RE.match, args)):
                         self.scan.assign(m[1], (m.string[m.end() :],))
                 argv = _unwrap(name, args)
+                if not argv and name in ("sudo", "doas"):
+                    self.nested_docs(cmd)  # sudo -s <<EOF
                 options_end = _drop_options(args, _WRAPPERS[name])
                 if options_end[:1] == [_UNKNOWN] and not (argv and _tool(argv[0]) in _INTERESTING):
                     # `timeout $OPTIONS 5 kill 1`: can't tell where the command starts.
@@ -1121,9 +1129,15 @@ class _Reader:
             elif name == "parallel":
                 self.parallel(args, cmd)
             elif name == "su":
-                for option, text in itertools.pairwise(args):
-                    if re.fullmatch(r"-[a-z]*c|--command", option):
-                        self.script(text, cmd)
+                texts = [
+                    text
+                    for option, text in itertools.pairwise(args)
+                    if re.fullmatch(r"-[a-z]*c|--command", option)
+                ]
+                for text in texts:
+                    self.script(text, cmd)
+                if not texts:
+                    self.nested_docs(cmd)
             elif name == "watch":
                 self.script(" ".join(_drop_options(args, _WATCH_VALUE_OPTIONS)), cmd)
             elif name in _AWKS:
@@ -1397,7 +1411,8 @@ def _parse_kill(args: list[str], call: KillCall) -> None:
         if number.startswith(_UNKNOWN) or (number.isdigit() and not 2 <= int(number) <= 64):
             targets = args
     for target in targets:
-        if target in (_OWN, "-" + _OWN, "", "}") or target.startswith("%"):  # zsh: { kill 5 }
+        # `P=""` before `P=$!` gives an empty target or a bare `-`, and zsh allows `{ kill 5 }`.
+        if target in (_OWN, "-" + _OWN, "", "-", "}") or target.startswith("%"):
             continue
         if re.fullmatch(r"-0*1", target, re.ASCII):
             call.everyone = True
@@ -1480,8 +1495,8 @@ def _parse_pkill(args: list[str], call: KillCall) -> None:
                 if letter == "P":
                     parent = arg[k:] or "".join(args[i : i + 1])
                     i += 0 if arg[k:] else 1
-                    if parent == _OWN:
-                        return  # children of this command's own shell
+                    if parent in (_OWN, ""):
+                        return  # children of a job of this command, or a usage error
                     search += ["-P", parent]
                     selects = True
                     break
@@ -1695,7 +1710,8 @@ def list_processes() -> dict[int, Process]:
 # Started once and then used by every session, whichever one happened to start them.
 _SHARED_HELPERS = re.compile(
     r"(?:gpg-agent|op|dirmngr|keyboxd|scdaemon|ssh-agent|tmux|screen|zellij|adb|dockerd|containerd"
-    r"|com\.docker|docker desktop|colima|limactl|watchman|gradle)(?![a-z])",
+    r"|com\.docker|docker desktop|colima|limactl|watchman|gradle"
+    r"|podman|gvproxy|vfkit|bazel|pm2)(?![a-z])",
     re.IGNORECASE,
 )
 _CLAUDE_OR_T3 = re.compile(r"(?:claude|t3)(?![a-z0-9])|t3code", re.IGNORECASE)
@@ -1748,7 +1764,8 @@ class Session:
         paths = [self.processes[pid].name]
         if info is not None:
             paths += [info.exe, *info.argv[:1]]
-        names = {_basename(p).lstrip("-") for p in paths}
+        # The whole text too: a title such as "PM2 v5: daemon (/home/u/.pm2)" is no path.
+        names = {n.lstrip("-") for p in paths for n in (p, _basename(p))}
         if names & _INTERPRETERS and info is not None:
             if _SHARED_JVM_RE.search(" ".join(info.argv)):
                 return True

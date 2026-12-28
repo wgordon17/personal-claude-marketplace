@@ -405,9 +405,9 @@ One target that can't be told decides for the whole command.
 
 The session ID doesn't count for `claude` and T3 processes, for helpers that several sessions share (`gpg-agent`, `dirmngr`, `ssh-agent`, the 1Password CLI's daemon, `tmux`, `adb`, Docker, the Gradle daemon, ...), or for anything running below one of those. These need to be descendants. The session's own `claude` process always asks.
 
-**Processes of your own that still ask, once their parent is gone:**
-- On macOS, Apple's own programs (`/bin/sleep`, `/bin/sh` and the like), because macOS hides their environment.
-- Programs started with a cleaned environment (`env -i`).
+**Processes of your own that still ask,** once the Bash call that started them has ended:
+- On macOS, Apple's own programs (`/bin/sleep`, `/bin/sh` and the like), because macOS hides their environment. `npm run` keeps such an `sh` for a script with several commands (`tsc && node server.js`). A process group asks if one of these is in it.
+- Programs started with a cleaned environment (`env -i`), and programs that write their title over their environment (`redis-server`).
 - Programs started before `/clear`, or by the session that this one was forked from, because the session has another ID now.
 
 **How commands are read:** the guard follows quotes, variables, `for` loops, pipes, subshells, functions, `eval`, `trap`, `sh -c`, here-documents fed to a shell, `find -exec`, `fd -x`, `xargs`, `parallel`, `su -c`, `watch`, and wrappers such as `command`, `env`, `nohup`, `time`, `timeout`, `nice`, `flock` and `sudo`. A variable counts with every value that the command gives it anywhere, and as unknown if a sourced file, `eval "$(...)"` or `export $(...)` may have changed it. Unquoted file globs (`scripts/*.sh`) count as unknown too, so quote a pattern for `pkill`. `~` and `$HOME` are your home folder; other variables from outside the command, such as `$PWD`, count as unknown. Nothing in the command is run to find a value.
