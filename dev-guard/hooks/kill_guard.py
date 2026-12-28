@@ -548,9 +548,6 @@ class _Reader:
             if word.raw == "function":
                 self.skip_blanks()
                 self.optional_word()
-                self.skip_blanks()
-                if s.startswith("()", self.i):
-                    self.i += 2
                 continue
             cmd.start = start
             cmd.words.append(word)
@@ -581,10 +578,8 @@ class _Reader:
         return True, case_depth
 
     def for_header(self) -> None:
-        """Read `NAME in words`, `NAME (words)` or `((…))` after for/select."""
+        """Read `NAME in words` or `NAME (words)` after for/select."""
         self.skip_blanks()
-        if self.arithmetic_at(self.i):
-            return
         names: list[str] = []
         while self.i < self.n and _NAME_RE.match(self.s, self.i):
             start = self.i
@@ -678,7 +673,7 @@ class _Reader:
             body = "\n".join(self.joined(word))
             cmd.heredocs.append(_Heredoc(body=body))
 
-    def read_heredoc_bodies(self, closer: str = "") -> None:
+    def read_heredoc_bodies(self, closer: str) -> None:
         """Read the bodies that start here, then run the commands that waited for them."""
         docs, self.pending = self.pending, []
         for doc in docs:
@@ -999,6 +994,7 @@ class _Reader:
         # Where the words before it matter, because they are a kill or its options, they count
         # as unknown.
         known = self.scan.known.values.get(name, ())
+        self.scan.spend(sum(map(len, known)) // 500)
         if any(KILL_WORD_RE.search(v) for v in known):
             before_it = _Part("text", f"kill {_UNKNOWN}")
         elif any(_KILL_OPTION_RE.match(v) for v in known):
@@ -1234,7 +1230,7 @@ class _Reader:
                 self.script(args[0], cmd)
         elif not args or from_stdin or args[0] in ("-", "/dev/stdin"):
             self.nested_docs(cmd)
-        elif args[0] == _UNKNOWN and KILL_WORD_RE.search(cmd.text):
+        elif "<(" in cmd.text and KILL_WORD_RE.search(cmd.text):
             self.unclear(cmd)  # bash <(… kill …)
 
     def source(self, args: list[str], cmd: _Command) -> None:
@@ -1472,7 +1468,7 @@ def _parse_kill(args: list[str], call: KillCall) -> None:
         # The first `-N` is a signal, any later one a process group. After signal 0 a
         # small number may still be meant as a signal, so that isn't a mere check.
         is_group = bool(signals) and (arg[1:2] in (_UNKNOWN, _OWN) or arg[1:].isdigit())
-        if is_group and signals == ["0"] and arg[1:].isdigit() and int(arg[1:]) <= 64:
+        if signals == ["0"] and arg[1:].isdigit() and int(arg[1:]) <= 64:
             is_group = False
         if is_group:
             targets.append(arg)
@@ -1482,7 +1478,7 @@ def _parse_kill(args: list[str], call: KillCall) -> None:
 
     if signals == ["0"]:
         return  # signal 0 only checks that the process exists
-    if not targets and len(args) == 1:
+    if len(args) == 1:
         # A lone `-N` is a process group to some kill programs, and `-1` is every process.
         number = args[0][1:]
         if number.startswith(_UNKNOWN) or (number.isdigit() and not 2 <= int(number) <= 64):

@@ -421,7 +421,7 @@ The session ID doesn't count for `claude` and T3 processes, for helpers that sev
 - Commands for other machines and containers (`ssh host 'kill 1'`, `docker exec web kill 1`), which don't touch local processes.
 - Commands whose program comes from a variable set elsewhere (`$RUN kill 1`, though `$SUDO kill 1` is understood), that run through a wrapper the guard doesn't know or a function of your own (`try() { "$@"; }; try kill 1`), or that are put together while the command runs, such as lines that a `while read` loop hands to `eval`.
 
-**Custom rules:** a command rule that matches a kill command, and whose exception doesn't, takes the place of this check. The ask can be trusted (`kill-non-claude-process`); the block (`kill-target-unclear`) can't. `GUARD_BYPASS=1` skips both.
+**Custom rules:** a command rule that speaks up for a command takes the place of this check for each kill in it that the rule matches, unless its exception matches too. The ask can be trusted (`kill-non-claude-process`); the block (`kill-target-unclear`) can't. `GUARD_BYPASS=1` skips both.
 
 ## Trustable Rule Names
 

@@ -267,6 +267,15 @@ class TestOwnershipRules:
         s = self.session(kg, {600: (450, 600, "/bin/sleep")}, session_id="something-else")
         assert s.owns(600)
 
+    def test_review_finds_the_claude_above_the_hook(self, kg, monkeypatch):
+        table = {
+            self.CLAUDE: kg.Process(1, 400, "claude"),
+            os.getpid(): kg.Process(self.CLAUDE, 400, "python"),
+            int(GONE): kg.Process(self.CLAUDE, 600, "/bin/sleep"),
+        }
+        monkeypatch.setattr(kg, "list_processes", lambda: table)
+        assert kg.review(f"kill {GONE}", SESSION) == []
+
     @pytest.mark.parametrize(
         "markers, ours",
         [
@@ -574,6 +583,7 @@ class TestReadingCommands:
             ("sudo --user root --group=wheel kill 5", [5]),
             ("sudo -uroot kill 5", [5]),
             ("sudo X=1 kill 5", [5]),
+            ("echo | sudo -S -p '' kill 5; sudo -p \"\" kill 6", [5, 6]),
             ("bash - <<E\nkill 5\nE", [5]),
             ("sh /dev/stdin <<< 'kill 5'", [5]),
             ("${RUNNER:-sudo -n} kill 5", [5]),
@@ -682,6 +692,7 @@ class TestReadingCommands:
             "kill ٥",
             "kill 5*",
             "pkill -Zf foo",
+            'pkill -f "job-$$"',
             # a kill command or its options, put together in a variable
             'CMD="kill -9"; for p in $(pgrep x); do CMD="$CMD $p"; done; $CMD',
             'CMD="kill -9"; for p in $(pgrep x); do CMD+=" $p"; done; $CMD',
@@ -711,6 +722,7 @@ class TestReadingCommands:
             'A=x; NAME=web; eval "$A $(cat f)"; eval "$(cat .env)"; pkill $NAME',
             "xargs -- kill < pids; sh -- script",
             "bash < <(echo 'kill 5')",
+            "bash <(echo 'kill 5')",
             "echo 'kill 5' | parallel",
             "echo 'kill 5' | xargs -I{} sh -c '{}'",
             'NAME=web; export "NAME=$X"; pkill "$NAME"',
@@ -780,6 +792,7 @@ class TestReadingCommands:
             ("pkill --signal=HUP --older 5 foo", ("foo",)),
             ("pkill -SIGTERM -P 5", ("-P", "5")),
             ("pkill -- -x", ("--", "-x")),
+            ('pkill -f ""', ("-f", "")),
             ('args=(-f); args+=("vite --port 1"); pkill "${args[@]}"', ("-f", "vite --port 1")),
             ('args=(-f); args=("${args[@]}" vite); pkill "${args[@]}"', ("-f", "vite")),
             ("pkill --older=60 -f vite", ("-f", "vite")),
@@ -1478,6 +1491,7 @@ class TestMustNotTouch:
             "{ true; } | sh",
             "kill -0 $$; curl -s x | sh",
             "command -v pkill killall",
+            'bash "$SCRIPT" --kill',
             "DOCKER=$(command -v docker); $DOCKER kill web",
             "KUBECTL=$(which kubectl); $KUBECTL exec pod -- kill 1",
             # programs with a known name in a folder that isn't known
@@ -1694,6 +1708,9 @@ class TestCost:
             "kill 1; $" + "sudo" * 24_000 + "!",
             "find . " + "-exec find . " * 40 + "-exec kill {} ;",
             "sudo " * 19_000 + "kill 1",
+            f"L={'x' * 3900}; for x in {' '.join(map(str, range(900)))}; do v=$L$x; done; "
+            + "v=y; " * 200
+            + "kill 5",
             "awk 'system(~\"" + '\\"' * 45_000 + "'; kill 1",
             "awk 'system(" + '~"' * 45_000 + "'; kill 1",
             "kill " + "$a[" * 33_000,
@@ -1724,6 +1741,7 @@ class TestCost:
             "sudo-variable",
             "nested-find",
             "many-wrappers",
+            "many-long-values",
             "awk-open-string",
             "awk-strings",
             "nested-indexes",
