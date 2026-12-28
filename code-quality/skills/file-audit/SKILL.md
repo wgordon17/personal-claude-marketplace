@@ -82,7 +82,7 @@ else:
     Initialize {memory_dir}/file-audit/queue.json with all files as "pending"
 ```
 
-For the optional `ripwire . --quality-panel --ignore-tests --limit=15 --legend=dict` step in the fresh-init `else:` branch (whole-repo runs only), follow `[{skill_dir}/../../references/ripwire-cli.md](../../references/ripwire-cli.md)` for PATH-only detection, single-repo/symlink-safe root resolution, 120000 ms timeout, delimiter escaping, and 8 KB cap. Fall back silently on non-zero exit or empty stdout. Note `--ignore-tests` avoids pytest `naming-wordy` noise at the cost of `tested_scope=0`. Keep escaped output in orchestrator context and pass ONLY matching per-file rows as `ripwire_hotspots` (empty string when none).
+For the optional `ripwire . --quality-panel --ignore-tests --limit=15 --legend=dict` step in the fresh-init `else:` branch (whole-repo runs only), follow `[{skill_dir}/../../references/ripwire-cli.md](../../references/ripwire-cli.md)` for PATH-only detection, single-repo/symlink-safe root resolution, 120000 ms timeout, 8 KB cap, and then delimiter escaping. Fall back silently on non-zero exit or empty stdout. Note `--ignore-tests` avoids pytest `naming-wordy` noise at the cost of `tested_scope=0`. Keep escaped output in orchestrator context and pass ONLY matching per-file rows as `ripwire_hotspots` (empty string when none).
 
 - **Convention context** — If `{memory_dir}/conventions/convention-exemplars.md` exists and passes safety/freshness checks per `[{skill_dir}/../../references/codebase-audit-prerequisite.md](../../references/codebase-audit-prerequisite.md)`, read it; otherwise execute Standard tier extraction per the reference.
 

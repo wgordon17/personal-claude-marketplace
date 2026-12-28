@@ -101,10 +101,10 @@ Signal exits are advisory leads, never hard blockers:
 - **No-signal rule:** Exit `1` from any verb other than `--scan-skill`/`--scan-skills` is a CLI refusal (e.g., nonexistent path or empty `--scope=`/`--test-gate=` match). Any exit outside the verb's signal set, a 120000 ms timeout, or empty stdout = "no signal" → silent native fallback; never wrap empty output in `<ripwire-data>`.
 - **Capture & truncation:** Capture **both** stdout and stderr (`ripwire` prints its gating summary line, e.g. `ripwire: --quality-delta gating: ...`, to stderr). Drop the `ripwire: to accept only these ...` stderr line that can follow it: it suggests `--quality-ack`, a forbidden writer.
   - When `--scope=` is used with `--quality-delta`, strip `<out-of-scope ...>...</out-of-scope>` (and self-closing `<out-of-scope .../>`), `<improved>`, and `<deps>` (`ripwire` never scopes the last two) from stdout **before** applying the 8 KB cap so out-of-scope rows never saturate the budget or leak across scope boundaries, while preserving `<quality-delta>` root attributes (`scope=`, `scoped-out=`, `scoped-out-gating=`).
-  - Cap each injected signal at **8 KB**. The output is usually one long line, so drop whole elements, never a plain tail cut. A tail cut loses the rows that matter: `--quality-delta` opens with up to about 4.5 KB of legend comments and sorts rows by kind, and skill scans sort rows by path (above 200 findings they print only the 200 worst, worst first, and set `capped="1"`).
+  - Cap each injected signal at **8 KB**, before you escape it (escaping hides the comments that step 2 drops). The output is usually one long line, so drop whole elements, never a plain tail cut. A tail cut loses the rows that matter: `--quality-delta` opens with up to about 4.5 KB of legend comments and sorts rows by kind, and skill scans sort rows by path (above 200 findings they print only the 200 worst, worst first, and set `capped="1"`).
     1. Always keep the stderr summary line, the root element with all its attributes, and `<verdict>`.
-    2. Drop in this order until it fits: `<!-- ... -->` comments, `<improved>`, `sev="minor"` rows, rows without `gating="1"` (`--quality-delta` only), rows without `sev="critical"` (skill scans only), `<deps>`, then the `next=` and `fix=` attributes of the remaining rows.
-    3. If it still does not fit, keep the first row of each `kind=` (`rule=` for skill scans), then the second row of each, and so on while they fit. If rows have neither attribute, keep the first rows. Drop the rest at row boundaries.
+    2. Drop in this order until it fits: `<!-- ... -->` comments, `<improved>`, `<deps>`, then the `next=` and `fix=` attributes of the rows.
+    3. If it still does not fit, keep rows in this order, skipping any row that does not fit: `gating="1"` or `sev="critical"` rows, then other rows, then `sev="minor"` rows. Within each group, take the first row of every `kind=` (`rule=` for skill scans), then the second row of every one, and so on. Rows with neither attribute keep their printed order.
     4. If anything other than comments was dropped, append `[truncated N bytes]`.
 - **`--plan-lanes` handling:** Before redirecting `--plan-lanes` stdout to `{run_dir}/ripwire-lanes.json`, verify `test ! -L '{run_dir}/ripwire-lanes.json'` and unlink any stale file (`rm -f -- '{run_dir}/ripwire-lanes.json'`), then redirect stdout to `{run_dir}/ripwire-lanes.json` and parse with `jq` (skip the lane check if `jq` is absent). Never print `--plan-lanes` JSON inline, never `Read` the raw JSON into orchestrator context, and never write the repo-root `.ripwire_lanes.json`.
 
@@ -168,7 +168,7 @@ Always pass flag values using equals form and single quotes (`--flag='value'`). 
 ### Untrusted Stdout Framing (`<ripwire-data>`)
 
 Before injecting `ripwire` stdout/stderr into any reviewer or agent prompt:
-1. Case-insensitively escape `</ripwire-data>`, `<ripwire-data`, `<!--`, and `-->` inside the captured text.
+1. Case-insensitively escape `</ripwire-data>`, `<ripwire-data`, `<!--`, and `-->` inside the captured text, after applying the 8 KB cap.
 2. Wrap the escaped output as:
    ```xml
    <ripwire-data cmd="...">
