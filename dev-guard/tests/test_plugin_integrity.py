@@ -2236,6 +2236,10 @@ class TestRenovateConfig:
         mgr = mgrs[0]
         assert mgr["customType"] == "regex"
         assert mgr["datasourceTemplate"] == "github-releases"
+        assert "packageNameTemplate" not in mgr, "matchPackageNames would stop matching"
+        assert not any(
+            self._pattern_matches(p, guide_rel, is_path=True) for p in cfg["ignorePaths"]
+        )
         for other in custom_managers:
             matches_guide = any(
                 self._pattern_matches(p, guide_rel, is_path=True)
@@ -2260,19 +2264,26 @@ class TestRenovateConfig:
         owned = [i for i, r in enumerate(rules) if r.get("groupName") == "ripwire-guide"]
         assert len(owned) == 1
         rule = rules[owned[0]]
+        # A further selector or preset would let some releases fall back to the shared defaults.
+        assert rule.keys() == {
+            "description",
+            "matchPackageNames",
+            "groupName",
+            "automerge",
+            "prBodyNotes",
+        }
         assert rule["matchPackageNames"] == ["redhat-et/ripwire"]
         assert rule["automerge"] is False
         assert any(guide_rel in note and "Recheck" in note for note in rule["prBodyNotes"])
 
-        protected = {"automerge", "enabled", "groupName", "minimumReleaseAge", "schedule"}
-        assert not {"enabled", "minimumReleaseAge"} & (rule.keys() | cfg.keys()), (
-            "The Ripwire rule must inherit the shared release cooldown"
-        )
+        inherited = {"enabled", "extends", "internalChecksFilter", "minimumReleaseAge", "schedule"}
+        assert not inherited & cfg.keys(), "Ripwire must inherit the shared release cooldown"
         for idx, other in enumerate(rules):
             if idx != owned[0] and self._rule_can_match_dep(
                 other, pkg="redhat-et/ripwire", rel_file=guide_rel, datasource="github-releases"
             ):
-                assert not protected & other.keys(), f"packageRules[{idx}] overrides ripwire-guide"
+                overridden = (inherited | {"automerge", "groupName"}) & other.keys()
+                assert not overridden, f"packageRules[{idx}] overrides {sorted(overridden)}"
 
 
 class TestRipwireCliIntegration:
