@@ -27,6 +27,7 @@ import os
 import re
 import subprocess
 import sys
+from collections.abc import Iterator
 from pathlib import Path, PurePosixPath
 
 import pytest
@@ -2586,21 +2587,32 @@ class TestRipwireCliIntegration:
     def test_ripwire_version_pattern(self, line, is_version):
         assert bool(self._RIPWIRE_VERSION_RE.search(line)) is is_version
 
+    @staticmethod
+    def _tracked_lines(*pathspecs: str) -> Iterator[tuple[str, int, str]]:
+        """Yield (path, line number, line) for tracked files outside tests/ directories."""
+        tracked = subprocess.run(
+            ["git", "ls-files", "-z", "--", *pathspecs],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.split("\0")
+        for rel in tracked:
+            path = REPO_ROOT / rel
+            if "tests" in PurePosixPath(rel).parts or not path.is_file():
+                continue
+            text = path.read_text(encoding="utf-8", errors="replace")
+            for ln_no, line in enumerate(text.splitlines(), 1):
+                yield rel, ln_no, line
+
     def test_ripwire_version_named_only_in_guide(self):
         """Renovate updates one line, so any other copy of the version would go stale."""
-        tracked = subprocess.run(
-            ["git", "ls-files", "-z"], cwd=REPO_ROOT, capture_output=True, text=True, check=True
-        ).stdout.split("\0")
         mentions = [
-            f"{rel}:{ln_no}"
-            for rel in tracked
-            if rel and "tests" not in PurePosixPath(rel).parts and (REPO_ROOT / rel).is_file()
-            for ln_no, line in enumerate(
-                (REPO_ROOT / rel).read_text(encoding="utf-8", errors="replace").splitlines(), 1
-            )
+            (rel, ln_no)
+            for rel, ln_no, line in self._tracked_lines()
             if self._RIPWIRE_VERSION_RE.search(line)
         ]
-        assert [m.rpartition(":")[0] for m in mentions] == [self.GUIDE_REL], (
+        assert [rel for rel, _ in mentions] == [self.GUIDE_REL], (
             f"Only one line in {self.GUIDE_REL} may name a Ripwire version, found: {mentions}"
         )
 
@@ -2608,18 +2620,17 @@ class TestRipwireCliIntegration:
         """Each prompt must carry the whole rule, because its reader may never see the guide."""
         sidecar = '"${CDUP:-.}/.ripwire_quality_baseline"'
         guards = headers = 0
-        for path in sorted((REPO_ROOT / "code-quality").rglob("*.md")):
-            for ln_no, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-                loc = f"{path.relative_to(REPO_ROOT)}:{ln_no}"
-                if "next=" in line and "run=" in line:
-                    # Commands also appear under other names, so a list of names is not enough.
-                    assert re.search(r"\b(any|all) attribute values?\b", line, re.I), loc
-                if line.startswith("OPTIONAL RIPWIRE SIGNALS ("):
-                    headers += 1
-                    assert "never take a `clean`, `pass`, or empty signal as proof" in line, loc
-                if re.search(r"test ! -[eL] \S*\.ripwire_quality_baseline", line):
-                    guards += 1
-                    assert f"test ! -e {sidecar} && test ! -L {sidecar}" in line, loc
+        for rel, ln_no, line in self._tracked_lines("code-quality/*.md"):
+            loc = f"{rel}:{ln_no}"
+            if "next=" in line and "run=" in line:
+                # Commands also appear under other names, so a list of names is not enough.
+                assert re.search(r"\b(any|all) attribute values?\b", line, re.I), loc
+            if line.startswith("OPTIONAL RIPWIRE SIGNALS ("):
+                headers += 1
+                assert "never take a `clean`, `pass`, or empty signal as proof" in line, loc
+            if re.search(r"test ! -[eL] \S*\.ripwire_quality_baseline", line):
+                guards += 1
+                assert f"test ! -e {sidecar} && test ! -L {sidecar}" in line, loc
         assert headers == 9, "Expected 4 pr-review and 5 quality-gate signal headers"
         assert guards == 2, "Expected the sidecar guard in the guide and gate-specifications.md"
 
