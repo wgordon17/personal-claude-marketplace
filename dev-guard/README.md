@@ -401,25 +401,25 @@ One target that can't be told decides for the whole command.
 
 **Which processes are this session's:**
 - Descendants of the session's `claude` process.
-- Processes whose parent is gone, if they were started with exactly this session's `CLAUDE_CODE_SESSION_ID`. Claude Code sets it for everything the Bash tool starts, subagents included.
+- Processes that aren't descendants any more, because their parent is gone, if they were started with exactly this session's `CLAUDE_CODE_SESSION_ID`. Claude Code sets it for everything the Bash tool starts, subagents included.
 - A process group, if every member is this session's.
 
-The session ID doesn't count for `claude` and T3 processes, for helpers that several sessions share, or for anything running below one of those. These need to be descendants. Such helpers are, for example, `gpg-agent`, `ssh-agent`, `tmux`, `screen`, `adb`, Docker, `podman`, `ollama`, `pm2`, `bazel`, the Gradle daemon, and anything started with the argument `daemon`, such as `op daemon`. The session's own `claude` process always asks.
+The session ID doesn't count for `claude` and T3 processes, for helpers that several sessions share, or for anything running below one of those. These need to be descendants. Such helpers are, for example, `gpg-agent`, `ssh-agent`, `tmux`, `screen`, `adb`, Docker, `podman`, `ollama`, `pm2`, `bazel`, the Gradle daemon, MCP servers that listen on a port, and anything started with the argument `daemon`, such as `op daemon`. The session's own `claude` process always asks.
 
 **Processes of your own that still ask,** once the Bash call that started them has ended:
 - On macOS, Apple's own programs (`/bin/sleep`, `/bin/sh` and the like), because macOS hides their environment. `npm run` keeps such an `sh` for a script with several commands (`tsc && node server.js`). A process group asks if one of these is in it.
 - Programs started with a cleaned environment (`env -i`), and programs that write their title over their environment (`redis-server`).
 - Programs started before `/clear`, or by the session that this one was forked from, because the session has another ID now.
 
-**How commands are read:** the guard follows quotes, variables, `for` loops, pipes, subshells, functions, `eval`, `trap`, `sh -c`, here-documents fed to a shell, `find -exec`, `fd -x`, `xargs`, `parallel`, `su -c`, `watch`, and wrappers such as `command`, `env`, `nohup`, `time`, `timeout`, `nice`, `flock` and `sudo`. A variable counts with every value that the command gives it anywhere, and as unknown if a sourced file, `eval "$(...)"` or `export $(...)` may have changed it. Unquoted file globs (`scripts/*.sh`) count as unknown too, so quote a pattern for `pkill`. `~` and `$HOME` are your home folder; other variables from outside the command, such as `$PWD`, count as unknown. Nothing in the command is run to find a value.
+**How commands are read:** the guard follows quotes, variables, `for` loops, pipes, subshells, functions, `eval`, `trap`, `sh -c`, here-documents fed to a shell, `find -exec`, `fd -x`, `xargs`, `parallel`, `su -c`, `watch`, awk code that hands a kill to a shell (`system("kill " $1)`, `print "kill " $1 | "sh"`), and wrappers such as `command`, `env`, `nohup`, `time`, `timeout`, `nice`, `flock` and `sudo`. A variable counts with every value that the command gives it anywhere, and as unknown if a sourced file, `eval "$(...)"` or `export $(...)` may have changed it. Unquoted file globs (`scripts/*.sh`) count as unknown too, so quote a pattern for `pkill`. `~` and `$HOME` are your home folder; other variables from outside the command, such as `$PWD`, count as unknown. Nothing in the command is run to find a value.
 
 **What it can't see:** a command's text shows only the kills that are written in it. Everything else passes without a check, for example:
-- Kills inside another program or language, such as `os.kill` in Python, `process.kill` in Node, or `kill` in Perl.
+- Kills inside another program or language (apart from awk), such as `os.kill` in Python, `process.kill` in Node, or `kill` in Perl.
 - Scripts, `make` targets and aliases that kill.
 - Tools that kill under another name, such as `fuser -k`, `npx kill-port`, `launchctl kill` or `docker kill`.
 - Processes that appear later: `sleep 600; pkill vite` is checked against what runs now, not in ten minutes.
 - Commands for other machines and containers (`ssh host 'kill 1'`, `docker exec web kill 1`), which don't touch local processes.
-- Commands whose program comes from a variable set elsewhere (`$RUN kill 1`, though `$SUDO kill 1` is understood), that run through a wrapper not named above or a function of your own (`try() { "$@"; }; try kill 1`), or that are put together while the command runs, such as lines that a `while read` loop hands to `eval`.
+- Commands whose program comes from a variable set elsewhere (`$RUN kill 1`, though `$SUDO kill 1` is understood), that run through a wrapper the guard doesn't know or a function of your own (`try() { "$@"; }; try kill 1`), or that are put together while the command runs, such as lines that a `while read` loop hands to `eval`.
 
 **Custom rules:** a command rule that matches a kill command, and whose exception doesn't, takes the place of this check. The ask can be trusted (`kill-non-claude-process`); the block (`kill-target-unclear`) can't. `GUARD_BYPASS=1` skips both.
 

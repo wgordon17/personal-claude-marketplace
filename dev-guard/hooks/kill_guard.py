@@ -174,7 +174,7 @@ _KEY = r"\[(?:[^\[\]]|\[[^\]]*\])*\]"
 _ASSIGN_RE = re.compile(rf"([A-Za-z_]\w*)(?:{_KEY})?(\+?)=")
 _ELEMENT_RE = re.compile(rf"{_KEY}\+?=")  # in NAME=([key]=value)
 _KEY_END_RE = re.compile(r"\]\+?=")
-_TAIL_RE = re.compile(r"\[[^\]\s\"'`()\\]*\]|:[a-zA-Z](?!\w)")
+_TAIL_RE = re.compile(r"\[[^\[\]\s\"'`()\\]*\]|:[a-zA-Z](?!\w)")
 _PLAIN_RE = re.compile(r"[^\s;&|()<>\\'\"$`]+")
 _DQ_PLAIN_RE = re.compile(r"[^\\\"$`]+")
 _BRACE_VAR_RE = re.compile(
@@ -204,7 +204,12 @@ _REDIRECT_RE = re.compile(r"&>>?|<<<|<<-?|<>|<&|>>|>&|>\||<|>")
 _OWN_JOBS_RE = re.compile(
     r"\s*jobs(?:\s+-[rs]+)*\s+-[rs]*p[rs]*(?:\s+-[rs]+)*(?:\s+2>\s*/dev/null)?\s*"
 )
-_AWK_STRING_RE = re.compile(r'"((?:[^"\\]|\\.)*)"', re.DOTALL)
+# An open string goes to the end, so that no part of the code is searched twice.
+_AWK_STRING_RE = re.compile(r'"((?:[^"\\]|\\.)*)(?:"|\\?\Z)', re.DOTALL)
+_AWK_COMPARED_RE = re.compile(
+    r'(?:[=!]=|~)\s*(?:"(?:[^"\\]|\\.)*(?:"|\\?\Z)|[A-Za-z_]\w*)', re.DOTALL
+)
+_AWK_VALUE_RE = re.compile(r"(?:-v|--assign=)?([A-Za-z_]\w*)=(.*)", re.DOTALL)
 _AWK_RUNS_TEXT_RE = re.compile(
     # a pipe, but not `||` or the `|` of a pattern such as /vite|next/
     r"\bsystem\s*\(|(?<!\|)\|&?(?:\s*(?:\"|getline\b)|\s+[A-Za-z_(])"
@@ -906,6 +911,10 @@ class _Reader:
 
     def expand(self, word: _Word, *, split: bool) -> list[str]:
         """Every text the word can stand for."""
+        if all(p.kind == "text" and p.quoted for p in word.parts):  # as in sh -c '…'
+            text = "".join(p.value for p in word.parts)
+            self.scan.spend(1 + len(text) // 50)
+            return [text]
         values = [""]
         for part in word.parts:
             if part.kind in ("text", "choice"):
@@ -1109,8 +1118,10 @@ class _Reader:
                 argv = _unwrap(name, args)
                 if not argv and name in ("sudo", "doas"):
                     self.nested_docs(cmd)  # sudo -s <<EOF
-                options_end = _drop_options(args, _WRAPPERS[name])
-                if options_end[:1] == [_UNKNOWN] and not (argv and _tool(argv[0]) in _INTERESTING):
+                after_options = _drop_options(args, _WRAPPERS[name])
+                if after_options[:1] == [_UNKNOWN] and not (
+                    argv and _tool(argv[0]) in _INTERESTING
+                ):
                     # `timeout $OPTIONS 5 kill 1`: can't tell where the command starts.
                     argv = list(itertools.dropwhile(lambda a: _tool(a) not in _KILL_TOOLS, args))
                 continue
@@ -1154,7 +1165,7 @@ class _Reader:
             elif name == "watch":
                 self.script(" ".join(_drop_options(args, _WATCH_VALUE_OPTIONS)), cmd)
             elif name in _AWKS:
-                if any(map(_awk_runs_kill, args)):
+                if _awk_runs_kill(args):
                     self.unclear(cmd)
             elif name in _SETS_VARIABLES:
                 self.sets_variables(name, args)
@@ -1213,8 +1224,9 @@ class _Reader:
         if end:
             command = " ".join(a.replace("{}", _UNKNOWN) for a in args[:end])
             self.script(f"{command} {_UNKNOWN}", cmd)
-        for text in args[end + 1 :] if not end else ():
-            self.script(text, cmd)
+        else:
+            for text in args[1:]:
+                self.script(text, cmd)
 
     def find(self, args: list[str], cmd: _Command) -> None:
         for k, arg in enumerate(args):
@@ -1251,11 +1263,20 @@ def _shown(text: str) -> str:
     return re.sub(r"[\x00-\x02]", "…", text)
 
 
-def _awk_runs_kill(program: str) -> bool:
-    """True if awk code has a kill in a string and hands strings to a shell."""
-    return _AWK_RUNS_TEXT_RE.search(program) is not None and any(
-        KILL_WORD_RE.search(m[1]) for m in _AWK_STRING_RE.finditer(program)
-    )
+def _awk_runs_kill(args: list[str]) -> bool:
+    """True if awk code hands text to a shell and has a kill in a string or variable.
+
+    What the code only compares with something doesn't count.
+    """
+    if not any(map(_AWK_RUNS_TEXT_RE.search, args)):
+        return False
+    code = _AWK_COMPARED_RE.sub(" ", "\n".join(args))
+    if any(KILL_WORD_RE.search(m[1]) for m in _AWK_STRING_RE.finditer(code)):
+        return True
+    values = filter(None, map(_AWK_VALUE_RE.fullmatch, args))
+    names = {m[1] for m in values if KILL_WORD_RE.search(m[2])}
+    # Once is where it gets its value.
+    return any(len(re.findall(rf"(?:\b|(?<=-v)){name}\b", code)) > 1 for name in names)
 
 
 def _whole_list(name: str, index: str, quoted: bool) -> _Part:
@@ -1731,7 +1752,7 @@ def list_processes() -> dict[int, Process]:
 _SHARED_HELPERS = re.compile(
     r"(?:gpg-agent|dirmngr|keyboxd|scdaemon|ssh-agent|tmux|screen|zellij|adb|dockerd|containerd"
     r"|com\.docker|docker desktop|colima|limactl|watchman|gradle"
-    r"|podman|gvproxy|vfkit|bazel|buck2d|pm2|sccache|ollama|orbstack)(?![a-z])",
+    r"|podman|gvproxy|vfkit|bazel|buck2d|pm2|sccache|ollama|orbstack|ssh:)(?![a-z])",
     re.IGNORECASE,
 )
 _CLAUDE_OR_T3 = re.compile(r"(?:claude|t3)(?![a-z0-9])|t3code", re.IGNORECASE)
@@ -1739,6 +1760,9 @@ _CLAUDE_T3_OR_SHARED_PATH = re.compile(
     r"/claude/versions/|/\.t3/runtime/|/Docker\.app/Contents/MacOS/|@anthropic-ai/claude"
     r"|/nx/src/daemon/"
 )
+# An MCP server with a port: a word whose last path part has "mcp" in it, and the option.
+_MCP_RE = re.compile(r"(?<![^\s/])[^\s/]*(?<![a-z0-9])mcp(?![a-z0-9])[^\s/]*(?!\S)", re.IGNORECASE)
+_LISTENS_RE = re.compile(r"\s--(?:port|transport)\b")
 _INTERPRETERS = frozenset({"node", "bun", "deno", "java"})
 _SHARED_JVM_RE = re.compile(r"GradleDaemon|KotlinCompileDaemon|org\.mvndaemon")
 
@@ -1789,6 +1813,9 @@ class Session:
         if info is not None:
             if "daemon" in info.argv[1:]:  # `op daemon`, `sbx daemon start`, `turbo daemon`
                 return True
+            text = " ".join(info.argv)
+            if _MCP_RE.search(text) and _LISTENS_RE.search(text):
+                return True
             paths += [info.exe, *info.argv[:1]]
         # The whole text too: a title such as "PM2 v5: daemon (/home/u/.pm2)" is no path.
         names = {n.lstrip("-") for p in paths for n in (p, _basename(p))}
@@ -1831,7 +1858,10 @@ class Session:
         if pid not in self.processes:
             return f"PID {pid} (not running)"
         info = self.read_info(pid)
-        text = " ".join(info.argv) if info and info.argv else self.processes[pid].name
+        # A program can write a title over its arguments that is so long that parts of its
+        # environment follow it here.
+        argv = [re.sub(r"(?s)^([A-Za-z_]\w*=).*", r"\1...", a) for a in info.argv] if info else []
+        text = " ".join(argv) or self.processes[pid].name
         text = "".join(c if c.isprintable() else " " for c in text)
         return f"PID {pid} ({text[:100] + '...' if len(text) > 100 else text})"
 

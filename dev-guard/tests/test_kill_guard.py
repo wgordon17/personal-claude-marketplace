@@ -314,6 +314,19 @@ class TestOwnershipRules:
         assert "not running" in s.describe(777)
         assert "claude" in s.describe(self.CLAUDE)
 
+    def test_a_description_stays_on_one_line_and_short(self, kg):
+        argv = ("python3", "-c", "import x\n\x1b[2Jx()", "y" * 200)
+        s = self.session(kg, {600: (1, 600, "python3")}, infos={600: ("/opt/bin/python3", argv)})
+        text = s.describe(600)
+        assert text.startswith("PID 600 (python3 -c import x  [2Jx() yyy")
+        assert text.endswith("y...)") and len(text) == len("PID 600 (") + 100 + len("...)")
+
+    def test_a_description_shows_no_environment(self, kg):
+        # A title that fills the place of the arguments makes the environment look like more.
+        argv = ("next-server", "API_KEY=secret words", "--token", "x")
+        s = self.session(kg, {600: (1, 600, "node")}, infos={600: ("/opt/bin/node", argv)})
+        assert s.describe(600) == "PID 600 (next-server API_KEY=... --token x)"
+
     def test_the_nearest_claude_is_the_session(self, kg):
         rows = {
             350: (self.T3, 350, "claude"),
@@ -372,6 +385,10 @@ class TestOwnershipRules:
             "tmux: server",
             "/opt/android/platform-tools/adb",
             "dockerd",
+            "podman",
+            "vfkit",
+            "com.docker.backend",
+            "Docker Desktop Helper",
             "/Applications/Docker.app/Contents/MacOS/com.docker.backend",
         ],
     )
@@ -386,6 +403,9 @@ class TestOwnershipRules:
         [
             ("/opt/bin/node", ("node", "/x/node_modules/@anthropic-ai/claude-code/cli.js")),
             ("/opt/bin/node", ("node", "/opt/homebrew/bin/claude", "-p")),
+            ("/opt/bin/node", ("node", "--no-warnings", "/x/@anthropic-ai/claude-code/cli.js")),
+            ("/opt/bin/bun", ("bun", "/opt/homebrew/bin/claude")),
+            ("/opt/bin/deno", ("deno", "/opt/homebrew/bin/claude")),
             ("/opt/bin/node", ("node", "/home/u/.t3/runtime/versions/0.1/server.js")),
             ("/opt/jdk/bin/java", ("java", "-cp", "x.jar", "org.gradle.launcher.GradleDaemon")),
             ("/opt/jdk/bin/java", ("java", "org.jetbrains.kotlin.daemon.KotlinCompileDaemon")),
@@ -393,13 +413,17 @@ class TestOwnershipRules:
             ("/opt/homebrew/bin/op", ("op", "daemon", "--timeout", "5m")),
             ("/opt/homebrew/bin/sbx", ("/opt/homebrew/bin/sbx", "daemon", "start")),
             ("/opt/bin/turbo", ("turbo", "--skip-infer", "daemon")),
+            ("/opt/bin/node", ("npm exec @x/mcp@latest --port 8000", "")),
+            ("/opt/bin/node", ("node", "/x/.bin/docs-mcp", "--transport", "http")),
+            ("/opt/bin/python", ("python", "/x/y", "start-mcp-server", "--port", "9000")),
+            ("/usr/bin/ssh", ("ssh: /home/u/.ssh/cm-host [mux]",)),
             ("/opt/bin/node", ("node", "/x/node_modules/nx/src/daemon/server/start.js")),
             ("/opt/x", ("claude",)),
             # The name shown by `ps` can be changed by the process, its file can not.
             ("/opt/cask/claude", ("worker",)),
         ],
     )
-    def test_disguised_claude_t3_and_gradle(self, kg, exe, argv):
+    def test_recognises_claude_t3_and_shared_helpers_by_arguments(self, kg, exe, argv):
         s = self.session(kg, {600: (1, 600, "worker")}, infos={600: (exe, argv)})
         assert not s.owns(600)
 
@@ -413,6 +437,9 @@ class TestOwnershipRules:
             ("op", "run", "--", "npm", "run", "dev"),
             ("python", "/x/daemon/run.py", "--daemon"),
             ("node", "/x/src/daemon.js"),
+            ("node", "/x/docs-mcp/node_modules/.bin/vite", "--port", "3000"),
+            ("node", "/x/docs-mcp/build/mcp.js"),
+            ("ssh", "-N", "-L", "3000:localhost:3000", "host"),
         ],
     )
     def test_ordinary_orphans_that_look_like_a_daemon_count(self, kg, argv):
@@ -532,6 +559,7 @@ class TestReadingCommands:
             ("sudo --user root --group=wheel kill 5", [5]),
             ("sudo -uroot kill 5", [5]),
             ("sudo X=1 kill 5", [5]),
+            (f"timeout 9 bash -c '{'make x; ' * 900}kill 5'", [5]),
             ("kill -0 -9 1234", [1234]),
             ("kill -9 -0 1234", [0, 1234]),
             ("kill -s 0 -s 9 1234; kill -00 1235", [1234, 1235]),
@@ -658,7 +686,7 @@ class TestReadingCommands:
             'for f in x/worke?.sh; do pkill -f "$f"; done',
             "pkill -f scripts/*.sh",
             "killall [a-c]*",
-            "for a in " + "1 " * 40 + "; do for b in " + "2 " * 3 + "; do kill $a$b$c; done; done",
+            f"for a in {' '.join(map(str, range(10, 50)))}; do kill $a$a; done",
             "a=(1); kill $a[$(echo 1)]",
             'NAME=web; . ./.env; pkill -f "$NAME"',
             "NAME=web; source .env && pkill $NAME",
@@ -844,14 +872,53 @@ class TestReadingCommands:
         kg.review("sleep 2; pkill -x t3", SESSION)
         assert searched == [("-a", "-x", "t3"), ("-x", "t3")]
 
-    def test_every_wrapper_and_shell(self, kg):
-        extra = {"timeout": "5 ", "flock": "/x "}
-        for wrapper in kg._WRAPPERS:
-            (call,) = kg.find_kills(f"{wrapper} {extra.get(wrapper, '')}kill 5")
-            assert call.pids == [5], wrapper
-        for shell in kg._SHELLS:
-            (call,) = kg.find_kills(f"{shell} -c 'kill 5'")
-            assert call.pids == [5], shell
+    @pytest.mark.parametrize(
+        "wrapper, value_options",
+        {
+            "arch": "-e -d",
+            "builtin": "",
+            "caffeinate": "-t -w",
+            "chronic": "",
+            "command": "",
+            "doas": "-C -u",
+            "env": "-u -C -P --unset --chdir",
+            "exec": "-a",
+            "flock": "-w -E --timeout --wait --conflict-exit-code",
+            "ionice": "-c -n --class --classdata",
+            "nice": "-n --adjustment",
+            "nocorrect": "",
+            "noglob": "",
+            "nohup": "",
+            "rtk": "",
+            "runuser": "-u -g -G --user --group",
+            "setsid": "",
+            "stdbuf": "-i -o -e --input --output --error",
+            "sudo": "-u -g -C -D -h -p -R -r -T -t -U --user --group --close-from --chdir --host"
+            " --prompt --chroot --role --command-timeout --type --other-user",
+            "time": "-f -o --format --output",
+            "timeout": "-s -k --signal --kill-after",
+            "watch": "-n --interval -q --equexit",
+        }.items(),
+    )
+    def test_wrappers_and_their_options(self, kg, wrapper, value_options):
+        before = {"timeout": "5 ", "flock": "/x "}.get(wrapper, "")
+        for option in ("", *(f"{o} 7 " for o in value_options.split())):
+            (call,) = kg.find_kills(f"{wrapper} {option}{before}kill 5")
+            assert call.pids == [5] and not call.unclear, option
+
+    @pytest.mark.parametrize("shell", ["bash", "dash", "fish", "ksh", "sh", "zsh"])
+    def test_shells(self, kg, shell):
+        for command in (f"{shell} -c 'kill 5'", f"{shell} -s x <<'E'\nkill 5\nE"):
+            (call,) = kg.find_kills(command)
+            assert call.pids == [5], command
+        (call,) = kg.find_kills(f"cat <<'E' | {shell} -s -- x\nkill 5\nE")
+        assert call.unclear
+
+    def test_xargs_options(self, kg):
+        options = "-a -d -E -L -n -P -R -S -s --arg-file --delimiter --max-args --max-procs"
+        for option in (*options.split(), "--max-chars", "--process-slot-var"):
+            (call,) = kg.find_kills(f"cat f | xargs {option} 7 kill")
+            assert call.unclear, option
 
     @pytest.mark.parametrize(
         "command, patterns",
@@ -869,11 +936,22 @@ class TestReadingCommands:
 
     def test_killall_options(self, kg, monkeypatch):
         monkeypatch.setattr(kg.sys, "platform", "linux")
-        for command in ("killall -- foo", "killall --signal=TERM foo", "killall -o 5m foo"):
+        for command in (
+            "killall -- foo",
+            "killall --signal=TERM foo",
+            "killall -o 5m foo",
+            "killall -y 5m foo",
+            "killall --older-than 5m foo",
+            "killall --younger-than 5m foo",
+            "killall /usr/local/bin/foo",
+        ):
             (call,) = kg.find_kills(command)
             assert call.searches == [("-x", "--", "foo")], command
         (call,) = kg.find_kills("killall -c foo")
         assert call.searches == [("-x", "--", "foo")]
+        for option in ("-r", "--regexp", "-qr"):
+            (call,) = kg.find_kills(f"killall {option} 'fo.*'")
+            assert call.searches == [("--", "fo.*")], option
 
     def test_killall_ignoring_case(self, kg):
         for option in ("-I", "--ignore-case"):
@@ -973,6 +1051,7 @@ class TestKnownTargetsAsk:
             f"kill -0 --signal 9 {GONE}",
             f"kill -0 --unknown-flag {GONE}",
             f"kill -s 0 -n 9 {GONE}",
+            # other forms
             "kill -9 -01",
             "kill -1",
             "kill -65",
@@ -1028,6 +1107,8 @@ class TestKnownTargetsAsk:
             "killall -u nobody",
             "killall -u nobody node",
             "killall -9 -t ttys001",
+            "killall -g node",
+            "killall --user bob",
         ],
     )
     def test_user_and_group_filters_ask(self, verdict, command):
@@ -1086,6 +1167,10 @@ class TestUnclearTargetsBlock:
             "fish -c 'pkill (basename x)'",
             "printf 'cd x\\nkill 5\\n' | sh",
             "jobs -l | xargs kill",
+            "ps ax | awk -v c='kill -9' '/x/ {system(c \" \" $1)}'",
+            "ps ax | awk -vc=pkill '/x/ {print c, $1 | \"sh\"}'",
+            "ps ax | awk '/x/ {system(c \" \" $1)}' c=kill -",
+            'ps ax | awk \'$5 == "kill" {system("kill " $1)}\'',
             "jobs -p | cat - pids | xargs kill",
             "pgrep x | xargs -r kill -9",
             "pgrep x | xargs -n 1 -P4 kill -TERM",
@@ -1238,9 +1323,16 @@ class TestMustNotTouch:
             "tee notes.md <<'EOF'\n$(kill $p)\nEOF",
             "{ true; } | sh",
             "kill -0 $$; curl -s x | sh",
+            "command -v pkill killall",
+            "pkill --signal 0 node",
+            "pkill --signal=0 node",
+            "awk '{if (a || b) print \"kill \" $1}' f",
             "awk '/kill/ {n++} END {system(\"date\")}' f",
             "awk '/kill/ {print $1 | \"sort -u\"}' f",
             "awk '{if ($1 || $2) print \"kill\"}' f",
+            'awk \'$3 == "pkill" {n++} END {print n | "cat 1>&2"}\' f',
+            "awk -F'|' '$2 ~ \"kill\" {print $1 | \"sort -u\"}' f",
+            "awk -v pat=kill '$0 ~ pat {print | \"sort\"}' f",
             "ps ax | awk '/vite|next/ {print \"kill \" $1}'",
             "awk '{print \"to kill: \" $1}' f | sort | tee out",
             'NODE=$(which node); $NODE kill.js; LOG=$(grep kill f); echo "$LOG"',
@@ -1430,6 +1522,9 @@ class TestCost:
             "kill 1; $" + "sudo" * 24_000 + "!",
             "find . " + "-exec find . " * 40 + "-exec kill {} ;",
             "sudo " * 19_000 + "kill 1",
+            "awk 'system(~\"" + '\\"' * 45_000 + "'; kill 1",
+            "awk 'system(" + '~"' * 45_000 + "'; kill 1",
+            "kill " + "$a[" * 33_000,
             "pkill " + "a " * 49_000,
             "".join(f"v{n}=1; " for n in range(5000)) + "eval $x; " * 4_400 + "kill $v1",
             "a=(1); " * 7_000 + "a+=(2); " * 6_000 + 'kill "${a[@]}"',
@@ -1457,6 +1552,9 @@ class TestCost:
             "sudo-variable",
             "nested-find",
             "many-wrappers",
+            "awk-open-string",
+            "awk-strings",
+            "nested-indexes",
             "many-names",
             "many-evals",
             "many-lists",
