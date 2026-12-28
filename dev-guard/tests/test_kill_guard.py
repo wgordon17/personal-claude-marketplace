@@ -583,6 +583,9 @@ class TestReadingCommands:
             ("sudo --user root --group=wheel kill 5", [5]),
             ("sudo -uroot kill 5", [5]),
             ("sudo X=1 kill 5", [5]),
+            ("timeout $((60*5)) kill 5; env $(cat .env | xargs) kill 6", [5, 6]),
+            ("cd x && \\\n  for p in 5 6; do kill $p; done", [5, 6]),
+            ("sudo $OPTS kill -9 5; nice $N -n 5 A=1 kill 6", [5, 6]),
             ("echo | sudo -S -p '' kill 5; sudo -p \"\" kill 6", [5, 6]),
             ("bash - <<E\nkill 5\nE", [5]),
             ("sh /dev/stdin <<< 'kill 5'", [5]),
@@ -692,6 +695,8 @@ class TestReadingCommands:
             "kill ٥",
             "kill 5*",
             "pkill -Zf foo",
+            "env $(cat .env) kill $p",
+            "timeout $T kill $(cat pid)",
             'pkill -f "job-$$"',
             # a kill command or its options, put together in a variable
             'CMD="kill -9"; for p in $(pgrep x); do CMD="$CMD $p"; done; $CMD',
@@ -792,6 +797,7 @@ class TestReadingCommands:
             ("pkill --signal=HUP --older 5 foo", ("foo",)),
             ("pkill -SIGTERM -P 5", ("-P", "5")),
             ("pkill -- -x", ("--", "-x")),
+            ("sudo $OPTS pkill -f vite", ("-f", "vite")),
             ('pkill -f ""', ("-f", "")),
             ('args=(-f); args+=("vite --port 1"); pkill "${args[@]}"', ("-f", "vite --port 1")),
             ('args=(-f); args=("${args[@]}" vite); pkill "${args[@]}"', ("-f", "vite")),
@@ -809,6 +815,11 @@ class TestReadingCommands:
         # On macOS `pgrep -l` prints variables of programs that set their own title.
         (decision,) = kg.review("kill $p", SESSION)
         assert "pgrep" not in decision.message and "ps -axo pid,args" in decision.message
+
+    @pytest.mark.parametrize("options", ["-0", "--signal 0", "--signal=0", "-0 -f"])
+    def test_pkill_with_signal_0_looks_nothing_up(self, kg, options):
+        (call,) = kg.find_kills(f"pkill {options} node")
+        assert not call.searches and not call.unclear
 
     def test_glob_advice(self, kg):
         (decision,) = kg.review("pkill -f scripts/*.sh", SESSION)
@@ -1491,6 +1502,16 @@ class TestMustNotTouch:
             "{ true; } | sh",
             "kill -0 $$; curl -s x | sh",
             "command -v pkill killall",
+            'source "$LIB" --kill',
+            "sleep 9 & \\\nP=$!; kill $P",
+            "git commit -F - <<'E'\nfix kill guard\nE\nprintf 'ls' | sh",
+            # an unknown word after a wrapper, and then another program
+            "env $(cat .env | xargs) uv run pytest -k kill tests/",
+            "env $(grep -v '^#' .env | xargs) docker compose kill web",
+            "timeout $((60*5)) rg kill src",
+            'timeout "${T:-30}" rg kill src; timeout "$1" docker kill "$2"',
+            'sudo "$DOCKER" kill web; exec "$DOCKER" kill "$ID"',
+            "nohup $BIN serve --mode kill now &",
             'bash "$SCRIPT" --kill',
             "DOCKER=$(command -v docker); $DOCKER kill web",
             "KUBECTL=$(which kubectl); $KUBECTL exec pod -- kill 1",

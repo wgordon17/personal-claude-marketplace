@@ -25,7 +25,7 @@ ASK_RULE = "kill-non-claude-process"
 BLOCK_RULE = "kill-target-unclear"
 
 SESSION_MARKER = b"CLAUDE_CODE_SESSION_ID="
-# The second lookbehind is for a written-out newline, as in printf 'x\\nkill 5'.
+# The second lookbehind is for a written-out newline, as in printf 'x\nkill 5'.
 KILL_WORD_RE = re.compile(r"(?:(?<!\w)|(?<=\\n))(?:g?p|g)?kill(?:all)?(?!\w)")
 
 _MAX_TARGETS = 50
@@ -171,6 +171,8 @@ _INTERESTING = (
 )
 
 _NAME_RE = re.compile(r"[A-Za-z_]\w*")
+# What can stand between a wrapper such as `timeout` and the command that it runs.
+_WRAPPER_WORD_RE = re.compile(rf"{_UNKNOWN}|-.*|\d[\d.]*[smhd]?|[A-Za-z_]\w*=.*", re.DOTALL)
 _FISH_SET_OPTION_RE = re.compile(
     r"-[lgxUfau]+|--(?:local|global|export|universal|function|append|prepend|unexport)"
 )
@@ -374,7 +376,7 @@ class _Reader:
     def commands(self, closer: str) -> None:
         """Read commands up to and including `closer` (")" or nothing).
 
-        `cmd` is the simple command being read, `stage_start` the start of its pipeline,
+        `cmd` is the simple command being read, `pipeline_start` the start of its pipeline,
         and `blocks` holds the pipelines around it: in `x | { a; b; }`, the one of `x`.
         """
         s, n = self.s, self.n
@@ -382,8 +384,8 @@ class _Reader:
         if self.depth > _MAX_DEPTH:
             raise _TooComplexError
         cmd = _Command()
-        stage_start = self.i  # where the current pipeline starts
-        stage_docs: list[_Heredoc] = []
+        pipeline_start = self.i
+        pipeline_docs: list[_Heredoc] = []
         blocks: list[tuple[int, list[_Heredoc]]] = []  # pipeline starts outside { …, do … etc.
         after_pipe = False
         previous_stage = ""
@@ -391,15 +393,15 @@ class _Reader:
         in_pattern = False
 
         def finish(end: int, *, piped: bool = False) -> None:
-            nonlocal cmd, stage_start, after_pipe, previous_stage
+            nonlocal cmd, pipeline_start, after_pipe, previous_stage
             if cmd.start >= 0 or cmd.assigns:
                 if cmd.start >= 0:
                     cmd.text = s[cmd.start : end].strip()
-                k = bisect.bisect_left(self.kill_words, stage_start)
+                k = bisect.bisect_left(self.kill_words, pipeline_start)
                 cmd.upstream_kill = k < len(self.kill_words) and self.kill_words[k] < cmd.start
-                cmd.upstream_docs = list(stage_docs)
+                cmd.upstream_docs = list(pipeline_docs)
                 cmd.fed_own_jobs = _OWN_JOBS_RE.fullmatch(previous_stage) is not None
-                stage_docs.extend(cmd.heredocs)
+                pipeline_docs.extend(cmd.heredocs)
                 if self.pending:
                     self.deferred.append(cmd)
                 else:
@@ -408,16 +410,16 @@ class _Reader:
             cmd = _Command()
             after_pipe = piped
             if not piped:
-                stage_start = self.i
-                stage_docs.clear()
+                pipeline_start = self.i
+                pipeline_docs.clear()
 
         def open_block() -> None:
-            blocks.append((stage_start, list(stage_docs)))
+            blocks.append((pipeline_start, list(pipeline_docs)))
 
         def close_block() -> None:
-            nonlocal stage_start
+            nonlocal pipeline_start
             if blocks:
-                stage_start, stage_docs[:] = blocks.pop()
+                pipeline_start, pipeline_docs[:] = blocks.pop()
 
         while self.i < n:
             c = s[self.i]
@@ -438,7 +440,7 @@ class _Reader:
                     continue
                 depth_before = case_depth
                 in_pattern, case_depth = self.case_pattern(case_depth)
-                stage_start = self.i
+                pipeline_start = self.i
                 if case_depth < depth_before:
                     close_block()
                 continue
@@ -1108,7 +1110,7 @@ class _Reader:
         if total > _MAX_VALUES:
             options = [v if len(v) == 1 else [_UNKNOWN] for v in options]
         else:
-            self.scan.spend(total)
+            self.scan.spend(total + total * len(words) // 10)
         lists = []
         for combination in itertools.product(*options):
             argv: list[str] = []
@@ -1141,8 +1143,7 @@ class _Reader:
                 if after_options[:1] == [_UNKNOWN] and not (
                     argv and _tool(argv[0]) in _INTERESTING
                 ):
-                    # `timeout $OPTIONS 5 kill 1`: can't tell where the command starts.
-                    argv = list(itertools.dropwhile(lambda a: _tool(a) not in _KILL_TOOLS, args))
+                    argv = _after_unknown_words(name, after_options)
                 continue
             if name == "xargs":
                 argv = _unwrap_xargs(args, _OWN if cmd.fed_own_jobs else _UNKNOWN)
@@ -1237,7 +1238,7 @@ class _Reader:
         self.scan.lose_track()
         if args[:1] == ["/dev/stdin"]:
             self.nested_docs(cmd)
-        elif args[:1] == [_UNKNOWN] and KILL_WORD_RE.search(cmd.text):
+        elif "<(" in cmd.text and KILL_WORD_RE.search(cmd.text):
             self.unclear(cmd)
 
     def parallel(self, args: list[str], cmd: _Command) -> None:
@@ -1410,6 +1411,19 @@ def _unwrap(name: str, args: list[str]) -> list[str]:
     if name == "flock" and args[:1] in (["-c"], ["--command"]):
         args = ["sh", "-c", *args[1:]]
     return args
+
+
+def _after_unknown_words(wrapper: str, args: list[str]) -> list[str]:
+    """The command in `timeout $OPTIONS 5 kill 1`, where the words before it aren't known."""
+    argv = list(itertools.dropwhile(_WRAPPER_WORD_RE.fullmatch, args))
+    # After other wrappers the unknown word is rather a program: `sudo "$DOCKER" kill web`.
+    if (
+        wrapper not in ("env", "flock", "nice", "timeout")
+        and argv[:1] == ["kill"]
+        and not any(map(str.isdigit, argv))
+    ):
+        return []
+    return argv
 
 
 def _unwrap_xargs(args: list[str], given: str) -> list[str]:
@@ -1787,14 +1801,14 @@ def list_processes() -> dict[int, Process]:
 
 
 # Started once and then used by every session, whichever one happened to start them.
-_SHARED_HELPERS = re.compile(
+_SHARED_HELPERS_RE = re.compile(
     r"(?:gpg-agent|dirmngr|keyboxd|scdaemon|ssh-agent|tmux|screen|zellij|adb|dockerd|containerd"
     r"|com\.docker|docker desktop|colima|limactl|watchman|gradle"
     r"|podman|gvproxy|vfkit|bazel|buck2d|pm2|sccache|ollama|orbstack|itermserver|ssh:)(?![a-z])",
     re.IGNORECASE,
 )
-_CLAUDE_OR_T3 = re.compile(r"(?:claude|t3)(?![a-z0-9])|t3code", re.IGNORECASE)
-_CLAUDE_T3_OR_SHARED_PATH = re.compile(
+_CLAUDE_OR_T3_RE = re.compile(r"(?:claude|t3)(?![a-z0-9])|t3code", re.IGNORECASE)
+_CLAUDE_T3_OR_SHARED_PATH_RE = re.compile(
     r"/claude/versions/|/\.t3/runtime/|(?:^|/)Applications/.*\.app/Contents/MacOS/|@anthropic-ai/claude"
     r"|/nx/src/daemon/"
 )
@@ -1866,8 +1880,8 @@ class Session:
             script = next((a for a in info.argv[1:] if not a.startswith("-")), "")
             paths.append(script)
             names.add(_basename(script))
-        return any(_CLAUDE_T3_OR_SHARED_PATH.search(p) for p in paths) or any(
-            _CLAUDE_OR_T3.match(n) or _SHARED_HELPERS.match(n) for n in names
+        return any(_CLAUDE_T3_OR_SHARED_PATH_RE.search(p) for p in paths) or any(
+            _CLAUDE_OR_T3_RE.match(n) or _SHARED_HELPERS_RE.match(n) for n in names
         )
 
     def owns(self, pid: int) -> bool:
