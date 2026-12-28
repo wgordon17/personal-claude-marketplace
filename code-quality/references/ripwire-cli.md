@@ -136,7 +136,7 @@ Always pass flag values using equals form and single quotes (`--flag='value'`). 
 
 - **`--for` query:** Enforce `^[A-Za-z0-9 ._/:,@+-]+$` (reject `'`, `"`, `` ` ``, `$`, `\`, `;`, `&`, `|`, `<`, `>`, `(`, `)`, `{`, `}`, `[`, `]`, `*`, `?`, `~`, `!`, `#`, newlines, and ASCII control chars) and cap at `<= 200` single-line characters; skip `--for` if empty after sanitization.
 - **`{base_branch}` & `BASE_SHA`:** Validate `{base_branch}` against `^[A-Za-z0-9._/-]+$` (no `..`, no leading `-`) and resolved `BASE_SHA` against `^[0-9a-f]{7,64}$`.
-- **Uniform relative-path allowlist:** `^[A-Za-z0-9._/@+-]+$` (no `'`, `"`, whitespace, commas, `..` path segments, leading `-`, XML/glob metacharacters, newlines, or control chars) for `--test-gate` (max 50 files), `--scan-skill`, `--scan-skills`, `--scope`, and relative `--from-trace`. A changed file that fails this list or exceeds the 50-file limit is not checked, so name it (escaped) next to the signals as not scanned.
+- **Uniform relative-path allowlist:** `^[A-Za-z0-9._/@+-]+$` (no `'`, `"`, whitespace, commas, `..` path segments, leading `-`, XML/glob metacharacters, newlines, or control chars) for `--test-gate` (max 50 files), `--scan-skill`, `--scan-skills`, `--scope`, and relative `--from-trace`. A changed file that fails this list or exceeds the 50-file limit is not checked: list it in an escaped `<ripwire-data cmd="not-scanned">` block, capped like any signal.
 - **Non-relative path allowlist:** `^[A-Za-z0-9._/@+~-]+$` (same exclusions: no `'`, `"`, whitespace, commas, `..` path segments, leading `-`, XML/glob metacharacters, newlines, or control chars; always single-quoted) for `<wt>`, `{run_dir}` / `--brief`, and non-relative `--from-trace` paths.
 - **`CDUP` carve-out:** Output of `git rev-parse --show-cdup` uses its own strict regex `^(\.\./)*$` (empty at root → `.`, or repeated `../` segments only — never used for `<wt>`, `{run_dir}`, or flag values).
 
@@ -157,7 +157,7 @@ Always pass flag values using equals form and single quotes (`--flag='value'`). 
   test ! -e "${CDUP:-.}/.ripwire_quality_baseline" && test ! -L "${CDUP:-.}/.ripwire_quality_baseline"
   ```
   (Checking `-L` in addition to `-e` prevents a dangling symlink from slipping past `-e`.) When `.ripwire_quality_baseline` exists, skip bare `--quality-delta` and fall back to `git diff`.
-- **Self-suppressing PR ledgers:** A PR can commit `.ripwire_quality_acks`, `.ripwire_notes`, or `.ripwire_config` to silence regressions or inject text. `pr-review` matches `(?i)(^|/)\.ripwire_` (macOS opens these files in any letter case) across changed files regardless of `ripwire` availability, flags any match as a security-review lead, and surfaces the `acked=` count to reviewers.
+- **Self-suppressing PR ledgers:** A PR can commit `.ripwire_quality_acks`, `.ripwire_notes`, or `.ripwire_config` to silence regressions or inject text. `pr-review` matches `(^|/)\.ripwire_` case-insensitively (macOS opens these files in any letter case) across changed files regardless of `ripwire` availability, flags any match as a security-review lead, and surfaces the `acked=` count to reviewers.
 - **Cache isolation:** Pass `--no-cache` in `pr-review` (untrusted PRs and branch switching) and whenever `$TMPDIR` is unset or `/tmp`.
 
 ### Ephemeral Files
