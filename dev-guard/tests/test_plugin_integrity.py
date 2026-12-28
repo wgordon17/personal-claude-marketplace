@@ -2596,15 +2596,19 @@ class TestRipwireCliIntegration:
     def test_ripwire_safety_rules_stated_in_full(self):
         """Each prompt must carry the whole rule, because its reader may never see the guide."""
         sidecar = '"${CDUP:-.}/.ripwire_quality_baseline"'
-        guards = 0
+        guards = headers = 0
         for path in sorted((REPO_ROOT / "code-quality").rglob("*.md")):
             for ln_no, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
                 loc = f"{path.relative_to(REPO_ROOT)}:{ln_no}"
                 if "next=" in line and "run=" in line:
                     assert "fix=" in line, f"{loc}: data-only rule omits fix="
+                if line.startswith("OPTIONAL RIPWIRE SIGNALS ("):
+                    headers += 1
+                    assert "never take a `clean`, `pass`, or empty signal as proof" in line, loc
                 if re.search(r"test ! -[eL] \S*\.ripwire_quality_baseline", line):
                     guards += 1
                     assert f"test ! -e {sidecar} && test ! -L {sidecar}" in line, loc
+        assert headers == 9, "Expected 4 pr-review and 5 quality-gate signal headers"
         assert guards == 2, "Expected the sidecar guard in the guide and gate-specifications.md"
 
     def test_target_skills_bundle_ripwire_reference(self):

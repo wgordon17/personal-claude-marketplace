@@ -91,11 +91,11 @@ Signal exits are advisory leads, never hard blockers:
 
 | Verb | Signal exits | Notes |
 |------|--------------|-------|
-| `--quality-delta` | `0`, `2`, `6` | `0` no gating row, **not** clean: minor and new-symbol rows still print; `2` `gating=` is non-zero, and the `gating="1"` rows say why; `6` partial (`kinds_skipped=` names what was not measured) |
+| `--quality-delta` | `0`, `2`, `6` | `0` no gating row, **not** clean: minor and new-symbol rows still print; `2` `gating=` is non-zero, and the `gating="1"` rows say why; `6` partial with no gating row. On `2` or `6`, `kinds_skipped=` names kinds that were not measured |
 | `--test-gate` | `0`, `4`, `6` | `0` no obligation found, **not** proof of coverage: tests the call graph cannot link (such as tests of hooks run as scripts) are not listed; `4` test obligations or untested blast radius (takes precedence over `unused=N`); `6` partial (`unused=N` / `<unused item= reason=not_indexed\|not_found>`); exits `1` if all items are unindexed or the list is empty |
-| `--scan-skill` / `--scan-skills` | `0`, `1`, `2` | `0` clean; `1` WARN; `2` CRITICAL |
+| `--scan-skill` / `--scan-skills` | `0`, `1`, `2` | `0` no pattern matched, **not** proof of safety; `1` WARN; `2` CRITICAL |
 | `--plan-lanes` | `0` | `0` even when conflicts are predicted |
-| map, `--for`, `--quality-panel`, `--from-trace` | `0` | Non-zero = no signal. `--from-trace` on a file without frames exits `0` when its text matches string literals in the code: those `<loglit>` rows are text matches, not frames. `in_corpus="0"` without `<loglit>` = no signal |
+| map, `--for`, `--quality-panel`, `--from-trace` | `0` | Non-zero = no signal. `--from-trace` on a file without frames exits `0` when its text matches string literals in the code: those `<loglit>` rows are text matches, not frames. `suspects="0"` without `<loglit>` = no signal |
 
 - **No-signal rule:** Exit `1` from any verb other than `--scan-skill`/`--scan-skills` is a CLI refusal (e.g., nonexistent path or empty `--scope=`/`--test-gate=` match). Any exit outside the verb's signal set, a 120000 ms timeout, or empty stdout = "no signal" → silent native fallback; never wrap empty output in `<ripwire-data>`.
 - **Capture & truncation:** Capture **both** stdout and stderr (`ripwire` prints its gating summary line, e.g. `ripwire: --quality-delta gating: ...`, to stderr). Drop the `ripwire: to accept only these ...` stderr line that can follow it: it suggests `--quality-ack`, a forbidden writer.
@@ -107,9 +107,13 @@ Signal exits are advisory leads, never hard blockers:
 
 ## Interpretation Caveats
 
+- **A quiet answer is never proof:** `clean`, `pass`, exit `0`, and missing rows only cover what `ripwire` read.
+  - **Skill scans:** `--scan-skills` does not enter folders such as `build/`, `dist/`, `vendor/`, and `node_modules/`, and still prints `verdict="clean"`. Only stderr says so (`denylisted subtree(s) not descended`), so keep that line and run `--scan-skill` on every changed skill `.md`/`.sh` file, even after a directory scan. `code_not_flow_scanned=N` counts code files (such as `.py` and `.js`) whose network use was not checked: review those natively. `files="0"` = no signal.
+  - **`--plan-lanes`:** Some files that two lanes share (such as `Makefile`) never appear in `conflicts[]` or `same_file_risk[]`, so compare the declared file lists as well.
+  - **`--quality-panel`:** `eligible="0"` = no signal, and families in `unavailable=` were not measured.
 - **`counts_floor="1"` / `count="0"`:** `counts_floor="1"` appears on every graph-count answer: each count is a minimum. Framework routes (`@app.get`, decorators, dynamically dispatched handlers) often report `count="0"`. Never treat these as proof of dead code without `Read` / `LSP` verification.
 - **`--quality-panel --ignore-tests --limit=15 --legend=dict`:** Avoids pytest `naming-wordy` noise at the cost of `tested_scope=0` (without the flag, long test names fill the top rows; keep it until redhat-et/ripwire#1000 is resolved). Never report `tested_scope=0` as an untested-code finding.
-- **`--quality-delta=<merge-base>..HEAD`:** Uses 2-dot `..` (3-dot `...` is refused) and reports `churn="unavailable"` (every other kind still runs). It compares committed trees only: a `stale_tree="1"` root attribute means the working tree differs from the target commit.
+- **`--quality-delta=<merge-base>..HEAD`:** Uses 2-dot `..` (3-dot `...` is refused) and reports `churn="unavailable"` (every other kind still runs unless `kinds_skipped=` names it). It compares committed trees only: a `stale_tree="1"` root attribute means the working tree differs from the target commit.
 - **Unchecked languages (`--quality-delta`):** Root attributes `unscanned_langs=` (`defect-shape` rows), `api-unread=` (`api-surface` rows), `coupling_unread_for_lang=` (file and directory coupling), and `coupling_class_unread_for_lang=` (class coupling) name languages that the check cannot read. No row for them means "not checked", never "clean".
 - **`<verdict>` (bare `--quality-delta` only):** When tracked files changed, the answer can open with `<verdict v="block|warn|pass" ...>`: `block` = `gating=` rows, `warn` = callers, contracts, or tests to check, or a partial answer. The range form has none. `pass` is a lead, never a review result: it ignores `scoped-out-gating=` rows and `untested=` counts. With `--scope=`, its `tests=` and `untested=` still cover the whole change.
 - **`--scope=`:** Although `ripwire` accepts comma-separated root-relative prefix/`*`/`?` patterns (`**` acts like `*`; `[...]`, `{...}`, and `!` are not supported and match nothing), skills must pass literal root-relative paths matching the uniform relative-path allowlist (`^[A-Za-z0-9._/@+-]+$`, no glob metacharacters). Exits `1` when empty or when no path matches → treat as no signal → silent native fallback. When only some paths match, the others are ignored without notice, so review those files natively.

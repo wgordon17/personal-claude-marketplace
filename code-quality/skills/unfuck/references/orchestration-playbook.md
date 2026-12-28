@@ -142,7 +142,7 @@ This creates:
 ripwire '<target_dir>' --quality-panel --ignore-tests --limit=15 --legend=dict
 ```
 
-On exit `0` with non-empty stdout, save the output via native `Write` to `{run_dir}/discovery/ripwire-panel.txt` (auto-cleaned in Phase 4 alongside `{run_dir}/discovery/`). On non-zero exit, timeout, or empty stdout, skip silently without adding a `<ripwire-data>` block. Note: `--ignore-tests` avoids pytest `naming-wordy` noise at the cost of `tested_scope=0`.
+On exit `0` with non-empty stdout, save the output via native `Write` to `{run_dir}/discovery/ripwire-panel.txt` (auto-cleaned in Phase 4 alongside `{run_dir}/discovery/`). On non-zero exit, timeout, empty stdout, or `eligible="0"`, skip silently without adding a `<ripwire-data>` block. Note: `--ignore-tests` avoids pytest `naming-wordy` noise at the cost of `tested_scope=0`.
 
 Build a context string that will be prepended to every discovery agent prompt. The context bundle contains:
 
