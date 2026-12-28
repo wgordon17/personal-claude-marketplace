@@ -2612,7 +2612,8 @@ class TestRipwireCliIntegration:
             for ln_no, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
                 loc = f"{path.relative_to(REPO_ROOT)}:{ln_no}"
                 if "next=" in line and "run=" in line:
-                    assert "fix=" in line, f"{loc}: data-only rule omits fix="
+                    # Commands also appear under other names, so a list of names is not enough.
+                    assert re.search(r"\b(any|all) attribute values?\b", line, re.I), loc
                 if line.startswith("OPTIONAL RIPWIRE SIGNALS ("):
                     headers += 1
                     assert "never take a `clean`, `pass`, or empty signal as proof" in line, loc
