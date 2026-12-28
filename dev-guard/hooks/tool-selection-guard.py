@@ -4068,7 +4068,8 @@ def _check_kills(command: str) -> set[str]:
             command,
             _session_id if isinstance(_session_id, str) else None,
             skip=lambda text: any(
-                rule.pattern.search(text) and not (rule.exception and rule.exception.search(text))
+                rule.pattern.search(strip_subshells(text))
+                and not (rule.exception and rule.exception.search(text))
                 for rule in rules
             ),
         )

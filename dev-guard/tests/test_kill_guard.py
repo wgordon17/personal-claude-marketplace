@@ -284,6 +284,11 @@ class TestOwnershipRules:
         assert not s.owns(601)
         assert self.session(kg, rows).owns(600)
 
+    def test_an_ordinary_node_is_not_claude(self, kg):
+        rows = {self.CLAUDE: (self.T3, 400, "node")}
+        s = self.session(kg, rows, infos={self.CLAUDE: ("/opt/x", ("node", "/x/server.js"))})
+        assert s.claude_pid is None
+
     def test_describes_targets(self, kg):
         s = self.session(kg, {})
         assert "calling shell's group" in s.describe(0)
@@ -433,6 +438,16 @@ class TestReadingCommands:
             ("sudo --user root --group=wheel kill 5", [5]),
             ("sudo -uroot kill 5", [5]),
             ("sudo X=1 kill 5", [5]),
+            ('declare -A p=([web]=5 [api]=6); kill "${p[@]}"', [5, 6]),
+            ('p=([$i]=5 ["$s"]=6); kill ${p[@]}', [5, 6]),
+            ("i=0; p[$i]=5; kill ${p[$i]}", [5]),
+            ('p["$s"]=5; p[${s}]=6; p[$((n+1))]=7; kill "${p[a]}"', [5, 6, 7]),
+            ("p[${#p[@]}]=5; kill ${p[@]}", [5]),
+            ("a=(5 6); kill $a[1]", [5, 6]),
+            ('kill "5"; echo "\\\\"; kill 6', [5, 6]),
+            ("function f() { kill 5; }", [5]),
+            ('x=${y:-`true`}; x=${y:-\\}}; x=${y:-"}"}; kill 5', [5]),
+            ("echo $(( (1 + 2) * 3 )); kill 5", [5]),
             ("kill 12345>/dev/null", [12345]),
             ("kill -9 12345 12346>/dev/null 2>&1 || true", [12345, 12346]),
             ("kill 12345>>log; kill 12346>&2; kill 12347<&-", [12345, 12346, 12347]),
@@ -490,6 +505,11 @@ class TestReadingCommands:
             "kill ٥",
             "kill 5*",
             "pkill -Zf foo",
+            "killall -k foo",
+            "P=5; echo ${P:=6}; Q=${R:=7}; kill $R",
+            'kill "\\$P"',
+            "source <(echo kill 5)",
+            "a=(1); kill $a[$(echo 1)]",
             'NAME=web; . ./.env; pkill -f "$NAME"',
             "NAME=web; source .env && pkill $NAME",
             "NAME=web; export $(cat .env); pkill $NAME",
@@ -538,6 +558,8 @@ class TestReadingCommands:
             ('pkill -f "$HOME/x"', ("-f", os.path.expanduser("~/x"))),
             ("pkill -f '~/x'", ("-f", "~/x")),
             ("gpkill foo", ("foo",)),
+            ("pkill -RTMIN+8 waybar", ("waybar",)),
+            ("pkill --signal=HUP --older 5 foo", ("foo",)),
             ("pkill -SIGTERM -P 5", ("-P", "5")),
             ("pkill -- -x", ("--", "-x")),
             ("pkill --signal HUP --full x", ("--full", "x")),
@@ -644,6 +666,28 @@ class TestReadingCommands:
         for shell in kg._SHELLS:
             (call,) = kg.find_kills(f"{shell} -c 'kill 5'")
             assert call.pids == [5], shell
+
+    @pytest.mark.parametrize(
+        "command, patterns",
+        [
+            ('declare -A p=([a]=x [b]=y); for s in a b; do pkill -f "${p[$s]}"; done', "xy"),
+            ('names=([0]=x); killall "${names[0]}"', "x"),
+            ('for s in a; do p[$s]=x; done; pkill -f "${p[a]}"', "x"),
+            ('names=(x y); pkill -f "$names[1]"', "xy"),
+            ("F=/opt/bin/x; pkill -f $F:t", "x"),
+        ],
+    )
+    def test_keys_and_subscripts_are_not_part_of_the_pattern(self, kg, command, patterns):
+        found = {s[-1] for c in kg.find_kills(command) for s in c.searches}
+        assert set(patterns) <= found
+
+    def test_killall_options(self, kg, monkeypatch):
+        monkeypatch.setattr(kg.sys, "platform", "linux")
+        for command in ("killall -- foo", "killall --signal=TERM foo", "killall -o 5m foo"):
+            (call,) = kg.find_kills(command)
+            assert call.searches == [("-x", "--", "foo")], command
+        (call,) = kg.find_kills("killall -c foo")
+        assert call.searches == [("-x", "--", "foo")]
 
     def test_killall_ignoring_case(self, kg):
         for option in ("-I", "--ignore-case"):
@@ -802,8 +846,8 @@ class TestKnownTargetsAsk:
 
     def test_target_limit(self, kg):
         everything = type("Mine", (), {"owns": lambda _, pid: True})()
-        for count, asks in ((50, False), (51, True)):
-            call = kg.KillCall("kill", pids=list(range(2, 2 + count)))
+        for count, groups, asks in ((50, 0, False), (51, 0, True), (49, 2, True)):
+            call = kg.KillCall("kill", list(range(2, 2 + count)), list(range(2, 2 + groups)))
             reason = kg._ask_reason(call, everything, lambda _: [])
             assert (reason is not None and "too many" in reason) is asks
 
@@ -945,6 +989,10 @@ class TestMustNotTouch:
             "kill $(jobs -p)",
             'a & pids+=($!); b & pids+=($!); for i in "${!pids[@]}"; do kill "${pids[$i]}"; done',
             'declare -A P; a & P[web]=$!; for k in "${!P[@]}"; do kill "${P[$k]}"; done',
+            "for s in api web; do sleep 5 & pids[$s]=$!; done; trap 'kill \"${pids[@]}\"' EXIT",
+            'i=0; sleep 5 & pids[$i]=$!; kill "${pids[@]}"',
+            "sleep 5 & a=($!); kill $a[1]; kill ${!}; kill ${$}",
+            "killall --help; pkill --version",
             "fish -c 'sleep 5 &; kill $last_pid; kill $fish_pid'",
             "kill $(jobs -rp)",
             "kill $(jobs -r -p)",
@@ -1037,6 +1085,12 @@ class TestRulesAndTrust:
         ):
             assert verdict(command)[0] == "silent", command
 
+    @pytest.mark.parametrize("pattern", [r"\bpgrep\b", r"\blsof\s"])
+    def test_rule_for_a_substitution_does_not_cover_the_kill(self, verdict, pattern):
+        rules = [{"name": "look-up", "pattern": pattern, "action": "allow", "message": "ok"}]
+        for command in ("kill $(pgrep -f x)", "kill $(lsof -ti :3000)", "kill 1 `pgrep x`"):
+            assert verdict(command, rules=rules)[0] == "block", command
+
     def test_trust_with_a_match(self, verdict, tmp_path):
         subprocess.run(
             [sys.executable, str(SCRIPT), "--trust", "add", ASK_RULE, "--match", GONE]
@@ -1109,6 +1163,8 @@ class TestCost:
         env = os.environ | {
             "GUARD_DB_PATH": str(tmp_path / "g.db"),
             "DEV_GUARD_CONFIG": str(tmp_path / "none.json"),
+            "COMMAND_GUARD_EXTRA_RULES": str(tmp_path / "none.json"),
+            "URL_GUARD_EXTRA_RULES": str(tmp_path / "none.json"),
             "RTK_DISABLED": "1",
         }
 

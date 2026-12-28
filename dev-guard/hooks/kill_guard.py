@@ -70,6 +70,7 @@ class _Part(NamedTuple):
     kind: str
     value: str = ""
     quoted: bool = False
+    tail: str = ""  # `[1]` or `:t` after `$NAME`, which zsh reads as part of it
 
 
 _EMPTY_QUOTES = _Part("text", "", quoted=True)
@@ -166,7 +167,11 @@ _INTERESTING = (
 )
 
 _NAME_RE = re.compile(r"[A-Za-z_]\w*")
-_ASSIGN_RE = re.compile(r"([A-Za-z_]\w*)(?:\[[^\]]*\])?(\+?)=")
+_KEY = r"\[(?:[^\[\]]|\[[^\]]*\])*\]"
+_ASSIGN_RE = re.compile(rf"([A-Za-z_]\w*)(?:{_KEY})?(\+?)=")
+_ELEMENT_RE = re.compile(rf"{_KEY}\+?=")  # in NAME=([key]=value)
+_KEY_END_RE = re.compile(r"\]\+?=")
+_TAIL_RE = re.compile(r"\[[^\]\s\"'`()\\]*\]|:[a-zA-Z](?!\w)")
 _PLAIN_RE = re.compile(r"[^\s;&|()<>\\'\"$`]+")
 _DQ_PLAIN_RE = re.compile(r"[^\\\"$`]+")
 _BRACE_VAR_RE = re.compile(
@@ -581,6 +586,8 @@ class _Reader:
         self.i += 1
         elements: list[str] = []
         for word in self.words_until(")"):
+            if _ELEMENT_RE.match(word.raw):
+                word = _Word(tuple(_after_key(word.parts)), word.raw)
             if [(p.kind, p.value) for p in word.parts if p != _EMPTY_QUOTES] == [("array", name)]:
                 append = True  # NAME=("${NAME[@]}" more)
                 continue
@@ -772,8 +779,9 @@ class _Reader:
             return [_Part("unknown")]
         name = _NAME_RE.match(s, i + 1)
         if name:
-            self.i = name.end()
-            return [_Part("var", name[0], quoted)]
+            tail = _TAIL_RE.match(s, name.end())
+            self.i = tail.end() if tail else name.end()
+            return [_Part("var", name[0], quoted, tail[0] if tail else "")]
         if follow == "!":
             self.i = i + 2
             return [_Part("background")]
@@ -882,9 +890,10 @@ class _Reader:
             elif part.kind == "var":
                 # zsh gives a list for `$NAME`, bash only its first element.
                 options = self.scan.lookup(part.value)
-                options += (
-                    self.scan.lookup(part.value, " ") if self.scan.has_list(part.value) else []
-                )
+                if part.tail:
+                    options = [o for v in options for o in _with_tail(v, part.tail)]
+                elif self.scan.has_list(part.value):
+                    options += self.scan.lookup(part.value, " ")
                 if split and not part.quoted:
                     options = [re.sub(r"\s+", _SPLIT, v) for v in options]
             elif part.kind == "own" or (
@@ -916,8 +925,11 @@ class _Reader:
         assert m is not None
         name, append = m[1], bool(m[2])
         self.note_kill_text(name, word)
-        first = word.parts[0]
-        parts = [first._replace(value=first.value[m.end() :]), *word.parts[1:]]
+        if word.raw[len(name)] == "[":
+            parts = _after_key(word.parts)
+        else:
+            first = word.parts[0]
+            parts = [first._replace(value=first.value[m.end() :]), *word.parts[1:]]
         parts = _expand_tilde([p for p in parts if p.kind != "text" or p.value])
         # `P="$P 5"` and `P+=" 5"` add a word to a list. The other words are recorded by
         # their own assignments, so only the new one counts here.
@@ -928,7 +940,8 @@ class _Reader:
             after = k + 1 == len(parts) or (
                 parts[k + 1].kind == "text" and parts[k + 1].value[:1].isspace()
             )
-            parts[k] = _Part("text", "") if before and after else _Part("unknown")
+            is_list = before and after and not part.tail
+            parts[k] = _Part("text", "") if is_list else _Part("unknown")
         if append and parts and not (parts[0].kind == "text" and parts[0].value[:1].isspace()):
             parts = [_Part("unknown")]
         self.scan.assign(name, self.joined(_Word(tuple(parts), word.raw)))
@@ -1161,6 +1174,28 @@ def _awk_runs_kill(program: str) -> bool:
     )
 
 
+def _after_key(parts: Iterable[_Part]) -> list[_Part]:
+    """What follows the `[key]=` of an element."""
+    rest = list(parts)
+    for k, part in enumerate(rest):
+        end = _KEY_END_RE.search(part.value) if part.kind == "text" and not part.quoted else None
+        if end:
+            return [part._replace(value=part.value[end.end() :]), *rest[k + 1 :]]
+    return [_Part("unknown")]
+
+
+def _with_tail(value: str, tail: str) -> list[str]:
+    """What `$NAME[1]` or `$NAME:t` can stand for, in zsh and in bash."""
+    in_zsh = _UNKNOWN
+    if tail[0] == "[":
+        in_zsh = value
+    elif tail == ":t":
+        in_zsh = _basename(value)
+    if value == _OWN or value.isdigit():
+        return [in_zsh]  # with the tail as text, as in bash, it is no PID anyway
+    return [in_zsh, value + (_UNKNOWN if "$" in tail else tail)]
+
+
 def _expand_braces(parts: list[_Part]) -> list[_Part]:
     """Expand an unquoted `{a,b}`; anything more complicated counts as unknown."""
     flat = "".join(p.value if p.kind == "text" and not p.quoted else "x" for p in parts)
@@ -1251,7 +1286,12 @@ _SIGNAL_NAMES = frozenset(s.name.removeprefix("SIG") for s in signal.Signals)
 
 
 def _is_signal(text: str) -> bool:
-    return text.isdigit() or text.upper().removeprefix("SIG") in _SIGNAL_NAMES
+    name = text.upper().removeprefix("SIG")
+    return (
+        text.isdigit()
+        or name in _SIGNAL_NAMES
+        or re.fullmatch(r"RTM(?:IN|AX)(?:[-+]\d+)?", name) is not None
+    )
 
 
 def _parse_kill(args: list[str], call: KillCall) -> None:
