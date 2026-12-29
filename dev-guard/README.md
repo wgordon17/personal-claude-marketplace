@@ -1,6 +1,6 @@
 # Dev Guard Plugin
 
-Development environment policy enforcement: tool selection guard, commit validation, URL fetch guard, trust management, oc/kubectl introspection, subagent completion verification, decision persistence, anti-deferral enforcement, shared behavioral feedback, path hallucination guard, narrative comment guard, token efficiency guidance, destructive command guard.
+Development environment policy enforcement: tool selection guard, commit validation, URL fetch guard, trust management, oc/kubectl introspection, subagent completion verification, decision persistence, anti-deferral enforcement, shared behavioral feedback, path hallucination guard, narrative comment guard, token efficiency guidance, destructive command guard, session scratch and Docker attribution.
 
 ## Commands (2)
 
@@ -437,6 +437,9 @@ Deterministic, fail-closed PreToolUse guard (`hooks/destructive_guard.py`, wired
 | `docker-bulk-prune` | `docker image prune -a/--all`, `docker container prune`, `docker builder`/`buildx prune -a/--all`, `docker network prune` |
 | `docker-compose-volumes` | `docker compose down`/`rm` and `docker-compose down`/`rm` with `-v`/`--volumes` |
 | `docker-nonliteral-rm` | `docker rm`/`rmi`/`container rm`/`image rm` with subshells (`$(...)`, `` `...` ``), variables (`$...`), globs (`*`, `?`, `[...]`), or via `xargs`/`find -exec`/`parallel` |
+| `docker-object-destructive` | Unverified `docker rm`/`rmi`/`container rm`/`image rm` (including literal IDs in compounds, wrappers, `GUARD_BYPASS=1`, or objects not owned by this session) |
+| `docker-daemon-override` | Inline `DOCKER_HOST`/`DOCKER_CONTEXT`/`DOCKER_CONFIG` or `-H`/`--host`/`-c`/`--context`/`--config` on attributed Docker create commands (enforced by `docker_attribution.py`; delete overrides emit `docker-object-destructive` / `docker-volume-destructive`) |
+| `docker-session-label-spoof` | Caller-supplied `dev-guard.session` labels (`--label`/`-l`) or `--label-file` on Docker create/build commands |
 | `docker-socket-mutate` | Mutating `curl` (`-X POST`/`DELETE`/`PUT`, `-d`/`--data`, etc.) or raw `socat`/`nc` against `docker.sock` |
 | `alt-runtime-destructive` | `podman system prune`, `podman volume rm`/`prune`, `colima delete`, `orbctl delete`, `tart delete` |
 | `simctl-delete` | `xcrun simctl delete`/`erase` and `simctl delete`/`erase` |
@@ -454,6 +457,25 @@ Deterministic, fail-closed PreToolUse guard (`hooks/destructive_guard.py`, wired
 **Same-UID residual risk:** Because agents run under the same macOS UID as the user, an arbitrary interpreter invocation (for example `uv run python3 -c "..."`) outside guarded tools cannot be 100% prevented by command-line matching alone. `destructive_guard.py` closes accidental and tool-level bulk wipes and direct state tampering; `safe-clean`'s file-permission checks and fail-closed proofs bound blast radius.
 
 **Note on `CC_SAFETY_NET_WORKTREE=1` and `git-branchless`:** `cc-safety-net` v2.12.7 (`dist/bin/core.js:2208-2210`) treats any `[include] path = ...` entry in `.git/config` — including the include added by `git-branchless` — as `recursiveSubmodules: true`, which disables worktree relaxation repo-wide. `dev-guard` does not work around or weaken `cc-safety-net`; raw `rm -rf` outside CWD stays fail-closed.
+
+## Session Scratch Guard
+
+PreToolUse & SessionEnd ownership guard (`hooks/scratch_guard.py`, wired into `tool-selection-guard.py` before RTK rewrite) for the `safe-scratch` CLI (`safe-clean` plugin):
+
+- **Strict single-command parsing:** rejects shell metacharacters (`&`, `&&`, `||`, `;`, `|`, `$(`, `` ` ``, `\n`, `\r`, trailing `\`, `#`, `<(`, `>(`, `>`, `<`, `--`), inline `CLAUDE_CODE_SESSION_ID=`/`T3CODE_THREAD_ID=` overrides, wrappers, and caller-supplied `--cap-token`/`--session-id`/`--thread-id`/`--human`. Reconstructs canonically with `shlex.join(...)` and preserves all unchanged `tool_input` fields (`description`, `timeout`, `run_in_background`).
+- **Two-step agent workflow:** agents run standalone `safe-scratch create <label>` in one Bash call, read the printed `id` and `path`, and use the literal path in subsequent calls (never `DIR=$(safe-scratch create ...)`).
+- **Single-use capability tokens:** on `safe-scratch remove <id>` and `safe-scratch clean`, verifies ownership against `~/.local/share/safe-clean/scratch.db` (`PRAGMA user_version = 1`, `0700`/`0600`), upserts `sessions(ended_at=NULL)` (so `--resume` reactivates ownership), and mints a 30-second single-use 32-byte hex token in `capability_tokens`. `--cap-token` values are redacted before `dev-guard` audit logging.
+- **SessionEnd lifecycle:** `tool-selection-guard.py --session-end` marks `active` entries for the ending session as `session_ended` and stamps `sessions.ended_at` (best-effort; files are not deleted during SessionEnd, and resumed sessions keeping `session_id` retain `remove`/`clean` ownership).
+
+## Docker Session Attribution
+
+Label-based PreToolUse guard (`hooks/docker_attribution.py`, wired into `tool-selection-guard.py` after `scratch_guard` and before `destructive_guard` and RTK rewrite):
+
+- **Creation-time label splicing:** on direct single-command `docker run`, `docker create`, `docker build`, `docker buildx build`, `docker volume create`, `docker container run|create`, and `docker image build`, splices `--label dev-guard.session=<session_id>` immediately after the subcommand token (preserving original quoting and `$VAR` expansions like `-v "$PWD:/work"` and all unchanged `tool_input` fields) and upserts `sessions(ended_at=NULL)` in `scratch.db`. Child subagents share the parent `session_id`. Compound/piped creates without spoofing (e.g., `docker build . | tail -n 20`) pass through without label injection.
+- **Anti-spoofing & daemon safety:** hard-blocks caller-supplied `dev-guard.session` labels (`--label`/`-l`), `--label-file`, inline `DOCKER_HOST=`/`DOCKER_CONTEXT=`/`DOCKER_CONFIG=`, and `-H`/`--host`/`-c`/`--context`/`--config` on attributed Docker create and delete commands.
+- **Deletion-time verification:** sole allowlist gate for single-command literal `docker rm [-v]`, `docker container rm|remove`, `docker rmi`, `docker image rm|remove`, and `docker volume rm|remove` (compounds, wrappers, and `GUARD_BYPASS=1` stay hard-blocked by `destructive_guard.py`). Fails closed if `~/.config/safe-clean/policy.json` (`schema_version: 1`, `0700`/`0600`, non-empty `protected_docker_prefixes`) is missing/malformed, if any target matches protected prefixes/labels, if `docker inspect` (5s per-call / 10s total budget) fails or lacks an exact `dev-guard.session=<session_id>` match, if an image or volume is referenced by any running or stopped container (`docker ps -a`), or if `rm -v`/`-fv`/`--volumes=true` has an attached volume in `Mounts` that is unlabeled, protected, other-session, or referenced by another container. For container deletes, rewrites literal names/short IDs to verified immutable full `Id`s in `updatedInput` to prevent container-name swap TOCTOU (image tags are preserved so multi-tag untagging still works).
+- **Indirect-creator limits:** containers, images, and volumes created indirectly by (1) `make`/`pytest` scripts, (2) `kind` clusters, or (3) `docker compose` do not receive `dev-guard.session` labels from PreToolUse; throwaway cluster workflows (including through `heavy.py`) continue to work via their own CLIs (`kind delete cluster`, `docker compose down` without `-v`), and leftover cruft is cleaned via `safe-clean run --kind docker --dry-run`.
+- **Auto Mode `updatedInput` note:** creation-time label splicing returns `updatedInput` without `permissionDecision: "allow"` so `docker run`/`build` commands still pass through Claude Code's permission / Auto Mode classifier. Verify Auto Mode behavior manually after plugin reload.
 
 ## Trustable Rule Names
 
