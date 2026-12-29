@@ -13,6 +13,7 @@ thinlocalsnapshots arguments, unexpected exceptions in caller) fail closed.
 
 from __future__ import annotations
 
+import fnmatch
 import functools
 import os
 import re
@@ -220,6 +221,7 @@ _MUTATING_FS_CMDS: frozenset[str] = frozenset(
         "rmdir",
         "unlink",
         "shred",
+        "rsync",
     }
 )
 
@@ -322,6 +324,7 @@ def _is_protected_state_path(
     resolved_roots = roots if roots is not None else _protected_roots_for_home(h)
     expanded = os.path.normpath(_expand_candidate_path(cleaned, home=h, cwd=cwd))
     real = os.path.realpath(expanded)
+    has_glob = any(ch in cleaned for ch in "*?[")
     for root_exp, root_real in resolved_roots:
         for candidate in (expanded, real):
             cand_cmp = candidate.lower() if _CASE_INSENSITIVE_FS else candidate
@@ -329,7 +332,21 @@ def _is_protected_state_path(
                 root_cmp = root.lower() if _CASE_INSENSITIVE_FS else root
                 if cand_cmp == root_cmp or cand_cmp.startswith(root_cmp + os.sep):
                     return True
+                if has_glob and _glob_matches_protected_root(cand_cmp, root_cmp):
+                    return True
     return False
+
+
+def _glob_matches_protected_root(cand: str, root: str) -> bool:
+    """Return True if glob pattern `cand` can match `root` or a path inside `root`."""
+    if fnmatch.fnmatchcase(root, cand):
+        return True
+    root_parts = root.split(os.sep)
+    cand_parts = cand.split(os.sep)
+    return len(cand_parts) >= len(root_parts) and all(
+        fnmatch.fnmatchcase(rp, cp)
+        for rp, cp in zip(root_parts, cand_parts[: len(root_parts)], strict=True)
+    )
 
 
 def _takes_next_arg(tok: str, value_flags: frozenset[str]) -> bool:
@@ -581,7 +598,7 @@ def _parse_inner_clauses(
         if inner_clauses_seen is not None:
             inner_clauses_seen.append((clause, clause_cwd))
         try:
-            inner_tokens = shlex.split(clause, posix=True)
+            inner_tokens = shlex.split(clause, comments=True, posix=True)
         except ValueError:
             if _STATE_PATH_HINT_RE.search(clause):
                 raise _UnparseableInnerError("safe-clean-state-tamper", _TAMPER_MSG) from None
@@ -639,27 +656,124 @@ def _extract_exec_clauses(
     return results
 
 
+_SHELL_OPT_VALUE_FLAGS: frozenset[str] = frozenset(
+    {"-o", "+o", "-O", "+O", "--rcfile", "--init-file"}
+)
+_SU_VALUE_FLAGS: frozenset[str] = frozenset(
+    {"-s", "--shell", "-g", "--group", "-G", "--supp-group", "-w", "--whitelist-environment"}
+)
+
+
 def _extract_shell_c_payload(tokens: list[str], start_idx: int) -> str | None:
-    """Extract the command string after `-c` / `--command` for sh/bash/zsh/dash/ksh/fish."""
+    """Extract the command string for `-c` / `--command` on sh/bash/zsh/dash/ksh/fish/su.
+
+    In POSIX shells `-c` is a boolean flag and the command string is the first positional
+    operand after all options (including `--` or subsequent flags like `-e`).
+    """
     i = start_idx
     n = len(tokens)
+    saw_c = False
     while i < n:
         tok = tokens[i]
         if tok == "--":
-            return None
-        if not tok.startswith("-") or tok == "-":
-            return None
-        if tok in ("-c", "--command"):
-            return tokens[i + 1] if i + 1 < n else None
+            i += 1
+            break
+        if tok == "-":
+            # `su -` login flag; skip
+            i += 1
+            continue
+        if not tok.startswith("-") and not tok.startswith("+"):
+            break
         if tok.startswith("--command="):
             return tok.split("=", 1)[1]
-        if tok in ("-o", "+o", "-O", "+O"):
+        if tok in ("-c", "--command"):
+            saw_c = True
+            i += 1
+            continue
+        if "=" in tok:
+            i += 1
+            continue
+        if tok in _SHELL_OPT_VALUE_FLAGS or tok in _SU_VALUE_FLAGS:
             i += 2
             continue
-        if not tok.startswith("--") and "c" in tok[1:]:
-            return tokens[i + 1] if i + 1 < n else None
+        if tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:]:
+            saw_c = True
+            i += 1
+            continue
         i += 1
+    if saw_c and i < n:
+        return tokens[i]
     return None
+
+
+def _extract_herestring_payloads(command: str) -> list[str]:
+    """Extract unquoted `<<< <word>` here-string payloads from a shell command."""
+    payloads: list[str] = []
+    n = len(command)
+    i = 0
+    in_single = False
+    in_double = False
+    while i < n:
+        ch = command[i]
+        if in_single:
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "'":
+            in_single = True
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            i += 1
+            continue
+        if command.startswith("<<<", i):
+            i += 3
+            while i < n and command[i].isspace():
+                i += 1
+            buf: list[str] = []
+            while i < n and not command[i].isspace() and command[i] not in ";&|<>()":
+                c = command[i]
+                if c == "'":
+                    i += 1
+                    while i < n and command[i] != "'":
+                        buf.append(command[i])
+                        i += 1
+                    if i < n:
+                        i += 1
+                elif c == '"':
+                    i += 1
+                    while i < n and command[i] != '"':
+                        if command[i] == "\\" and i + 1 < n:
+                            i += 1
+                        buf.append(command[i])
+                        i += 1
+                    if i < n:
+                        i += 1
+                elif c == "\\" and i + 1 < n:
+                    i += 1
+                    buf.append(command[i])
+                    i += 1
+                else:
+                    buf.append(c)
+                    i += 1
+            if buf:
+                payloads.append("".join(buf))
+            continue
+        i += 1
+    return payloads
 
 
 def _extract_short_bundle_value(
@@ -941,12 +1055,14 @@ def _unwrap_tokens_impl(
             val_flags = WRAPPERS[base]
             flag_start = idx + 1
             idx = _skip_flags(tokens, flag_start, val_flags)
+            if base == "rtk" and idx < n and tokens[idx] == "proxy":
+                idx += 1
             if base == "sudo":
                 cur_cwd = _peel_sudo_chdir(tokens, flag_start, idx, cur_cwd, home=h)
             if base == "timeout" and idx < n and _DURATION_RE.match(tokens[idx]):
                 idx += 1
             continue
-        if base in _SHELL_BINS:
+        if base in _SHELL_BINS or base == "su":
             payload = _extract_shell_c_payload(tokens, idx + 1)
             if payload is not None:
                 return _parse_inner_clauses(
@@ -1011,6 +1127,16 @@ def _unwrap_tokens_impl(
                 sep_pos = tail.index(":::")
                 cmd_part = tail[:sep_pos]
                 if cmd_part:
+                    if len(cmd_part) == 1:
+                        return _parse_inner_clauses(
+                            cmd_part[0],
+                            via_indirect=True,
+                            depth=depth,
+                            env_vars_seen=env_vars_seen,
+                            cwd=cur_cwd,
+                            home=h,
+                            inner_clauses_seen=inner_clauses_seen,
+                        )
                     return [
                         (sub_toks, True, sub_cwd)
                         for sub_toks, _, sub_cwd in _unwrap_tokens_impl(
@@ -1038,6 +1164,16 @@ def _unwrap_tokens_impl(
                         )
                     )
                 return results
+            if len(tail) == 1:
+                return _parse_inner_clauses(
+                    tail[0],
+                    via_indirect=True,
+                    depth=depth,
+                    env_vars_seen=env_vars_seen,
+                    cwd=cur_cwd,
+                    home=h,
+                    inner_clauses_seen=inner_clauses_seen,
+                )
             return [
                 (sub_toks, True, sub_cwd)
                 for sub_toks, _, sub_cwd in _unwrap_tokens_impl(
@@ -1460,9 +1596,10 @@ def _match_safe_clean_target(tokens: list[str], idx: int) -> tuple[str, list[str
         if p_idx < n:
             target = _basename(tokens[p_idx])
             idx = p_idx
-    if target in ("safe-clean", "safe_clean.py"):
+    base_target = target.split("@", 1)[0]
+    if base_target in ("safe-clean", "safe_clean.py"):
         return ("safe-clean", tokens[idx + 1 :])
-    if target in ("safe-scratch", "safe_scratch.py"):
+    if base_target in ("safe-scratch", "safe_scratch.py"):
         return ("safe-scratch", tokens[idx + 1 :])
     return None
 
@@ -1589,9 +1726,22 @@ def _check_bash_mutation_tokens(
     rest = tokens[1:]
 
     if base == "find" and "-delete" in rest:
-        # Check every search root (non-flag tokens before the first expression predicate)
+        # Skip leading BSD/POSIX find options (-H/-L/-P/-E/-s/-X/-x/-d/-f <path>) before roots
         roots_found = False
-        for tok in rest:
+        f_idx = 0
+        while f_idx < len(rest):
+            ftok = rest[f_idx]
+            if ftok == "-f" and f_idx + 1 < len(rest):
+                roots_found = True
+                if _is_protected_state_path(rest[f_idx + 1], cwd=cwd, home=home, roots=roots):
+                    return True
+                f_idx += 2
+                continue
+            if ftok in ("-H", "-L", "-P", "-E", "-s", "-X", "-x", "-d"):
+                f_idx += 1
+                continue
+            break
+        for tok in rest[f_idx:]:
             if tok.startswith("-") or tok in ("!", "(", ")"):
                 break
             roots_found = True
@@ -1602,6 +1752,46 @@ def _check_bash_mutation_tokens(
             and cwd
             and _is_protected_state_path(cwd, cwd=None, home=home, roots=roots)
         )
+
+    if base == "tar":
+        i = 0
+        while i < len(rest):
+            tok = rest[i]
+            if tok in ("-C", "--directory") and i + 1 < len(rest):
+                if _is_protected_state_path(rest[i + 1], cwd=cwd, home=home, roots=roots):
+                    return True
+                i += 2
+                continue
+            if tok.startswith("--directory=") and _is_protected_state_path(
+                tok.split("=", 1)[1], cwd=cwd, home=home, roots=roots
+            ):
+                return True
+            i += 1
+        return False
+
+    if base == "curl":
+        i = 0
+        while i < len(rest):
+            tok = rest[i]
+            if tok == "--":
+                break
+            if tok in ("-o", "--output") and i + 1 < len(rest):
+                if _is_protected_state_path(rest[i + 1], cwd=cwd, home=home, roots=roots):
+                    return True
+                i += 2
+                continue
+            if tok.startswith("--output=") and _is_protected_state_path(
+                tok.split("=", 1)[1], cwd=cwd, home=home, roots=roots
+            ):
+                return True
+            if (
+                tok.startswith("-o")
+                and len(tok) > 2
+                and _is_protected_state_path(tok[2:], cwd=cwd, home=home, roots=roots)
+            ):
+                return True
+            i += 1
+        return False
 
     if base == "sqlite3":
         # Allow explicit read-only queries (`sqlite3 -readonly ...`)
@@ -1721,7 +1911,7 @@ def check_destructive_command(subcmd: str) -> tuple[str, str, str] | None:
         return None
 
     try:
-        tokens = shlex.split(subcmd, posix=True)
+        tokens = shlex.split(subcmd, comments=True, posix=True)
     except ValueError:
         if _GUARDED_CLI_HINT_RE.search(subcmd):
             return ("block", "destructive-command-unparseable", _UNPARSEABLE_MSG)
@@ -1733,6 +1923,15 @@ def check_destructive_command(subcmd: str) -> tuple[str, str, str] | None:
     env_vars_seen: list[str] = []
     try:
         unwrapped = _unwrap_tokens_impl(tokens, depth=0, env_vars_seen=env_vars_seen)
+        if "<<<" in subcmd and any(
+            cmd_toks and _basename(cmd_toks[0]) in _SHELL_BINS for cmd_toks, _, _ in unwrapped
+        ):
+            for payload in _extract_herestring_payloads(subcmd):
+                unwrapped.extend(
+                    _parse_inner_clauses(
+                        payload, via_indirect=False, depth=1, env_vars_seen=env_vars_seen
+                    )
+                )
     except _UnparseableInnerError as exc:
         return ("block", exc.rule_name, exc.message)
 
@@ -1768,7 +1967,7 @@ def check_protected_state_write(
             return ("block", "safe-clean-state-tamper", _TAMPER_MSG)
 
         try:
-            tokens = shlex.split(command, posix=True)
+            tokens = shlex.split(command, comments=True, posix=True)
         except ValueError:
             if _STATE_PATH_HINT_RE.search(command):
                 return ("block", "safe-clean-state-tamper", _TAMPER_MSG)
@@ -1784,6 +1983,21 @@ def check_protected_state_write(
                 home=home,
                 inner_clauses_seen=inner_clauses_seen,
             )
+            if "<<<" in command and any(
+                cmd_toks and _basename(cmd_toks[0]) in _SHELL_BINS for cmd_toks, _, _ in unwrapped
+            ):
+                for payload in _extract_herestring_payloads(command):
+                    unwrapped.extend(
+                        _parse_inner_clauses(
+                            payload,
+                            via_indirect=False,
+                            depth=1,
+                            env_vars_seen=[],
+                            cwd=cwd,
+                            home=home,
+                            inner_clauses_seen=inner_clauses_seen,
+                        )
+                    )
         except _UnparseableInnerError as exc:
             if exc.rule_name == "safe-clean-state-tamper":
                 return ("block", exc.rule_name, exc.message)
@@ -1824,7 +2038,7 @@ def check_bash_segment(
         return ("block", "safe-clean-state-tamper", _TAMPER_MSG)
 
     try:
-        tokens = shlex.split(subcmd, posix=True)
+        tokens = shlex.split(subcmd, comments=True, posix=True)
     except ValueError:
         if _STATE_PATH_HINT_RE.search(subcmd):
             return ("block", "safe-clean-state-tamper", _TAMPER_MSG)
@@ -1846,6 +2060,21 @@ def check_bash_segment(
             home=home,
             inner_clauses_seen=inner_clauses_seen,
         )
+        if "<<<" in subcmd and any(
+            cmd_toks and _basename(cmd_toks[0]) in _SHELL_BINS for cmd_toks, _, _ in unwrapped
+        ):
+            for payload in _extract_herestring_payloads(subcmd):
+                unwrapped.extend(
+                    _parse_inner_clauses(
+                        payload,
+                        via_indirect=False,
+                        depth=1,
+                        env_vars_seen=env_vars_seen,
+                        cwd=cwd,
+                        home=home,
+                        inner_clauses_seen=inner_clauses_seen,
+                    )
+                )
     except _UnparseableInnerError as exc:
         return ("block", exc.rule_name, exc.message)
 
@@ -1872,3 +2101,59 @@ def check_bash_segment(
                 deferred_ask = verdict
 
     return deferred_ask
+
+
+def check_piped_shell_input(
+    producer_seg: str,
+    consumer_seg: str,
+    *,
+    tool_name: str = "Bash",
+    cwd: str | None = None,
+    block_only: bool = False,
+) -> tuple[str, str, str] | None:
+    """Inspect `echo`/`printf` string payloads piped directly into a shell (`| sh`/`| bash`)."""
+    try:
+        consumer_toks = shlex.split(consumer_seg, comments=True, posix=True)
+    except ValueError:
+        return None
+    if not consumer_toks:
+        return None
+    unwrapped_consumer = _unwrap_tokens_impl(consumer_toks, depth=0, env_vars_seen=[])
+    if not any(toks and _basename(toks[0]) in _SHELL_BINS for toks, _, _ in unwrapped_consumer):
+        return None
+
+    try:
+        prod_toks = shlex.split(producer_seg, comments=True, posix=True)
+    except ValueError:
+        if _STATE_PATH_HINT_RE.search(producer_seg):
+            return ("block", "safe-clean-state-tamper", _TAMPER_MSG)
+        if _GUARDED_CLI_HINT_RE.search(producer_seg):
+            return ("block", "destructive-command-unparseable", _UNPARSEABLE_MSG)
+        return None
+    if not prod_toks:
+        return None
+    prod_base = _basename(prod_toks[0])
+    if prod_base not in ("echo", "printf"):
+        return None
+
+    args = prod_toks[1:]
+    if prod_base == "echo":
+        args = [a for a in args if not re.fullmatch(r"-[neE]+", a)]
+        payloads = [" ".join(args)] if args else []
+    else:
+        # printf [format] arg1 arg2 ... — check format string and each non-flag arg
+        idx = 0
+        while idx < len(args) and args[idx].startswith("-") and args[idx] != "--":
+            idx += 2 if args[idx] == "-v" else 1
+        if idx < len(args) and args[idx] == "--":
+            idx += 1
+        payloads = args[idx:]
+
+    for payload in payloads:
+        for clause in _split_shell_clauses(payload):
+            verdict = check_bash_segment(
+                clause, tool_name=tool_name, cwd=cwd, block_only=block_only
+            )
+            if verdict is not None:
+                return verdict
+    return None

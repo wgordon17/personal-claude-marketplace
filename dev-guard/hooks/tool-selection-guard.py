@@ -3516,7 +3516,8 @@ _DESTRUCTIVE_GUARD_HINT_RE = re.compile(
     r"safe-clean|safe_clean(?:\.py)?|safe-scratch|safe_scratch(?:\.py)?|uvx|"
     r"g?(?:tee|rm|mv|cp|ln|chmod|chown|install|dd|truncate|touch|rmdir|unlink|shred|"
     r"sed|env|find|xargs|nice|nohup|stdbuf|time|timeout)|"
-    r"chflags|sqlite3|perl|sh|bash|zsh|dash|ksh|fish|eval|ssh|flock|parallel|watch|fd)\b"
+    r"chflags|sqlite3|perl|rsync|tar|curl|rtk|"
+    r"sh|bash|zsh|dash|ksh|fish|su|eval|ssh|flock|parallel|watch|fd)\b"
     r"|docker\.sock|SAFE_CLEAN_(?:STATE|CONFIG)_DIR|(?i:safe-clean)|>)"
 )
 
@@ -3601,17 +3602,26 @@ def _check_destructive_and_state_pipes(
     Returns True if a non-block ('ask') decision was recorded.
     Block decisions and unexpected errors exit 2 immediately.
     """
-    probe = subcmd.replace('""', "").replace("''", "").replace("\\", "")
+    probe = subcmd.replace('"', "").replace("'", "").replace("\\", "")
     if not (_DESTRUCTIVE_GUARD_HINT_RE.search(subcmd) or _DESTRUCTIVE_GUARD_HINT_RE.search(probe)):
         return False
     matched_ask = False
-    for seg in split_pipes(subcmd):
+    pipe_segs = split_pipes(subcmd)
+    for idx_seg, seg in enumerate(pipe_segs):
         try:
             import destructive_guard
 
             result = destructive_guard.check_bash_segment(
                 seg, tool_name=tool_name, cwd=cwd, block_only=block_only
             )
+            if result is None and idx_seg > 0:
+                result = destructive_guard.check_piped_shell_input(
+                    pipe_segs[idx_seg - 1],
+                    seg,
+                    tool_name=tool_name,
+                    cwd=cwd,
+                    block_only=block_only,
+                )
         except Exception as e:
             _exit_with_decision(
                 f"Destructive command guard failed ({type(e).__name__}: {e}); "
