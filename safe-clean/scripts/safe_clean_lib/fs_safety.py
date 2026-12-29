@@ -638,3 +638,61 @@ def sweep_orphaned_deleting(
         os.close(root_fd)
 
     return results
+
+
+def safe_remove_tree_nofollow(
+    parent_dir: Path,
+    entry_name: str,
+    *,
+    open_paths_fn: OpenPathsFn | None = None,
+) -> int:
+    """Safely remove `<parent_dir>/<entry_name>` using O_NOFOLLOW dir_fd traversal.
+
+    Refuses symlinks, path separators, `..`, cross-device mounts, or open file descriptors.
+    Never invokes `shutil.rmtree`. Returns total regular-file bytes removed.
+    """
+    if (
+        not entry_name
+        or entry_name in (".", "..")
+        or "/" in entry_name
+        or "\\" in entry_name
+        or "\x00" in entry_name
+    ):
+        raise SafetyError(f"Invalid directory entry name: {entry_name!r}")
+
+    get_open_paths = snapshot_open_paths if open_paths_fn is None else open_paths_fn
+    parent_fd = _open_dir_nofollow(parent_dir)
+    target_fd = -1
+    try:
+        parent_dev = os.fstat(parent_fd).st_dev
+        target_fd = _open_dir_nofollow(entry_name, dir_fd=parent_fd)
+        target_st = os.fstat(target_fd)
+        if target_st.st_dev != parent_dev:
+            raise CrossDeviceError(f"Directory {entry_name!r} is on a different filesystem")
+
+        try:
+            parent_resolved = parent_dir.resolve(strict=True)
+            target_resolved = (parent_resolved / entry_name).resolve(strict=True)
+            target_lstat = os.lstat(target_resolved)
+        except OSError as exc:
+            raise SafetyError(f"Target {entry_name!r} changed or vanished: {exc}") from exc
+
+        if not target_resolved.is_relative_to(parent_resolved):
+            raise SafetyError(f"Target {target_resolved} escaped parent {parent_resolved}")
+        if target_lstat.st_ino != target_st.st_ino or target_lstat.st_dev != target_st.st_dev:
+            raise SafetyError(f"Directory swap detected for {entry_name!r}")
+
+        open_paths = filter_open_paths_under(parent_resolved, get_open_paths())
+        busy = has_open_fds_under(target_resolved, open_paths)
+        if busy:
+            raise OpenFdError(
+                f"Refusing to remove {entry_name!r}: open file descriptors detected ({busy[0]})"
+            )
+
+        bytes_freed = _unlink_tree_at_fd(target_fd, expected_dev=parent_dev)
+        os.rmdir(entry_name, dir_fd=parent_fd)
+        return bytes_freed
+    finally:
+        if target_fd >= 0:
+            os.close(target_fd)
+        os.close(parent_fd)

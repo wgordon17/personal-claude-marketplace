@@ -1,0 +1,2615 @@
+"""Per-kind fail-closed proof verifiers and TOCTOU-safe apply executors for safe-clean."""
+
+from __future__ import annotations
+
+import contextlib
+import fnmatch
+import json
+import os
+import re
+import sqlite3
+import stat
+import subprocess
+import time
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from datetime import UTC, date, datetime, timedelta
+from pathlib import Path, PurePosixPath
+from typing import Any
+
+from safe_clean_lib.audit import append_audit_record
+from safe_clean_lib.fs_safety import (
+    DELETING_DIR_NAME,
+    OpenPathsFn,
+    SafetyError,
+    filter_open_paths_under,
+    has_open_fds_under,
+    inspect_entry_lease,
+    safe_remove_scratch_dir,
+    safe_remove_tree_nofollow,
+    snapshot_open_paths,
+    sweep_orphaned_deleting,
+)
+from safe_clean_lib.policy import Policy, PolicyError
+from safe_clean_lib.registry import (
+    DB_FILENAME,
+    RegistryError,
+    _format_iso,
+    _utc_now,
+    connect_registry,
+    default_scratch_root,
+    default_state_dir,
+    list_gc_candidates,
+    mark_entry_removed,
+    validate_entry_id,
+    validate_session_id,
+)
+
+BACKUP_REF_PREFIX = "refs/safe-clean/"
+_BACKUP_REF_RE = re.compile(
+    r"^refs/safe-clean/(?P<day>\d{4}-\d{2}-\d{2})/(?P<kind>branch|stash)/(?P<name>.+)$"
+)
+_ZERO_OID = "0" * 40
+_MAX_WALK_OPEN_FDS = 32
+_DOCKER_SESSION_LABEL = "dev-guard.session"
+_DOCKER_ANON_VOL_LABEL = "com.docker.volume.anonymous"
+
+
+class ProofError(RuntimeError):
+    """Base error for fail-closed proof verification and apply operations."""
+
+
+class ProofWalkError(ProofError):
+    """Raised when bounded O_NOFOLLOW directory walking hits a limit, symlink, or device change."""
+
+
+@dataclass(frozen=True)
+class ProofCandidate:
+    kind: str
+    target: str
+    eligible: bool
+    proof: str = ""
+    skip_reason: str | None = None
+    bytes_estimate: int = 0
+    precondition: dict[str, Any] = field(default_factory=dict)
+    warnings: tuple[str, ...] = ()
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    def to_plan_item(self) -> dict[str, Any]:
+        return {
+            "kind": self.kind,
+            "target": self.target,
+            "proof": self.proof,
+            "bytes_estimate": int(self.bytes_estimate),
+            "precondition": dict(self.precondition),
+            "warnings": list(self.warnings),
+            "metadata": dict(self.metadata),
+        }
+
+
+@dataclass(frozen=True)
+class ApplyResult:
+    kind: str
+    target: str
+    status: str  # "removed" | "skipped" | "failed"
+    proof: str = ""
+    bytes_freed: int = 0
+    backup_ref: str | None = None
+    skip_reason: str | None = None
+    error: str | None = None
+
+
+def default_t3_db_path() -> Path:
+    return Path.home() / ".t3" / "userdata" / "statev2.sqlite"
+
+
+def default_cache_root() -> Path:
+    return Path.home() / ".cache"
+
+
+def _run_cmd(
+    argv: Sequence[str],
+    *,
+    timeout: float = 15.0,
+) -> subprocess.CompletedProcess[str]:
+    try:
+        return subprocess.run(
+            list(argv),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        raise ProofError(f"Command failed ({argv[0]}): {exc}") from exc
+
+
+def _open_dir_nofollow(name: str | Path, *, dir_fd: int | None = None) -> int:
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        if dir_fd is None:
+            return os.open(os.fspath(name), flags)
+        return os.open(os.fspath(name), flags, dir_fd=dir_fd)
+    except OSError as exc:
+        raise ProofWalkError(
+            f"Refusing to open {name!r} without following symlinks: {exc}"
+        ) from exc
+
+
+def _open_rel_dir_nofollow(base_fd: int, rel_parts: Sequence[str], *, expected_dev: int) -> int:
+    current_fd = base_fd
+    owns_current = False
+    try:
+        for part in rel_parts:
+            next_fd = _open_dir_nofollow(part, dir_fd=current_fd)
+            if os.fstat(next_fd).st_dev != expected_dev:
+                os.close(next_fd)
+                raise ProofWalkError(f"Subdirectory {part!r} crosses filesystem boundary")
+            if owns_current:
+                os.close(current_fd)
+            current_fd = next_fd
+            owns_current = True
+        return current_fd
+    except Exception:
+        if owns_current:
+            os.close(current_fd)
+        raise
+
+
+def walk_size_and_max_mtime(
+    root_path: Path,
+    *,
+    max_entries: int = 100_000,
+    timeout_seconds: float = 5.0,
+) -> tuple[int, float]:
+    """Bounded O_NOFOLLOW walk computing total regular-file bytes and recursive max mtime."""
+    deadline = time.monotonic() + timeout_seconds
+    root_fd = _open_dir_nofollow(root_path)
+    try:
+        root_st = os.fstat(root_fd)
+        expected_dev = root_st.st_dev
+        max_mtime = root_st.st_mtime
+        total_bytes = 0
+        entries_seen = 0
+
+        initial_names = os.listdir(root_fd)
+        stack: list[list[object]] = [[[], root_fd, initial_names]]
+        try:
+            while stack:
+                if time.monotonic() > deadline:
+                    raise ProofWalkError(
+                        f"Directory walk timed out after {timeout_seconds:.1f}s for {root_path}"
+                    )
+                frame = stack[-1]
+                rel_parts: list[str] = frame[0]  # type: ignore[assignment]
+                cur_fd: int | None = frame[1]  # type: ignore[assignment]
+                remaining: list[str] = frame[2]  # type: ignore[assignment]
+
+                if cur_fd is None:
+                    cur_fd = _open_rel_dir_nofollow(root_fd, rel_parts, expected_dev=expected_dev)
+                    frame[1] = cur_fd
+
+                if not remaining:
+                    stack.pop()
+                    if cur_fd != root_fd:
+                        os.close(cur_fd)
+                    continue
+
+                name = remaining.pop()
+                entries_seen += 1
+                if entries_seen > max_entries:
+                    raise ProofWalkError(
+                        f"Directory walk exceeded {max_entries} entries for {root_path}"
+                    )
+
+                try:
+                    st = os.lstat(name, dir_fd=cur_fd)
+                except FileNotFoundError:
+                    continue
+                if st.st_mtime > max_mtime:
+                    max_mtime = st.st_mtime
+
+                if stat.S_ISDIR(st.st_mode):
+                    child_fd = _open_dir_nofollow(name, dir_fd=cur_fd)
+                    try:
+                        if os.fstat(child_fd).st_dev != expected_dev:
+                            raise ProofWalkError(
+                                f"Subdirectory {name!r} crosses filesystem boundary"
+                            )
+                        child_names = os.listdir(child_fd)
+                    except Exception:
+                        os.close(child_fd)
+                        raise
+
+                    open_frames = [f for f in stack[1:] if isinstance(f[1], int)]
+                    if len(open_frames) >= _MAX_WALK_OPEN_FDS - 1:
+                        evict = open_frames[0]
+                        os.close(evict[1])  # type: ignore[arg-type]
+                        evict[1] = None
+
+                    stack.append([[*rel_parts, name], child_fd, child_names])
+                elif stat.S_ISREG(st.st_mode):
+                    total_bytes += st.st_size
+        finally:
+            for frame in stack:
+                fd = frame[1]
+                if isinstance(fd, int) and fd >= 0 and fd != root_fd:
+                    os.close(fd)
+
+        return total_bytes, max_mtime
+    finally:
+        os.close(root_fd)
+
+
+def _matches_disposable_glob(rel_path: str, globs: Sequence[str]) -> bool:
+    rel = rel_path.rstrip("/")
+    if not rel:
+        return False
+    parts = rel.split("/")
+    leaf = PurePosixPath(rel).name
+    for pattern in globs:
+        if pattern.endswith("/"):
+            dir_pat = pattern.rstrip("/")
+            if "/" in dir_pat:
+                if (
+                    rel == dir_pat
+                    or rel.startswith(dir_pat + "/")
+                    or fnmatch.fnmatchcase(rel, dir_pat)
+                    or fnmatch.fnmatchcase(rel, dir_pat + "/*")
+                ):
+                    return True
+            else:
+                if any(fnmatch.fnmatchcase(part, dir_pat) for part in parts):
+                    return True
+        else:
+            if "/" in pattern:
+                if fnmatch.fnmatchcase(rel, pattern):
+                    return True
+            else:
+                if fnmatch.fnmatchcase(leaf, pattern):
+                    return True
+    return False
+
+
+def _parse_worktree_porcelain(stdout: str) -> list[dict[str, Any]]:
+    entries: list[dict[str, Any]] = []
+    current: dict[str, Any] | None = None
+    for raw_line in stdout.splitlines():
+        line = raw_line.strip()
+        if not line:
+            if current is not None:
+                entries.append(current)
+                current = None
+            continue
+        if line.startswith("worktree "):
+            if current is not None:
+                entries.append(current)
+            current = {
+                "path": line[len("worktree ") :],
+                "head": None,
+                "branch": None,
+                "detached": False,
+                "locked": False,
+                "prunable": False,
+            }
+        elif current is not None:
+            if line.startswith("HEAD "):
+                current["head"] = line[len("HEAD ") :]
+            elif line.startswith("branch "):
+                current["branch"] = line[len("branch ") :]
+            elif line == "detached":
+                current["detached"] = True
+            elif line == "locked" or line.startswith("locked "):
+                current["locked"] = True
+            elif line == "prunable" or line.startswith("prunable "):
+                current["prunable"] = True
+    if current is not None:
+        entries.append(current)
+    return entries
+
+
+def _check_git_status_clean_and_allowlisted(
+    wt_real: Path,
+    disposable_globs: Sequence[str],
+) -> tuple[bool, str | None]:
+    proc = _run_cmd(
+        [
+            "git",
+            "-C",
+            str(wt_real),
+            "status",
+            "--porcelain=v2",
+            "--untracked-files=all",
+            "--ignored=matching",
+            "-z",
+        ]
+    )
+    if proc.returncode != 0:
+        return False, f"git status failed: {proc.stderr.strip() or proc.returncode}"
+
+    tokens = proc.stdout.split("\x00")
+    idx = 0
+    while idx < len(tokens):
+        rec = tokens[idx]
+        idx += 1
+        if not rec:
+            continue
+        if rec.startswith("2 "):
+            # Rename/copy record consumes an additional NUL-terminated original path token.
+            idx += 1
+            return False, "uncommitted changes present"
+        if rec.startswith(("1 ", "u ")):
+            return False, "uncommitted changes present"
+        if rec.startswith("? "):
+            return False, f"untracked file present: {rec[2:]}"
+        if rec.startswith("! "):
+            ignored_path = rec[2:]
+            if not _matches_disposable_glob(ignored_path, disposable_globs):
+                return False, f"unrecognized ignored file: {ignored_path}"
+        else:
+            return False, f"unexpected git status entry: {rec[:40]}"
+    return True, None
+
+
+def _check_t3_worktree_unbound(
+    wt_real: Path,
+    t3_db_path: Path,
+    *,
+    exclude_thread_id: str | None = None,
+) -> tuple[bool, str | None]:
+    """Fail-closed check against T3 statev2.sqlite orchestration_v2_projection_threads."""
+    if not t3_db_path.exists() and not t3_db_path.is_symlink():
+        return True, None
+
+    uri = f"file:{t3_db_path}?mode=ro"
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+    except sqlite3.Error as exc:
+        return False, f"T3 state DB error (fail-closed): {exc}"
+
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA busy_timeout = 5000")
+        rows = conn.execute(
+            """
+            SELECT thread_id, archived_at, deleted_at, payload_json
+            FROM orchestration_v2_projection_threads
+            """
+        ).fetchall()
+    except sqlite3.Error as exc:
+        return False, f"T3 state DB query error (fail-closed): {exc}"
+    finally:
+        conn.close()
+
+    wt_real_str = str(wt_real)
+    for row in rows:
+        tid = str(row["thread_id"])
+        raw_payload = row["payload_json"]
+        if not isinstance(raw_payload, str):
+            return False, f"T3 thread {tid} has non-string payload_json (fail-closed)"
+        try:
+            payload = json.loads(raw_payload)
+        except json.JSONDecodeError as exc:
+            return False, f"T3 thread {tid} has malformed payload_json (fail-closed): {exc}"
+        if not isinstance(payload, dict):
+            return False, f"T3 thread {tid} payload_json is not a JSON object (fail-closed)"
+
+        wt_field = payload.get("worktreePath")
+        if not isinstance(wt_field, str) or not wt_field.strip():
+            continue
+        candidate_real = os.path.realpath(os.path.expanduser(wt_field))
+        if candidate_real != wt_real_str:
+            continue
+        if exclude_thread_id is not None and tid == exclude_thread_id:
+            continue
+
+        archived = row["archived_at"] is not None
+        deleted = row["deleted_at"] is not None
+        settled = payload.get("settledAt") is not None
+        unsettled = payload.get("unsettledAt") is not None
+        if not archived and not deleted and (not settled or unsettled):
+            return False, f"bound to active/unsettled T3 thread {tid}"
+
+    return True, None
+
+
+def _is_under_synology_root(target_real: Path, synology_roots: Sequence[str]) -> bool:
+    for raw_root in synology_roots:
+        expanded = Path(os.path.realpath(os.path.expanduser(raw_root)))
+        if target_real == expanded or target_real.is_relative_to(expanded):
+            return True
+    return False
+
+
+# ---------------------------------------------------------------------------
+# 1. Worktrees
+# ---------------------------------------------------------------------------
+
+
+def prove_worktree(
+    worktree_path: Path,
+    policy: Policy,
+    *,
+    open_paths: set[str],
+    t3_db_path: Path | None = None,
+    idle_hours: int | None = None,
+    exclude_thread_id: str | None = None,
+    cwd: Path | None = None,
+    now_epoch: float | None = None,
+) -> ProofCandidate:
+    """Verify every fail-closed proof condition for removing a git worktree."""
+    target_str = str(worktree_path)
+    try:
+        st = os.lstat(worktree_path)
+    except OSError as exc:
+        return ProofCandidate(
+            "worktree", target_str, False, skip_reason=f"path inaccessible: {exc}"
+        )
+    if stat.S_ISLNK(st.st_mode):
+        return ProofCandidate(
+            "worktree", target_str, False, skip_reason="worktree path is a symlink"
+        )
+    if not stat.S_ISDIR(st.st_mode):
+        return ProofCandidate("worktree", target_str, False, skip_reason="path is not a directory")
+
+    wt_real = Path(os.path.realpath(worktree_path))
+    target_str = str(wt_real)
+
+    cwd_real = Path(os.path.realpath(Path.cwd() if cwd is None else cwd))
+    if cwd_real == wt_real or cwd_real.is_relative_to(wt_real):
+        return ProofCandidate(
+            "worktree",
+            target_str,
+            False,
+            skip_reason="current working directory is inside worktree",
+        )
+
+    try:
+        top_proc = _run_cmd(["git", "-C", target_str, "rev-parse", "--show-toplevel"])
+    except ProofError as exc:
+        return ProofCandidate("worktree", target_str, False, skip_reason=str(exc))
+    if top_proc.returncode != 0:
+        return ProofCandidate("worktree", target_str, False, skip_reason="not a git worktree")
+    if Path(os.path.realpath(top_proc.stdout.strip())) != wt_real:
+        return ProofCandidate(
+            "worktree", target_str, False, skip_reason="path is not a git worktree root"
+        )
+
+    try:
+        wt_list_proc = _run_cmd(["git", "-C", target_str, "worktree", "list", "--porcelain"])
+    except ProofError as exc:
+        return ProofCandidate("worktree", target_str, False, skip_reason=str(exc))
+    if wt_list_proc.returncode != 0:
+        return ProofCandidate(
+            "worktree",
+            target_str,
+            False,
+            skip_reason=f"git worktree list failed: {wt_list_proc.stderr.strip()}",
+        )
+
+    wt_entries = _parse_worktree_porcelain(wt_list_proc.stdout)
+    if not wt_entries:
+        return ProofCandidate("worktree", target_str, False, skip_reason="empty git worktree list")
+
+    main_real = Path(os.path.realpath(wt_entries[0]["path"]))
+    if wt_real == main_real:
+        return ProofCandidate("worktree", target_str, False, skip_reason="is the main worktree")
+
+    matched: dict[str, Any] | None = None
+    for entry in wt_entries:
+        if Path(os.path.realpath(entry["path"])) == wt_real:
+            matched = entry
+            break
+    if matched is None:
+        return ProofCandidate(
+            "worktree", target_str, False, skip_reason="not registered in git worktree list"
+        )
+    if matched["locked"]:
+        return ProofCandidate("worktree", target_str, False, skip_reason="worktree is locked")
+
+    # Step 2: clean working tree + allowlisted ignored files only.
+    try:
+        is_clean, dirty_reason = _check_git_status_clean_and_allowlisted(
+            wt_real, policy.disposable_ignored_globs
+        )
+    except ProofError as exc:
+        return ProofCandidate("worktree", target_str, False, skip_reason=str(exc))
+    if not is_clean:
+        return ProofCandidate("worktree", target_str, False, skip_reason=dirty_reason)
+
+    # Step 3: zero unpushed commits.
+    try:
+        head_proc = _run_cmd(["git", "-C", target_str, "rev-parse", "--verify", "HEAD"])
+    except ProofError as exc:
+        return ProofCandidate("worktree", target_str, False, skip_reason=str(exc))
+    if head_proc.returncode != 0:
+        return ProofCandidate("worktree", target_str, False, skip_reason="cannot resolve HEAD")
+    head_sha = head_proc.stdout.strip()
+
+    branch_ref: str | None = matched.get("branch")
+    branch_name = (
+        branch_ref[len("refs/heads/") :]
+        if isinstance(branch_ref, str) and branch_ref.startswith("refs/heads/")
+        else None
+    )
+
+    pushed = False
+    if branch_name is not None:
+        try:
+            up_proc = _run_cmd(
+                ["git", "-C", target_str, "rev-list", "--count", "@{upstream}..HEAD"]
+            )
+            if up_proc.returncode == 0 and up_proc.stdout.strip() == "0":
+                pushed = True
+        except ProofError:
+            pushed = False
+    if not pushed:
+        try:
+            rem_proc = _run_cmd(["git", "-C", target_str, "branch", "-r", "--contains", head_sha])
+            if rem_proc.returncode == 0 and any(
+                line.strip() for line in rem_proc.stdout.splitlines()
+            ):
+                pushed = True
+        except ProofError as exc:
+            return ProofCandidate("worktree", target_str, False, skip_reason=str(exc))
+    if not pushed:
+        reason = (
+            "detached HEAD not contained in any remote branch"
+            if branch_name is None
+            else "unpushed commits (no remote branch contains HEAD)"
+        )
+        return ProofCandidate("worktree", target_str, False, skip_reason=reason)
+
+    # Step 4: not bound to an active/unsettled T3 thread.
+    resolved_t3_db = default_t3_db_path() if t3_db_path is None else t3_db_path
+    unbound, t3_reason = _check_t3_worktree_unbound(
+        wt_real, resolved_t3_db, exclude_thread_id=exclude_thread_id
+    )
+    if not unbound:
+        return ProofCandidate("worktree", target_str, False, skip_reason=t3_reason)
+
+    # Step 5: zero open file handles.
+    busy = has_open_fds_under(wt_real, open_paths)
+    if busy:
+        return ProofCandidate(
+            "worktree", target_str, False, skip_reason=f"open file descriptors detected ({busy[0]})"
+        )
+
+    # Step 6: idle age & bounded sizing (future mtimes fail closed).
+    try:
+        bytes_est, max_mtime = walk_size_and_max_mtime(wt_real)
+    except ProofWalkError as exc:
+        return ProofCandidate("worktree", target_str, False, skip_reason=str(exc))
+
+    now_ts = time.time() if now_epoch is None else now_epoch
+    if max_mtime > now_ts:
+        return ProofCandidate(
+            "worktree",
+            target_str,
+            False,
+            skip_reason="future mtime detected (clock skew or sync in progress)",
+        )
+    req_idle_hours = policy.worktree_idle_hours if idle_hours is None else idle_hours
+    if req_idle_hours > 0 and (now_ts - max_mtime) < req_idle_hours * 3600:
+        return ProofCandidate(
+            "worktree",
+            target_str,
+            False,
+            skip_reason=f"worktree modified within last {req_idle_hours}h",
+        )
+
+    warnings: list[str] = []
+    synology_synced = _is_under_synology_root(wt_real, policy.synology_sync_roots)
+    if synology_synced:
+        warnings.append(
+            "synology_synced: deletion propagates to NAS and is not recoverable from Recycle Bin"
+        )
+
+    return ProofCandidate(
+        kind="worktree",
+        target=target_str,
+        eligible=True,
+        proof=f"clean, pushed ({head_sha[:12]}), no active T3 thread, 0 open FDs",
+        bytes_estimate=bytes_est,
+        precondition={
+            "canonical_path": target_str,
+            "main_repo": str(main_real),
+            "head_sha": head_sha,
+            "branch": branch_name,
+            "max_mtime": max_mtime,
+        },
+        warnings=tuple(warnings),
+        metadata={
+            "main_repo": str(main_real),
+            "head_sha": head_sha,
+            "branch": branch_name,
+            "synology_synced": synology_synced,
+        },
+    )
+
+
+def discover_worktrees(
+    repo_path: Path,
+    policy: Policy,
+    *,
+    open_paths: set[str],
+    t3_db_path: Path | None = None,
+    cwd: Path | None = None,
+    now_epoch: float | None = None,
+) -> list[ProofCandidate]:
+    """List and evaluate all non-main worktrees registered under `repo_path`."""
+    proc = _run_cmd(["git", "-C", str(repo_path), "worktree", "list", "--porcelain"])
+    if proc.returncode != 0:
+        raise ProofError(f"git worktree list failed for {repo_path}: {proc.stderr.strip()}")
+    entries = _parse_worktree_porcelain(proc.stdout)
+    results: list[ProofCandidate] = []
+    for entry in entries[1:]:
+        results.append(
+            prove_worktree(
+                Path(entry["path"]),
+                policy,
+                open_paths=open_paths,
+                t3_db_path=t3_db_path,
+                cwd=cwd,
+                now_epoch=now_epoch,
+            )
+        )
+    return results
+
+
+def apply_worktree_delete(
+    plan_item: dict[str, Any],
+    policy: Policy,
+    *,
+    run_id: str,
+    state_dir: Path | None = None,
+    t3_db_path: Path | None = None,
+    open_paths_fn: OpenPathsFn | None = None,
+    idle_hours: int | None = None,
+    exclude_thread_id: str | None = None,
+    cwd: Path | None = None,
+    now: datetime | None = None,
+    now_epoch: float | None = None,
+) -> ApplyResult:
+    """Re-verify worktree proof right before `git worktree remove` (never `--force`)."""
+    pre = plan_item.get("precondition", {})
+    wt_path = Path(str(pre.get("canonical_path") or plan_item["target"]))
+    expected_head = str(pre.get("head_sha", ""))
+    get_open_paths = snapshot_open_paths if open_paths_fn is None else open_paths_fn
+
+    try:
+        fresh_open = get_open_paths()
+    except SafetyError as exc:
+        return ApplyResult("worktree", str(wt_path), "skipped", skip_reason=str(exc))
+
+    recheck = prove_worktree(
+        wt_path,
+        policy,
+        open_paths=fresh_open,
+        t3_db_path=t3_db_path,
+        idle_hours=idle_hours,
+        exclude_thread_id=exclude_thread_id,
+        cwd=cwd,
+        now_epoch=now_epoch,
+    )
+    if not recheck.eligible:
+        return ApplyResult(
+            "worktree",
+            str(wt_path),
+            "skipped",
+            skip_reason=f"pre-apply re-verification failed: {recheck.skip_reason}",
+        )
+    if expected_head and recheck.precondition.get("head_sha") != expected_head:
+        return ApplyResult(
+            "worktree",
+            str(wt_path),
+            "skipped",
+            skip_reason="HEAD SHA changed since dry-run",
+        )
+
+    main_repo = str(recheck.precondition["main_repo"])
+    proof_note = (
+        f"{recheck.proof}; branch={recheck.precondition.get('branch') or 'detached'} "
+        f"head={recheck.precondition.get('head_sha')}"
+    )
+    append_audit_record(
+        state_dir,
+        run_id=run_id,
+        kind="worktree",
+        target=recheck.target,
+        status="pending",
+        bytes_freed=0,
+        proof=proof_note,
+        now=now,
+    )
+    try:
+        rm_proc = _run_cmd(["git", "-C", main_repo, "worktree", "remove", "--", recheck.target])
+        if rm_proc.returncode != 0:
+            err = rm_proc.stderr.strip() or f"git worktree remove exited {rm_proc.returncode}"
+            append_audit_record(
+                state_dir,
+                run_id=run_id,
+                kind="worktree",
+                target=recheck.target,
+                status="failed",
+                proof=proof_note,
+                error=err,
+                now=now,
+            )
+            return ApplyResult("worktree", recheck.target, "failed", proof=proof_note, error=err)
+        _run_cmd(["git", "-C", main_repo, "worktree", "prune"])
+    except ProofError as exc:
+        append_audit_record(
+            state_dir,
+            run_id=run_id,
+            kind="worktree",
+            target=recheck.target,
+            status="failed",
+            proof=proof_note,
+            error=str(exc),
+            now=now,
+        )
+        return ApplyResult("worktree", recheck.target, "failed", proof=proof_note, error=str(exc))
+
+    append_audit_record(
+        state_dir,
+        run_id=run_id,
+        kind="worktree",
+        target=recheck.target,
+        status="deleted",
+        bytes_freed=recheck.bytes_estimate,
+        proof=proof_note,
+        now=now,
+    )
+    return ApplyResult(
+        "worktree",
+        recheck.target,
+        "removed",
+        proof=proof_note,
+        bytes_freed=recheck.bytes_estimate,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 2. Local Branches, Backup Refs, Restore, Expiry
+# ---------------------------------------------------------------------------
+
+
+def _resolve_base_ref(repo_real: Path, base_ref: str | None) -> str | None:
+    if base_ref is not None:
+        proc = _run_cmd(["git", "-C", str(repo_real), "rev-parse", "--verify", base_ref])
+        return base_ref if proc.returncode == 0 else None
+
+    sym = _run_cmd(
+        ["git", "-C", str(repo_real), "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"]
+    )
+    if sym.returncode == 0:
+        ref = sym.stdout.strip()
+        if ref.startswith("refs/remotes/"):
+            candidate = ref[len("refs/remotes/") :]
+            if (
+                _run_cmd(
+                    ["git", "-C", str(repo_real), "rev-parse", "--verify", candidate]
+                ).returncode
+                == 0
+            ):
+                return candidate
+
+    for candidate in ("origin/main", "origin/master"):
+        if (
+            _run_cmd(["git", "-C", str(repo_real), "rev-parse", "--verify", candidate]).returncode
+            == 0
+        ):
+            return candidate
+    return None
+
+
+def _checked_out_branches(repo_real: Path) -> set[str]:
+    proc = _run_cmd(["git", "-C", str(repo_real), "worktree", "list", "--porcelain"])
+    if proc.returncode != 0:
+        raise ProofError(f"git worktree list failed: {proc.stderr.strip()}")
+    checked_out: set[str] = set()
+    for entry in _parse_worktree_porcelain(proc.stdout):
+        branch_ref = entry.get("branch")
+        if isinstance(branch_ref, str) and branch_ref.startswith("refs/heads/"):
+            checked_out.add(branch_ref[len("refs/heads/") :])
+    return checked_out
+
+
+def _branch_latest_timestamp(repo_real: Path, branch_name: str) -> float | None:
+    ts_values: list[float] = []
+    commit_proc = _run_cmd(
+        ["git", "-C", str(repo_real), "show", "-s", "--format=%ct", f"refs/heads/{branch_name}"]
+    )
+    if commit_proc.returncode != 0:
+        return None
+    try:
+        ts_values.append(float(commit_proc.stdout.strip()))
+    except ValueError:
+        return None
+
+    reflog_proc = _run_cmd(
+        [
+            "git",
+            "-C",
+            str(repo_real),
+            "reflog",
+            "show",
+            "-n",
+            "1",
+            "--format=%ct",
+            f"refs/heads/{branch_name}",
+        ]
+    )
+    if reflog_proc.returncode == 0 and reflog_proc.stdout.strip():
+        with contextlib.suppress(ValueError):
+            ts_values.append(float(reflog_proc.stdout.strip()))
+
+    return max(ts_values)
+
+
+def prove_branch(
+    repo_path: Path,
+    branch_name: str,
+    policy: Policy,
+    *,
+    base_ref: str | None = None,
+    now_epoch: float | None = None,
+) -> ProofCandidate:
+    """Verify a local branch is safe to delete with backup ref and CAS."""
+    repo_real = Path(os.path.realpath(repo_path))
+
+    for pat in policy.protected_branch_patterns:
+        if fnmatch.fnmatchcase(branch_name, pat):
+            return ProofCandidate(
+                "branch",
+                branch_name,
+                False,
+                skip_reason=f"matches protected_branch_patterns ({pat})",
+            )
+
+    try:
+        checked_out = _checked_out_branches(repo_real)
+    except ProofError as exc:
+        return ProofCandidate("branch", branch_name, False, skip_reason=str(exc))
+    if branch_name in checked_out:
+        return ProofCandidate(
+            "branch", branch_name, False, skip_reason="branch is checked out in a worktree"
+        )
+
+    oid_proc = _run_cmd(
+        ["git", "-C", str(repo_real), "rev-parse", "--verify", f"refs/heads/{branch_name}"]
+    )
+    if oid_proc.returncode != 0:
+        return ProofCandidate("branch", branch_name, False, skip_reason="branch does not exist")
+    branch_oid = oid_proc.stdout.strip()
+
+    resolved_base = _resolve_base_ref(repo_real, base_ref)
+    if resolved_base is None:
+        return ProofCandidate(
+            "branch", branch_name, False, skip_reason="no verified remote-tracking base ref found"
+        )
+
+    base_oid_proc = _run_cmd(["git", "-C", str(repo_real), "rev-parse", "--verify", resolved_base])
+    base_tree_proc = _run_cmd(
+        ["git", "-C", str(repo_real), "rev-parse", "--verify", f"{resolved_base}^{{tree}}"]
+    )
+    branch_tree_proc = _run_cmd(
+        ["git", "-C", str(repo_real), "rev-parse", "--verify", f"refs/heads/{branch_name}^{{tree}}"]
+    )
+    if (
+        base_oid_proc.returncode != 0
+        or base_tree_proc.returncode != 0
+        or branch_tree_proc.returncode != 0
+    ):
+        return ProofCandidate(
+            "branch", branch_name, False, skip_reason="cannot resolve base or branch tree"
+        )
+
+    base_oid = base_oid_proc.stdout.strip()
+    base_tree = base_tree_proc.stdout.strip()
+    branch_tree = branch_tree_proc.stdout.strip()
+
+    merge_proof: str | None = None
+    anc_proc = _run_cmd(
+        [
+            "git",
+            "-C",
+            str(repo_real),
+            "merge-base",
+            "--is-ancestor",
+            "--",
+            f"refs/heads/{branch_name}",
+            resolved_base,
+        ]
+    )
+    if anc_proc.returncode == 0:
+        merge_proof = f"ancestor of {resolved_base}"
+    else:
+        mt_proc = _run_cmd(
+            [
+                "git",
+                "-C",
+                str(repo_real),
+                "merge-tree",
+                "--write-tree",
+                "--no-messages",
+                "--",
+                resolved_base,
+                f"refs/heads/{branch_name}",
+            ]
+        )
+        if mt_proc.returncode == 0:
+            merged_tree = mt_proc.stdout.splitlines()[0].strip() if mt_proc.stdout.strip() else ""
+            if merged_tree == base_tree:
+                merge_proof = f"squash-merged into {resolved_base} (merge-tree identical)"
+
+    if merge_proof is None:
+        return ProofCandidate(
+            "branch",
+            branch_name,
+            False,
+            skip_reason=f"branch has unmerged changes relative to {resolved_base}",
+        )
+
+    # Guard against deleting brand-new 0-commit or empty-commit branches cut from base:
+    # - 0-commit branch: branch tip == base tip
+    # - empty-commit branch: base tip is an ancestor of branch AND tree is identical to base
+    is_zero_or_empty_on_base = branch_oid == base_oid
+    if not is_zero_or_empty_on_base and branch_tree == base_tree:
+        base_is_anc = _run_cmd(
+            [
+                "git",
+                "-C",
+                str(repo_real),
+                "merge-base",
+                "--is-ancestor",
+                "--",
+                resolved_base,
+                f"refs/heads/{branch_name}",
+            ]
+        )
+        is_zero_or_empty_on_base = base_is_anc.returncode == 0
+
+    if is_zero_or_empty_on_base:
+        now_ts = time.time() if now_epoch is None else now_epoch
+        latest_ts = _branch_latest_timestamp(repo_real, branch_name)
+        if latest_ts is None or latest_ts > now_ts:
+            return ProofCandidate(
+                "branch", branch_name, False, skip_reason="cannot verify 0-commit branch age"
+            )
+        if (now_ts - latest_ts) < policy.branch_idle_hours * 3600:
+            return ProofCandidate(
+                "branch",
+                branch_name,
+                False,
+                skip_reason=f"0-commit/empty branch newer than {policy.branch_idle_hours}h",
+            )
+
+    return ProofCandidate(
+        kind="branch",
+        target=branch_name,
+        eligible=True,
+        proof=f"{merge_proof} ({branch_oid[:12]})",
+        precondition={
+            "repo_path": str(repo_real),
+            "branch": branch_name,
+            "expected_oid": branch_oid,
+            "base_ref": resolved_base,
+        },
+        metadata={
+            "repo_path": str(repo_real),
+            "expected_oid": branch_oid,
+            "base_ref": resolved_base,
+        },
+    )
+
+
+def discover_branches(
+    repo_path: Path,
+    policy: Policy,
+    *,
+    base_ref: str | None = None,
+    now_epoch: float | None = None,
+) -> list[ProofCandidate]:
+    repo_real = Path(os.path.realpath(repo_path))
+    proc = _run_cmd(
+        ["git", "-C", str(repo_real), "for-each-ref", "--format=%(refname:short)", "refs/heads/"]
+    )
+    if proc.returncode != 0:
+        raise ProofError(f"git for-each-ref failed for {repo_real}: {proc.stderr.strip()}")
+    results: list[ProofCandidate] = []
+    for line in proc.stdout.splitlines():
+        name = line.strip()
+        if not name:
+            continue
+        results.append(
+            prove_branch(repo_real, name, policy, base_ref=base_ref, now_epoch=now_epoch)
+        )
+    return results
+
+
+def _choose_backup_ref(
+    repo_real: Path,
+    *,
+    kind: str,
+    name: str,
+    expected_oid: str,
+    now_dt: datetime,
+) -> str:
+    day_str = now_dt.strftime("%Y-%m-%d")
+    candidate = f"{BACKUP_REF_PREFIX}{day_str}/{kind}/{name}"
+    fmt = _run_cmd(["git", "-C", str(repo_real), "check-ref-format", candidate])
+    if fmt.returncode != 0:
+        safe_name = re.sub(r"[^A-Za-z0-9._/-]+", "-", name).strip("/") or "unnamed"
+        candidate = f"{BACKUP_REF_PREFIX}{day_str}/{kind}/{safe_name}"
+        if _run_cmd(["git", "-C", str(repo_real), "check-ref-format", candidate]).returncode != 0:
+            candidate = f"{BACKUP_REF_PREFIX}{day_str}/{kind}/ref-{expected_oid[:12]}"
+
+    existing = _run_cmd(["git", "-C", str(repo_real), "rev-parse", "--verify", candidate])
+    if existing.returncode == 0 and existing.stdout.strip() != expected_oid:
+        candidate = f"{candidate}.{expected_oid[:8]}"
+    return candidate
+
+
+def apply_branch_delete(
+    plan_item: dict[str, Any],
+    policy: Policy,
+    *,
+    run_id: str,
+    state_dir: Path | None = None,
+    now: datetime | None = None,
+    now_epoch: float | None = None,
+) -> ApplyResult:
+    """Re-verify branch, write 14-day backup ref, then CAS-delete `refs/heads/<branch>`."""
+    pre = plan_item.get("precondition", {})
+    repo_real = Path(os.path.realpath(str(pre["repo_path"])))
+    branch_name = str(pre.get("branch") or plan_item["target"])
+    expected_oid = str(pre["expected_oid"])
+    base_ref = pre.get("base_ref")
+
+    recheck = prove_branch(
+        repo_real,
+        branch_name,
+        policy,
+        base_ref=str(base_ref) if base_ref else None,
+        now_epoch=now_epoch,
+    )
+    if not recheck.eligible:
+        return ApplyResult(
+            "branch",
+            branch_name,
+            "skipped",
+            skip_reason=f"pre-apply re-verification failed: {recheck.skip_reason}",
+        )
+    if recheck.precondition.get("expected_oid") != expected_oid:
+        return ApplyResult(
+            "branch",
+            branch_name,
+            "skipped",
+            skip_reason="branch tip moved since dry-run",
+        )
+
+    now_dt = _utc_now(now)
+    expires_dt = now_dt + timedelta(days=policy.backup_ref_ttl_days)
+    backup_ref = _choose_backup_ref(
+        repo_real, kind="branch", name=branch_name, expected_oid=expected_oid, now_dt=now_dt
+    )
+
+    append_audit_record(
+        state_dir,
+        run_id=run_id,
+        kind="branch",
+        target=branch_name,
+        status="pending",
+        proof=recheck.proof,
+        backup_ref=backup_ref,
+        expires_at=_format_iso(expires_dt),
+        now=now_dt,
+    )
+
+    # Create and verify backup ref BEFORE deleting the branch.
+    bk_proc = _run_cmd(["git", "-C", str(repo_real), "update-ref", backup_ref, expected_oid])
+    verify_proc = _run_cmd(["git", "-C", str(repo_real), "rev-parse", "--verify", backup_ref])
+    if (
+        bk_proc.returncode != 0
+        or verify_proc.returncode != 0
+        or verify_proc.stdout.strip() != expected_oid
+    ):
+        err = bk_proc.stderr.strip() or "failed to create/verify backup ref"
+        append_audit_record(
+            state_dir,
+            run_id=run_id,
+            kind="branch",
+            target=branch_name,
+            status="failed",
+            proof=recheck.proof,
+            backup_ref=backup_ref,
+            expires_at=_format_iso(expires_dt),
+            error=err,
+            now=now_dt,
+        )
+        return ApplyResult("branch", branch_name, "failed", proof=recheck.proof, error=err)
+
+    # Atomic compare-and-swap delete.
+    del_proc = _run_cmd(
+        [
+            "git",
+            "-C",
+            str(repo_real),
+            "update-ref",
+            "-d",
+            f"refs/heads/{branch_name}",
+            expected_oid,
+        ]
+    )
+    if del_proc.returncode != 0:
+        err = del_proc.stderr.strip() or "CAS branch deletion failed (branch moved concurrently)"
+        append_audit_record(
+            state_dir,
+            run_id=run_id,
+            kind="branch",
+            target=branch_name,
+            status="failed",
+            proof=recheck.proof,
+            backup_ref=backup_ref,
+            expires_at=_format_iso(expires_dt),
+            error=err,
+            now=now_dt,
+        )
+        return ApplyResult(
+            "branch",
+            branch_name,
+            "failed",
+            proof=recheck.proof,
+            backup_ref=backup_ref,
+            error=err,
+        )
+
+    append_audit_record(
+        state_dir,
+        run_id=run_id,
+        kind="branch",
+        target=branch_name,
+        status="deleted",
+        proof=recheck.proof,
+        backup_ref=backup_ref,
+        expires_at=_format_iso(expires_dt),
+        now=now_dt,
+    )
+    return ApplyResult(
+        "branch",
+        branch_name,
+        "removed",
+        proof=recheck.proof,
+        backup_ref=backup_ref,
+    )
+
+
+def restore_backup_ref(repo_path: Path, backup_ref: str) -> dict[str, str]:
+    """Restore a `refs/safe-clean/<YYYY-MM-DD>/<branch|stash>/...` ref."""
+    repo_real = Path(os.path.realpath(repo_path))
+    match = _BACKUP_REF_RE.fullmatch(backup_ref)
+    if match is None:
+        raise ProofError(
+            f"Invalid backup ref {backup_ref!r}: "
+            "must match refs/safe-clean/<YYYY-MM-DD>/<branch|stash>/<name>"
+        )
+    if _run_cmd(["git", "-C", str(repo_real), "check-ref-format", backup_ref]).returncode != 0:
+        raise ProofError(f"Malformed git ref format: {backup_ref!r}")
+
+    oid_proc = _run_cmd(["git", "-C", str(repo_real), "rev-parse", "--verify", backup_ref])
+    if oid_proc.returncode != 0:
+        raise ProofError(f"Backup ref not found: {backup_ref}")
+    oid = oid_proc.stdout.strip()
+    kind = match.group("kind")
+    name = match.group("name")
+
+    if kind == "branch":
+        target_ref = f"refs/heads/{name}"
+        existing = _run_cmd(["git", "-C", str(repo_real), "rev-parse", "--verify", target_ref])
+        if existing.returncode == 0:
+            if existing.stdout.strip() == oid:
+                return {
+                    "kind": "branch",
+                    "target": target_ref,
+                    "oid": oid,
+                    "status": "already_present",
+                }
+            raise ProofError(
+                f"Refusing to overwrite existing branch {name!r} at {existing.stdout.strip()[:12]} "
+                f"(backup ref is {oid[:12]})"
+            )
+        create_proc = _run_cmd(
+            ["git", "-C", str(repo_real), "update-ref", target_ref, oid, _ZERO_OID]
+        )
+        if create_proc.returncode != 0:
+            raise ProofError(f"Failed to restore branch {name!r}: {create_proc.stderr.strip()}")
+        return {"kind": "branch", "target": target_ref, "oid": oid, "status": "restored"}
+
+    store_proc = _run_cmd(
+        ["git", "-C", str(repo_real), "stash", "store", "-m", f"restored from {backup_ref}", oid]
+    )
+    if store_proc.returncode != 0:
+        raise ProofError(f"Failed to restore stash {backup_ref}: {store_proc.stderr.strip()}")
+    return {"kind": "stash", "target": "refs/stash", "oid": oid, "status": "restored"}
+
+
+def expire_backup_refs(
+    repo_path: Path,
+    policy: Policy,
+    *,
+    dry_run: bool = True,
+    now: datetime | None = None,
+) -> list[dict[str, str]]:
+    """Prune `refs/safe-clean/<YYYY-MM-DD>/...` older than `policy.backup_ref_ttl_days`."""
+    repo_real = Path(os.path.realpath(repo_path))
+    today = _utc_now(now).date()
+    proc = _run_cmd(
+        [
+            "git",
+            "-C",
+            str(repo_real),
+            "for-each-ref",
+            "--format=%(refname)\t%(objectname)",
+            BACKUP_REF_PREFIX,
+        ]
+    )
+    if proc.returncode != 0:
+        raise ProofError(f"git for-each-ref failed: {proc.stderr.strip()}")
+
+    results: list[dict[str, str]] = []
+    for line in proc.stdout.splitlines():
+        if not line.strip():
+            continue
+        parts = line.split("\t", 1)
+        if len(parts) != 2:
+            continue
+        refname, oid = parts
+        match = _BACKUP_REF_RE.fullmatch(refname)
+        if match is None:
+            results.append(
+                {
+                    "ref": refname,
+                    "oid": oid,
+                    "status": "skipped",
+                    "reason": "unrecognized ref format",
+                }
+            )
+            continue
+        try:
+            ref_date = date.fromisoformat(match.group("day"))
+        except ValueError:
+            results.append(
+                {"ref": refname, "oid": oid, "status": "skipped", "reason": "invalid date"}
+            )
+            continue
+
+        age_days = (today - ref_date).days
+        if age_days < 0:
+            results.append(
+                {
+                    "ref": refname,
+                    "oid": oid,
+                    "status": "skipped",
+                    "reason": "future backup ref date",
+                }
+            )
+            continue
+        if age_days <= policy.backup_ref_ttl_days:
+            results.append(
+                {
+                    "ref": refname,
+                    "oid": oid,
+                    "status": "kept",
+                    "reason": f"age {age_days}d <= {policy.backup_ref_ttl_days}d",
+                }
+            )
+            continue
+
+        if dry_run:
+            results.append(
+                {
+                    "ref": refname,
+                    "oid": oid,
+                    "status": "would_remove",
+                    "reason": f"age {age_days}d > {policy.backup_ref_ttl_days}d",
+                }
+            )
+        else:
+            del_proc = _run_cmd(["git", "-C", str(repo_real), "update-ref", "-d", refname, oid])
+            if del_proc.returncode == 0:
+                results.append(
+                    {
+                        "ref": refname,
+                        "oid": oid,
+                        "status": "removed",
+                        "reason": f"age {age_days}d > {policy.backup_ref_ttl_days}d",
+                    }
+                )
+            else:
+                results.append(
+                    {
+                        "ref": refname,
+                        "oid": oid,
+                        "status": "failed",
+                        "reason": del_proc.stderr.strip(),
+                    }
+                )
+    return results
+
+
+# ---------------------------------------------------------------------------
+# 3. Git Stashes
+# ---------------------------------------------------------------------------
+
+
+def discover_stashes(repo_path: Path) -> list[ProofCandidate]:
+    """Evaluate all stashes; only 0-unique-line stashes are auto-eligible."""
+    repo_real = Path(os.path.realpath(repo_path))
+    proc = _run_cmd(["git", "-C", str(repo_real), "stash", "list", "--format=%gd\t%H\t%P\t%gs"])
+    if proc.returncode != 0:
+        raise ProofError(f"git stash list failed: {proc.stderr.strip()}")
+
+    results: list[ProofCandidate] = []
+    for line in proc.stdout.splitlines():
+        if not line.strip():
+            continue
+        parts = line.split("\t", 3)
+        if len(parts) < 3:
+            continue
+        stash_ref, stash_oid, parents_str = parts[0], parts[1], parts[2]
+        parents = parents_str.split()
+        if not parents:
+            results.append(
+                ProofCandidate("stash", stash_ref, False, skip_reason="stash has no base parent")
+            )
+            continue
+        base_parent = parents[0]
+
+        # Check untracked files parent (3rd parent) if present.
+        if len(parents) >= 3:
+            untracked_proc = _run_cmd(
+                ["git", "-C", str(repo_real), "ls-tree", "-r", "--name-only", parents[2]]
+            )
+            if untracked_proc.returncode != 0 or untracked_proc.stdout.strip():
+                results.append(
+                    ProofCandidate(
+                        "stash",
+                        stash_ref,
+                        False,
+                        skip_reason="stash contains untracked files",
+                    )
+                )
+                continue
+
+        diff_proc = _run_cmd(
+            ["git", "-C", str(repo_real), "diff", "--shortstat", f"{base_parent}..{stash_oid}"]
+        )
+        quiet_proc = _run_cmd(
+            ["git", "-C", str(repo_real), "diff", "--quiet", base_parent, stash_oid]
+        )
+        if quiet_proc.returncode == 0 and not diff_proc.stdout.strip():
+            idx_match = re.search(r"\{(\d+)\}", stash_ref)
+            stash_idx = int(idx_match.group(1)) if idx_match else 0
+            results.append(
+                ProofCandidate(
+                    kind="stash",
+                    target=stash_ref,
+                    eligible=True,
+                    proof=f"0 unique diff lines against base {base_parent[:12]}",
+                    precondition={
+                        "repo_path": str(repo_real),
+                        "stash_ref": stash_ref,
+                        "stash_index": stash_idx,
+                        "expected_oid": stash_oid,
+                        "base_parent": base_parent,
+                    },
+                    metadata={"repo_path": str(repo_real), "expected_oid": stash_oid},
+                )
+            )
+        else:
+            stat_summary = diff_proc.stdout.strip() or "non-empty diff"
+            results.append(
+                ProofCandidate(
+                    "stash",
+                    stash_ref,
+                    False,
+                    skip_reason=f"stash has unique changes ({stat_summary})",
+                )
+            )
+    return results
+
+
+def apply_stash_delete(
+    plan_item: dict[str, Any],
+    policy: Policy,
+    *,
+    run_id: str,
+    state_dir: Path | None = None,
+    now: datetime | None = None,
+) -> ApplyResult:
+    """Re-verify stash OID and 0-diff proof, write backup ref, then drop stash."""
+    pre = plan_item.get("precondition", {})
+    repo_real = Path(os.path.realpath(str(pre["repo_path"])))
+    stash_ref = str(pre.get("stash_ref") or plan_item["target"])
+    expected_oid = str(pre["expected_oid"])
+
+    # Re-verify current stash OID matches expected_oid and still has 0 unique diff lines.
+    cur_proc = _run_cmd(["git", "-C", str(repo_real), "rev-parse", "--verify", stash_ref])
+    if cur_proc.returncode != 0 or cur_proc.stdout.strip() != expected_oid:
+        return ApplyResult(
+            "stash",
+            stash_ref,
+            "skipped",
+            skip_reason="stash moved or vanished since dry-run",
+        )
+
+    rechecked = [c for c in discover_stashes(repo_real) if c.target == stash_ref]
+    if not rechecked or not rechecked[0].eligible:
+        reason = rechecked[0].skip_reason if rechecked else "stash not found"
+        return ApplyResult("stash", stash_ref, "skipped", skip_reason=reason)
+
+    now_dt = _utc_now(now)
+    expires_dt = now_dt + timedelta(days=policy.backup_ref_ttl_days)
+    idx_num = pre.get("stash_index", 0)
+    backup_ref = _choose_backup_ref(
+        repo_real,
+        kind="stash",
+        name=f"{idx_num}-{expected_oid[:8]}",
+        expected_oid=expected_oid,
+        now_dt=now_dt,
+    )
+
+    append_audit_record(
+        state_dir,
+        run_id=run_id,
+        kind="stash",
+        target=stash_ref,
+        status="pending",
+        proof=rechecked[0].proof,
+        backup_ref=backup_ref,
+        expires_at=_format_iso(expires_dt),
+        now=now_dt,
+    )
+
+    bk_proc = _run_cmd(["git", "-C", str(repo_real), "update-ref", backup_ref, expected_oid])
+    if bk_proc.returncode != 0:
+        err = bk_proc.stderr.strip() or "failed to create stash backup ref"
+        append_audit_record(
+            state_dir,
+            run_id=run_id,
+            kind="stash",
+            target=stash_ref,
+            status="failed",
+            proof=rechecked[0].proof,
+            backup_ref=backup_ref,
+            expires_at=_format_iso(expires_dt),
+            error=err,
+            now=now_dt,
+        )
+        return ApplyResult("stash", stash_ref, "failed", proof=rechecked[0].proof, error=err)
+
+    drop_proc = _run_cmd(["git", "-C", str(repo_real), "stash", "drop", stash_ref])
+    if drop_proc.returncode != 0:
+        err = drop_proc.stderr.strip() or "git stash drop failed"
+        append_audit_record(
+            state_dir,
+            run_id=run_id,
+            kind="stash",
+            target=stash_ref,
+            status="failed",
+            proof=rechecked[0].proof,
+            backup_ref=backup_ref,
+            expires_at=_format_iso(expires_dt),
+            error=err,
+            now=now_dt,
+        )
+        return ApplyResult(
+            "stash", stash_ref, "failed", proof=rechecked[0].proof, backup_ref=backup_ref, error=err
+        )
+
+    append_audit_record(
+        state_dir,
+        run_id=run_id,
+        kind="stash",
+        target=stash_ref,
+        status="deleted",
+        proof=rechecked[0].proof,
+        backup_ref=backup_ref,
+        expires_at=_format_iso(expires_dt),
+        now=now_dt,
+    )
+    return ApplyResult(
+        "stash", stash_ref, "removed", proof=rechecked[0].proof, backup_ref=backup_ref
+    )
+
+
+# ---------------------------------------------------------------------------
+# 4. Scratch Caches (standard `run --kind cache` — NEVER touches legacy ~/.cache)
+# ---------------------------------------------------------------------------
+
+
+def prove_scratch_caches(
+    policy: Policy,
+    *,
+    state_dir: Path | None = None,
+    scratch_root: Path | None = None,
+    open_paths: set[str],
+    now: datetime | None = None,
+) -> list[ProofCandidate]:
+    """Evaluate expired/ended `~/.cache/agent-scratch/*` entries and `.deleting/` orphans."""
+    resolved_state = default_state_dir() if state_dir is None else Path(state_dir)
+    resolved_root = default_scratch_root() if scratch_root is None else Path(scratch_root)
+    results: list[ProofCandidate] = []
+    protected = set(policy.protected_cache_names)
+
+    db_path = resolved_state / DB_FILENAME
+    if db_path.exists() or db_path.is_symlink():
+        conn = connect_registry(resolved_state, create=False)
+        try:
+            candidates = list_gc_candidates(conn, now=now)
+        finally:
+            conn.close()
+
+        for entry in candidates:
+            target = f"{entry.session_id}/{entry.id}"
+            try:
+                validate_session_id(entry.session_id)
+                validate_entry_id(entry.id)
+            except RegistryError as exc:
+                results.append(ProofCandidate("cache", target, False, skip_reason=str(exc)))
+                continue
+
+            if entry.session_id in protected or entry.id in protected:
+                results.append(
+                    ProofCandidate(
+                        "cache", target, False, skip_reason="matches protected_cache_names"
+                    )
+                )
+                continue
+
+            entry_path = resolved_root / entry.session_id / entry.id
+            if not entry_path.exists() and not entry_path.is_symlink():
+                results.append(
+                    ProofCandidate(
+                        "cache", target, False, skip_reason="scratch directory already absent"
+                    )
+                )
+                continue
+
+            try:
+                lease_free, resolved_entry = inspect_entry_lease(
+                    resolved_root, entry.session_id, entry.id
+                )
+            except (RegistryError, SafetyError, OSError) as exc:
+                results.append(ProofCandidate("cache", target, False, skip_reason=str(exc)))
+                continue
+            if not lease_free:
+                results.append(
+                    ProofCandidate("cache", target, False, skip_reason="flock lease held")
+                )
+                continue
+
+            busy = has_open_fds_under(resolved_entry, open_paths)
+            if busy:
+                results.append(
+                    ProofCandidate(
+                        "cache",
+                        target,
+                        False,
+                        skip_reason=f"open file descriptors detected ({busy[0]})",
+                    )
+                )
+                continue
+
+            try:
+                bytes_est, _ = walk_size_and_max_mtime(resolved_entry)
+            except ProofWalkError as exc:
+                results.append(ProofCandidate("cache", target, False, skip_reason=str(exc)))
+                continue
+
+            results.append(
+                ProofCandidate(
+                    kind="cache",
+                    target=str(resolved_entry),
+                    eligible=True,
+                    proof=(
+                        f"scratch {entry.state} (expires_at={entry.expires_at}), "
+                        "flock free, 0 open FDs"
+                    ),
+                    bytes_estimate=bytes_est,
+                    precondition={
+                        "scratch_type": "entry",
+                        "session_id": entry.session_id,
+                        "entry_id": entry.id,
+                        "scratch_root": str(resolved_root),
+                    },
+                )
+            )
+
+    # Also inspect `.deleting/` orphans.
+    if resolved_root.exists() and not resolved_root.is_symlink():
+        orphan_rows = sweep_orphaned_deleting(
+            resolved_root, dry_run=True, open_paths_fn=lambda: open_paths
+        )
+        for item in orphan_rows:
+            name = str(item["name"])
+            orphan_target = str(resolved_root / DELETING_DIR_NAME / name)
+            if item["status"] == "would_remove":
+                try:
+                    bytes_est, _ = walk_size_and_max_mtime(Path(orphan_target))
+                except ProofWalkError as exc:
+                    results.append(
+                        ProofCandidate("cache", orphan_target, False, skip_reason=str(exc))
+                    )
+                    continue
+                results.append(
+                    ProofCandidate(
+                        kind="cache",
+                        target=orphan_target,
+                        eligible=True,
+                        proof="orphaned .deleting staging directory, flock free, 0 open FDs",
+                        bytes_estimate=bytes_est,
+                        precondition={
+                            "scratch_type": "orphan",
+                            "orphan_name": name,
+                            "scratch_root": str(resolved_root),
+                        },
+                    )
+                )
+            else:
+                results.append(
+                    ProofCandidate(
+                        "cache",
+                        orphan_target,
+                        False,
+                        skip_reason=str(item.get("reason") or "orphan not eligible"),
+                    )
+                )
+
+    return results
+
+
+def apply_scratch_cache_delete(
+    plan_item: dict[str, Any],
+    *,
+    run_id: str,
+    state_dir: Path | None = None,
+    open_paths_fn: OpenPathsFn | None = None,
+    now: datetime | None = None,
+) -> ApplyResult:
+    pre = plan_item.get("precondition", {})
+    scratch_type = str(pre.get("scratch_type", "entry"))
+    scratch_root = Path(str(pre["scratch_root"]))
+    target = str(plan_item["target"])
+    proof = str(plan_item.get("proof", ""))
+
+    append_audit_record(
+        state_dir,
+        run_id=run_id,
+        kind="cache",
+        target=target,
+        status="pending",
+        proof=proof,
+        now=now,
+    )
+
+    if scratch_type == "orphan":
+        orphan_name = str(pre["orphan_name"])
+        try:
+            swept = sweep_orphaned_deleting(
+                scratch_root, dry_run=False, open_paths_fn=open_paths_fn
+            )
+            matched = [r for r in swept if str(r["name"]) == orphan_name]
+            if matched and matched[0]["status"] == "removed":
+                freed = int(matched[0]["bytes_freed"])  # type: ignore[arg-type]
+                append_audit_record(
+                    state_dir,
+                    run_id=run_id,
+                    kind="cache",
+                    target=target,
+                    status="deleted",
+                    bytes_freed=freed,
+                    proof=proof,
+                    now=now,
+                )
+                return ApplyResult("cache", target, "removed", proof=proof, bytes_freed=freed)
+            reason = str(matched[0].get("reason")) if matched else "orphan vanished"
+            append_audit_record(
+                state_dir,
+                run_id=run_id,
+                kind="cache",
+                target=target,
+                status="failed",
+                proof=proof,
+                error=reason,
+                now=now,
+            )
+            return ApplyResult("cache", target, "skipped", proof=proof, skip_reason=reason)
+        except (SafetyError, RegistryError, OSError) as exc:
+            append_audit_record(
+                state_dir,
+                run_id=run_id,
+                kind="cache",
+                target=target,
+                status="failed",
+                proof=proof,
+                error=str(exc),
+                now=now,
+            )
+            return ApplyResult("cache", target, "failed", proof=proof, error=str(exc))
+
+    session_id = str(pre["session_id"])
+    entry_id = str(pre["entry_id"])
+    try:
+        freed = safe_remove_scratch_dir(
+            scratch_root, session_id, entry_id, open_paths_fn=open_paths_fn
+        )
+        conn = connect_registry(state_dir, create=False)
+        try:
+            mark_entry_removed(conn, entry_id)
+        finally:
+            conn.close()
+    except (SafetyError, RegistryError, OSError) as exc:
+        append_audit_record(
+            state_dir,
+            run_id=run_id,
+            kind="cache",
+            target=target,
+            status="failed",
+            proof=proof,
+            error=str(exc),
+            now=now,
+        )
+        return ApplyResult("cache", target, "failed", proof=proof, error=str(exc))
+
+    append_audit_record(
+        state_dir,
+        run_id=run_id,
+        kind="cache",
+        target=target,
+        status="deleted",
+        bytes_freed=freed,
+        proof=proof,
+        now=now,
+    )
+    return ApplyResult("cache", target, "removed", proof=proof, bytes_freed=freed)
+
+
+# ---------------------------------------------------------------------------
+# 5. Backlog Legacy Caches (`--mode backlog` ONLY)
+# ---------------------------------------------------------------------------
+
+
+def prove_legacy_cache_entry(
+    cache_root: Path,
+    entry_name: str,
+    policy: Policy,
+    *,
+    open_paths: set[str],
+    now_epoch: float | None = None,
+    max_entries: int = 100_000,
+    per_folder_timeout: float = 5.0,
+) -> ProofCandidate:
+    """Evaluate a single top-level directory under `~/.cache` for backlog cleanup."""
+    entry_path = cache_root / entry_name
+    target = str(entry_path)
+
+    if entry_name == "agent-scratch":
+        return ProofCandidate(
+            "legacy_cache", target, False, skip_reason="managed by safe-scratch (agent-scratch)"
+        )
+    if entry_name in policy.protected_cache_names:
+        return ProofCandidate(
+            "legacy_cache",
+            target,
+            False,
+            skip_reason="protected tool cache (protected_cache_names)",
+        )
+
+    try:
+        st = os.lstat(entry_path)
+    except OSError as exc:
+        return ProofCandidate("legacy_cache", target, False, skip_reason=f"inaccessible: {exc}")
+    if stat.S_ISLNK(st.st_mode):
+        return ProofCandidate("legacy_cache", target, False, skip_reason="symlink (O_NOFOLLOW)")
+    if not stat.S_ISDIR(st.st_mode):
+        return ProofCandidate("legacy_cache", target, False, skip_reason="not a directory")
+
+    entry_real = Path(os.path.realpath(entry_path))
+    target = str(entry_real)
+    busy = has_open_fds_under(entry_real, open_paths)
+    if busy:
+        return ProofCandidate(
+            "legacy_cache", target, False, skip_reason=f"open file descriptors detected ({busy[0]})"
+        )
+
+    try:
+        bytes_est, max_mtime = walk_size_and_max_mtime(
+            entry_real, max_entries=max_entries, timeout_seconds=per_folder_timeout
+        )
+    except ProofWalkError as exc:
+        return ProofCandidate("legacy_cache", target, False, skip_reason=str(exc))
+
+    now_ts = time.time() if now_epoch is None else now_epoch
+    if max_mtime > now_ts:
+        return ProofCandidate(
+            "legacy_cache", target, False, skip_reason="future mtime detected (fail-closed)"
+        )
+    if (now_ts - max_mtime) < policy.cache_idle_hours * 3600:
+        return ProofCandidate(
+            "legacy_cache",
+            target,
+            False,
+            skip_reason=f"modified within last {policy.cache_idle_hours}h",
+        )
+
+    return ProofCandidate(
+        kind="legacy_cache",
+        target=target,
+        eligible=True,
+        proof=f"legacy cache idle >= {policy.cache_idle_hours}h, not protected, 0 open FDs",
+        bytes_estimate=bytes_est,
+        precondition={
+            "cache_root": str(Path(os.path.realpath(cache_root))),
+            "entry_name": entry_name,
+            "canonical_path": target,
+            "max_mtime": max_mtime,
+        },
+    )
+
+
+def prove_legacy_caches(
+    policy: Policy,
+    *,
+    cache_root: Path | None = None,
+    open_paths: set[str],
+    now_epoch: float | None = None,
+    max_entries: int = 100_000,
+    per_folder_timeout: float = 5.0,
+) -> list[ProofCandidate]:
+    """Scan top-level `~/.cache/*` entries lazily one folder at a time (backlog mode only)."""
+    resolved_cache = default_cache_root() if cache_root is None else Path(cache_root)
+    if not resolved_cache.exists() or resolved_cache.is_symlink():
+        return []
+    cache_real = Path(os.path.realpath(resolved_cache))
+    scoped_open = filter_open_paths_under(cache_real, open_paths)
+
+    results: list[ProofCandidate] = []
+    for name in sorted(os.listdir(cache_real)):
+        results.append(
+            prove_legacy_cache_entry(
+                cache_real,
+                name,
+                policy,
+                open_paths=scoped_open,
+                now_epoch=now_epoch,
+                max_entries=max_entries,
+                per_folder_timeout=per_folder_timeout,
+            )
+        )
+    return results
+
+
+def apply_legacy_cache_delete(
+    plan_item: dict[str, Any],
+    policy: Policy,
+    *,
+    run_id: str,
+    state_dir: Path | None = None,
+    open_paths_fn: OpenPathsFn | None = None,
+    now: datetime | None = None,
+    now_epoch: float | None = None,
+) -> ApplyResult:
+    """Re-verify legacy cache entry right before dir_fd-pinned deletion."""
+    pre = plan_item.get("precondition", {})
+    cache_root = Path(str(pre["cache_root"]))
+    entry_name = str(pre["entry_name"])
+    expected_max_mtime = float(pre.get("max_mtime", 0.0))
+    get_open_paths = snapshot_open_paths if open_paths_fn is None else open_paths_fn
+
+    try:
+        fresh_open = get_open_paths()
+    except SafetyError as exc:
+        return ApplyResult(
+            "legacy_cache", str(plan_item["target"]), "skipped", skip_reason=str(exc)
+        )
+
+    recheck = prove_legacy_cache_entry(
+        cache_root,
+        entry_name,
+        policy,
+        open_paths=fresh_open,
+        now_epoch=now_epoch,
+    )
+    if not recheck.eligible:
+        return ApplyResult(
+            "legacy_cache",
+            str(plan_item["target"]),
+            "skipped",
+            skip_reason=f"pre-apply re-verification failed: {recheck.skip_reason}",
+        )
+    if float(recheck.precondition.get("max_mtime", 0.0)) > expected_max_mtime:
+        return ApplyResult(
+            "legacy_cache",
+            recheck.target,
+            "skipped",
+            skip_reason="directory was modified after dry-run",
+        )
+
+    append_audit_record(
+        state_dir,
+        run_id=run_id,
+        kind="legacy_cache",
+        target=recheck.target,
+        status="pending",
+        proof=recheck.proof,
+        now=now,
+    )
+    try:
+        freed = safe_remove_tree_nofollow(cache_root, entry_name, open_paths_fn=open_paths_fn)
+    except (SafetyError, OSError) as exc:
+        append_audit_record(
+            state_dir,
+            run_id=run_id,
+            kind="legacy_cache",
+            target=recheck.target,
+            status="failed",
+            proof=recheck.proof,
+            error=str(exc),
+            now=now,
+        )
+        return ApplyResult(
+            "legacy_cache", recheck.target, "failed", proof=recheck.proof, error=str(exc)
+        )
+
+    append_audit_record(
+        state_dir,
+        run_id=run_id,
+        kind="legacy_cache",
+        target=recheck.target,
+        status="deleted",
+        bytes_freed=freed,
+        proof=recheck.proof,
+        now=now,
+    )
+    return ApplyResult(
+        "legacy_cache", recheck.target, "removed", proof=recheck.proof, bytes_freed=freed
+    )
+
+
+# ---------------------------------------------------------------------------
+# 6. Docker
+# ---------------------------------------------------------------------------
+
+
+def _is_docker_protected(
+    names: Sequence[str],
+    labels: dict[str, str],
+    policy: Policy,
+) -> str | None:
+    for raw_name in names:
+        cleaned = raw_name.lstrip("/")
+        if not cleaned or cleaned == "<none>:<none>" or cleaned == "<none>":
+            continue
+        candidates = [cleaned]
+        if "/" in cleaned:
+            candidates.append(cleaned.rsplit("/", 1)[-1])
+        for cand in candidates:
+            for prefix in policy.protected_docker_prefixes:
+                if cand.startswith(prefix):
+                    return f"matches protected_docker_prefixes ({prefix})"
+
+    for rule in policy.protected_docker_labels:
+        if "=" in rule:
+            k, v = rule.split("=", 1)
+            if labels.get(k) == v:
+                return f"matches protected_docker_labels ({rule})"
+        elif rule in labels:
+            return f"matches protected_docker_labels ({rule})"
+    return None
+
+
+def _parse_docker_timestamp(raw: str) -> float | None:
+    if not raw or not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    # Docker timestamps use RFC 3339 or "YYYY-MM-DD HH:MM:SS +0000 UTC".
+    iso_match = re.match(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.\d+)?(Z|[+-]\d{2}:\d{2})$", s)
+    if iso_match:
+        normalized = iso_match.group(1) + (
+            "+00:00" if iso_match.group(2) == "Z" else iso_match.group(2)
+        )
+        try:
+            return datetime.fromisoformat(normalized).astimezone(UTC).timestamp()
+        except ValueError:
+            return None
+    space_match = re.match(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) ([+-]\d{4})", s)
+    if space_match:
+        try:
+            return datetime.strptime(
+                f"{space_match.group(1)} {space_match.group(2)}", "%Y-%m-%d %H:%M:%S %z"
+            ).timestamp()
+        except ValueError:
+            return None
+    return None
+
+
+def _parse_docker_size(raw: str) -> int:
+    if not raw:
+        return 0
+    s = raw.strip().split()[0]
+    match = re.match(r"^([0-9]+(?:\.[0-9]+)?)\s*([kKmMgGtTpP]?i?[bB]?)$", s)
+    if not match:
+        return 0
+    val = float(match.group(1))
+    unit = match.group(2).lower()
+    mult = {
+        "": 1,
+        "b": 1,
+        "kb": 1_000,
+        "kib": 1024,
+        "mb": 1_000_000,
+        "mib": 1024**2,
+        "gb": 1_000_000_000,
+        "gib": 1024**3,
+        "tb": 1_000_000_000_000,
+        "tib": 1024**4,
+    }.get(unit, 1)
+    return int(val * mult)
+
+
+def _session_is_ended(session_id: str, state_dir: Path | None) -> bool:
+    """Fail-closed check: returns True ONLY if scratch.db confirms sessions.ended_at IS NOT NULL."""
+    resolved_state = default_state_dir() if state_dir is None else Path(state_dir)
+    db_path = resolved_state / DB_FILENAME
+    if not db_path.exists() or db_path.is_symlink():
+        return False
+    try:
+        conn = connect_registry(resolved_state, create=False)
+    except RegistryError:
+        return False
+    try:
+        row = conn.execute(
+            "SELECT ended_at FROM sessions WHERE session_id = ?", (session_id,)
+        ).fetchone()
+    except sqlite3.Error:
+        return False
+    finally:
+        conn.close()
+    return row is not None and row["ended_at"] is not None
+
+
+def _docker_json_lines(argv: Sequence[str], *, timeout: float = 15.0) -> list[dict[str, Any]]:
+    proc = _run_cmd(argv, timeout=timeout)
+    if proc.returncode != 0:
+        raise ProofError(f"{' '.join(argv[:3])} failed: {proc.stderr.strip() or proc.returncode}")
+    rows: list[dict[str, Any]] = []
+    for line in proc.stdout.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            obj = json.loads(stripped)
+        except json.JSONDecodeError as exc:
+            raise ProofError(f"Malformed JSON from docker: {exc}") from exc
+        if isinstance(obj, dict):
+            rows.append(obj)
+    return rows
+
+
+def _docker_inspect(docker_bin: str, obj_type: str, ids: Sequence[str]) -> list[dict[str, Any]]:
+    if not ids:
+        return []
+    proc = _run_cmd([docker_bin, "inspect", "--type", obj_type, *ids], timeout=15.0)
+    if proc.returncode != 0:
+        raise ProofError(
+            f"docker inspect --type {obj_type} failed: {proc.stderr.strip() or proc.returncode}"
+        )
+    try:
+        parsed = json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        raise ProofError(f"Malformed JSON from docker inspect: {exc}") from exc
+    if not isinstance(parsed, list):
+        raise ProofError("docker inspect did not return a JSON array")
+    return [x for x in parsed if isinstance(x, dict)]
+
+
+def _collect_docker_container_refs(
+    docker_bin: str,
+) -> tuple[list[dict[str, Any]], set[str], set[str]]:
+    """Inspect ALL containers (running and stopped) to gather referenced images and volumes."""
+    ps_rows = _docker_json_lines([docker_bin, "ps", "-a", "--no-trunc", "--format", "{{json .}}"])
+    c_ids = [str(r.get("ID", "")).strip() for r in ps_rows if str(r.get("ID", "")).strip()]
+    inspected = _docker_inspect(docker_bin, "container", c_ids)
+    ref_images: set[str] = set()
+    ref_volumes: set[str] = set()
+    for c in inspected:
+        img_id = c.get("Image")
+        if isinstance(img_id, str) and img_id:
+            ref_images.add(img_id)
+        cfg_img = (
+            (c.get("Config") or {}).get("Image") if isinstance(c.get("Config"), dict) else None
+        )
+        if isinstance(cfg_img, str) and cfg_img:
+            ref_images.add(cfg_img)
+        mounts = c.get("Mounts")
+        if isinstance(mounts, list):
+            for m in mounts:
+                if isinstance(m, dict) and m.get("Type") == "volume":
+                    vname = m.get("Name")
+                    if isinstance(vname, str) and vname:
+                        ref_volumes.add(vname)
+    return inspected, ref_images, ref_volumes
+
+
+def prove_docker(
+    policy: Policy,
+    *,
+    state_dir: Path | None = None,
+    docker_bin: str = "docker",
+    now_epoch: float | None = None,
+    target_session_ids: set[str] | None = None,
+) -> list[ProofCandidate]:
+    """Enumerate and prove Docker cleanup candidates (fail-closed on missing prefixes/errors)."""
+    if not policy.protected_docker_prefixes:
+        raise PolicyError(
+            "protected_docker_prefixes must be non-empty in policy.json before Docker cleanup"
+        )
+
+    now_ts = time.time() if now_epoch is None else now_epoch
+    results: list[ProofCandidate] = []
+    containers, ref_images, ref_volumes = _collect_docker_container_refs(docker_bin)
+
+    # (c) Stopped containers labeled dev-guard.session=<sid> with ended session.
+    for c in containers:
+        cid = str(c.get("Id", ""))
+        cname = str(c.get("Name", "")).lstrip("/")
+        raw_state = c.get("State")
+        state_obj: dict[str, Any] = raw_state if isinstance(raw_state, dict) else {}
+        running = bool(state_obj.get("Running", False))
+        raw_cfg = c.get("Config")
+        cfg: dict[str, Any] = raw_cfg if isinstance(raw_cfg, dict) else {}
+        raw_labels = cfg.get("Labels")
+        labels: dict[str, Any] = raw_labels if isinstance(raw_labels, dict) else {}
+        labels_str = {str(k): str(v) for k, v in labels.items()}
+        img_name = str(cfg.get("Image", ""))
+
+        sid = labels_str.get(_DOCKER_SESSION_LABEL)
+        if target_session_ids is not None and sid not in target_session_ids:
+            continue
+
+        target_label = f"container:{cname or cid[:12]}"
+        if running:
+            results.append(
+                ProofCandidate("docker", target_label, False, skip_reason="container is running")
+            )
+            continue
+
+        prot = _is_docker_protected([cname, img_name, cid], labels_str, policy)
+        if prot:
+            results.append(ProofCandidate("docker", target_label, False, skip_reason=prot))
+            continue
+
+        if not sid:
+            results.append(
+                ProofCandidate(
+                    "docker",
+                    target_label,
+                    False,
+                    skip_reason="stopped container lacks dev-guard.session label",
+                )
+            )
+            continue
+
+        if target_session_ids is None and not _session_is_ended(sid, state_dir):
+            results.append(
+                ProofCandidate(
+                    "docker",
+                    target_label,
+                    False,
+                    skip_reason=f"session {sid} is not marked ended in scratch.db",
+                )
+            )
+            continue
+
+        results.append(
+            ProofCandidate(
+                kind="docker",
+                target=target_label,
+                eligible=True,
+                proof=f"stopped session container ({_DOCKER_SESSION_LABEL}={sid}), unprotected",
+                precondition={"docker_type": "container", "object_id": cid, "session_id": sid},
+                metadata={"docker_type": "container", "object_id": cid},
+            )
+        )
+
+    # (a) Images: dangling unreferenced older than docker_until_hours OR ended-session labeled.
+    img_rows = _docker_json_lines([docker_bin, "images", "--no-trunc", "--format", "{{json .}}"])
+    seen_img_ids: set[str] = set()
+    unique_img_ids: list[str] = []
+    for row in img_rows:
+        iid = str(row.get("ID", "")).strip()
+        if iid and iid not in seen_img_ids:
+            seen_img_ids.add(iid)
+            unique_img_ids.append(iid)
+
+    for img in _docker_inspect(docker_bin, "image", unique_img_ids):
+        iid = str(img.get("Id", ""))
+        raw_repo_tags = img.get("RepoTags")
+        repo_tags: list[Any] = raw_repo_tags if isinstance(raw_repo_tags, list) else []
+        repo_tags_str = [str(t) for t in repo_tags if isinstance(t, str)]
+        raw_cfg = img.get("Config")
+        cfg: dict[str, Any] = raw_cfg if isinstance(raw_cfg, dict) else {}
+        raw_labels = cfg.get("Labels")
+        labels: dict[str, Any] = raw_labels if isinstance(raw_labels, dict) else {}
+        labels_str = {str(k): str(v) for k, v in labels.items()}
+        size_bytes = int(img.get("Size", 0) or 0)
+        sid = labels_str.get(_DOCKER_SESSION_LABEL)
+
+        if target_session_ids is not None and sid not in target_session_ids:
+            continue
+
+        is_dangling = not repo_tags_str or all(t == "<none>:<none>" for t in repo_tags_str)
+        display_name = repo_tags_str[0] if repo_tags_str and not is_dangling else iid[:19]
+        target_label = f"image:{display_name}"
+
+        if iid in ref_images or any(t in ref_images for t in repo_tags_str):
+            results.append(
+                ProofCandidate(
+                    "docker", target_label, False, skip_reason="image referenced by container"
+                )
+            )
+            continue
+
+        prot = _is_docker_protected([*repo_tags_str, iid], labels_str, policy)
+        if prot:
+            results.append(ProofCandidate("docker", target_label, False, skip_reason=prot))
+            continue
+
+        # In on-settle mode (target_session_ids set), unreferenced thread images are eligible.
+        if target_session_ids is not None:
+            results.append(
+                ProofCandidate(
+                    kind="docker",
+                    target=target_label,
+                    eligible=True,
+                    proof=f"unreferenced thread image ({_DOCKER_SESSION_LABEL}={sid}), unprotected",
+                    bytes_estimate=size_bytes,
+                    precondition={"docker_type": "image", "object_id": iid, "session_id": sid},
+                    metadata={"docker_type": "image", "object_id": iid},
+                )
+            )
+            continue
+
+        if not is_dangling:
+            results.append(
+                ProofCandidate(
+                    "docker",
+                    target_label,
+                    False,
+                    skip_reason="unused tagged image retained for manual review",
+                    bytes_estimate=size_bytes,
+                )
+            )
+            continue
+
+        if sid:
+            if not _session_is_ended(sid, state_dir):
+                results.append(
+                    ProofCandidate(
+                        "docker",
+                        target_label,
+                        False,
+                        skip_reason=f"session {sid} is not marked ended in scratch.db",
+                    )
+                )
+                continue
+            proof_str = f"dangling unreferenced ended-session image ({_DOCKER_SESSION_LABEL}={sid})"
+        else:
+            created_ts = _parse_docker_timestamp(str(img.get("Created", "")))
+            if created_ts is None or created_ts > now_ts:
+                results.append(
+                    ProofCandidate(
+                        "docker",
+                        target_label,
+                        False,
+                        skip_reason="cannot verify dangling image age",
+                    )
+                )
+                continue
+            if (now_ts - created_ts) < policy.docker_until_hours * 3600:
+                results.append(
+                    ProofCandidate(
+                        "docker",
+                        target_label,
+                        False,
+                        skip_reason=f"dangling image newer than {policy.docker_until_hours}h",
+                    )
+                )
+                continue
+            proof_str = f"dangling unreferenced image older than {policy.docker_until_hours}h"
+
+        results.append(
+            ProofCandidate(
+                kind="docker",
+                target=target_label,
+                eligible=True,
+                proof=proof_str,
+                bytes_estimate=size_bytes,
+                precondition={"docker_type": "image", "object_id": iid, "session_id": sid},
+                metadata={"docker_type": "image", "object_id": iid},
+            )
+        )
+
+    # (b) Volumes: unattached anonymous volumes OR unattached ended-session volumes.
+    vol_rows = _docker_json_lines([docker_bin, "volume", "ls", "--format", "{{json .}}"])
+    vol_names = [str(r.get("Name", "")).strip() for r in vol_rows if str(r.get("Name", "")).strip()]
+    for vol in _docker_inspect(docker_bin, "volume", vol_names):
+        vname = str(vol.get("Name", ""))
+        raw_vol_labels = vol.get("Labels")
+        vol_labels: dict[str, Any] = raw_vol_labels if isinstance(raw_vol_labels, dict) else {}
+        labels_str = {str(k): str(v) for k, v in vol_labels.items()}
+        sid = labels_str.get(_DOCKER_SESSION_LABEL)
+
+        if target_session_ids is not None and sid not in target_session_ids:
+            continue
+
+        target_label = f"volume:{vname}"
+        if vname in ref_volumes:
+            results.append(
+                ProofCandidate(
+                    "docker", target_label, False, skip_reason="volume attached to container"
+                )
+            )
+            continue
+
+        prot = _is_docker_protected([vname], labels_str, policy)
+        if prot:
+            results.append(ProofCandidate("docker", target_label, False, skip_reason=prot))
+            continue
+
+        is_anon = _DOCKER_ANON_VOL_LABEL in labels_str
+        if sid:
+            if target_session_ids is None and not _session_is_ended(sid, state_dir):
+                results.append(
+                    ProofCandidate(
+                        "docker",
+                        target_label,
+                        False,
+                        skip_reason=f"session {sid} is not marked ended in scratch.db",
+                    )
+                )
+                continue
+            proof_str = f"unattached ended-session volume ({_DOCKER_SESSION_LABEL}={sid})"
+        elif is_anon and target_session_ids is None:
+            proof_str = "unattached anonymous volume"
+        else:
+            results.append(
+                ProofCandidate("docker", target_label, False, skip_reason="named volume retained")
+            )
+            continue
+
+        results.append(
+            ProofCandidate(
+                kind="docker",
+                target=target_label,
+                eligible=True,
+                proof=proof_str,
+                precondition={"docker_type": "volume", "object_id": vname, "session_id": sid},
+                metadata={"docker_type": "volume", "object_id": vname},
+            )
+        )
+
+    # (d) Build cache (standard/backlog only, not on-settle).
+    if target_session_ids is None:
+        df_rows = _docker_json_lines([docker_bin, "system", "df", "--format", "{{json .}}"])
+        for row in df_rows:
+            if str(row.get("Type", "")).lower() == "build cache":
+                reclaimable_bytes = _parse_docker_size(str(row.get("Reclaimable", "0B")))
+                if reclaimable_bytes > 0:
+                    results.append(
+                        ProofCandidate(
+                            kind="docker",
+                            target=f"build-cache:until={policy.docker_until_hours}h",
+                            eligible=True,
+                            proof=f"build cache older than {policy.docker_until_hours}h",
+                            bytes_estimate=reclaimable_bytes,
+                            precondition={
+                                "docker_type": "build_cache",
+                                "until_hours": policy.docker_until_hours,
+                            },
+                            metadata={"docker_type": "build_cache"},
+                        )
+                    )
+                break
+
+    return results
+
+
+def apply_docker_delete(
+    plan_item: dict[str, Any],
+    policy: Policy,
+    *,
+    run_id: str,
+    state_dir: Path | None = None,
+    docker_bin: str = "docker",
+    now: datetime | None = None,
+    target_session_ids: set[str] | None = None,
+) -> ApplyResult:
+    """Re-verify Docker object references & policy right before individual deletion."""
+    if not policy.protected_docker_prefixes:
+        raise PolicyError(
+            "protected_docker_prefixes must be non-empty in policy.json before Docker deletion"
+        )
+
+    pre = plan_item.get("precondition", {})
+    docker_type = str(pre.get("docker_type", ""))
+    target = str(plan_item["target"])
+    proof = str(plan_item.get("proof", ""))
+    bytes_est = int(plan_item.get("bytes_estimate", 0))
+
+    if docker_type == "build_cache":
+        until_hours = int(pre.get("until_hours", policy.docker_until_hours))
+        append_audit_record(
+            state_dir,
+            run_id=run_id,
+            kind="docker",
+            target=target,
+            status="pending",
+            proof=proof,
+            now=now,
+        )
+        proc = _run_cmd(
+            [docker_bin, "builder", "prune", "--force", "--filter", f"until={until_hours}h"],
+            timeout=60.0,
+        )
+        if proc.returncode != 0:
+            err = proc.stderr.strip() or f"docker builder prune exited {proc.returncode}"
+            append_audit_record(
+                state_dir,
+                run_id=run_id,
+                kind="docker",
+                target=target,
+                status="failed",
+                proof=proof,
+                error=err,
+                now=now,
+            )
+            return ApplyResult("docker", target, "failed", proof=proof, error=err)
+        append_audit_record(
+            state_dir,
+            run_id=run_id,
+            kind="docker",
+            target=target,
+            status="deleted",
+            bytes_freed=bytes_est,
+            proof=proof,
+            now=now,
+        )
+        return ApplyResult("docker", target, "removed", proof=proof, bytes_freed=bytes_est)
+
+    object_id = str(pre.get("object_id", ""))
+    if not object_id:
+        return ApplyResult("docker", target, "skipped", skip_reason="missing Docker object_id")
+
+    # Re-verify container references and object state right before deleting.
+    try:
+        _, ref_images, ref_volumes = _collect_docker_container_refs(docker_bin)
+        inspected = _docker_inspect(docker_bin, docker_type, [object_id])
+    except ProofError as exc:
+        return ApplyResult(
+            "docker", target, "skipped", skip_reason=f"pre-apply inspect failed: {exc}"
+        )
+
+    if not inspected:
+        return ApplyResult("docker", target, "skipped", skip_reason="Docker object vanished")
+    obj = inspected[0]
+
+    if docker_type == "container":
+        raw_state = obj.get("State")
+        state_obj: dict[str, Any] = raw_state if isinstance(raw_state, dict) else {}
+        if bool(state_obj.get("Running", False)):
+            return ApplyResult(
+                "docker", target, "skipped", skip_reason="container started since dry-run"
+            )
+        raw_cfg = obj.get("Config")
+        cfg: dict[str, Any] = raw_cfg if isinstance(raw_cfg, dict) else {}
+        raw_labels = cfg.get("Labels")
+        labels = (
+            {str(k): str(v) for k, v in raw_labels.items()} if isinstance(raw_labels, dict) else {}
+        )
+        prot = _is_docker_protected(
+            [str(obj.get("Name", "")), str(cfg.get("Image", "")), object_id], labels, policy
+        )
+        if prot:
+            return ApplyResult("docker", target, "skipped", skip_reason=prot)
+        sid = labels.get(_DOCKER_SESSION_LABEL)
+        if not sid or (target_session_ids is None and not _session_is_ended(sid, state_dir)):
+            return ApplyResult(
+                "docker", target, "skipped", skip_reason="session active or label missing"
+            )
+        # Never pass `-v` here: attached volumes go through full volume policy & ref checks.
+        del_cmd = [docker_bin, "rm", "--", object_id]
+    elif docker_type == "image":
+        raw_repo_tags = obj.get("RepoTags")
+        repo_tags = (
+            [str(t) for t in raw_repo_tags if isinstance(t, str)]
+            if isinstance(raw_repo_tags, list)
+            else []
+        )
+        if object_id in ref_images or any(t in ref_images for t in repo_tags):
+            return ApplyResult(
+                "docker", target, "skipped", skip_reason="image now referenced by a container"
+            )
+        raw_cfg = obj.get("Config")
+        cfg = raw_cfg if isinstance(raw_cfg, dict) else {}
+        raw_labels = cfg.get("Labels")
+        labels = (
+            {str(k): str(v) for k, v in raw_labels.items()} if isinstance(raw_labels, dict) else {}
+        )
+        prot = _is_docker_protected([*repo_tags, object_id], labels, policy)
+        if prot:
+            return ApplyResult("docker", target, "skipped", skip_reason=prot)
+        del_cmd = [docker_bin, "rmi", "--", object_id]
+    elif docker_type == "volume":
+        if object_id in ref_volumes:
+            return ApplyResult(
+                "docker", target, "skipped", skip_reason="volume now attached to a container"
+            )
+        raw_labels = obj.get("Labels")
+        labels = (
+            {str(k): str(v) for k, v in raw_labels.items()} if isinstance(raw_labels, dict) else {}
+        )
+        prot = _is_docker_protected([object_id], labels, policy)
+        if prot:
+            return ApplyResult("docker", target, "skipped", skip_reason=prot)
+        sid = labels.get(_DOCKER_SESSION_LABEL)
+        is_anon = _DOCKER_ANON_VOL_LABEL in labels
+        if sid:
+            if target_session_ids is None and not _session_is_ended(sid, state_dir):
+                return ApplyResult("docker", target, "skipped", skip_reason="session active")
+        elif not (is_anon and target_session_ids is None):
+            return ApplyResult("docker", target, "skipped", skip_reason="named volume retained")
+        del_cmd = [docker_bin, "volume", "rm", "--", object_id]
+    else:
+        return ApplyResult(
+            "docker", target, "skipped", skip_reason=f"unsupported docker_type {docker_type!r}"
+        )
+
+    append_audit_record(
+        state_dir,
+        run_id=run_id,
+        kind="docker",
+        target=target,
+        status="pending",
+        proof=proof,
+        now=now,
+    )
+    proc = _run_cmd(del_cmd, timeout=30.0)
+    if proc.returncode != 0:
+        err = proc.stderr.strip() or f"{' '.join(del_cmd[:2])} exited {proc.returncode}"
+        append_audit_record(
+            state_dir,
+            run_id=run_id,
+            kind="docker",
+            target=target,
+            status="failed",
+            proof=proof,
+            error=err,
+            now=now,
+        )
+        return ApplyResult("docker", target, "failed", proof=proof, error=err)
+
+    append_audit_record(
+        state_dir,
+        run_id=run_id,
+        kind="docker",
+        target=target,
+        status="deleted",
+        bytes_freed=bytes_est,
+        proof=proof,
+        now=now,
+    )
+    return ApplyResult("docker", target, "removed", proof=proof, bytes_freed=bytes_est)
