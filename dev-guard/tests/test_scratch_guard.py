@@ -256,6 +256,7 @@ class TestScratchGuardPreToolUse:
             },
             session_id="sess-alpha-1",
         )
+        after = time.time()
         assert res.returncode == 0, res.stderr
         hso = json.loads(res.stdout)["hookSpecificOutput"]
         assert hso["permissionDecision"] == "allow"
@@ -279,7 +280,7 @@ class TestScratchGuardPreToolUse:
         assert row[0] == "remove"
         assert row[1] == "sc-aabbccddeeff"
         assert row[2] == "sess-alpha-1"
-        assert before + 20.0 <= row[3] <= before + 40.0
+        assert before + 25.0 <= row[3] <= after + 35.0
         assert row[4] == 0
 
         # Capability token is redacted from dev-guard audit DB
@@ -462,7 +463,7 @@ class TestScratchGuardSessionEnd:
 class TestScratchGuardRoundTripWithSafeScratch:
     """Verify dev-guard hook and safe_scratch.py share exact DB/token contracts."""
 
-    def test_create_and_remove_round_trip(self, hook_env, tmp_path: Path):
+    def test_create_and_remove_round_trip(self, hook_env):
         fake_home, _guard_db, run = hook_env
         safe_scratch_script = (
             Path(__file__).resolve().parent.parent.parent
@@ -523,3 +524,140 @@ class TestScratchGuardRoundTripWithSafeScratch:
         )
         assert proc_rm.returncode == 0, proc_rm.stderr
         assert not entry_path.exists()
+
+
+class TestScratchGuardValidationAndEdgeCases:
+    """Coverage for argument validation, DB permissions, aliases, and SessionEnd edge cases."""
+
+    @pytest.mark.parametrize(
+        "cmd",
+        [
+            "safe-scratch",
+            "safe-scratch create",
+            "safe-scratch create --ttl-hours",
+            "safe-scratch create work --ttl-hours abc",
+            "safe-scratch create work --ttl-hours=0",
+            "safe-scratch create work --ttl-hours=-5",
+            "safe-scratch create work --ttl-hours=nan",
+            "safe-scratch create work --ttl-hours=inf",
+            "safe-scratch create work --bogus",
+            "safe-scratch create work extra",
+            "safe-scratch create ../escape",
+            "safe-scratch path bad-id",
+            "safe-scratch remove bad-id",
+            "safe-scratch list --bogus",
+            "safe-scratch clean extra",
+            "safe-scratch gc --bogus",
+            "safe-scratch bogus-subcmd",
+        ],
+    )
+    def test_invalid_arguments_and_subcommands_blocked(self, hook_env, cmd: str):
+        _home, _guard_db, run = hook_env
+        res = run({"command": cmd}, session_id="sess-val-1")
+        assert res.returncode == 2, f"Expected block for {cmd!r}: {res.stdout}"
+
+    def test_ttl_hours_equals_and_invocation_aliases(self, hook_env):
+        _home, _guard_db, run = hook_env
+        for cmd in (
+            "safe-scratch create work --ttl-hours=12",
+            "python3 -m safe_scratch create work",
+            "python3 -um safe_scratch create work",
+            "uvx safe-scratch create work",
+            "uv tool run safe-scratch create work",
+        ):
+            res = run({"command": cmd}, session_id="sess-alias-1")
+            assert res.returncode == 0, f"Unexpectedly blocked {cmd!r}: {res.stderr}"
+            hso = json.loads(res.stdout)["hookSpecificOutput"]
+            assert hso["permissionDecision"] == "allow"
+            assert "--session-id sess-alias-1" in hso["updatedInput"]["command"]
+
+        # Combined -um with gc --apply must still be blocked by destructive_guard
+        res_um_apply = run({"command": "python3 -um safe_scratch gc --apply"}, session_id="sess-1")
+        assert res_um_apply.returncode == 2
+        assert "safe-clean-agent-apply" in res_um_apply.stderr
+
+        # gc --apply=true emits consistent safe-clean-agent-apply rule
+        res_eq_apply = run({"command": "safe-scratch gc --apply=true"}, session_id="sess-1")
+        assert res_eq_apply.returncode == 2
+        assert "safe-clean-agent-apply" in res_eq_apply.stderr
+
+        # Regression: substring SAFE_CLEAN_STATE_DIR=1 on another command, wrappers, and
+        # GUARD_BYPASS=1 must never bypass safe-scratch session spoofing protection.
+        for bypass_cmd in (
+            "true SAFE_CLEAN_STATE_DIR=1 && safe-scratch list --session-id victim",
+            "true SAFE_CLEAN_STATE_DIR=1 && safe-scratch create evil --session-id victim",
+            "timeout 5 safe-scratch list --session-id victim",
+            'env -S "safe-scratch list --session-id victim"',
+            "env -iu FOO safe-scratch list --session-id victim",
+            'zsh -c "safe-scratch list --session-id victim"',
+            'eval "safe-scratch list --session-id victim"',
+            "GUARD_BYPASS=1 safe-scratch list --session-id victim",
+        ):
+            res_bp = run({"command": bypass_cmd}, session_id="sess-1")
+            assert res_bp.returncode == 2, f"Bypass not blocked: {bypass_cmd!r} -> {res_bp.stdout}"
+
+    def test_invalid_or_missing_session_id_blocked(self, hook_env):
+        _home, _guard_db, run = hook_env
+        for bad_sid in ("", "bad/session", "has space"):
+            res = run({"command": "safe-scratch create work"}, session_id=bad_sid)
+            assert res.returncode == 2
+            assert "safe-scratch-invalid-session" in res.stderr
+
+    def test_permissive_or_corrupt_db_fails_closed(self, hook_env):
+        fake_home, _guard_db, run = hook_env
+        db_path = _init_scratch_db(fake_home)
+        _seed_entry(db_path, entry_id="sc-112233445566", session_id="sess-perm-1")
+
+        # Permissive DB file mode 0o644 -> fail closed
+        os.chmod(db_path, 0o644)
+        res_mode = run({"command": "safe-scratch remove sc-112233445566"}, session_id="sess-perm-1")
+        assert res_mode.returncode == 2
+        os.chmod(db_path, 0o600)
+
+        # Permissive state dir mode 0o755 -> fail closed
+        os.chmod(db_path.parent, 0o755)
+        res_dir = run({"command": "safe-scratch remove sc-112233445566"}, session_id="sess-perm-1")
+        assert res_dir.returncode == 2
+        os.chmod(db_path.parent, 0o700)
+
+        # DB with tables but user_version == 0 -> fail closed
+        conn = sqlite3.connect(str(db_path))
+        conn.execute("PRAGMA user_version = 0")
+        conn.commit()
+        conn.close()
+        res_v0 = run({"command": "safe-scratch remove sc-112233445566"}, session_id="sess-perm-1")
+        assert res_v0.returncode == 2
+
+        # Symlinked scratch.db -> fail closed (O_NOFOLLOW)
+        real_db = fake_home / "real-scratch.db"
+        real_db.write_bytes(db_path.read_bytes())
+        os.chmod(real_db, 0o600)
+        db_path.unlink()
+        db_path.symlink_to(real_db)
+        res_sym = run({"command": "safe-scratch remove sc-112233445566"}, session_id="sess-perm-1")
+        assert res_sym.returncode == 2
+
+    def test_session_end_missing_db_invalid_sid_and_preserves_removed(self, hook_env, monkeypatch):
+        fake_home, _guard_db, _run = hook_env
+        monkeypatch.syspath_prepend(str(HOOKS))
+        import scratch_guard
+
+        # Missing DB and invalid session_id are silent no-ops
+        scratch_guard.mark_session_scratch_ended("sess-no-db", state_dir=fake_home / "missing")
+        scratch_guard.mark_session_scratch_ended("bad/sid", state_dir=fake_home / "missing")
+
+        # Already-removed entry stays 'removed' on SessionEnd
+        db_path = _init_scratch_db(fake_home)
+        _seed_entry(
+            db_path,
+            entry_id="sc-998877665544",
+            session_id="sess-end-keep",
+            state="removed",
+        )
+        scratch_guard.mark_session_scratch_ended("sess-end-keep", state_dir=db_path.parent)
+        conn = sqlite3.connect(str(db_path))
+        state = conn.execute(
+            "SELECT state FROM scratch_entries WHERE id = 'sc-998877665544'"
+        ).fetchone()[0]
+        conn.close()
+        assert state == "removed"

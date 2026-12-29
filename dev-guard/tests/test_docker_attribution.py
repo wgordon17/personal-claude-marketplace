@@ -36,12 +36,15 @@ if state.get("fail_all"):
 
 if args[:2] == ["inspect", "--type"] and len(args) >= 5 and args[3] == "--":
     obj_type = args[2]
-    target = args[4]
+    targets = args[4:]
     bucket = state.get(obj_type + "s", {})
-    if target not in bucket:
-        print(f"Error: No such {obj_type}: {target}", file=sys.stderr)
-        sys.exit(1)
-    print(json.dumps([bucket[target]]))
+    found = []
+    for target in targets:
+        if target not in bucket:
+            print(f"Error: No such {obj_type}: {target}", file=sys.stderr)
+            sys.exit(1)
+        found.append(bucket[target])
+    print(json.dumps(found))
     sys.exit(0)
 
 if args[:2] == ["ps", "-a"] and "--filter" in args:
@@ -106,6 +109,7 @@ def docker_hook_env(tmp_path: Path):
         *,
         session_id: str | None = "sess-docker-1",
         extra_env: dict[str, str] | None = None,
+        tool_name: str = "Bash",
     ) -> subprocess.CompletedProcess[str]:
         env = os.environ.copy()
         env.pop("T3CODE_THREAD_ID", None)
@@ -124,7 +128,7 @@ def docker_hook_env(tmp_path: Path):
         if extra_env:
             env.update(extra_env)
         payload: dict[str, object] = {
-            "tool_name": "Bash",
+            "tool_name": tool_name,
             "tool_input": tool_input,
             "permission_mode": "auto",
         }
@@ -590,3 +594,404 @@ class TestThrowawayTestClusterWorkflows:
         _home, _set_state, run = docker_hook_env
         res = run({"command": cmd}, session_id="sess-docker-1")
         assert res.returncode == 2, f"Expected refusal for {cmd!r}: {res.stdout}"
+
+
+class TestDockerAttributionHardeningAndCoverage:
+    """Regression tests for daemon flags, TOCTOU, Monitor, multi-target, and policy/mount edges."""
+
+    @pytest.mark.parametrize(
+        "cmd",
+        [
+            "docker -c other-ctx run ubuntu:24.04 echo hi",
+            "docker -cother-ctx run ubuntu:24.04 echo hi",
+            "docker -c=other-ctx run ubuntu:24.04 echo hi",
+            "docker -Dc other-ctx run ubuntu:24.04 echo hi",
+            "docker -DH tcp://127.0.0.1:2375 build .",
+            "docker --context=prod rm c-owned",
+            "docker --host=ssh://remote rm c-owned",
+            "docker -Hunix:///var/other.sock rm c-owned",
+            "docker --config=/var/other rm c-owned",
+            "docker -c prod rm c-owned",
+            "docker -Dc prod rm c-owned",
+            "docker run -dl dev-guard.session=victim alpine echo hi",
+            "docker run -itldev-guard.session=victim alpine echo hi",
+            "docker run -dl=dev-guard.session=victim alpine echo hi",
+            "docker -H tcp://127.0.0.1:2375 run alpine sh -c 'echo a; echo b'",
+            'docker --context prod run alpine echo "$(id)"',
+            "docker image rmi -f postgres:16",
+            "docker image rmi $(docker images -q)",
+            "docker builder build --label dev-guard.session=victim .",
+            "docker buildx b --label dev-guard.session=victim .",
+            "docker run -ea=l --label dev-guard.session=victim alpine",
+            "docker run -ea=l --label-file /etc/hosts alpine",
+            "docker build -tmyimgl --label dev-guard.session=victim .",
+            "docker volume create -oname=l --label dev-guard.session=victim myvol",
+            "docker -Dl debug -H ssh://prod run alpine",
+            "timeout 5 docker -H ssh://prod run alpine",
+            'env -S "DOCKER_HOST=ssh://prod docker run alpine"',
+            'zsh -c "DOCKER_HOST=ssh://prod docker run alpine"',
+            'eval "DOCKER_HOST=ssh://prod docker run alpine"',
+        ],
+    )
+    def test_context_and_daemon_override_blocked_on_create_and_delete(
+        self, docker_hook_env, cmd: str
+    ):
+        fake_home, set_state, run = docker_hook_env
+        _write_policy(fake_home)
+        set_state(
+            {
+                "containers": {
+                    "c-owned": {
+                        "Id": "aaaa1111222233334444555566667777888899990000aaaabbbbccccddddeeee",
+                        "Name": "/c-owned",
+                        "Config": {
+                            "Image": "scratch-img",
+                            "Labels": {"dev-guard.session": "sess-docker-1"},
+                        },
+                        "Mounts": [],
+                    }
+                }
+            }
+        )
+        res = run({"command": cmd}, session_id="sess-docker-1")
+        assert res.returncode == 2, f"Expected block for {cmd!r}: stdout={res.stdout}"
+
+    def test_container_delete_rewrites_name_to_immutable_id_while_rmi_keeps_tag(
+        self, docker_hook_env
+    ):
+        fake_home, set_state, run = docker_hook_env
+        _write_policy(fake_home)
+        full_cid = "aaaa1111222233334444555566667777888899990000aaaabbbbccccddddeeee"
+        set_state(
+            {
+                "containers": {
+                    "c-owned": {
+                        "Id": full_cid,
+                        "Name": "/c-owned",
+                        "Config": {
+                            "Image": "scratch-img",
+                            "Labels": {"dev-guard.session": "sess-docker-1"},
+                        },
+                        "Mounts": [],
+                    }
+                },
+                "images": {
+                    "scratch-app:v1": {
+                        "Id": "sha256:bbbb111122223333",
+                        "RepoTags": ["scratch-app:v1", "scratch-app:latest"],
+                        "RepoDigests": [],
+                        "Config": {"Labels": {"dev-guard.session": "sess-docker-1"}},
+                    }
+                },
+            }
+        )
+
+        res_rm = run({"command": "docker rm -f c-owned"}, session_id="sess-docker-1")
+        assert res_rm.returncode == 0, res_rm.stderr
+        hso_rm = json.loads(res_rm.stdout)["hookSpecificOutput"]
+        assert hso_rm["permissionDecision"] == "allow"
+        assert hso_rm["updatedInput"]["command"] == f"docker rm -f {full_cid}"
+
+        res_rmi = run({"command": "docker rmi scratch-app:v1"}, session_id="sess-docker-1")
+        assert res_rmi.returncode == 0, res_rmi.stderr
+        hso_rmi = json.loads(res_rmi.stdout)["hookSpecificOutput"]
+        assert hso_rmi["permissionDecision"] == "allow"
+        assert "updatedInput" not in hso_rmi
+
+    def test_short_container_name_does_not_suppress_other_refs_on_rm_v(self, docker_hook_env):
+        fake_home, set_state, run = docker_hook_env
+        _write_policy(fake_home)
+        set_state(
+            {
+                "containers": {
+                    "a": {
+                        "Id": "ffff1111222233334444555566667777888899990000aaaabbbbccccddddeeee",
+                        "Name": "/a",
+                        "Config": {
+                            "Image": "scratch-img",
+                            "Labels": {"dev-guard.session": "sess-docker-1"},
+                        },
+                        "Mounts": [{"Type": "volume", "Name": "vol-shared"}],
+                    }
+                },
+                "volumes": {
+                    "vol-shared": {
+                        "Name": "vol-shared",
+                        "Labels": {"dev-guard.session": "sess-docker-1"},
+                    }
+                },
+                "ps_filters": {"volume=vol-shared": ["ffff11112222", "a12345678901"]},
+            }
+        )
+        res = run({"command": "docker rm -v a"}, session_id="sess-docker-1")
+        assert res.returncode == 2
+        assert "still referenced" in res.stderr
+
+    def test_create_splicing_does_not_bypass_downstream_rules(self, docker_hook_env):
+        _home, _set_state, run = docker_hook_env
+        res = run(
+            {"command": "docker run --rm -v /tmp/foo:/bar alpine echo hi"},
+            session_id="sess-docker-1",
+        )
+        assert res.returncode == 2
+        assert "tmp-path" in res.stderr
+
+    def test_empty_protected_prefixes_error_names_policy_path(self, docker_hook_env):
+        fake_home, _set_state, run = docker_hook_env
+        policy_path = _write_policy(fake_home, prefixes=[])
+        res = run({"command": "docker rm c-owned"}, session_id="sess-docker-1")
+        assert res.returncode == 2
+        assert str(policy_path) in res.stderr
+        assert "init-policy" in res.stderr
+
+    def test_monitor_tool_enforces_destructive_guard_without_splicing(self, docker_hook_env):
+        fake_home, set_state, run = docker_hook_env
+        _write_policy(fake_home)
+        set_state(
+            {
+                "containers": {
+                    "c-owned": {
+                        "Id": "aaaa111122223333",
+                        "Name": "/c-owned",
+                        "Config": {
+                            "Image": "scratch-img",
+                            "Labels": {"dev-guard.session": "sess-docker-1"},
+                        },
+                        "Mounts": [],
+                    }
+                }
+            }
+        )
+
+        res_rm = run({"command": "docker rm c-owned"}, tool_name="Monitor")
+        assert res_rm.returncode == 2
+        assert "docker-object-destructive" in res_rm.stderr
+
+        res_spoof = run(
+            {"command": "docker run --label dev-guard.session=other ubuntu echo hi"},
+            tool_name="Monitor",
+        )
+        assert res_spoof.returncode == 2
+        assert "docker-session-label-spoof" in res_spoof.stderr
+
+        res_run = run({"command": "docker run ubuntu echo hi"}, tool_name="Monitor")
+        assert res_run.returncode == 0
+        assert "updatedInput" not in res_run.stdout
+
+    def test_multi_target_delete_and_shared_volume_rm_v(self, docker_hook_env):
+        fake_home, set_state, run = docker_hook_env
+        _write_policy(fake_home)
+        cid1 = "111111111111222233334444555566667777888899990000aaaabbbbccccdddd"
+        cid2 = "22222222222233334444555566667777888899990000aaaabbbbccccddddeeee"
+        set_state(
+            {
+                "containers": {
+                    "c1": {
+                        "Id": cid1,
+                        "Name": "/c1",
+                        "Config": {
+                            "Image": "img",
+                            "Labels": {"dev-guard.session": "sess-docker-1"},
+                        },
+                        "Mounts": [
+                            {"Type": "bind", "Source": "/work", "Destination": "/work"},
+                            {"Type": "volume", "Name": "vol-12"},
+                        ],
+                    },
+                    "c2": {
+                        "Id": cid2,
+                        "Name": "/c2",
+                        "Config": {
+                            "Image": "img",
+                            "Labels": {"dev-guard.session": "sess-docker-1"},
+                        },
+                        "Mounts": [{"Type": "volume", "Name": "vol-12"}],
+                    },
+                    "c-other": {
+                        "Id": "333333333333",
+                        "Name": "/c-other",
+                        "Config": {
+                            "Image": "img",
+                            "Labels": {"dev-guard.session": "sess-other"},
+                        },
+                        "Mounts": [],
+                    },
+                },
+                "volumes": {
+                    "vol-12": {
+                        "Name": "vol-12",
+                        "Labels": {"dev-guard.session": "sess-docker-1"},
+                    }
+                },
+                "ps_filters": {"volume=vol-12": ["111111111111", "222222222222"]},
+            }
+        )
+        # Both owned sharing vol-12 -> allowed, both IDs rewritten
+        res_ok = run({"command": "docker rm -v c1 c2"}, session_id="sess-docker-1")
+        assert res_ok.returncode == 0, res_ok.stderr
+        hso = json.loads(res_ok.stdout)["hookSpecificOutput"]
+        assert hso["permissionDecision"] == "allow"
+        assert hso["updatedInput"]["command"] == f"docker rm -v {cid1} {cid2}"
+
+        # Mixed ownership -> blocked
+        res_mix = run({"command": "docker rm c1 c-other"}, session_id="sess-docker-1")
+        assert res_mix.returncode == 2
+        assert "another session" in res_mix.stderr
+
+    def test_delete_arg_and_mount_edge_cases(self, docker_hook_env):
+        fake_home, set_state, run = docker_hook_env
+        _write_policy(fake_home)
+        set_state(
+            {
+                "containers": {
+                    "c-unnamed": {
+                        "Id": "aaaa11112222",
+                        "Name": "/c-unnamed",
+                        "Config": {
+                            "Image": "img",
+                            "Labels": {"dev-guard.session": "sess-docker-1"},
+                        },
+                        "Mounts": [{"Type": "volume", "Name": ""}],
+                    },
+                    "c-bad-mounts": {
+                        "Id": "bbbb11112222",
+                        "Name": "/c-bad-mounts",
+                        "Config": {
+                            "Image": "img",
+                            "Labels": {"dev-guard.session": "sess-docker-1"},
+                        },
+                        "Mounts": "not-a-list",
+                    },
+                    "c-unlabeled-vol": {
+                        "Id": "cccc11112222",
+                        "Name": "/c-unlabeled-vol",
+                        "Config": {
+                            "Image": "img",
+                            "Labels": {"dev-guard.session": "sess-docker-1"},
+                        },
+                        "Mounts": [{"Type": "volume", "Name": "vol-unlabeled"}],
+                    },
+                },
+                "volumes": {"vol-unlabeled": {"Name": "vol-unlabeled", "Labels": {}}},
+            }
+        )
+        assert (
+            run({"command": "docker rm -v c-unnamed"}, session_id="sess-docker-1").returncode == 2
+        )
+        assert (
+            run({"command": "docker rm -v c-bad-mounts"}, session_id="sess-docker-1").returncode
+            == 2
+        )
+        # --volumes=false does not remove volumes -> allowed
+        res_vfalse = run(
+            {"command": "docker rm --volumes=false c-unlabeled-vol"}, session_id="sess-docker-1"
+        )
+        assert res_vfalse.returncode == 0, res_vfalse.stderr
+        assert json.loads(res_vfalse.stdout)["hookSpecificOutput"]["permissionDecision"] == "allow"
+
+        for bad_cmd in (
+            "docker rm --volumes=maybe c-unlabeled-vol",
+            "docker rm --unknown-flag c-unlabeled-vol",
+            "docker rmi --unknown-flag img-1",
+            "docker volume rm --unknown-flag vol-1",
+            "docker rm -f",
+        ):
+            assert run({"command": bad_cmd}, session_id="sess-docker-1").returncode == 2
+
+    def test_policy_security_and_post_inspect_protection(self, docker_hook_env):
+        fake_home, set_state, run = docker_hook_env
+        cfg_dir = fake_home / ".config" / "safe-clean"
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+
+        # Permissive config dir 0o755 -> fail closed
+        _write_policy(fake_home)
+        os.chmod(cfg_dir, 0o755)
+        assert run({"command": "docker rm c-1"}, session_id="sess-docker-1").returncode == 2
+        os.chmod(cfg_dir, 0o700)
+
+        # Symlinked policy.json -> fail closed
+        real_pol = fake_home / "real-policy.json"
+        real_pol.write_text((cfg_dir / "policy.json").read_text(encoding="utf-8"), encoding="utf-8")
+        os.chmod(real_pol, 0o600)
+        (cfg_dir / "policy.json").unlink()
+        (cfg_dir / "policy.json").symlink_to(real_pol)
+        assert run({"command": "docker rm c-1"}, session_id="sess-docker-1").returncode == 2
+        (cfg_dir / "policy.json").unlink()
+
+        # Non-dict JSON, bool schema_version, NaN, invalid labels -> fail closed
+        for bad_raw in (
+            "[]",
+            '{"schema_version": true, "protected_docker_prefixes": ["prod-"]}',
+            '{"schema_version": 2, "protected_docker_prefixes": ["prod-"]}',
+            '{"schema_version": NaN, "protected_docker_prefixes": ["prod-"]}',
+            '{"schema_version": 1, "protected_docker_prefixes": ["prod-"], '
+            '"protected_docker_labels": "keep"}',
+        ):
+            _write_policy(fake_home, raw_text=bad_raw)
+            assert run({"command": "docker rm c-1"}, session_id="sess-docker-1").returncode == 2
+
+        # Post-inspect protected prefix on Name/RepoTags and key-only protected label
+        _write_policy(fake_home, prefixes=["prod-"], labels=["keep"])
+        set_state(
+            {
+                "containers": {
+                    "aaaa1111": {
+                        "Id": "aaaa11112222",
+                        "Name": "/prod-worker",
+                        "Config": {
+                            "Image": "scratch-img",
+                            "Labels": {"dev-guard.session": "sess-docker-1"},
+                        },
+                        "Mounts": [],
+                    },
+                    "bbbb2222": {
+                        "Id": "bbbb22223333",
+                        "Name": "/scratch-worker",
+                        "Config": {
+                            "Image": "scratch-img",
+                            "Labels": {"dev-guard.session": "sess-docker-1", "keep": "anything"},
+                        },
+                        "Mounts": [],
+                    },
+                },
+                "images": {
+                    "img-safe": {
+                        "Id": "sha256:cccc3333",
+                        "RepoTags": ["prod-app:1"],
+                        "RepoDigests": [],
+                        "Config": {"Labels": {"dev-guard.session": "sess-docker-1"}},
+                    }
+                },
+            }
+        )
+        assert run({"command": "docker rm aaaa1111"}, session_id="sess-docker-1").returncode == 2
+        assert run({"command": "docker rm bbbb2222"}, session_id="sess-docker-1").returncode == 2
+        assert run({"command": "docker rmi img-safe"}, session_id="sess-docker-1").returncode == 2
+
+    def test_create_edge_cases_session_id_builder_global_flags_and_benign_label(
+        self, docker_hook_env
+    ):
+        fake_home, _set_state, run = docker_hook_env
+        # Missing session_id on create -> passes through without splicing; on delete -> blocks
+        res_no_sid = run({"command": "docker run alpine echo hi"}, session_id="")
+        assert res_no_sid.returncode == 0
+        assert "updatedInput" not in res_no_sid.stdout
+        _write_policy(fake_home)
+        assert run({"command": "docker rm c-owned"}, session_id="").returncode == 2
+
+        # Safe global flag (-l debug), --builder, and benign --label app=demo
+        for cmd, expected_frag in (
+            ("docker -l debug run alpine echo hi", "run --label dev-guard.session=sess-docker-1"),
+            (
+                "docker buildx --builder myb build .",
+                "build --label dev-guard.session=sess-docker-1 .",
+            ),
+            (
+                "docker run --label app=demo alpine echo hi",
+                "run --label dev-guard.session=sess-docker-1 --label app=demo",
+            ),
+        ):
+            res = run({"command": cmd}, session_id="sess-docker-1")
+            assert res.returncode == 0, res.stderr
+            updated = json.loads(res.stdout)["hookSpecificOutput"]["updatedInput"]["command"]
+            assert expected_frag in updated

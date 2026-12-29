@@ -20,9 +20,10 @@ import shlex
 import sqlite3
 import stat
 import time
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict
 
 from shell_wrappers import KEYWORDS, WRAPPERS
 
@@ -34,8 +35,20 @@ ENTRY_ID_RE = re.compile(r"^sc-[0-9a-f]{12}$")
 LABEL_RE = re.compile(r"^[A-Za-z0-9._-]{1,48}$")
 THREAD_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 
-_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
+ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
 _PYTHON_BIN_RE = re.compile(r"^python(?:\d+(?:\.\d+)*)?$")
+
+
+class AttributionResult(TypedDict, total=False):
+    """Typed return contract shared by `scratch_guard` and `docker_attribution`."""
+
+    action: str
+    rule: str
+    reason: str
+    permissionDecision: str
+    permissionDecisionReason: str
+    updatedInput: dict[str, Any]
+
 
 _BLOCKED_INLINE_ENV_PREFIXES: tuple[str, ...] = (
     "CLAUDE_CODE_SESSION_ID=",
@@ -100,7 +113,7 @@ _SHELL_METACHAR_TOKENS: tuple[str, ...] = (
     "<",
 )
 
-_CLAUSE_SPLIT_RE = re.compile(r"&&|\|\||<\(|>\(|\$\(|[;&|`\n\r(){}]")
+CLAUSE_SPLIT_RE = re.compile(r"&&|\|\||<\(|>\(|\$\(|[;&|`\n\r(){}]")
 
 _SCHEMA_STATEMENTS: tuple[str, ...] = (
     """
@@ -181,17 +194,24 @@ def _validated_thread_id() -> str | None:
     return None
 
 
-def _verify_private_fd(fd: int, path: Path, *, is_dir: bool, label: str) -> None:
+def verify_private_fd(
+    fd: int,
+    path: Path,
+    *,
+    is_dir: bool,
+    label: str,
+    error_cls: type[Exception] = ScratchGuardError,
+) -> None:
     st = os.fstat(fd)
     expected = "0o700" if is_dir else "0o600"
     if is_dir and not stat.S_ISDIR(st.st_mode):
-        raise ScratchGuardError(f"{label} is not a directory: {path}")
+        raise error_cls(f"{label} is not a directory: {path}")
     if not is_dir and not stat.S_ISREG(st.st_mode):
-        raise ScratchGuardError(f"{label} is not a regular file: {path}")
+        raise error_cls(f"{label} is not a regular file: {path}")
     if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
-        raise ScratchGuardError(f"{label} not owned by current user: {path}")
+        raise error_cls(f"{label} not owned by current user: {path}")
     if stat.S_IMODE(st.st_mode) & 0o077:
-        raise ScratchGuardError(
+        raise error_cls(
             f"{label} {path} has overly permissive mode "
             f"{oct(stat.S_IMODE(st.st_mode))}; expected {expected}"
         )
@@ -206,7 +226,7 @@ def _verify_private_path(path: Path, *, is_dir: bool, label: str) -> None:
             f"{label} missing, symlinked, or inaccessible: {path}: {exc}"
         ) from exc
     try:
-        _verify_private_fd(fd, path, is_dir=is_dir, label=label)
+        verify_private_fd(fd, path, is_dir=is_dir, label=label)
     finally:
         os.close(fd)
 
@@ -232,7 +252,7 @@ def _ensure_private_dir(path: Path) -> None:
                 raise ScratchGuardError(f"State directory not owned by current user: {path}")
             if stat.S_IMODE(st.st_mode) & 0o077:
                 os.fchmod(fd, 0o700)
-        _verify_private_fd(fd, path, is_dir=True, label="State directory")
+        verify_private_fd(fd, path, is_dir=True, label="State directory")
     finally:
         os.close(fd)
 
@@ -331,6 +351,7 @@ def connect_scratch_db(
                 finally:
                     os.close(fd)
 
+    deadline = time.monotonic() + max(timeout, 0.05)
     try:
         conn = sqlite3.connect(str(db_path), timeout=timeout)
     except sqlite3.Error as exc:
@@ -338,9 +359,11 @@ def connect_scratch_db(
 
     conn.row_factory = sqlite3.Row
     try:
-        conn.execute(f"PRAGMA busy_timeout = {int(timeout * 1000)}")
         conn.execute("PRAGMA foreign_keys = ON")
         for attempt in range(10):
+            remaining = deadline - time.monotonic()
+            busy_ms = max(1, int(remaining * 1000))
+            conn.execute(f"PRAGMA busy_timeout = {busy_ms}")
             try:
                 conn.execute("PRAGMA journal_mode = WAL")
                 _init_or_verify_schema(conn, create=create)
@@ -348,7 +371,12 @@ def connect_scratch_db(
             except sqlite3.OperationalError as exc:
                 if "locked" not in str(exc).lower() or attempt == 9:
                     raise
-                time.sleep(0.02 * (attempt + 1))
+                sleep_for = min(0.02 * (attempt + 1), max(0.0, deadline - time.monotonic()))
+                if sleep_for <= 0:
+                    raise
+                time.sleep(sleep_for)
+        remaining_ms = max(1, int((deadline - time.monotonic()) * 1000))
+        conn.execute(f"PRAGMA busy_timeout = {remaining_ms}")
     except sqlite3.Error as exc:
         conn.close()
         raise ScratchGuardError(f"Scratch registry error ({db_path}): {exc}") from exc
@@ -358,6 +386,36 @@ def connect_scratch_db(
 
     _tighten_wal_sidecars(db_path)
     return conn
+
+
+def _upsert_session_on_conn(
+    conn: sqlite3.Connection,
+    session_id: str,
+    thread_id: str | None,
+) -> bool:
+    """Ensure `sessions` has an active (`ended_at IS NULL`) row; returns True if written."""
+    existing = conn.execute(
+        "SELECT thread_id, ended_at FROM sessions WHERE session_id = ?",
+        (session_id,),
+    ).fetchone()
+    if (
+        existing is not None
+        and existing["ended_at"] is None
+        and (thread_id is None or existing["thread_id"] == thread_id)
+    ):
+        return False
+    ts = _utc_now_iso()
+    conn.execute(
+        """
+        INSERT INTO sessions (session_id, thread_id, started_at, ended_at)
+        VALUES (?, ?, ?, NULL)
+        ON CONFLICT(session_id) DO UPDATE SET
+            thread_id = COALESCE(excluded.thread_id, sessions.thread_id),
+            ended_at = NULL
+        """,
+        (session_id, thread_id, ts),
+    )
+    return True
 
 
 def upsert_session_record(
@@ -373,23 +431,13 @@ def upsert_session_record(
     tid = thread_id if (thread_id and THREAD_ID_RE.fullmatch(thread_id)) else None
     conn = connect_scratch_db(state_dir=state_dir, create=create)
     try:
-        ts = _utc_now_iso()
-        conn.execute(
-            """
-            INSERT INTO sessions (session_id, thread_id, started_at, ended_at)
-            VALUES (?, ?, ?, NULL)
-            ON CONFLICT(session_id) DO UPDATE SET
-                thread_id = COALESCE(excluded.thread_id, sessions.thread_id),
-                ended_at = NULL
-            """,
-            (session_id, tid, ts),
-        )
-        conn.commit()
+        if _upsert_session_on_conn(conn, session_id, tid):
+            conn.commit()
     finally:
         conn.close()
 
 
-def _skip_flags(tokens: list[str], idx: int, value_flags: frozenset[str]) -> int:
+def skip_flags(tokens: Sequence[str], idx: int, value_flags: frozenset[str]) -> int:
     n = len(tokens)
     while idx < n and tokens[idx].startswith("-") and tokens[idx] != "-":
         tok = tokens[idx]
@@ -405,8 +453,12 @@ def _skip_flags(tokens: list[str], idx: int, value_flags: frozenset[str]) -> int
     return idx
 
 
-def _basename(tok: str) -> str:
+def basename(tok: str) -> str:
     return os.path.basename(tok.rstrip("/"))
+
+
+def _is_scratch_bin(tok: str) -> bool:
+    return basename(tok).split("@", 1)[0] in ("safe-scratch", "safe_scratch.py")
 
 
 def _match_scratch_invocation(tokens: list[str]) -> tuple[list[str], list[str]] | None:
@@ -416,7 +468,7 @@ def _match_scratch_invocation(tokens: list[str]) -> tuple[list[str], list[str]] 
     """
     if not tokens:
         return None
-    head = _basename(tokens[0]).split("@", 1)[0]
+    head = basename(tokens[0]).split("@", 1)[0]
     if head in ("safe-scratch", "safe_scratch.py"):
         return (tokens[:1], tokens[1:])
 
@@ -428,46 +480,47 @@ def _match_scratch_invocation(tokens: list[str]) -> tuple[list[str], list[str]] 
             if ptok == "--":
                 p_idx += 1
                 break
-            if ptok == "-m" and p_idx + 1 < n:
-                if tokens[p_idx + 1].rsplit(".", 1)[-1] == "safe_scratch":
+            if (
+                ptok.startswith("-")
+                and not ptok.startswith("--")
+                and len(ptok) >= 2
+                and "m" in ptok[1:]
+            ):
+                m_pos = ptok.index("m", 1)
+                rest = ptok[m_pos + 1 :]
+                if rest:
+                    if rest.rsplit(".", 1)[-1] == "safe_scratch":
+                        return (tokens[: p_idx + 1], tokens[p_idx + 1 :])
+                    return None
+                if p_idx + 1 < n and tokens[p_idx + 1].rsplit(".", 1)[-1] == "safe_scratch":
                     return (tokens[: p_idx + 2], tokens[p_idx + 2 :])
-                return None
-            if ptok.startswith("-m") and len(ptok) > 2:
-                if ptok[2:].rsplit(".", 1)[-1] == "safe_scratch":
-                    return (tokens[: p_idx + 1], tokens[p_idx + 1 :])
                 return None
             if ptok in ("-c", "-W", "-X"):
                 p_idx += 2
                 continue
             p_idx += 1
-        if p_idx < n and _basename(tokens[p_idx]) in ("safe-scratch", "safe_scratch.py"):
+        if p_idx < n and basename(tokens[p_idx]) in ("safe-scratch", "safe_scratch.py"):
             return (tokens[: p_idx + 1], tokens[p_idx + 1 :])
         return None
 
     if head == "uvx":
-        run_idx = _skip_flags(tokens, 1, _UV_RUN_VALUE_FLAGS | frozenset({"--from"}))
-        if run_idx < len(tokens) and _basename(tokens[run_idx]).split("@", 1)[0] in (
-            "safe-scratch",
-            "safe_scratch.py",
-        ):
+        run_idx = skip_flags(tokens, 1, _UV_RUN_VALUE_FLAGS | frozenset({"--from"}))
+        if run_idx < len(tokens) and _is_scratch_bin(tokens[run_idx]):
             return (tokens[: run_idx + 1], tokens[run_idx + 1 :])
         return None
 
     if head == "uv":
-        uv_idx = _skip_flags(tokens, 1, _UV_GLOBAL_VALUE_FLAGS)
+        uv_idx = skip_flags(tokens, 1, _UV_GLOBAL_VALUE_FLAGS)
         if uv_idx < len(tokens) and tokens[uv_idx] == "run":
-            run_idx = _skip_flags(tokens, uv_idx + 1, _UV_RUN_VALUE_FLAGS)
+            run_idx = skip_flags(tokens, uv_idx + 1, _UV_RUN_VALUE_FLAGS)
             if run_idx < len(tokens):
                 sub_match = _match_scratch_invocation(tokens[run_idx:])
                 if sub_match is not None:
                     sub_prefix, sub_args = sub_match
                     return (tokens[:run_idx] + sub_prefix, sub_args)
         if uv_idx + 1 < len(tokens) and tokens[uv_idx] == "tool" and tokens[uv_idx + 1] == "run":
-            run_idx = _skip_flags(tokens, uv_idx + 2, _UV_RUN_VALUE_FLAGS | frozenset({"--from"}))
-            if run_idx < len(tokens) and _basename(tokens[run_idx]).split("@", 1)[0] in (
-                "safe-scratch",
-                "safe_scratch.py",
-            ):
+            run_idx = skip_flags(tokens, uv_idx + 2, _UV_RUN_VALUE_FLAGS | frozenset({"--from"}))
+            if run_idx < len(tokens) and _is_scratch_bin(tokens[run_idx]):
                 return (tokens[: run_idx + 1], tokens[run_idx + 1 :])
     return None
 
@@ -478,13 +531,13 @@ def _peel_leading_assignments_and_wrappers(tokens: list[str]) -> list[str]:
     n = len(tokens)
     while idx < n:
         tok = tokens[idx]
-        if tok in KEYWORDS or _ENV_ASSIGN_RE.fullmatch(tok):
+        if tok in KEYWORDS or ENV_ASSIGN_RE.fullmatch(tok):
             idx += 1
             continue
-        base = _basename(tok)
+        base = basename(tok)
         if base in WRAPPERS:
             val_flags = WRAPPERS[base]
-            idx = _skip_flags(tokens, idx + 1, val_flags)
+            idx = skip_flags(tokens, idx + 1, val_flags)
             continue
         break
     return tokens[idx:]
@@ -492,25 +545,27 @@ def _peel_leading_assignments_and_wrappers(tokens: list[str]) -> list[str]:
 
 def _command_invokes_safe_scratch(command: str) -> bool:
     """Return True if any clause in `command` invokes safe-scratch as a command."""
-    for clause in _CLAUSE_SPLIT_RE.split(command):
+    for clause in CLAUSE_SPLIT_RE.split(command):
         clause = clause.strip()
         if not clause:
             continue
+        if "safe-scratch" not in clause and "safe_scratch" not in clause:
+            stripped = clause.replace('"', "").replace("'", "").replace("\\", "")
+            if "safe-scratch" not in stripped and "safe_scratch" not in stripped:
+                continue
         # Handle `VAR=$(safe-scratch ...)` where the outer clause is `VAR=`
         try:
             tokens = shlex.split(clause, comments=False, posix=True)
         except ValueError:
             # Unparseable quoting while mentioning safe-scratch: treat as invocation (fail closed).
-            if "safe-scratch" in clause or "safe_scratch" in clause:
-                return True
-            continue
+            return True
         peeled = _peel_leading_assignments_and_wrappers(tokens)
         if _match_scratch_invocation(peeled) is not None:
             return True
     return False
 
 
-def _block(rule: str, reason: str) -> dict[str, Any]:
+def block_result(rule: str, reason: str) -> AttributionResult:
     return {"action": "block", "rule": rule, "reason": reason}
 
 
@@ -519,6 +574,16 @@ def _has_forbidden_caller_flag(args: list[str]) -> str | None:
         flag = tok.split("=", 1)[0]
         if flag in _FORBIDDEN_CALLER_FLAGS:
             return flag
+    return None
+
+
+def _validate_ttl_hours(raw_ttl: str) -> str | None:
+    try:
+        val = float(raw_ttl)
+    except ValueError:
+        return f"Invalid --ttl-hours value: {raw_ttl!r}"
+    if not math.isfinite(val) or val <= 0:
+        return f"--ttl-hours must be positive and finite, got {raw_ttl!r}"
     return None
 
 
@@ -532,29 +597,20 @@ def _parse_create_args(args: list[str]) -> tuple[str, list[str]] | str:
     idx = 0
     while idx < len(args):
         tok = args[idx]
-        if tok == "--ttl-hours":
-            if idx + 1 >= len(args):
-                return "`safe-scratch create --ttl-hours` requires a numeric value."
-            raw_ttl = args[idx + 1]
-            try:
-                val = float(raw_ttl)
-            except ValueError:
-                return f"Invalid --ttl-hours value: {raw_ttl!r}"
-            if not math.isfinite(val) or val <= 0:
-                return f"--ttl-hours must be positive and finite, got {raw_ttl!r}"
+        if tok == "--ttl-hours" or tok.startswith("--ttl-hours="):
+            if tok == "--ttl-hours":
+                if idx + 1 >= len(args):
+                    return "`safe-scratch create --ttl-hours` requires a numeric value."
+                raw_ttl = args[idx + 1]
+                step = 2
+            else:
+                raw_ttl = tok.split("=", 1)[1]
+                step = 1
+            ttl_err = _validate_ttl_hours(raw_ttl)
+            if ttl_err is not None:
+                return ttl_err
             out.extend(["--ttl-hours", raw_ttl])
-            idx += 2
-            continue
-        if tok.startswith("--ttl-hours="):
-            raw_ttl = tok.split("=", 1)[1]
-            try:
-                val = float(raw_ttl)
-            except ValueError:
-                return f"Invalid --ttl-hours value: {raw_ttl!r}"
-            if not math.isfinite(val) or val <= 0:
-                return f"--ttl-hours must be positive and finite, got {raw_ttl!r}"
-            out.extend(["--ttl-hours", raw_ttl])
-            idx += 1
+            idx += step
             continue
         if tok.startswith("-"):
             return f"Unsupported flag for `safe-scratch create`: {tok!r}"
@@ -584,17 +640,7 @@ def _mint_capability_and_verify(
     """
     conn = connect_scratch_db(state_dir=state_dir, create=False)
     try:
-        ts = _utc_now_iso()
-        conn.execute(
-            """
-            INSERT INTO sessions (session_id, thread_id, started_at, ended_at)
-            VALUES (?, ?, ?, NULL)
-            ON CONFLICT(session_id) DO UPDATE SET
-                thread_id = COALESCE(excluded.thread_id, sessions.thread_id),
-                ended_at = NULL
-            """,
-            (session_id, thread_id, ts),
-        )
+        wrote_session = _upsert_session_on_conn(conn, session_id, thread_id)
         if op == "remove":
             row = conn.execute(
                 "SELECT session_id, state FROM scratch_entries WHERE id = ?",
@@ -605,7 +651,8 @@ def _mint_capability_and_verify(
                 or str(row["session_id"]) != session_id
                 or str(row["state"]) not in ("active", "session_ended")
             ):
-                conn.commit()
+                if wrote_session:
+                    conn.commit()
                 return (
                     None,
                     f"Scratch entry `{target_id}` is not owned by this session "
@@ -626,12 +673,137 @@ def _mint_capability_and_verify(
         conn.close()
 
 
+def _maybe_upsert_session(resolved_dir: Path, session_id: str, thread_id: str | None) -> None:
+    db_path = resolved_dir / DB_FILENAME
+    if db_path.exists() or db_path.is_symlink():
+        upsert_session_record(session_id, thread_id, state_dir=resolved_dir, create=False)
+
+
+def _allow_rewritten(tool_input: dict[str, Any], rewritten: str, reason: str) -> AttributionResult:
+    return {
+        "permissionDecision": "allow",
+        "permissionDecisionReason": reason,
+        "updatedInput": {**tool_input, "command": rewritten},
+    }
+
+
+def _dispatch_scratch_subcommand(
+    *,
+    prefix: list[str],
+    subcmd: str,
+    sub_args: list[str],
+    tool_input: dict[str, Any],
+    session_id: str,
+    thread_id: str | None,
+    resolved_dir: Path,
+) -> AttributionResult:
+    if subcmd == "create":
+        parsed = _parse_create_args(sub_args)
+        if isinstance(parsed, str):
+            return block_result("safe-scratch-invalid", parsed)
+        _, normalized = parsed
+        _maybe_upsert_session(resolved_dir, session_id, thread_id)
+        extra = ["--session-id", session_id]
+        if thread_id is not None:
+            extra.extend(["--thread-id", thread_id])
+        return _allow_rewritten(
+            tool_input,
+            shlex.join([*prefix, "create", *normalized, *extra]),
+            "safe-scratch create bound to hook session_id",
+        )
+
+    if subcmd == "path":
+        if len(sub_args) != 1 or not ENTRY_ID_RE.fullmatch(sub_args[0]):
+            return block_result(
+                "safe-scratch-invalid",
+                "`safe-scratch path` requires a single valid entry ID (`sc-<12hex>`).",
+            )
+        _maybe_upsert_session(resolved_dir, session_id, thread_id)
+        return _allow_rewritten(
+            tool_input,
+            shlex.join([*prefix, "path", sub_args[0], "--session-id", session_id]),
+            "safe-scratch path bound to hook session_id",
+        )
+
+    if subcmd == "list":
+        if any(a != "--include-removed" for a in sub_args):
+            return block_result(
+                "safe-scratch-invalid",
+                "`safe-scratch list` accepts only optional `--include-removed`.",
+            )
+        _maybe_upsert_session(resolved_dir, session_id, thread_id)
+        return _allow_rewritten(
+            tool_input,
+            shlex.join([*prefix, "list", *sub_args, "--session-id", session_id]),
+            "safe-scratch list bound to hook session_id",
+        )
+
+    if subcmd == "remove":
+        if len(sub_args) != 1 or not ENTRY_ID_RE.fullmatch(sub_args[0]):
+            return block_result(
+                "safe-scratch-invalid",
+                "`safe-scratch remove` requires a single valid entry ID (`sc-<12hex>`).",
+            )
+        entry_id = sub_args[0]
+        token, err = _mint_capability_and_verify(
+            op="remove",
+            target_id=entry_id,
+            session_id=session_id,
+            thread_id=thread_id,
+            state_dir=resolved_dir,
+        )
+        if err is not None or token is None:
+            return block_result("safe-scratch-not-owned", err or "Scratch ownership check failed.")
+        return _allow_rewritten(
+            tool_input,
+            shlex.join([*prefix, "remove", entry_id, "--cap-token", token]),
+            "safe-scratch remove authorized with capability token",
+        )
+
+    if subcmd == "clean":
+        if sub_args:
+            return block_result("safe-scratch-invalid", "`safe-scratch clean` takes no arguments.")
+        token, err = _mint_capability_and_verify(
+            op="clean",
+            target_id="*",
+            session_id=session_id,
+            thread_id=thread_id,
+            state_dir=resolved_dir,
+        )
+        if err is not None or token is None:
+            return block_result(
+                "safe-scratch-not-owned", err or "Scratch clean authorization failed."
+            )
+        return _allow_rewritten(
+            tool_input,
+            shlex.join([*prefix, "clean", "--cap-token", token]),
+            "safe-scratch clean authorized with capability token",
+        )
+
+    if subcmd == "gc":
+        if sub_args and sub_args != ["--dry-run"]:
+            return block_result(
+                "safe-scratch-invalid",
+                "`safe-scratch gc` only allows `--dry-run` for agents.",
+            )
+        _maybe_upsert_session(resolved_dir, session_id, thread_id)
+        return {
+            "permissionDecision": "allow",
+            "permissionDecisionReason": "safe-scratch gc dry-run allowed",
+        }
+
+    return block_result(
+        "safe-scratch-invalid",
+        f"Unsupported `safe-scratch` subcommand: {subcmd!r}.",
+    )
+
+
 def check_scratch_command(
     tool_input: dict[str, Any],
     session_id: str | None,
     *,
     state_dir: Path | None = None,
-) -> dict[str, Any] | None:
+) -> AttributionResult | None:
     """Validate and rewrite a `safe-scratch` Bash command.
 
     Returns:
@@ -645,32 +817,12 @@ def check_scratch_command(
     if not command:
         return None
 
-    # Defer SAFE_CLEAN_STATE_DIR= / SAFE_CLEAN_CONFIG_DIR= to destructive_guard so
-    # both normal and GUARD_BYPASS=1 paths emit the same `safe-clean-env-override` rule.
-    if any(prefix in command for prefix in _DESTRUCTIVE_GUARD_ENV_PREFIXES):
-        return None
-
-    if not _command_invokes_safe_scratch(command):
-        return None
-
-    # Defer `safe-scratch gc --apply` to destructive_guard so both normal and
-    # GUARD_BYPASS=1 paths emit the same `safe-clean-agent-apply` rule.
-    try:
-        raw_tokens = shlex.split(command, comments=False, posix=True)
-    except ValueError:
-        raw_tokens = []
-    if raw_tokens:
-        peeled_raw = _peel_leading_assignments_and_wrappers(raw_tokens)
-        matched_raw = _match_scratch_invocation(peeled_raw)
-        if matched_raw is not None:
-            _, raw_args = matched_raw
-            if raw_args and raw_args[0] == "gc" and "--apply" in raw_args[1:]:
-                return None
-
-    # Strict single-command metacharacter rejection (blocks compounds, subshells, pipes, #, etc.).
+    # Fast single-command path: parse once when there are no shell metacharacters.
     meta = find_shell_metacharacter(command)
     if meta is not None:
-        return _block(
+        if not _command_invokes_safe_scratch(command):
+            return None
+        return block_result(
             "safe-scratch-smuggling",
             f"`safe-scratch` must be run as a standalone simple command with no shell "
             f"metacharacters (found `{meta}`). Run `safe-scratch create <label>` in its own "
@@ -680,13 +832,41 @@ def check_scratch_command(
     try:
         tokens = shlex.split(command, comments=False, posix=True)
     except ValueError as exc:
-        return _block(
-            "safe-scratch-smuggling",
-            f"Could not parse `safe-scratch` command safely ({exc}); blocking fail-closed.",
-        )
+        if "safe-scratch" in command or "safe_scratch" in command:
+            return block_result(
+                "safe-scratch-smuggling",
+                f"Could not parse `safe-scratch` command safely ({exc}); blocking fail-closed.",
+            )
+        return None
+
+    peeled = _peel_leading_assignments_and_wrappers(tokens)
+    peeled_match = _match_scratch_invocation(peeled)
+    if peeled_match is None:
+        return None
+
+    # Defer actual leading SAFE_CLEAN_STATE_DIR= / SAFE_CLEAN_CONFIG_DIR= assignments
+    # (before the safe-scratch invocation) to destructive_guard so both normal and
+    # GUARD_BYPASS=1 paths emit the same `safe-clean-env-override` rule.
+    lead_count = len(tokens) - len(peeled)
+    if any(
+        tok.startswith(prefix)
+        for tok in tokens[:lead_count]
+        for prefix in _DESTRUCTIVE_GUARD_ENV_PREFIXES
+    ):
+        return None
+
+    # Defer `safe-scratch gc --apply` (and `--apply=...`) to destructive_guard so both
+    # normal and GUARD_BYPASS=1 paths emit the same `safe-clean-agent-apply` rule.
+    _, peeled_args = peeled_match
+    if (
+        peeled_args
+        and peeled_args[0] == "gc"
+        and any(a == "--apply" or a.startswith("--apply=") for a in peeled_args[1:])
+    ):
+        return None
 
     if "--" in tokens:
-        return _block(
+        return block_result(
             "safe-scratch-smuggling",
             "`--` is not allowed in `safe-scratch` commands.",
         )
@@ -694,147 +874,45 @@ def check_scratch_command(
     # Reject inline session/thread env overrides before checking wrappers.
     for tok in tokens:
         if any(tok.startswith(prefix) for prefix in _BLOCKED_INLINE_ENV_PREFIXES):
-            return _block(
+            return block_result(
                 "safe-scratch-spoof",
                 f"Overriding `{tok.split('=', 1)[0]}` on `safe-scratch` commands is not allowed.",
             )
 
     matched = _match_scratch_invocation(tokens)
     if matched is None:
-        return _block(
+        return block_result(
             "safe-scratch-smuggling",
             "`safe-scratch` must be invoked directly (no shell wrappers or inline env overrides).",
         )
 
     prefix, args = matched
     if not args:
-        return _block("safe-scratch-invalid", "`safe-scratch` requires a subcommand.")
+        return block_result("safe-scratch-invalid", "`safe-scratch` requires a subcommand.")
 
     forbidden_flag = _has_forbidden_caller_flag(args)
     if forbidden_flag is not None:
-        return _block(
+        return block_result(
             "safe-scratch-spoof",
             f"Caller-supplied `{forbidden_flag}` is not allowed; `dev-guard` injects session "
             "ownership and capability tokens automatically.",
         )
 
     if not session_id or not SESSION_ID_RE.fullmatch(session_id):
-        return _block(
+        return block_result(
             "safe-scratch-invalid-session",
             "Missing or invalid hook `session_id`; cannot authorize `safe-scratch` command.",
         )
 
-    subcmd = args[0]
-    sub_args = args[1:]
-    thread_id = _validated_thread_id()
     resolved_dir = default_state_dir() if state_dir is None else Path(state_dir)
-    db_path = resolved_dir / DB_FILENAME
-
-    if subcmd == "create":
-        parsed = _parse_create_args(sub_args)
-        if isinstance(parsed, str):
-            return _block("safe-scratch-invalid", parsed)
-        _, normalized = parsed
-        if db_path.exists() or db_path.is_symlink():
-            upsert_session_record(session_id, thread_id, state_dir=resolved_dir, create=False)
-        extra = ["--session-id", session_id]
-        if thread_id is not None:
-            extra.extend(["--thread-id", thread_id])
-        rewritten = shlex.join([*prefix, "create", *normalized, *extra])
-        return {
-            "permissionDecision": "allow",
-            "permissionDecisionReason": "safe-scratch create bound to hook session_id",
-            "updatedInput": {**tool_input, "command": rewritten},
-        }
-
-    if subcmd == "path":
-        if len(sub_args) != 1 or not ENTRY_ID_RE.fullmatch(sub_args[0]):
-            return _block(
-                "safe-scratch-invalid",
-                "`safe-scratch path` requires a single valid entry ID (`sc-<12hex>`).",
-            )
-        if db_path.exists() or db_path.is_symlink():
-            upsert_session_record(session_id, thread_id, state_dir=resolved_dir, create=False)
-        rewritten = shlex.join([*prefix, "path", sub_args[0], "--session-id", session_id])
-        return {
-            "permissionDecision": "allow",
-            "permissionDecisionReason": "safe-scratch path bound to hook session_id",
-            "updatedInput": {**tool_input, "command": rewritten},
-        }
-
-    if subcmd == "list":
-        if any(a != "--include-removed" for a in sub_args):
-            return _block(
-                "safe-scratch-invalid",
-                "`safe-scratch list` accepts only optional `--include-removed`.",
-            )
-        if db_path.exists() or db_path.is_symlink():
-            upsert_session_record(session_id, thread_id, state_dir=resolved_dir, create=False)
-        rewritten = shlex.join([*prefix, "list", *sub_args, "--session-id", session_id])
-        return {
-            "permissionDecision": "allow",
-            "permissionDecisionReason": "safe-scratch list bound to hook session_id",
-            "updatedInput": {**tool_input, "command": rewritten},
-        }
-
-    if subcmd == "remove":
-        if len(sub_args) != 1 or not ENTRY_ID_RE.fullmatch(sub_args[0]):
-            return _block(
-                "safe-scratch-invalid",
-                "`safe-scratch remove` requires a single valid entry ID (`sc-<12hex>`).",
-            )
-        entry_id = sub_args[0]
-        token, err = _mint_capability_and_verify(
-            op="remove",
-            target_id=entry_id,
-            session_id=session_id,
-            thread_id=thread_id,
-            state_dir=resolved_dir,
-        )
-        if err is not None or token is None:
-            return _block("safe-scratch-not-owned", err or "Scratch ownership check failed.")
-        rewritten = shlex.join([*prefix, "remove", entry_id, "--cap-token", token])
-        return {
-            "permissionDecision": "allow",
-            "permissionDecisionReason": "safe-scratch remove authorized with capability token",
-            "updatedInput": {**tool_input, "command": rewritten},
-        }
-
-    if subcmd == "clean":
-        if sub_args:
-            return _block("safe-scratch-invalid", "`safe-scratch clean` takes no arguments.")
-        token, err = _mint_capability_and_verify(
-            op="clean",
-            target_id="*",
-            session_id=session_id,
-            thread_id=thread_id,
-            state_dir=resolved_dir,
-        )
-        if err is not None or token is None:
-            return _block("safe-scratch-not-owned", err or "Scratch clean authorization failed.")
-        rewritten = shlex.join([*prefix, "clean", "--cap-token", token])
-        return {
-            "permissionDecision": "allow",
-            "permissionDecisionReason": "safe-scratch clean authorized with capability token",
-            "updatedInput": {**tool_input, "command": rewritten},
-        }
-
-    if subcmd == "gc":
-        if sub_args and sub_args != ["--dry-run"]:
-            return _block(
-                "safe-scratch-invalid",
-                "`safe-scratch gc` only allows `--dry-run` for agents.",
-            )
-        if db_path.exists() or db_path.is_symlink():
-            upsert_session_record(session_id, thread_id, state_dir=resolved_dir, create=False)
-        return {
-            "permissionDecision": "allow",
-            "permissionDecisionReason": "safe-scratch gc dry-run allowed",
-        }
-
-    return _block(
-        "safe-scratch-invalid",
-        f"Unsupported `safe-scratch` subcommand: {subcmd!r}.",
+    return _dispatch_scratch_subcommand(
+        prefix=prefix,
+        subcmd=args[0],
+        sub_args=args[1:],
+        tool_input=tool_input,
+        session_id=session_id,
+        thread_id=_validated_thread_id(),
+        resolved_dir=resolved_dir,
     )
 
 
