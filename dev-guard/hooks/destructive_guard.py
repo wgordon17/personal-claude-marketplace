@@ -1295,12 +1295,79 @@ def _unwrap_tokens_impl(
     return [(tokens[idx:], False, cur_cwd)] if idx < n else []
 
 
+def _check_docker_label_spoof(label: str, args: list[str]) -> tuple[str, str, str] | None:
+    """Block caller-supplied `dev-guard.session` labels or `--label-file` on creates."""
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok == "--":
+            break
+        if tok == "--label-file" or tok.startswith("--label-file="):
+            return (
+                "block",
+                "docker-session-label-spoof",
+                f"`{label} --label-file` is not allowed because it can spoof "
+                "`dev-guard.session` labels.",
+            )
+        if tok in ("--label", "-l"):
+            if i + 1 < len(args) and (
+                args[i + 1] == "dev-guard.session" or args[i + 1].startswith("dev-guard.session=")
+            ):
+                return (
+                    "block",
+                    "docker-session-label-spoof",
+                    f"Caller-supplied `dev-guard.session` label on `{label}` is not allowed; "
+                    "`dev-guard` injects session attribution automatically.",
+                )
+            i += 2
+            continue
+        if tok.startswith(("--label=", "-l=")):
+            val = tok.split("=", 1)[1]
+            if val == "dev-guard.session" or val.startswith("dev-guard.session="):
+                return (
+                    "block",
+                    "docker-session-label-spoof",
+                    f"Caller-supplied `dev-guard.session` label on `{label}` is not allowed; "
+                    "`dev-guard` injects session attribution automatically.",
+                )
+        elif tok.startswith("-l") and len(tok) > 2:
+            val = tok[2:]
+            if val == "dev-guard.session" or val.startswith("dev-guard.session="):
+                return (
+                    "block",
+                    "docker-session-label-spoof",
+                    f"Caller-supplied `dev-guard.session` label on `{label}` is not allowed; "
+                    "`dev-guard` injects session attribution automatically.",
+                )
+        i += 1
+    return None
+
+
+def _check_docker_object_delete(
+    label: str, args: list[str], *, via_indirect: bool
+) -> tuple[str, str, str]:
+    """Block all docker rm/rmi/container rm/image rm commands (nonliteral or unverified)."""
+    nonliteral = _check_docker_nonliteral_rm(label, args, via_indirect=via_indirect)
+    if nonliteral is not None:
+        return nonliteral
+    return (
+        "block",
+        "docker-object-destructive",
+        f"`{label}` requires verified session ownership. Only single-command targeted "
+        "deletes of objects created by this session (`dev-guard.session` label) are allowed "
+        "directly; use `safe-clean run --kind docker --dry-run` for policy-checked cleanup.",
+    )
+
+
 def _check_docker(args: list[str], *, via_indirect: bool) -> tuple[str, str, str] | None:
     """Check docker subcommands after stripping docker global flags."""
     if not args:
         return None
     sub = args[0]
     rest = args[1:]
+
+    if sub in ("run", "create", "build"):
+        return _check_docker_label_spoof(f"docker {sub}", rest)
 
     if sub == "system" and rest and rest[0] == "prune":
         return (
@@ -1317,6 +1384,9 @@ def _check_docker(args: list[str], *, via_indirect: bool) -> tuple[str, str, str
         action = rest[action_idx] if action_idx < len(rest) else ""
         tail = rest[action_idx + 1 :]
 
+        if sub == "volume" and action == "create":
+            return _check_docker_label_spoof("docker volume create", tail)
+
         if sub == "volume" and action in ("rm", "remove", "prune"):
             return (
                 "block",
@@ -1326,6 +1396,8 @@ def _check_docker(args: list[str], *, via_indirect: bool) -> tuple[str, str, str
             )
 
         if sub == "image":
+            if action == "build":
+                return _check_docker_label_spoof("docker image build", tail)
             if action == "prune" and _has_flag(
                 tail, short_chars="a", long_flags=frozenset({"--all"})
             ):
@@ -1336,11 +1408,13 @@ def _check_docker(args: list[str], *, via_indirect: bool) -> tuple[str, str, str
                     "Use `safe-clean run --kind docker --dry-run` for policy-checked cleanup.",
                 )
             if action in ("rm", "remove"):
-                return _check_docker_nonliteral_rm(
+                return _check_docker_object_delete(
                     f"docker image {action}", tail, via_indirect=via_indirect
                 )
 
         if sub == "container":
+            if action in ("run", "create"):
+                return _check_docker_label_spoof(f"docker container {action}", tail)
             if action == "prune":
                 return (
                     "block",
@@ -1349,9 +1423,12 @@ def _check_docker(args: list[str], *, via_indirect: bool) -> tuple[str, str, str
                     "Use `safe-clean run --kind docker --dry-run` for policy-checked cleanup.",
                 )
             if action in ("rm", "remove"):
-                return _check_docker_nonliteral_rm(
+                return _check_docker_object_delete(
                     f"docker container {action}", tail, via_indirect=via_indirect
                 )
+
+        if sub == "buildx" and action == "build":
+            return _check_docker_label_spoof("docker buildx build", tail)
 
         if (
             sub in ("builder", "buildx")
@@ -1377,7 +1454,7 @@ def _check_docker(args: list[str], *, via_indirect: bool) -> tuple[str, str, str
         return _check_docker_compose(rest)
 
     if sub in ("rm", "rmi"):
-        return _check_docker_nonliteral_rm(f"docker {sub}", rest, via_indirect=via_indirect)
+        return _check_docker_object_delete(f"docker {sub}", rest, via_indirect=via_indirect)
 
     return None
 
