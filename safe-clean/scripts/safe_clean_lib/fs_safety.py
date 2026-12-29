@@ -104,16 +104,24 @@ def has_open_fds_under(target_canonical: Path, open_paths: set[str]) -> list[str
     return sorted(filter_open_paths_under(target_canonical, open_paths))
 
 
-def _open_dir_nofollow(name: str | Path, *, dir_fd: int | None = None) -> int:
+def open_dir_nofollow(
+    name: str | Path,
+    *,
+    dir_fd: int | None = None,
+    error_cls: type[Exception] = SafetyError,
+) -> int:
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     try:
         if dir_fd is None:
             return os.open(os.fspath(name), flags)
         return os.open(os.fspath(name), flags, dir_fd=dir_fd)
     except OSError as exc:
-        raise SafetyError(
+        raise error_cls(
             f"Refusing to open directory {name!r} without following symlinks: {exc}"
         ) from exc
+
+
+_open_dir_nofollow = open_dir_nofollow
 
 
 def _open_verified_entry(root: Path, session_id: str, entry_id: str) -> tuple[int, int, int, int]:
@@ -230,16 +238,23 @@ def create_scratch_dir(root: Path, session_id: str, entry_id: str) -> Path:
                 os.close(fd)
 
 
-def _open_rel_dir_nofollow(base_fd: int, rel_parts: Sequence[str], *, expected_dev: int) -> int:
+def open_rel_dir_nofollow(
+    base_fd: int,
+    rel_parts: Sequence[str],
+    *,
+    expected_dev: int,
+    error_cls: type[Exception] = SafetyError,
+    cross_device_cls: type[Exception] = CrossDeviceError,
+) -> int:
     """Re-open a subdirectory path relative to `base_fd` using O_NOFOLLOW and st_dev checks."""
     current_fd = base_fd
     owns_current = False
     try:
         for part in rel_parts:
-            next_fd = _open_dir_nofollow(part, dir_fd=current_fd)
+            next_fd = open_dir_nofollow(part, dir_fd=current_fd, error_cls=error_cls)
             if os.fstat(next_fd).st_dev != expected_dev:
                 os.close(next_fd)
-                raise CrossDeviceError(
+                raise cross_device_cls(
                     f"Refusing to traverse subdirectory {part!r} on another filesystem"
                 )
             if owns_current:
@@ -251,6 +266,9 @@ def _open_rel_dir_nofollow(base_fd: int, rel_parts: Sequence[str], *, expected_d
         if owns_current:
             os.close(current_fd)
         raise
+
+
+_open_rel_dir_nofollow = open_rel_dir_nofollow
 
 
 def _unlink_tree_at_fd(
@@ -645,11 +663,13 @@ def safe_remove_tree_nofollow(
     entry_name: str,
     *,
     open_paths_fn: OpenPathsFn | None = None,
+    pre_open_paths: set[str] | None = None,
 ) -> int:
-    """Safely remove `<parent_dir>/<entry_name>` using O_NOFOLLOW dir_fd traversal.
+    """Safely remove `<parent_dir>/<entry_name>` using O_NOFOLLOW, atomic staging, and lsof.
 
-    Refuses symlinks, path separators, `..`, cross-device mounts, or open file descriptors.
-    Never invokes `shutil.rmtree`. Returns total regular-file bytes removed.
+    Refuses symlinks, path separators, `..`, cross-device mounts, directory swaps, or open
+    file descriptors (pre- and post-rename with rollback). Never invokes `shutil.rmtree`.
+    Returns total regular-file bytes removed.
     """
     if (
         not entry_name
@@ -682,15 +702,63 @@ def safe_remove_tree_nofollow(
         if target_lstat.st_ino != target_st.st_ino or target_lstat.st_dev != target_st.st_dev:
             raise SafetyError(f"Directory swap detected for {entry_name!r}")
 
-        open_paths = filter_open_paths_under(parent_resolved, get_open_paths())
-        busy = has_open_fds_under(target_resolved, open_paths)
-        if busy:
+        open_before = (
+            filter_open_paths_under(parent_resolved, get_open_paths())
+            if pre_open_paths is None
+            else filter_open_paths_under(parent_resolved, pre_open_paths)
+        )
+        busy_before = has_open_fds_under(target_resolved, open_before)
+        if busy_before:
             raise OpenFdError(
-                f"Refusing to remove {entry_name!r}: open file descriptors detected ({busy[0]})"
+                f"Refusing to remove {entry_name!r}: "
+                f"open file descriptors detected ({busy_before[0]})"
+            )
+
+        staged_name = f".safe-clean-deleting-{secrets.token_hex(8)}"
+        try:
+            os.rename(entry_name, staged_name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+        except OSError as exc:
+            if exc.errno == errno.EXDEV:
+                raise CrossDeviceError(
+                    f"Cross-device rename refused for {entry_name!r}: {exc}"
+                ) from exc
+            raise SafetyError(f"Failed to stage {entry_name!r} for deletion: {exc}") from exc
+
+        try:
+            staged_st = os.lstat(staged_name, dir_fd=parent_fd)
+        except OSError as exc:
+            raise SafetyError(f"Failed to stat staged directory {staged_name!r}: {exc}") from exc
+        if staged_st.st_ino != target_st.st_ino or staged_st.st_dev != target_st.st_dev:
+            _try_safe_rollback_rename(
+                staged_name, entry_name, deleting_fd=parent_fd, session_fd=parent_fd
+            )
+            raise SafetyError(
+                f"Directory swap detected during staging for {entry_name!r}: "
+                "staged inode differs from pinned directory"
+            )
+
+        staged_resolved = parent_resolved / staged_name
+        try:
+            open_after = filter_open_paths_under(parent_resolved, get_open_paths())
+            busy_after = has_open_fds_under(staged_resolved, open_after) or has_open_fds_under(
+                target_resolved, open_after
+            )
+        except SafetyError:
+            _try_safe_rollback_rename(
+                staged_name, entry_name, deleting_fd=parent_fd, session_fd=parent_fd
+            )
+            raise
+        if busy_after:
+            _try_safe_rollback_rename(
+                staged_name, entry_name, deleting_fd=parent_fd, session_fd=parent_fd
+            )
+            raise OpenFdError(
+                f"Refusing to remove {entry_name!r}: open file descriptors appeared "
+                f"during staging ({busy_after[0]})"
             )
 
         bytes_freed = _unlink_tree_at_fd(target_fd, expected_dev=parent_dev)
-        os.rmdir(entry_name, dir_fd=parent_fd)
+        os.rmdir(staged_name, dir_fd=parent_fd)
         return bytes_freed
     finally:
         if target_fd >= 0:

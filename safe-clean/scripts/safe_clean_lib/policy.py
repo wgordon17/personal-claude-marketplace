@@ -10,11 +10,12 @@ import secrets
 import stat
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import Any
 
 from safe_clean_lib import (
     POLICY_SCHEMA_VERSION,
     ensure_private_dir_nofollow,
+    make_reject_non_finite_json,
     verify_private_fd,
 )
 
@@ -120,8 +121,7 @@ def default_policy_dict() -> dict[str, Any]:
     }
 
 
-def _reject_non_finite_json(token: str) -> NoReturn:
-    raise PolicyError(f"Non-finite JSON constant {token!r} is not allowed in policy.json")
+_reject_non_finite_json = make_reject_non_finite_json(PolicyError, context="policy.json")
 
 
 def _check_str_list(data: dict[str, Any], key: str, default: tuple[str, ...]) -> tuple[str, ...]:

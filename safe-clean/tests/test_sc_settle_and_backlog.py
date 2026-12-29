@@ -109,7 +109,7 @@ if args[:2] == ["system", "df"]:
     sys.exit(0)
 if args[:2] == ["inspect", "--type"]:
     obj_type = args[2]
-    ids = args[3:]
+    ids = [a for a in args[3:] if a != "--"]
     key = {{"container": "containers", "image": "images", "volume": "volumes"}}[obj_type]
     id_field = "Name" if obj_type == "volume" else "Id"
     by_id = {{item[id_field]: item for item in state.get(key, [])}}
@@ -525,9 +525,40 @@ def _hygiene_target_files(repo_root: Path) -> list[Path]:
     return targets
 
 
+def test_on_settle_missing_provider_threads_table_fails_closed(tmp_path: Path) -> None:
+    cfg_dir = tmp_path / "cfg"
+    state_dir = tmp_path / "state"
+    _write_policy(cfg_dir)
+    t3_db = tmp_path / "statev2-new-shape.sqlite"
+    conn = sqlite3.connect(t3_db)
+    conn.execute("CREATE TABLE orchestration_v3_threads (thread_id TEXT PRIMARY KEY)")
+    conn.commit()
+    conn.close()
+
+    rc, payload = run_on_settle(
+        thread_id="thread-new-schema",
+        apply=False,
+        state_dir=state_dir,
+        scratch_root=tmp_path / "scratch",
+        config_dir=cfg_dir,
+        t3_db_path=t3_db,
+        open_paths_fn=set,
+    )
+    assert rc == 1
+    assert "fail-closed" in payload.get("error", "")
+
+
 def test_public_repo_hygiene() -> None:
     """Scan safe-clean and dev-guard files for real home paths, internal hosts, or denylist hits."""
+    # Self-test the regexes without embedding literal matches in this tracked file.
+    assert _ABS_HOME_RE.search("/" + "Users/" + "realperson/project") is not None
+    assert _INTERNAL_HOST_RE.search("https://git." + "internal/repo") is not None
+
     repo_root = Path(__file__).resolve().parents[2]
+    targets = _hygiene_target_files(repo_root)
+    assert len(targets) > 0
+    assert (repo_root / "safe-clean" / "scripts" / "safe_clean.py") in targets
+
     denylist_path = Path.home() / ".config" / "safe-clean" / "hygiene-denylist.txt"
     local_terms: list[str] = []
     if denylist_path.is_file():
@@ -537,7 +568,7 @@ def test_public_repo_hygiene() -> None:
                 local_terms.append(term.lower())
 
     violations: list[str] = []
-    for file_path in _hygiene_target_files(repo_root):
+    for file_path in targets:
         rel = file_path.relative_to(repo_root)
         text = file_path.read_text(encoding="utf-8")
         for lineno, line in enumerate(text.splitlines(), start=1):

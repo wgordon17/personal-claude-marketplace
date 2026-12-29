@@ -49,7 +49,7 @@ Every deletion requires a per-kind proof, an approved dry-run plan (persisted in
 
 | Command | Purpose |
 |---------|---------|
-| `safe-clean run [--kind worktree\|branch\|stash\|cache\|docker\|all] [--mode standard\|backlog] [--repo <path>] [--dry-run \| --apply --plan <id> --human] [--max-items N] [--max-gb G] [--allow-large] [--json]` | Scan targets, persist a dry-run plan, or apply an approved plan after re-verifying every precondition |
+| `safe-clean run [--kind worktree\|branch\|stash\|cache\|docker\|all] [--mode standard\|backlog] [--repo <path>] [--worktree <path>] [--dry-run \| --apply --plan <id> --human] [--max-items N] [--max-gb G] [--allow-large] [--json]` | Scan targets, persist a dry-run plan, or apply an approved plan after re-verifying every precondition |
 | `safe-clean restore --repo <path> <backup-ref>` | Restore a 14-day Git backup ref (`refs/safe-clean/<YYYY-MM-DD>/<branch\|stash>/...`) |
 | `safe-clean expire-refs --repo <path> [--dry-run \| --apply --human]` | Preview or prune Git backup refs older than `backup_ref_ttl_days` (default 14 days) |
 | `safe-clean on-settle --thread <thread_id> [--worktree <path>] [--branch <name>] [--repo <path>] [--dry-run \| --apply] [--json]` | Machine-readable settle-time cleanup for orchestrators (see [settle-interface.md](references/settle-interface.md)) |

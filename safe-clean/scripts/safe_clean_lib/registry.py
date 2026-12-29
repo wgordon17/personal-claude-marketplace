@@ -121,7 +121,7 @@ def _validate_capability_target(op: str, target_id: str) -> None:
         raise ValidationError(f"Unsupported capability op {op!r}")
 
 
-def _utc_now(now: datetime | None = None) -> datetime:
+def utc_now(now: datetime | None = None) -> datetime:
     if now is None:
         return datetime.now(UTC)
     if now.tzinfo is None:
@@ -129,11 +129,11 @@ def _utc_now(now: datetime | None = None) -> datetime:
     return now.astimezone(UTC)
 
 
-def _format_iso(dt: datetime) -> str:
+def format_iso(dt: datetime) -> str:
     return dt.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
-def _parse_iso(ts: str) -> datetime | None:
+def parse_iso(ts: str) -> datetime | None:
     try:
         parsed = datetime.fromisoformat(ts.replace("Z", "+00:00"))
     except ValueError:
@@ -141,6 +141,11 @@ def _parse_iso(ts: str) -> datetime | None:
     if parsed.tzinfo is None:
         return None
     return parsed.astimezone(UTC)
+
+
+_utc_now = utc_now
+_format_iso = format_iso
+_parse_iso = parse_iso
 
 
 def _ensure_private_dir(path: Path) -> None:

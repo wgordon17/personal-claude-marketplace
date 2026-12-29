@@ -6,11 +6,17 @@ import contextlib
 import json
 import os
 import sqlite3
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from safe_clean_lib.audit import append_audit_record, generate_run_id
+from safe_clean_lib.audit import (
+    AuditError,
+    acquire_cleaner_lock,
+    append_audit_record,
+    generate_run_id,
+)
 from safe_clean_lib.fs_safety import (
     OpenPathsFn,
     SafetyError,
@@ -21,6 +27,8 @@ from safe_clean_lib.fs_safety import (
 )
 from safe_clean_lib.policy import Policy, PolicyError, load_policy
 from safe_clean_lib.proofs import (
+    ApplyResult,
+    ProofCandidate,
     ProofError,
     ProofWalkError,
     apply_branch_delete,
@@ -30,6 +38,7 @@ from safe_clean_lib.proofs import (
     prove_branch,
     prove_docker,
     prove_worktree,
+    resolve_main_repo_for_worktree,
     walk_size_and_max_mtime,
 )
 from safe_clean_lib.registry import (
@@ -73,6 +82,103 @@ def _action(
     }
 
 
+def _sessions_from_scratch_db(state_dir: Path, thread_id: str) -> set[str]:
+    db_path = state_dir / DB_FILENAME
+    if not db_path.exists() and not db_path.is_symlink():
+        return set()
+    session_ids: set[str] = set()
+    conn = connect_registry(state_dir, create=False)
+    try:
+        rows = conn.execute(
+            "SELECT session_id FROM sessions WHERE thread_id = ?", (thread_id,)
+        ).fetchall()
+        for row in rows:
+            with contextlib.suppress(RegistryError):
+                session_ids.add(validate_session_id(str(row["session_id"])))
+    except sqlite3.Error as exc:
+        raise SettleError(f"Failed querying scratch.db sessions: {exc}") from exc
+    finally:
+        conn.close()
+    return session_ids
+
+
+def _extract_native_thread_id(raw_payload: object, thread_id: str) -> str | None:
+    if raw_payload is None:
+        return None
+    try:
+        payload = json.loads(str(raw_payload))
+    except json.JSONDecodeError as exc:
+        raise SettleError(
+            f"Malformed payload_json in provider_threads for {thread_id}: {exc}"
+        ) from exc
+    if not isinstance(payload, dict):
+        raise SettleError(f"Non-object payload_json in provider_threads for {thread_id}")
+    native_ref = payload.get("nativeThreadRef")
+    if not isinstance(native_ref, dict):
+        return None
+    native_id = native_ref.get("nativeId")
+    if isinstance(native_id, str) and native_id.strip():
+        return native_id.strip()
+    return None
+
+
+def _sessions_from_t3_db(t3_db_path: Path, thread_id: str) -> set[str]:
+    if not t3_db_path.exists() and not t3_db_path.is_symlink():
+        return set()
+    uri = f"file:{t3_db_path}?mode=ro"
+    try:
+        t3_conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+    except sqlite3.Error as exc:
+        raise SettleError(f"Failed opening T3 state DB {t3_db_path}: {exc}") from exc
+
+    t3_conn.row_factory = sqlite3.Row
+    session_ids: set[str] = set()
+    try:
+        t3_conn.execute("PRAGMA busy_timeout = 5000")
+        table_row = t3_conn.execute(
+            """
+            SELECT name FROM sqlite_master
+            WHERE type = 'table' AND name = 'orchestration_v2_projection_provider_threads'
+            """
+        ).fetchone()
+        if table_row is None:
+            raise SettleError(
+                "T3 state DB missing orchestration_v2_projection_provider_threads table "
+                "(fail-closed on unrecognized schema)"
+            )
+        cols = {
+            str(r["name"])
+            for r in t3_conn.execute(
+                "PRAGMA table_info(orchestration_v2_projection_provider_threads)"
+            ).fetchall()
+        }
+        select_cols = [c for c in ("provider_session_id", "payload_json") if c in cols]
+        if "thread_id" not in cols or not select_cols:
+            raise SettleError(
+                "T3 provider_threads table missing required columns "
+                "(fail-closed on unrecognized schema)"
+            )
+        query = (
+            f"SELECT {', '.join(select_cols)} "
+            "FROM orchestration_v2_projection_provider_threads "
+            "WHERE thread_id = ?"
+        )
+        for row in t3_conn.execute(query, (thread_id,)).fetchall():
+            if "provider_session_id" in cols and row["provider_session_id"]:
+                with contextlib.suppress(RegistryError):
+                    session_ids.add(validate_session_id(str(row["provider_session_id"])))
+            if "payload_json" in cols:
+                native_id = _extract_native_thread_id(row["payload_json"], thread_id)
+                if native_id is not None:
+                    with contextlib.suppress(RegistryError):
+                        session_ids.add(validate_session_id(native_id))
+    except sqlite3.Error as exc:
+        raise SettleError(f"T3 provider_threads query error (fail-closed): {exc}") from exc
+    finally:
+        t3_conn.close()
+    return session_ids
+
+
 def resolve_thread_sessions(
     thread_id: str,
     *,
@@ -81,85 +187,9 @@ def resolve_thread_sessions(
 ) -> set[str]:
     """Resolve `thread_id` -> set of `session_id`s from scratch.db and T3 statev2.sqlite."""
     validate_thread_id(thread_id)
-    session_ids: set[str] = set()
-
-    db_path = state_dir / DB_FILENAME
-    if db_path.exists() or db_path.is_symlink():
-        conn = connect_registry(state_dir, create=False)
-        try:
-            rows = conn.execute(
-                "SELECT session_id FROM sessions WHERE thread_id = ?", (thread_id,)
-            ).fetchall()
-            for row in rows:
-                sid = str(row["session_id"])
-                try:
-                    session_ids.add(validate_session_id(sid))
-                except RegistryError:
-                    continue
-        except sqlite3.Error as exc:
-            raise SettleError(f"Failed querying scratch.db sessions: {exc}") from exc
-        finally:
-            conn.close()
-
-    if t3_db_path.exists() or t3_db_path.is_symlink():
-        uri = f"file:{t3_db_path}?mode=ro"
-        try:
-            t3_conn = sqlite3.connect(uri, uri=True, timeout=5.0)
-        except sqlite3.Error as exc:
-            raise SettleError(f"Failed opening T3 state DB {t3_db_path}: {exc}") from exc
-        t3_conn.row_factory = sqlite3.Row
-        try:
-            t3_conn.execute("PRAGMA busy_timeout = 5000")
-            table_row = t3_conn.execute(
-                """
-                SELECT name FROM sqlite_master
-                WHERE type = 'table' AND name = 'orchestration_v2_projection_provider_threads'
-                """
-            ).fetchone()
-            if table_row is not None:
-                cols = {
-                    str(r["name"])
-                    for r in t3_conn.execute(
-                        "PRAGMA table_info(orchestration_v2_projection_provider_threads)"
-                    ).fetchall()
-                }
-                select_cols: list[str] = []
-                if "provider_session_id" in cols:
-                    select_cols.append("provider_session_id")
-                if "payload_json" in cols:
-                    select_cols.append("payload_json")
-                if select_cols and "thread_id" in cols:
-                    query = (
-                        f"SELECT {', '.join(select_cols)} "
-                        "FROM orchestration_v2_projection_provider_threads "
-                        "WHERE thread_id = ?"
-                    )
-                    for row in t3_conn.execute(query, (thread_id,)).fetchall():
-                        if "provider_session_id" in cols and row["provider_session_id"]:
-                            raw_sid = str(row["provider_session_id"])
-                            with contextlib.suppress(RegistryError):
-                                session_ids.add(validate_session_id(raw_sid))
-                        if "payload_json" in cols and row["payload_json"] is not None:
-                            try:
-                                payload = json.loads(str(row["payload_json"]))
-                            except json.JSONDecodeError as exc:
-                                raise SettleError(
-                                    f"Malformed payload_json in provider_threads "
-                                    f"for {thread_id}: {exc}"
-                                ) from exc
-                            if isinstance(payload, dict):
-                                native_ref = payload.get("nativeThreadRef")
-                                if isinstance(native_ref, dict):
-                                    native_id = native_ref.get("nativeId")
-                                    if isinstance(native_id, str) and native_id.strip():
-                                        with contextlib.suppress(RegistryError):
-                                            session_ids.add(validate_session_id(native_id.strip()))
-        except sqlite3.Error as exc:
-            raise SettleError(f"T3 provider_threads query error (fail-closed): {exc}") from exc
-        finally:
-            t3_conn.close()
-
-    return session_ids
+    return _sessions_from_scratch_db(state_dir, thread_id) | _sessions_from_t3_db(
+        t3_db_path, thread_id
+    )
 
 
 def _list_thread_scratch_entries(
@@ -190,6 +220,8 @@ def _list_thread_scratch_entries(
                 """,
                 (thread_id,),
             ).fetchall()
+    except sqlite3.Error as exc:
+        raise SettleError(f"Failed querying scratch_entries: {exc}") from exc
     finally:
         conn.close()
 
@@ -206,27 +238,6 @@ def _list_thread_scratch_entries(
         )
         for r in rows
     ]
-
-
-def _resolve_main_repo_for_worktree(worktree_path: Path) -> Path | None:
-    import subprocess
-
-    try:
-        proc = subprocess.run(
-            ["git", "-C", str(worktree_path), "worktree", "list", "--porcelain"],
-            capture_output=True,
-            text=True,
-            timeout=10.0,
-            check=False,
-        )
-    except (subprocess.TimeoutExpired, OSError):
-        return None
-    if proc.returncode != 0:
-        return None
-    for line in proc.stdout.splitlines():
-        if line.startswith("worktree "):
-            return Path(os.path.realpath(line[len("worktree ") :].strip()))
-    return None
 
 
 def _clean_thread_scratch(
@@ -255,11 +266,17 @@ def _clean_thread_scratch(
         entry_path = scratch_root / entry.session_id / entry.id
         if not entry_path.exists() and not entry_path.is_symlink():
             if apply:
-                conn = connect_registry(state_dir, create=False)
                 try:
-                    mark_entry_removed(conn, entry.id)
-                finally:
-                    conn.close()
+                    conn = connect_registry(state_dir, create=False)
+                    try:
+                        mark_entry_removed(conn, entry.id)
+                    finally:
+                        conn.close()
+                except (RegistryError, sqlite3.Error, OSError) as exc:
+                    actions.append(
+                        _action(kind="cache", target=target, status="error", skip_reason=str(exc))
+                    )
+                    continue
             actions.append(
                 _action(
                     kind="cache",
@@ -344,7 +361,7 @@ def _clean_thread_scratch(
                 mark_entry_removed(conn, entry.id)
             finally:
                 conn.close()
-        except (SafetyError, RegistryError, OSError) as exc:
+        except (SafetyError, RegistryError, sqlite3.Error, OSError) as exc:
             append_audit_record(
                 state_dir,
                 run_id=run_id,
@@ -388,6 +405,116 @@ def _clean_thread_scratch(
     return actions
 
 
+def _apply_or_preview_candidate(
+    cand: ProofCandidate,
+    *,
+    kind: str,
+    apply: bool,
+    apply_fn: Callable[[dict[str, Any]], ApplyResult],
+    include_bytes: bool = True,
+    include_backup_ref: bool = False,
+) -> dict[str, Any]:
+    if not cand.eligible:
+        return _action(
+            kind=kind, target=cand.target, status="skipped", skip_reason=cand.skip_reason
+        )
+    if not apply:
+        return _action(
+            kind=kind,
+            target=cand.target,
+            status="would_remove",
+            proof=cand.proof,
+            bytes_freed=cand.bytes_estimate if include_bytes else 0,
+        )
+    res = apply_fn(cand.to_plan_item())
+    status_map = "error" if res.status == "failed" else res.status
+    return _action(
+        kind=kind,
+        target=res.target,
+        status=status_map,
+        proof=res.proof,
+        bytes_freed=res.bytes_freed if include_bytes else 0,
+        backup_ref=res.backup_ref if include_backup_ref else None,
+        skip_reason=res.skip_reason or res.error,
+    )
+
+
+def _settle_docker(
+    session_ids: set[str],
+    policy: Policy | None,
+    policy_error: str | None,
+    *,
+    apply: bool,
+    run_id: str,
+    state_dir: Path,
+    docker_bin: str,
+    now: datetime | None,
+    now_epoch: float | None,
+) -> list[dict[str, Any]]:
+    if not session_ids:
+        return []
+    if policy is None or not policy.protected_docker_prefixes:
+        return [
+            _action(
+                kind="docker",
+                target="session-docker-objects",
+                status="skipped",
+                skip_reason=policy_error
+                or "protected_docker_prefixes missing in policy.json (fail-closed)",
+            )
+        ]
+    active_policy = policy
+    try:
+        docker_cands = prove_docker(
+            active_policy,
+            state_dir=state_dir,
+            docker_bin=docker_bin,
+            now_epoch=now_epoch,
+            target_session_ids=session_ids,
+        )
+    except (ProofError, PolicyError) as exc:
+        return [
+            _action(
+                kind="docker",
+                target="session-docker-objects",
+                status="skipped",
+                skip_reason=str(exc),
+            )
+        ]
+    order = {"container": 0, "image": 1, "volume": 2}
+    docker_cands.sort(key=lambda c: order.get(str(c.metadata.get("docker_type")), 9))
+    return [
+        _apply_or_preview_candidate(
+            cand,
+            kind="docker",
+            apply=apply,
+            apply_fn=lambda item: apply_docker_delete(
+                item,
+                active_policy,
+                run_id=run_id,
+                state_dir=state_dir,
+                docker_bin=docker_bin,
+                now=now,
+                now_epoch=now_epoch,
+                target_session_ids=session_ids,
+            ),
+        )
+        for cand in docker_cands
+    ]
+
+
+def _error_payload(thread_id: str, mode: str, err: str) -> tuple[int, dict[str, Any]]:
+    return 1, {
+        "schema_version": SETTLE_SCHEMA_VERSION,
+        "thread_id": thread_id,
+        "mode": mode,
+        "error": err,
+        "actions": [],
+        "total_bytes_freed": 0,
+        "skipped_count": 0,
+    }
+
+
 def run_on_settle(
     *,
     thread_id: str,
@@ -414,266 +541,148 @@ def run_on_settle(
     try:
         validate_thread_id(thread_id)
     except RegistryError as exc:
-        return 1, {
-            "schema_version": SETTLE_SCHEMA_VERSION,
-            "thread_id": thread_id,
-            "mode": mode,
-            "error": str(exc),
-            "actions": [],
-            "total_bytes_freed": 0,
-            "skipped_count": 0,
-        }
+        return _error_payload(thread_id, mode, str(exc))
 
+    lock_cm = acquire_cleaner_lock(resolved_state) if apply else contextlib.nullcontext()
     try:
-        session_ids = resolve_thread_sessions(
-            thread_id, state_dir=resolved_state, t3_db_path=resolved_t3_db
-        )
-        policy: Policy | None = None
-        policy_error: str | None = None
-        try:
-            policy = load_policy(config_dir, require_docker_prefixes=False)
-        except PolicyError as exc:
-            policy_error = str(exc)
+        with lock_cm:
+            session_ids = resolve_thread_sessions(
+                thread_id, state_dir=resolved_state, t3_db_path=resolved_t3_db
+            )
+            policy: Policy | None = None
+            policy_error: str | None = None
+            try:
+                policy = load_policy(config_dir, require_docker_prefixes=False)
+            except PolicyError as exc:
+                policy_error = str(exc)
 
-        get_open_paths = snapshot_open_paths if open_paths_fn is None else open_paths_fn
-        open_paths = get_open_paths()
-    except (SettleError, RegistryError, SafetyError, OSError) as exc:
-        return 1, {
-            "schema_version": SETTLE_SCHEMA_VERSION,
-            "thread_id": thread_id,
-            "mode": mode,
-            "error": str(exc),
-            "actions": [],
-            "total_bytes_freed": 0,
-            "skipped_count": 0,
-        }
+            get_open_paths = snapshot_open_paths if open_paths_fn is None else open_paths_fn
+            open_paths = get_open_paths()
 
-    run_id = generate_run_id()
-    actions: list[dict[str, Any]] = []
+            run_id = generate_run_id()
+            actions: list[dict[str, Any]] = []
 
-    # Resolve main repo BEFORE removing worktree so --worktree + --branch work together.
-    resolved_repo: Path | None = Path(os.path.realpath(repo)) if repo is not None else None
-    if resolved_repo is None and worktree is not None and worktree.exists():
-        resolved_repo = _resolve_main_repo_for_worktree(worktree)
+            # Resolve main repo BEFORE removing worktree so --worktree + --branch work together.
+            resolved_repo: Path | None = Path(os.path.realpath(repo)) if repo is not None else None
+            if resolved_repo is None and worktree is not None and worktree.exists():
+                resolved_repo = resolve_main_repo_for_worktree(worktree)
 
-    # 1. Scratch entries owned by this thread/session.
-    scratch_entries = _list_thread_scratch_entries(resolved_state, thread_id, session_ids)
-    actions.extend(
-        _clean_thread_scratch(
-            scratch_entries,
-            apply=apply,
-            run_id=run_id,
-            state_dir=resolved_state,
-            scratch_root=resolved_root,
-            open_paths=open_paths,
-            open_paths_fn=open_paths_fn,
-            now=now,
-        )
-    )
-
-    # 2. Docker objects labeled dev-guard.session=<sid> for this thread's sessions.
-    if session_ids:
-        if policy is None or not policy.protected_docker_prefixes:
-            actions.append(
-                _action(
-                    kind="docker",
-                    target="session-docker-objects",
-                    status="skipped",
-                    skip_reason=policy_error
-                    or "protected_docker_prefixes missing in policy.json (fail-closed)",
+            # 1. Scratch entries owned by this thread/session.
+            scratch_entries = _list_thread_scratch_entries(resolved_state, thread_id, session_ids)
+            actions.extend(
+                _clean_thread_scratch(
+                    scratch_entries,
+                    apply=apply,
+                    run_id=run_id,
+                    state_dir=resolved_state,
+                    scratch_root=resolved_root,
+                    open_paths=open_paths,
+                    open_paths_fn=open_paths_fn,
+                    now=now,
                 )
             )
-        else:
-            try:
-                docker_cands = prove_docker(
+
+            # 2. Docker objects labeled dev-guard.session=<sid> for this thread's sessions.
+            actions.extend(
+                _settle_docker(
+                    session_ids,
                     policy,
+                    policy_error,
+                    apply=apply,
+                    run_id=run_id,
                     state_dir=resolved_state,
                     docker_bin=docker_bin,
-                    now_epoch=now_epoch,
-                    target_session_ids=session_ids,
-                )
-            except (ProofError, PolicyError) as exc:
-                actions.append(
-                    _action(
-                        kind="docker",
-                        target="session-docker-objects",
-                        status="skipped",
-                        skip_reason=str(exc),
-                    )
-                )
-            else:
-                # Containers first, then images, then volumes so stopped containers release refs.
-                order = {"container": 0, "image": 1, "volume": 2}
-                docker_cands.sort(key=lambda c: order.get(str(c.metadata.get("docker_type")), 9))
-                for cand in docker_cands:
-                    if not cand.eligible:
-                        actions.append(
-                            _action(
-                                kind="docker",
-                                target=cand.target,
-                                status="skipped",
-                                skip_reason=cand.skip_reason,
-                            )
-                        )
-                    elif not apply:
-                        actions.append(
-                            _action(
-                                kind="docker",
-                                target=cand.target,
-                                status="would_remove",
-                                proof=cand.proof,
-                                bytes_freed=cand.bytes_estimate,
-                            )
-                        )
-                    else:
-                        res = apply_docker_delete(
-                            cand.to_plan_item(),
-                            policy,
-                            run_id=run_id,
-                            state_dir=resolved_state,
-                            docker_bin=docker_bin,
-                            now=now,
-                            target_session_ids=session_ids,
-                        )
-                        status_map = "error" if res.status == "failed" else res.status
-                        actions.append(
-                            _action(
-                                kind="docker",
-                                target=res.target,
-                                status=status_map,
-                                proof=res.proof,
-                                bytes_freed=res.bytes_freed,
-                                skip_reason=res.skip_reason or res.error,
-                            )
-                        )
-
-    # 3. Worktree (if provided).
-    if worktree is not None:
-        if policy is None:
-            actions.append(
-                _action(
-                    kind="worktree",
-                    target=str(worktree),
-                    status="skipped",
-                    skip_reason=policy_error or "policy.json missing or invalid",
-                )
-            )
-        else:
-            wt_cand = prove_worktree(
-                worktree,
-                policy,
-                open_paths=open_paths,
-                t3_db_path=resolved_t3_db,
-                idle_hours=0,
-                exclude_thread_id=thread_id,
-                cwd=cwd,
-                now_epoch=now_epoch,
-            )
-            if not wt_cand.eligible:
-                actions.append(
-                    _action(
-                        kind="worktree",
-                        target=wt_cand.target,
-                        status="skipped",
-                        skip_reason=wt_cand.skip_reason,
-                    )
-                )
-            elif not apply:
-                actions.append(
-                    _action(
-                        kind="worktree",
-                        target=wt_cand.target,
-                        status="would_remove",
-                        proof=wt_cand.proof,
-                        bytes_freed=wt_cand.bytes_estimate,
-                    )
-                )
-            else:
-                res = apply_worktree_delete(
-                    wt_cand.to_plan_item(),
-                    policy,
-                    run_id=run_id,
-                    state_dir=resolved_state,
-                    t3_db_path=resolved_t3_db,
-                    open_paths_fn=open_paths_fn,
-                    idle_hours=0,
-                    exclude_thread_id=thread_id,
-                    cwd=cwd,
                     now=now,
                     now_epoch=now_epoch,
                 )
-                status_map = "error" if res.status == "failed" else res.status
-                actions.append(
-                    _action(
-                        kind="worktree",
-                        target=res.target,
-                        status=status_map,
-                        proof=res.proof,
-                        bytes_freed=res.bytes_freed,
-                        skip_reason=res.skip_reason or res.error,
-                    )
-                )
+            )
 
-    # 4. Branch (if provided).
-    if branch is not None:
-        if policy is None:
-            actions.append(
-                _action(
-                    kind="branch",
-                    target=branch,
-                    status="skipped",
-                    skip_reason=policy_error or "policy.json missing or invalid",
-                )
-            )
-        elif resolved_repo is None:
-            actions.append(
-                _action(
-                    kind="branch",
-                    target=branch,
-                    status="skipped",
-                    skip_reason="no --repo or valid --worktree provided to locate git repository",
-                )
-            )
-        else:
-            br_cand = prove_branch(resolved_repo, branch, policy, now_epoch=now_epoch)
-            if not br_cand.eligible:
-                actions.append(
-                    _action(
-                        kind="branch",
-                        target=br_cand.target,
-                        status="skipped",
-                        skip_reason=br_cand.skip_reason,
+            # 3. Worktree (if provided).
+            if worktree is not None:
+                if policy is None:
+                    actions.append(
+                        _action(
+                            kind="worktree",
+                            target=str(worktree),
+                            status="skipped",
+                            skip_reason=policy_error or "policy.json missing or invalid",
+                        )
                     )
-                )
-            elif not apply:
-                actions.append(
-                    _action(
-                        kind="branch",
-                        target=br_cand.target,
-                        status="would_remove",
-                        proof=br_cand.proof,
+                else:
+                    wt_cand = prove_worktree(
+                        worktree,
+                        policy,
+                        open_paths=open_paths,
+                        t3_db_path=resolved_t3_db,
+                        idle_hours=0,
+                        exclude_thread_id=thread_id,
+                        cwd=cwd,
+                        now_epoch=now_epoch,
                     )
-                )
-            else:
-                res = apply_branch_delete(
-                    br_cand.to_plan_item(),
-                    policy,
-                    run_id=run_id,
-                    state_dir=resolved_state,
-                    now=now,
-                    now_epoch=now_epoch,
-                )
-                status_map = "error" if res.status == "failed" else res.status
-                actions.append(
-                    _action(
-                        kind="branch",
-                        target=res.target,
-                        status=status_map,
-                        proof=res.proof,
-                        backup_ref=res.backup_ref,
-                        skip_reason=res.skip_reason or res.error,
+                    actions.append(
+                        _apply_or_preview_candidate(
+                            wt_cand,
+                            kind="worktree",
+                            apply=apply,
+                            apply_fn=lambda item: apply_worktree_delete(
+                                item,
+                                policy,
+                                run_id=run_id,
+                                state_dir=resolved_state,
+                                t3_db_path=resolved_t3_db,
+                                open_paths_fn=open_paths_fn,
+                                idle_hours=0,
+                                exclude_thread_id=thread_id,
+                                cwd=cwd,
+                                now=now,
+                                now_epoch=now_epoch,
+                            ),
+                        )
                     )
-                )
+
+            # 4. Branch (if provided).
+            if branch is not None:
+                if policy is None:
+                    actions.append(
+                        _action(
+                            kind="branch",
+                            target=branch,
+                            status="skipped",
+                            skip_reason=policy_error or "policy.json missing or invalid",
+                        )
+                    )
+                elif resolved_repo is None:
+                    actions.append(
+                        _action(
+                            kind="branch",
+                            target=branch,
+                            status="skipped",
+                            skip_reason=(
+                                "no --repo or valid --worktree provided to locate git repository"
+                            ),
+                        )
+                    )
+                else:
+                    br_cand = prove_branch(resolved_repo, branch, policy, now_epoch=now_epoch)
+                    actions.append(
+                        _apply_or_preview_candidate(
+                            br_cand,
+                            kind="branch",
+                            apply=apply,
+                            apply_fn=lambda item: apply_branch_delete(
+                                item,
+                                policy,
+                                run_id=run_id,
+                                state_dir=resolved_state,
+                                now=now,
+                                now_epoch=now_epoch,
+                            ),
+                            include_bytes=False,
+                            include_backup_ref=True,
+                        )
+                    )
+    except (SettleError, AuditError, RegistryError, SafetyError, sqlite3.Error, OSError) as exc:
+        return _error_payload(thread_id, mode, str(exc))
 
     total_bytes = sum(
         int(a["bytes_freed"]) for a in actions if a["status"] in ("removed", "would_remove")

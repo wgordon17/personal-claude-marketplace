@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import sqlite3
 import sys
 from collections.abc import Callable, Sequence
 from datetime import datetime
@@ -19,9 +21,11 @@ _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
+from safe_clean_lib import require_human_tty  # noqa: E402
 from safe_clean_lib.audit import (  # noqa: E402
     AuditError,
     CapExceededError,
+    acquire_cleaner_lock,
     check_blast_radius,
     generate_run_id,
     incomplete_pending_entries,
@@ -53,6 +57,7 @@ from safe_clean_lib.proofs import (  # noqa: E402
     prove_legacy_caches,
     prove_scratch_caches,
     prove_worktree,
+    prune_worktrees,
     restore_backup_ref,
 )
 from safe_clean_lib.registry import (  # noqa: E402
@@ -66,10 +71,7 @@ IsattyFn = Callable[[], bool]
 
 
 def _require_human_tty(human: bool, stdin_isatty: IsattyFn, action: str) -> None:
-    if not human:
-        raise PolicyError(f"{action} requires --human in an interactive TTY")
-    if not stdin_isatty():
-        raise PolicyError(f"{action} requires an interactive TTY")
+    require_human_tty(human, stdin_isatty, action, error_cls=PolicyError)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -98,7 +100,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_run.add_argument(
         "--kind",
         choices=("worktree", "branch", "stash", "cache", "docker", "all"),
-        default="all",
+        default=None,
     )
     p_run.add_argument(
         "--mode",
@@ -192,10 +194,30 @@ def _format_gb(num_bytes: int) -> str:
     return f"{num_bytes / 1e9:.3f} GB"
 
 
+def _resolve_effective_kind(args: argparse.Namespace) -> str:
+    mode = str(args.mode)
+    if mode == "backlog":
+        if args.kind is not None and args.kind != "all":
+            raise AuditError(
+                f"--mode backlog always scans all buckets; cannot combine with --kind {args.kind}"
+            )
+        return "all"
+    return "all" if args.kind is None else str(args.kind)
+
+
+def _canonical_scope(args: argparse.Namespace, effective_kind: str) -> dict[str, Any]:
+    return {
+        "kind": effective_kind,
+        "repos": sorted(os.path.realpath(r) for r in args.repo),
+        "worktrees": sorted(os.path.realpath(w) for w in args.worktree),
+    }
+
+
 def _scan_candidates(
     args: argparse.Namespace,
     policy: Policy,
     *,
+    effective_kind: str,
     state_dir: Path | None,
     scratch_root: Path | None,
     cache_root: Path | None,
@@ -207,7 +229,7 @@ def _scan_candidates(
     now_epoch: float | None,
 ) -> list[ProofCandidate]:
     mode = str(args.mode)
-    kind = "all" if mode == "backlog" else str(args.kind)
+    kind = effective_kind
     want_worktree = kind in ("all", "worktree")
     want_branch = kind in ("all", "branch")
     want_stash = kind in ("all", "stash")
@@ -319,7 +341,7 @@ def _cmd_run(
 ) -> int:
     resolved_state = default_state_dir() if state_dir is None else Path(state_dir)
     mode = str(args.mode)
-    kind = "all" if mode == "backlog" else str(args.kind)
+    kind = _resolve_effective_kind(args)
     require_docker = kind in ("all", "docker")
 
     if args.apply:
@@ -327,33 +349,65 @@ def _cmd_run(
         if not args.plan_id:
             raise AuditError("safe-clean run --apply requires --plan <plan_id>")
 
-        conn = connect_registry(resolved_state, create=False)
-        try:
-            plan = load_dry_run_plan(conn, args.plan_id, expected_mode=mode, now=now)
-        finally:
-            conn.close()
+        expected_scope: dict[str, Any] | None = None
+        if args.kind is not None or args.repo or args.worktree:
+            expected_scope = {
+                "kind": str(args.kind) if args.kind is not None else None,
+                "repos": sorted(os.path.realpath(r) for r in args.repo) if args.repo else None,
+                "worktrees": (
+                    sorted(os.path.realpath(w) for w in args.worktree) if args.worktree else None
+                ),
+            }
 
-        plan_needs_docker = any(str(i.get("kind")) == "docker" for i in plan.items)
-        policy = load_policy(config_dir, require_docker_prefixes=plan_needs_docker)
+        with acquire_cleaner_lock(resolved_state):
+            conn = connect_registry(resolved_state, create=False)
+            try:
+                plan = load_dry_run_plan(
+                    conn,
+                    args.plan_id,
+                    expected_mode=mode,
+                    expected_scope=expected_scope,
+                    consume=False,
+                    now=now,
+                )
+            finally:
+                conn.close()
 
-        total_est = sum(int(i.get("bytes_estimate", 0)) for i in plan.items)
-        check_blast_radius(
-            len(plan.items),
-            total_est,
-            policy,
-            max_items=args.max_items,
-            max_gb=args.max_gb,
-            allow_large=bool(args.allow_large),
-        )
+            plan_needs_docker = any(str(i.get("kind")) == "docker" for i in plan.items)
+            policy = load_policy(config_dir, require_docker_prefixes=plan_needs_docker)
 
-        run_id = generate_run_id()
-        ordered_items = sorted(plan.items, key=_apply_sort_key)
-        results: list[ApplyResult] = []
-        for item in ordered_items:
-            ikind = str(item.get("kind", ""))
-            if ikind == "worktree":
-                results.append(
-                    apply_worktree_delete(
+            total_est = sum(int(i.get("bytes_estimate", 0)) for i in plan.items)
+            check_blast_radius(
+                len(plan.items),
+                total_est,
+                policy,
+                max_items=args.max_items,
+                max_gb=args.max_gb,
+                allow_large=bool(args.allow_large),
+            )
+
+            # Atomically consume the plan only after policy & blast-radius checks pass.
+            conn = connect_registry(resolved_state, create=False)
+            try:
+                plan = load_dry_run_plan(
+                    conn,
+                    args.plan_id,
+                    expected_mode=mode,
+                    expected_scope=expected_scope,
+                    consume=True,
+                    now=now,
+                )
+            finally:
+                conn.close()
+
+            run_id = generate_run_id()
+            ordered_items = sorted(plan.items, key=_apply_sort_key)
+            results: list[ApplyResult] = []
+            affected_main_repos: set[str] = set()
+            for item in ordered_items:
+                ikind = str(item.get("kind", ""))
+                if ikind == "worktree":
+                    wt_res = apply_worktree_delete(
                         item,
                         policy,
                         run_id=run_id,
@@ -363,68 +417,81 @@ def _cmd_run(
                         cwd=cwd,
                         now=now,
                         now_epoch=now_epoch,
+                        prune=False,
                     )
-                )
-            elif ikind == "branch":
-                results.append(
-                    apply_branch_delete(
-                        item,
-                        policy,
-                        run_id=run_id,
-                        state_dir=resolved_state,
-                        now=now,
-                        now_epoch=now_epoch,
+                    results.append(wt_res)
+                    if wt_res.status == "removed":
+                        main_repo = str(item.get("precondition", {}).get("main_repo", ""))
+                        if main_repo:
+                            affected_main_repos.add(main_repo)
+                elif ikind == "branch":
+                    results.append(
+                        apply_branch_delete(
+                            item,
+                            policy,
+                            run_id=run_id,
+                            state_dir=resolved_state,
+                            now=now,
+                            now_epoch=now_epoch,
+                        )
                     )
-                )
-            elif ikind == "stash":
-                results.append(
-                    apply_stash_delete(
-                        item,
-                        policy,
-                        run_id=run_id,
-                        state_dir=resolved_state,
-                        now=now,
+                elif ikind == "stash":
+                    results.append(
+                        apply_stash_delete(
+                            item,
+                            policy,
+                            run_id=run_id,
+                            state_dir=resolved_state,
+                            now=now,
+                        )
                     )
-                )
-            elif ikind == "cache":
-                results.append(
-                    apply_scratch_cache_delete(
-                        item,
-                        run_id=run_id,
-                        state_dir=resolved_state,
-                        open_paths_fn=open_paths_fn,
-                        now=now,
+                elif ikind == "cache":
+                    results.append(
+                        apply_scratch_cache_delete(
+                            item,
+                            run_id=run_id,
+                            policy=policy,
+                            state_dir=resolved_state,
+                            open_paths_fn=open_paths_fn,
+                            now=now,
+                        )
                     )
-                )
-            elif ikind == "legacy_cache":
-                results.append(
-                    apply_legacy_cache_delete(
-                        item,
-                        policy,
-                        run_id=run_id,
-                        state_dir=resolved_state,
-                        open_paths_fn=open_paths_fn,
-                        now=now,
-                        now_epoch=now_epoch,
+                elif ikind == "legacy_cache":
+                    results.append(
+                        apply_legacy_cache_delete(
+                            item,
+                            policy,
+                            run_id=run_id,
+                            state_dir=resolved_state,
+                            open_paths_fn=open_paths_fn,
+                            now=now,
+                            now_epoch=now_epoch,
+                        )
                     )
-                )
-            elif ikind == "docker":
-                results.append(
-                    apply_docker_delete(
-                        item,
-                        policy,
-                        run_id=run_id,
-                        state_dir=resolved_state,
-                        docker_bin=docker_bin,
-                        now=now,
+                elif ikind == "docker":
+                    results.append(
+                        apply_docker_delete(
+                            item,
+                            policy,
+                            run_id=run_id,
+                            state_dir=resolved_state,
+                            docker_bin=docker_bin,
+                            now=now,
+                            now_epoch=now_epoch,
+                        )
                     )
-                )
-            else:
-                results.append(
-                    ApplyResult(
-                        ikind, str(item.get("target", "")), "skipped", skip_reason="unknown kind"
+                else:
+                    results.append(
+                        ApplyResult(
+                            ikind,
+                            str(item.get("target", "")),
+                            "skipped",
+                            skip_reason="unknown kind",
+                        )
                     )
-                )
+
+            for main_repo in sorted(affected_main_repos):
+                prune_worktrees(main_repo)
 
         removed = [r for r in results if r.status == "removed"]
         skipped = [r for r in results if r.status == "skipped"]
@@ -475,6 +542,7 @@ def _cmd_run(
     candidates = _scan_candidates(
         args,
         policy,
+        effective_kind=kind,
         state_dir=resolved_state,
         scratch_root=scratch_root,
         cache_root=cache_root,
@@ -496,6 +564,7 @@ def _cmd_run(
             conn,
             mode=mode,
             items=[c.to_plan_item() for c in eligible],
+            scope=_canonical_scope(args, kind),
             now=now,
         )
     finally:
@@ -713,6 +782,7 @@ def main(
         ProofError,
         RegistryError,
         SafetyError,
+        sqlite3.Error,
         OSError,
     ) as exc:
         print(f"safe-clean error: {exc}", file=sys.stderr)

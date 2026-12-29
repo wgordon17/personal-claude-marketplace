@@ -2,23 +2,30 @@
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import json
 import math
 import os
 import re
 import secrets
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import Generator, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import Any
 
-from safe_clean_lib import ensure_private_dir_nofollow, verify_private_fd
+from safe_clean_lib import (
+    ensure_private_dir_nofollow,
+    make_reject_non_finite_json,
+    verify_private_fd,
+)
 from safe_clean_lib.policy import Policy
-from safe_clean_lib.registry import _format_iso, _parse_iso, _utc_now, default_state_dir
+from safe_clean_lib.registry import default_state_dir, format_iso, parse_iso, utc_now
 
 AUDIT_FILENAME = "audit.jsonl"
+CLEANER_LOCK_FILENAME = "cleaner.lock"
 PLAN_ID_RE = re.compile(r"^plan-[0-9a-f]{16}$")
 VALID_AUDIT_STATUSES = frozenset({"pending", "deleted", "failed"})
 
@@ -41,10 +48,44 @@ class DryRunPlan:
     created_at: str
     expires_at: str
     items: tuple[dict[str, Any], ...]
+    scope: dict[str, Any] | None = None
 
 
-def _reject_non_finite_json(token: str) -> NoReturn:
-    raise AuditError(f"Non-finite JSON constant {token!r} is not allowed")
+_reject_non_finite_json = make_reject_non_finite_json(AuditError)
+
+
+@contextlib.contextmanager
+def acquire_cleaner_lock(state_dir: Path | None = None) -> Generator[None]:
+    """Acquire an exclusive non-blocking flock serializing concurrent apply runs."""
+    resolved_dir = default_state_dir() if state_dir is None else Path(state_dir)
+    ensure_private_dir_nofollow(resolved_dir, label="State directory", error_cls=AuditError)
+    lock_path = resolved_dir / CLEANER_LOCK_FILENAME
+    try:
+        fd = os.open(
+            os.fspath(lock_path),
+            os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW,
+            0o600,
+        )
+    except OSError as exc:
+        raise AuditError(f"Failed to open cleaner lock {lock_path}: {exc}") from exc
+
+    try:
+        verify_private_fd(fd, lock_path, is_dir=False, label="Cleaner lock", error_cls=AuditError)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise AuditError(
+                f"Another safe-clean apply is already running (lock held: {lock_path})"
+            ) from exc
+        except OSError as exc:
+            raise AuditError(f"Failed to lock {lock_path}: {exc}") from exc
+        try:
+            yield
+        finally:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
 
 
 def generate_run_id() -> str:
@@ -78,12 +119,11 @@ def append_audit_record(
     if status not in VALID_AUDIT_STATUSES:
         raise AuditError(f"Invalid audit status {status!r}")
 
-    resolved_dir = default_state_dir() if state_dir is None else Path(state_dir)
-    ensure_private_dir_nofollow(resolved_dir, label="State directory", error_cls=AuditError)
-    log_path = resolved_dir / AUDIT_FILENAME
+    log_path = audit_log_path(state_dir)
+    ensure_private_dir_nofollow(log_path.parent, label="State directory", error_cls=AuditError)
 
     record: dict[str, Any] = {
-        "ts": _format_iso(_utc_now(now)),
+        "ts": format_iso(utc_now(now)),
         "run_id": run_id,
         "kind": kind,
         "target": target,
@@ -125,12 +165,11 @@ def append_audit_record(
 
 def read_audit_records(state_dir: Path | None = None) -> list[dict[str, Any]]:
     """Read all JSONL records from audit.jsonl with O_NOFOLLOW and 0600 verification."""
-    resolved_dir = default_state_dir() if state_dir is None else Path(state_dir)
-    log_path = resolved_dir / AUDIT_FILENAME
+    log_path = audit_log_path(state_dir)
     if not log_path.exists() and not log_path.is_symlink():
         return []
 
-    ensure_private_dir_nofollow(resolved_dir, label="State directory", error_cls=AuditError)
+    ensure_private_dir_nofollow(log_path.parent, label="State directory", error_cls=AuditError)
     try:
         fd = os.open(os.fspath(log_path), os.O_RDONLY | os.O_NOFOLLOW)
     except OSError as exc:
@@ -187,10 +226,11 @@ def save_dry_run_plan(
     *,
     mode: str,
     items: Sequence[dict[str, Any]],
+    scope: dict[str, Any] | None = None,
     ttl_seconds: int | None = None,
     now: datetime | None = None,
 ) -> DryRunPlan:
-    """Persist a dry-run plan with TTL and per-target precondition digests."""
+    """Persist a dry-run plan with TTL, scope metadata, and per-target precondition digests."""
     if mode not in ("standard", "backlog"):
         raise AuditError(f"Unsupported dry-run plan mode: {mode!r}")
     ttl = (
@@ -201,13 +241,16 @@ def save_dry_run_plan(
     if isinstance(ttl, bool) or not isinstance(ttl, int) or ttl <= 0:
         raise AuditError(f"ttl_seconds must be a positive integer, got {ttl!r}")
 
-    created_dt = _utc_now(now)
+    created_dt = utc_now(now)
     expires_dt = created_dt + timedelta(seconds=ttl)
     plan_id = generate_plan_id()
-    created_s = _format_iso(created_dt)
-    expires_s = _format_iso(expires_dt)
+    created_s = format_iso(created_dt)
+    expires_s = format_iso(expires_dt)
     items_list = [dict(item) for item in items]
-    items_json = json.dumps(items_list, allow_nan=False, separators=(",", ":"))
+    stored_payload: Any = (
+        {"scope": dict(scope), "items": items_list} if scope is not None else items_list
+    )
+    items_json = json.dumps(stored_payload, allow_nan=False, separators=(",", ":"))
 
     try:
         conn.execute(
@@ -227,6 +270,72 @@ def save_dry_run_plan(
         created_at=created_s,
         expires_at=expires_s,
         items=tuple(items_list),
+        scope=dict(scope) if scope is not None else None,
+    )
+
+
+def _decode_plan_row(
+    row: sqlite3.Row,
+    plan_id: str,
+    *,
+    expected_mode: str | None,
+    expected_scope: dict[str, Any] | None,
+    now: datetime | None,
+) -> DryRunPlan:
+    mode = str(row["mode"])
+    if expected_mode is not None and mode != expected_mode:
+        raise AuditError(f"Dry-run plan {plan_id} has mode {mode!r}, expected {expected_mode!r}")
+
+    created_s = str(row["created_at"])
+    expires_s = str(row["expires_at"])
+    created_dt = parse_iso(created_s)
+    expires_dt = parse_iso(expires_s)
+    now_dt = utc_now(now)
+    if created_dt is None or expires_dt is None:
+        raise AuditError(f"Dry-run plan {plan_id} has unparseable timestamps")
+    if created_dt > now_dt:
+        raise AuditError(f"Dry-run plan {plan_id} has future created_at (fail-closed)")
+    if expires_dt <= now_dt:
+        raise AuditError(
+            f"Dry-run plan {plan_id} expired at {expires_s}; "
+            "re-run --dry-run to generate a new plan"
+        )
+
+    try:
+        raw_payload = json.loads(str(row["items_json"]), parse_constant=_reject_non_finite_json)
+    except json.JSONDecodeError as exc:
+        raise AuditError(f"Dry-run plan {plan_id} has corrupt items_json: {exc}") from exc
+
+    scope: dict[str, Any] | None = None
+    if isinstance(raw_payload, dict):
+        raw_scope = raw_payload.get("scope")
+        raw_items = raw_payload.get("items")
+        if raw_scope is not None and not isinstance(raw_scope, dict):
+            raise AuditError(f"Dry-run plan {plan_id} scope must be a JSON object")
+        scope = raw_scope
+    else:
+        raw_items = raw_payload
+
+    if not isinstance(raw_items, list) or not all(isinstance(x, dict) for x in raw_items):
+        raise AuditError(f"Dry-run plan {plan_id} items_json must be a list of objects")
+
+    if expected_scope is not None:
+        if scope is None:
+            raise AuditError(f"Dry-run plan {plan_id} lacks recorded scope metadata")
+        for key, expected_val in expected_scope.items():
+            if expected_val is not None and scope.get(key) != expected_val:
+                raise AuditError(
+                    f"Dry-run plan {plan_id} scope mismatch on {key!r}: "
+                    f"plan has {scope.get(key)!r}, CLI specified {expected_val!r}"
+                )
+
+    return DryRunPlan(
+        plan_id=str(row["plan_id"]),
+        mode=mode,
+        created_at=created_s,
+        expires_at=expires_s,
+        items=tuple(raw_items),
+        scope=scope,
     )
 
 
@@ -235,11 +344,46 @@ def load_dry_run_plan(
     plan_id: str,
     *,
     expected_mode: str | None = None,
+    expected_scope: dict[str, Any] | None = None,
+    consume: bool = False,
     now: datetime | None = None,
 ) -> DryRunPlan:
-    """Load and validate a non-expired dry-run plan (fail-closed on expiry or corruption)."""
+    """Load and validate a non-expired dry-run plan (optionally consuming it atomically)."""
     if not isinstance(plan_id, str) or not PLAN_ID_RE.fullmatch(plan_id):
         raise AuditError(f"Invalid plan_id {plan_id!r}: must match {PLAN_ID_RE.pattern}")
+
+    if consume:
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT plan_id, mode, created_at, expires_at, items_json "
+                "FROM dry_run_plans WHERE plan_id = ?",
+                (plan_id,),
+            ).fetchone()
+            if row is None:
+                conn.rollback()
+                raise AuditError(f"Dry-run plan not found or already consumed: {plan_id}")
+            plan = _decode_plan_row(
+                row,
+                plan_id,
+                expected_mode=expected_mode,
+                expected_scope=expected_scope,
+                now=now,
+            )
+            cur = conn.execute("DELETE FROM dry_run_plans WHERE plan_id = ?", (plan_id,))
+            if cur.rowcount != 1:
+                conn.rollback()
+                raise AuditError(f"Dry-run plan already consumed concurrently: {plan_id}")
+            conn.commit()
+            return plan
+        except AuditError:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
+        except sqlite3.Error as exc:
+            if conn.in_transaction:
+                conn.rollback()
+            raise AuditError(f"Failed to consume dry-run plan {plan_id}: {exc}") from exc
 
     try:
         row = conn.execute(
@@ -253,39 +397,12 @@ def load_dry_run_plan(
     if row is None:
         raise AuditError(f"Dry-run plan not found: {plan_id}")
 
-    mode = str(row["mode"])
-    if expected_mode is not None and mode != expected_mode:
-        raise AuditError(f"Dry-run plan {plan_id} has mode {mode!r}, expected {expected_mode!r}")
-
-    created_s = str(row["created_at"])
-    expires_s = str(row["expires_at"])
-    created_dt = _parse_iso(created_s)
-    expires_dt = _parse_iso(expires_s)
-    now_dt = _utc_now(now)
-    if created_dt is None or expires_dt is None:
-        raise AuditError(f"Dry-run plan {plan_id} has unparseable timestamps")
-    if created_dt > now_dt:
-        raise AuditError(f"Dry-run plan {plan_id} has future created_at (fail-closed)")
-    if expires_dt <= now_dt:
-        raise AuditError(
-            f"Dry-run plan {plan_id} expired at {expires_s}; "
-            "re-run --dry-run to generate a new plan"
-        )
-
-    try:
-        raw_items = json.loads(str(row["items_json"]), parse_constant=_reject_non_finite_json)
-    except json.JSONDecodeError as exc:
-        raise AuditError(f"Dry-run plan {plan_id} has corrupt items_json: {exc}") from exc
-
-    if not isinstance(raw_items, list) or not all(isinstance(x, dict) for x in raw_items):
-        raise AuditError(f"Dry-run plan {plan_id} items_json must be a list of objects")
-
-    return DryRunPlan(
-        plan_id=str(row["plan_id"]),
-        mode=mode,
-        created_at=created_s,
-        expires_at=expires_s,
-        items=tuple(raw_items),
+    return _decode_plan_row(
+        row,
+        plan_id,
+        expected_mode=expected_mode,
+        expected_scope=expected_scope,
+        now=now,
     )
 
 

@@ -18,6 +18,7 @@ _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
+from safe_clean_lib import require_human_tty  # noqa: E402
 from safe_clean_lib.fs_safety import (  # noqa: E402
     OpenPathsFn,
     SafetyError,
@@ -63,10 +64,7 @@ def _default_confirm(prompt: str) -> bool:
 
 
 def _require_human_tty(human: bool, stdin_isatty: IsattyFn, action: str) -> None:
-    if not human:
-        raise RegistryError(f"{action} requires --human in an interactive terminal")
-    if not stdin_isatty():
-        raise RegistryError(f"{action} requires an interactive TTY (stdin is not a TTY)")
+    require_human_tty(human, stdin_isatty, action, error_cls=RegistryError)
 
 
 def _derived_entry_path(scratch_root: Path, entry: ScratchEntry) -> Path:
