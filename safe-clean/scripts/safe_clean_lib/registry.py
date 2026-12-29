@@ -313,8 +313,17 @@ def connect_registry(state_dir: Path | None = None, *, create: bool = True) -> s
     try:
         conn.execute("PRAGMA busy_timeout = 5000")
         conn.execute("PRAGMA foreign_keys = ON")
-        conn.execute("PRAGMA journal_mode = WAL")
-        _init_or_verify_schema(conn, create=create)
+        # Concurrent first-open WAL mode transitions can raise SQLITE_BUSY immediately
+        # despite busy_timeout; retry briefly before failing closed.
+        for attempt in range(10):
+            try:
+                conn.execute("PRAGMA journal_mode = WAL")
+                _init_or_verify_schema(conn, create=create)
+                break
+            except sqlite3.OperationalError as exc:
+                if "locked" not in str(exc).lower() or attempt == 9:
+                    raise
+                time.sleep(0.02 * (attempt + 1))
     except sqlite3.Error as exc:
         conn.close()
         raise RegistryError(f"Scratch registry error ({db_path}): {exc}") from exc

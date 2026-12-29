@@ -518,7 +518,10 @@ def _sweep_single_orphan(
             name, "skipped", reason="not a real directory (refusing symlink/non-dir)"
         )
 
-    orphan_fd = _open_dir_nofollow(name, dir_fd=deleting_fd)
+    try:
+        orphan_fd = _open_dir_nofollow(name, dir_fd=deleting_fd)
+    except SafetyError as exc:
+        return _orphan_result(name, "skipped", reason=f"orphan vanished or changed: {exc}")
     lease_fd = -1
     try:
         orphan_st = os.fstat(orphan_fd)
@@ -559,14 +562,20 @@ def _sweep_single_orphan(
                 name, "skipped", reason=f"open file descriptors detected ({busy[0]})"
             )
 
-        current_st = os.lstat(name, dir_fd=deleting_fd)
+        try:
+            current_st = os.lstat(name, dir_fd=deleting_fd)
+        except FileNotFoundError:
+            return _orphan_result(name, "skipped", reason="orphan vanished concurrently")
         if current_st.st_ino != orphan_st.st_ino or current_st.st_dev != orphan_st.st_dev:
             return _orphan_result(name, "skipped", reason="orphan directory swapped concurrently")
 
         bytes_freed = _unlink_tree_at_fd(
             orphan_fd, expected_dev=root_dev, defer_top_name=LEASE_FILENAME
         )
-        os.rmdir(name, dir_fd=deleting_fd)
+        try:
+            os.rmdir(name, dir_fd=deleting_fd)
+        except FileNotFoundError:
+            return _orphan_result(name, "skipped", reason="orphan removed concurrently")
         return _orphan_result(name, "removed", bytes_freed=bytes_freed)
     finally:
         if lease_fd >= 0:

@@ -218,7 +218,7 @@ claude plugin install rust-analyzer-rustup@personal-claude-marketplace
 
 ### For All Non-LSP Plugins
 
-- **uv**: `brew install uv` or `pip install uv` — Required by dev-guard and chai-bot (all hooks use `uv run`), code-quality (`capture-prompt.py` hook via `uv run --script`, `review-rules` CLI via `uv run --frozen`, `test-runner`, `uv-python`), git-tools (hook installation), fetchaller-mcp (`uvx --from git+`), standup (`standup-tool` CLI via `uv run`), feature-delivery (`uv run --script` for `featctl`), and tech-radar (`uv run --script --locked --isolated`)
+- **uv**: `brew install uv` or `pip install uv` — Required by dev-guard and chai-bot (all hooks use `uv run`), code-quality (`capture-prompt.py` hook via `uv run --script`, `review-rules` CLI via `uv run --frozen`, `test-runner`, `uv-python`), git-tools (hook installation), fetchaller-mcp (`uvx --from git+`), standup (`standup-tool` CLI via `uv run`), feature-delivery (`uv run --script` for `featctl`), tech-radar (`uv run --script --locked --isolated`), and safe-clean (`uv run --no-project --script` for `safe-scratch` and `safe-clean`)
 
 ### For Tech Radar
 
@@ -313,7 +313,7 @@ Plugins in this marketplace have external tool requirements and optional MCP ser
 
 | Tool | Required By | Purpose |
 |------|------------|---------|
-| [`uv`](https://docs.astral.sh/uv/) | **All Python/MCP plugins** | dev-guard and chai-bot hooks (`uv run`), code-quality (`capture-prompt.py` hook via `uv run --script`, `review-rules` CLI via `uv run --frozen`, `test-runner`, `uv-python`), git-tools (hook installation), fetchaller-mcp (`uvx --from git+`), standup (`standup-tool` CLI via `uv run`), feature-delivery (`uv run --script` for `featctl`), tech-radar (`uv run --script --locked --isolated`) |
+| [`uv`](https://docs.astral.sh/uv/) | **All Python/MCP plugins** | dev-guard and chai-bot hooks (`uv run`), code-quality (`capture-prompt.py` hook via `uv run --script`, `review-rules` CLI via `uv run --frozen`, `test-runner`, `uv-python`), git-tools (hook installation), fetchaller-mcp (`uvx --from git+`), standup (`standup-tool` CLI via `uv run`), feature-delivery (`uv run --script` for `featctl`), tech-radar (`uv run --script --locked --isolated`), safe-clean (`uv run --no-project --script` for `safe-scratch` and `safe-clean`) |
 | [`uv`](https://docs.astral.sh/uv/) | pyright-uvx | Installs Pyright (`uv tool install pyright`) |
 | [`gh`](https://cli.github.com/) | code-quality | PR metadata in `/pr-review`, auth checks in `review-rules doctor`, merged-fix verification in `review-rules merge-check`, and PR review thread ingest in `review-rules ingest github` |
 | [`gh`](https://cli.github.com/) | tech-radar | Read-only GitHub REST/GraphQL queries (`procs.gh`) for releases, advisories, repo metadata, and discovery |
