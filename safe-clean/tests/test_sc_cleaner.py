@@ -988,7 +988,7 @@ class TestAdversarialProtectionRegressions:
         # Local bare origin for submodule + superproject.
         sub_origin = tmp_path / "sub-origin.git"
         sub_origin.mkdir()
-        _git(sub_origin, "init", "--bare")
+        _git(sub_origin, "init", "--bare", "-b", "main")
         sub_src = tmp_path / "sub-src"
         sub_src.mkdir()
         _git(sub_src, "init", "-b", "main")
