@@ -101,9 +101,7 @@ def filter_open_paths_under(root_canonical: Path, open_paths: set[str]) -> set[s
 
 def has_open_fds_under(target_canonical: Path, open_paths: set[str]) -> list[str]:
     """Return any open paths equal to or strictly beneath `target_canonical`."""
-    target_str = str(target_canonical).rstrip(os.sep)
-    prefix = target_str + os.sep
-    return sorted(p for p in open_paths if p == target_str or p.startswith(prefix))
+    return sorted(filter_open_paths_under(target_canonical, open_paths))
 
 
 def _open_dir_nofollow(name: str | Path, *, dir_fd: int | None = None) -> int:
@@ -268,13 +266,9 @@ def _unlink_tree_at_fd(
     unlinks `defer_top_name` (e.g. `.lease.lock`) strictly last at the top level.
     """
     total_bytes = 0
-    deferred_seen = False
-
-    initial_names = [
-        name for name in os.listdir(dir_fd) if not (defer_top_name and name == defer_top_name)
-    ]
-    if defer_top_name and defer_top_name in os.listdir(dir_fd):
-        deferred_seen = True
+    top_names = os.listdir(dir_fd)
+    deferred_seen = bool(defer_top_name and defer_top_name in top_names)
+    initial_names = [name for name in top_names if not (defer_top_name and name == defer_top_name)]
 
     # Each stack frame: [rel_parts, open_fd_or_none, remaining_names]
     stack: list[list[object]] = [[[], dir_fd, initial_names]]

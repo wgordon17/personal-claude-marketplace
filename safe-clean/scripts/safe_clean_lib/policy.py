@@ -211,14 +211,11 @@ def load_policy(
             with os.fdopen(file_fd, "r", encoding="utf-8") as fh:
                 file_fd = -1
                 raw_text = fh.read()
-        except PolicyError:
-            if file_fd >= 0:
-                os.close(file_fd)
-            raise
         except (OSError, UnicodeDecodeError) as exc:
+            raise PolicyError(f"Failed to read policy file {policy_path}: {exc}") from exc
+        finally:
             if file_fd >= 0:
                 os.close(file_fd)
-            raise PolicyError(f"Failed to read policy file {policy_path}: {exc}") from exc
     finally:
         os.close(dir_fd)
 

@@ -315,9 +315,6 @@ def connect_registry(state_dir: Path | None = None, *, create: bool = True) -> s
         conn.execute("PRAGMA foreign_keys = ON")
         conn.execute("PRAGMA journal_mode = WAL")
         _init_or_verify_schema(conn, create=create)
-    except RegistryError:
-        conn.close()
-        raise
     except sqlite3.Error as exc:
         conn.close()
         raise RegistryError(f"Scratch registry error ({db_path}): {exc}") from exc
