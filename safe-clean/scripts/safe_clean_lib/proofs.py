@@ -57,11 +57,53 @@ _ZERO_OID = "0" * 40
 _MAX_WALK_OPEN_FDS = 32
 _DOCKER_SESSION_LABEL = "dev-guard.session"
 _DOCKER_ANON_VOL_LABEL = "com.docker.volume.anonymous"
-_ACTIVE_T3_SESSION_STATUSES = frozenset({"running", "starting", "pending"})
+_INACTIVE_T3_SESSION_STATUSES = frozenset(
+    {
+        "",
+        "idle",
+        "stopped",
+        "completed",
+        "exited",
+        "settled",
+        "archived",
+        "closed",
+        "done",
+        "error",
+        "failed",
+        "cancelled",
+        "canceled",
+    }
+)
+_STOPPED_DOCKER_STATUSES = frozenset({"exited", "dead", "created"})
 
 
 def _is_nonempty_str(val: object) -> bool:
     return isinstance(val, str) and bool(val.strip())
+
+
+def _is_truthy_marker(val: object) -> bool:
+    """Return True for any non-null, non-False, non-empty marker (including numeric epochs)."""
+    if val is None or val is False:
+        return False
+    if isinstance(val, str):
+        return bool(val.strip())
+    return True
+
+
+def _container_is_definitely_stopped(raw_state: object) -> tuple[bool, str | None]:
+    """Fail-closed container liveness check (rejects malformed State, Restarting, Paused)."""
+    if not isinstance(raw_state, dict):
+        return False, "container State missing or malformed (fail-closed)"
+    if raw_state.get("Running") is not False:
+        return False, "container is running or Running state unknown"
+    if raw_state.get("Restarting", False):
+        return False, "container is restarting"
+    if raw_state.get("Paused", False):
+        return False, "container is paused"
+    status_val = raw_state.get("Status")
+    if status_val is not None and str(status_val).lower() not in _STOPPED_DOCKER_STATUSES:
+        return False, f"container status is {status_val!r} (not stopped)"
+    return True, None
 
 
 class ProofError(RuntimeError):
@@ -237,24 +279,25 @@ def walk_size_and_max_mtime(
 
 
 def _matches_disposable_glob(rel_path: str, globs: Sequence[str]) -> bool:
+    is_dir = rel_path.endswith("/")
     rel = rel_path.rstrip("/")
     if not rel:
         return False
     parts = rel.split("/")
+    dir_parts = parts if is_dir else parts[:-1]
     leaf = PurePosixPath(rel).name
     for pattern in globs:
         if pattern.endswith("/"):
             dir_pat = pattern.rstrip("/")
             if "/" in dir_pat:
                 if (
-                    rel == dir_pat
+                    (is_dir and (rel == dir_pat or fnmatch.fnmatchcase(rel, dir_pat)))
                     or rel.startswith(dir_pat + "/")
-                    or fnmatch.fnmatchcase(rel, dir_pat)
                     or fnmatch.fnmatchcase(rel, dir_pat + "/*")
                 ):
                     return True
             else:
-                if any(fnmatch.fnmatchcase(part, dir_pat) for part in parts):
+                if any(fnmatch.fnmatchcase(part, dir_pat) for part in dir_parts):
                     return True
         else:
             if "/" in pattern:
@@ -472,13 +515,16 @@ def _load_t3_active_worktrees(
             archived = _is_nonempty_str(row["archived_at"])
             deleted = _is_nonempty_str(row["deleted_at"])
             settled = _is_nonempty_str(payload.get("settledAt"))
-            unsettled = _is_nonempty_str(payload.get("unsettledAt"))
+            unsettled = _is_truthy_marker(payload.get("unsettledAt"))
             session_obj = payload.get("session")
-            session_running = (
-                isinstance(session_obj, dict)
-                and str(session_obj.get("status", "")).lower() in _ACTIVE_T3_SESSION_STATUSES
-            )
-            if not archived and not deleted and (not settled or unsettled or session_running):
+            session_active = False
+            if isinstance(session_obj, dict) and "status" in session_obj:
+                raw_status = session_obj.get("status")
+                if raw_status is not None:
+                    session_active = str(raw_status).strip().lower() not in (
+                        _INACTIVE_T3_SESSION_STATUSES
+                    )
+            if not archived and not deleted and (not settled or unsettled or session_active):
                 # Resolve realpath only for active/unsettled rows (avoids syscalls on history).
                 candidate_real = os.path.realpath(os.path.expanduser(str(wt_field)))
                 active_by_wt.setdefault(candidate_real, []).append(tid)
@@ -1135,10 +1181,17 @@ def prove_branch(
             skip_reason=f"branch has unmerged changes relative to {resolved_base}",
         )
 
-    # Guard against deleting brand-new 0-commit or empty-commit branches cut from base:
-    # - 0-commit branch: branch tip == base tip
+    # Guard against deleting brand-new 0-commit or empty-commit branches cut from base
+    # (including when origin/main has since advanced past the branch's creation commit):
+    # - 0-commit branch on base or on base's first-parent history
     # - empty-commit branch: base tip is an ancestor of branch AND tree is identical to base
     is_zero_or_empty_on_base = branch_oid == base_oid
+    if not is_zero_or_empty_on_base and anc_proc.returncode == 0:
+        fp_proc = _run_cmd(
+            ["git", "-C", str(repo_real), "rev-list", "--first-parent", "-n", "200", resolved_base]
+        )
+        if fp_proc.returncode == 0 and branch_oid in fp_proc.stdout.splitlines():
+            is_zero_or_empty_on_base = True
     if not is_zero_or_empty_on_base and branch_tree == base_tree:
         base_is_anc = _run_cmd(
             [
@@ -2461,7 +2514,6 @@ def _prove_docker_containers(
         cid = str(c.get("Id", ""))
         cname = str(c.get("Name", "")).lstrip("/")
         raw_state = c.get("State")
-        running = bool(raw_state.get("Running", False)) if isinstance(raw_state, dict) else False
         raw_cfg = c.get("Config")
         cfg: dict[str, Any] = raw_cfg if isinstance(raw_cfg, dict) else {}
         labels_str = _docker_labels(c, from_config=True)
@@ -2471,10 +2523,9 @@ def _prove_docker_containers(
         if target_session_ids is not None and sid not in target_session_ids:
             continue
         target_label = f"container:{cname or cid[:12]}"
-        if running:
-            results.append(
-                ProofCandidate("docker", target_label, False, skip_reason="container is running")
-            )
+        stopped, stop_reason = _container_is_definitely_stopped(raw_state)
+        if not stopped:
+            results.append(ProofCandidate("docker", target_label, False, skip_reason=stop_reason))
             continue
         prot = _is_docker_protected([cname, img_name, cid], labels_str, policy)
         if prot:
@@ -2865,11 +2916,13 @@ def apply_docker_delete(
     now_ts = time.time() if now_epoch is None else now_epoch
 
     if docker_type == "container":
-        raw_state = obj.get("State")
-        state_obj: dict[str, Any] = raw_state if isinstance(raw_state, dict) else {}
-        if bool(state_obj.get("Running", False)):
+        stopped, stop_reason = _container_is_definitely_stopped(obj.get("State"))
+        if not stopped:
             return ApplyResult(
-                "docker", target, "skipped", skip_reason="container started since dry-run"
+                "docker",
+                target,
+                "skipped",
+                skip_reason=f"container not stopped since dry-run: {stop_reason}",
             )
         raw_cfg = obj.get("Config")
         cfg: dict[str, Any] = raw_cfg if isinstance(raw_cfg, dict) else {}

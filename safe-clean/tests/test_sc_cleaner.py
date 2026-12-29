@@ -1524,7 +1524,7 @@ class TestAdversarialProtectionRegressions:
             docker_bin=str(fake_docker),
         )
         assert r3.status == "skipped"
-        assert "started since dry-run" in (r3.skip_reason or "")
+        assert "not stopped since dry-run" in (r3.skip_reason or "")
 
         r4 = apply_docker_delete(
             {
@@ -1540,3 +1540,109 @@ class TestAdversarialProtectionRegressions:
         )
         assert r4.status == "skipped"
         assert "session active" in (r4.skip_reason or "")
+
+    def test_layer2_adversarial_regressions(self, tmp_path: Path) -> None:
+        # 1. Directory-only glob (`target/`) must NOT match an ignored regular file `target`.
+        repo, _ = _init_repo_with_origin(tmp_path)
+        (repo / ".gitignore").write_text("target\n", encoding="utf-8")
+        _git(repo, "add", ".gitignore")
+        _git(repo, "commit", "-m", "ignore target")
+        _git(repo, "push", "origin", "main")
+        wt = tmp_path / "wt-regfile"
+        _git(repo, "worktree", "add", "-b", "feat/regfile", str(wt), "main")
+        _git(wt, "push", "-u", "origin", "feat/regfile")
+        (wt / "target").write_text("SECRET_API_KEY=12345\n", encoding="utf-8")
+        _set_tree_mtime(wt, time.time() - 72 * 3600)
+        policy = _write_policy(tmp_path / "cfg")
+        t3_db = tmp_path / "t3-l2.sqlite"
+        _create_t3_db(t3_db, [])
+        c_file = prove_worktree(wt, policy, open_paths=set(), t3_db_path=t3_db, cwd=tmp_path)
+        assert not c_file.eligible
+        assert "unrecognized ignored file" in (c_file.skip_reason or "")
+
+        # 2. Brand-new 0-commit branch cut before origin/main advanced by 1 commit stays protected.
+        _git(repo, "branch", "feat/cut-before-advance", "origin/main")
+        (repo / "next.txt").write_text("advance\n", encoding="utf-8")
+        _git(repo, "add", "next.txt")
+        _git(repo, "commit", "-m", "advance main")
+        _git(repo, "push", "origin", "main")
+        c_br = prove_branch(repo, "feat/cut-before-advance", policy)
+        assert not c_br.eligible
+        assert "0-commit/empty branch newer" in (c_br.skip_reason or "")
+
+        # 3. Numeric unsettledAt and unknown session.status fail closed in T3 DB.
+        (wt / "target").unlink()
+        _set_tree_mtime(wt, time.time() - 72 * 3600)
+        t3_num = tmp_path / "t3-num.sqlite"
+        _create_t3_db(
+            t3_num,
+            [
+                (
+                    "thread-num-unsettled",
+                    None,
+                    None,
+                    {
+                        "worktreePath": str(wt),
+                        "settledAt": "2026-12-28T00:00:00Z",
+                        "unsettledAt": 1798561343000,
+                    },
+                )
+            ],
+        )
+        assert not prove_worktree(
+            wt, policy, open_paths=set(), t3_db_path=t3_num, cwd=tmp_path
+        ).eligible
+
+        t3_unk = tmp_path / "t3-unk.sqlite"
+        _create_t3_db(
+            t3_unk,
+            [
+                (
+                    "thread-unk-status",
+                    None,
+                    None,
+                    {
+                        "worktreePath": str(wt),
+                        "settledAt": "2026-12-28T00:00:00Z",
+                        "session": {"status": "streaming"},
+                    },
+                )
+            ],
+        )
+        assert not prove_worktree(
+            wt, policy, open_paths=set(), t3_db_path=t3_unk, cwd=tmp_path
+        ).eligible
+
+        # 4. Restarting or malformed-State Docker containers fail closed.
+        state_dir = tmp_path / "state-l2"
+        conn = connect_registry(state_dir, create=True)
+        upsert_session(conn, "sess-l2", thread_id="t-l2")
+        mark_session_ended(conn, "sess-l2")
+        conn.close()
+        docker_state = {
+            "containers": [
+                {
+                    "Id": "cid-restart",
+                    "Name": "/restarting-c",
+                    "State": {"Running": False, "Restarting": True, "Status": "restarting"},
+                    "Config": {"Image": "alpine", "Labels": {"dev-guard.session": "sess-l2"}},
+                    "Mounts": [],
+                },
+                {
+                    "Id": "cid-nostate",
+                    "Name": "/malformed-c",
+                    "Config": {"Image": "alpine", "Labels": {"dev-guard.session": "sess-l2"}},
+                    "Mounts": [],
+                },
+            ],
+            "images": [],
+            "volumes": [],
+            "df": [],
+        }
+        sf = tmp_path / "docker-l2.json"
+        lf = tmp_path / "docker-l2.jsonl"
+        sf.write_text(json.dumps(docker_state), encoding="utf-8")
+        fake_docker = _make_fake_docker(tmp_path, sf, lf)
+        dc = prove_docker(policy, state_dir=state_dir, docker_bin=str(fake_docker))
+        assert len(dc) == 2
+        assert all(not c.eligible for c in dc)

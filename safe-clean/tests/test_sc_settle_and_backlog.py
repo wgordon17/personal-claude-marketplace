@@ -525,6 +525,71 @@ def _hygiene_target_files(repo_root: Path) -> list[Path]:
     return targets
 
 
+def test_on_settle_apply_reproves_image_and_volume_freed_by_own_stopped_container(
+    tmp_path: Path,
+) -> None:
+    cfg_dir = tmp_path / "cfg"
+    state_dir = tmp_path / "state"
+    _write_policy(cfg_dir)
+
+    conn = connect_registry(state_dir, create=True)
+    upsert_session(conn, "sess-own-stack", thread_id="thread-own-stack")
+    conn.close()
+
+    t3_db = tmp_path / "statev2-own.sqlite"
+    _create_full_t3_db(t3_db, threads=[], provider_threads=[])
+
+    docker_state = {
+        "containers": [
+            {
+                "Id": "cid-own",
+                "Name": "/own-stopped",
+                "State": {"Running": False, "Status": "exited"},
+                "Config": {
+                    "Image": "sha256:own-img",
+                    "Labels": {"dev-guard.session": "sess-own-stack"},
+                },
+                "Mounts": [{"Type": "volume", "Name": "vol-own"}],
+            }
+        ],
+        "images": [
+            {
+                "Id": "sha256:own-img",
+                "RepoTags": ["own:latest"],
+                "Size": 5000,
+                "Created": "2026-12-29T00:00:00Z",
+                "Config": {"Labels": {"dev-guard.session": "sess-own-stack"}},
+            }
+        ],
+        "volumes": [
+            {
+                "Name": "vol-own",
+                "Labels": {"dev-guard.session": "sess-own-stack"},
+            }
+        ],
+        "df": [],
+    }
+    sf = tmp_path / "docker-own.json"
+    sf.write_text(json.dumps(docker_state), encoding="utf-8")
+    fake_docker = _make_fake_docker(tmp_path, sf)
+
+    rc, payload = run_on_settle(
+        thread_id="thread-own-stack",
+        apply=True,
+        state_dir=state_dir,
+        scratch_root=tmp_path / "scratch",
+        config_dir=cfg_dir,
+        t3_db_path=t3_db,
+        open_paths_fn=set,
+        docker_bin=str(fake_docker),
+    )
+    assert rc == 0, payload
+    by_target = {a["target"]: a["status"] for a in payload["actions"]}
+    assert by_target["container:own-stopped"] == "removed"
+    assert by_target["image:own:latest"] == "removed"
+    assert by_target["volume:vol-own"] == "removed"
+
+
 def test_on_settle_missing_provider_threads_table_fails_closed(tmp_path: Path) -> None:
     cfg_dir = tmp_path / "cfg"
     state_dir = tmp_path / "state"

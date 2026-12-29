@@ -481,26 +481,68 @@ def _settle_docker(
                 skip_reason=str(exc),
             )
         ]
+
+    def _apply_docker(item: dict[str, Any]) -> ApplyResult:
+        return apply_docker_delete(
+            item,
+            active_policy,
+            run_id=run_id,
+            state_dir=state_dir,
+            docker_bin=docker_bin,
+            now=now,
+            now_epoch=now_epoch,
+            target_session_ids=session_ids,
+        )
+
     order = {"container": 0, "image": 1, "volume": 2}
     docker_cands.sort(key=lambda c: order.get(str(c.metadata.get("docker_type")), 9))
-    return [
-        _apply_or_preview_candidate(
-            cand,
-            kind="docker",
-            apply=apply,
-            apply_fn=lambda item: apply_docker_delete(
-                item,
+    if not apply:
+        return [
+            _apply_or_preview_candidate(cand, kind="docker", apply=False, apply_fn=_apply_docker)
+            for cand in docker_cands
+        ]
+
+    # Apply containers first, then re-prove images/volumes so objects freed by removing
+    # this thread's own stopped containers are cleaned in the same settle call.
+    actions: list[dict[str, Any]] = []
+    removed_any_container = False
+    for cand in docker_cands:
+        if str(cand.metadata.get("docker_type")) != "container":
+            continue
+        act = _apply_or_preview_candidate(cand, kind="docker", apply=True, apply_fn=_apply_docker)
+        actions.append(act)
+        if act["status"] == "removed":
+            removed_any_container = True
+
+    remaining_cands = docker_cands
+    if removed_any_container:
+        try:
+            remaining_cands = prove_docker(
                 active_policy,
-                run_id=run_id,
                 state_dir=state_dir,
                 docker_bin=docker_bin,
-                now=now,
                 now_epoch=now_epoch,
                 target_session_ids=session_ids,
-            ),
+            )
+            remaining_cands.sort(key=lambda c: order.get(str(c.metadata.get("docker_type")), 9))
+        except (ProofError, PolicyError) as exc:
+            actions.append(
+                _action(
+                    kind="docker",
+                    target="session-docker-objects",
+                    status="skipped",
+                    skip_reason=str(exc),
+                )
+            )
+            return actions
+
+    for cand in remaining_cands:
+        if str(cand.metadata.get("docker_type")) == "container":
+            continue
+        actions.append(
+            _apply_or_preview_candidate(cand, kind="docker", apply=True, apply_fn=_apply_docker)
         )
-        for cand in docker_cands
-    ]
+    return actions
 
 
 def _error_payload(thread_id: str, mode: str, err: str) -> tuple[int, dict[str, Any]]:
