@@ -221,7 +221,6 @@ _MUTATING_FS_CMDS: frozenset[str] = frozenset(
         "rmdir",
         "unlink",
         "shred",
-        "rsync",
     }
 )
 
@@ -338,15 +337,71 @@ def _is_protected_state_path(
 
 
 def _glob_matches_protected_root(cand: str, root: str) -> bool:
-    """Return True if glob pattern `cand` can match `root` or a path inside `root`."""
-    if fnmatch.fnmatchcase(root, cand):
-        return True
+    """Return True if POSIX shell glob `cand` can match `root` or a path inside `root`."""
     root_parts = root.split(os.sep)
     cand_parts = cand.split(os.sep)
-    return len(cand_parts) >= len(root_parts) and all(
-        fnmatch.fnmatchcase(rp, cp)
-        for rp, cp in zip(root_parts, cand_parts[: len(root_parts)], strict=True)
-    )
+    if len(cand_parts) < len(root_parts):
+        return False
+    for rp, cp in zip(root_parts, cand_parts[: len(root_parts)], strict=True):
+        # POSIX shell globs do not match leading dotfiles unless the pattern starts with '.'
+        if rp.startswith(".") and not cp.startswith("."):
+            return False
+        if not fnmatch.fnmatchcase(rp, cp):
+            return False
+    return True
+
+
+def _strip_posix_comments(text: str) -> str:
+    """Strip unquoted POSIX shell comments (`#` at word start only, never mid-word)."""
+    out: list[str] = []
+    n = len(text)
+    i = 0
+    in_single = False
+    in_double = False
+    while i < n:
+        ch = text[i]
+        if in_single:
+            out.append(ch)
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            if ch == "\\" and i + 1 < n:
+                out.append(text[i : i + 2])
+                i += 2
+                continue
+            out.append(ch)
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            out.append(text[i : i + 2])
+            i += 2
+            continue
+        if ch == "'":
+            in_single = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "#" and (i == 0 or text[i - 1].isspace() or text[i - 1] in ";&|()"):
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _shlex_split_posix(text: str) -> list[str]:
+    """Split shell text respecting POSIX comments (word-start `#` only)."""
+    return shlex.split(_strip_posix_comments(text), comments=False, posix=True)
 
 
 def _takes_next_arg(tok: str, value_flags: frozenset[str]) -> bool:
@@ -598,7 +653,7 @@ def _parse_inner_clauses(
         if inner_clauses_seen is not None:
             inner_clauses_seen.append((clause, clause_cwd))
         try:
-            inner_tokens = shlex.split(clause, comments=True, posix=True)
+            inner_tokens = _shlex_split_posix(clause)
         except ValueError:
             if _STATE_PATH_HINT_RE.search(clause):
                 raise _UnparseableInnerError("safe-clean-state-tamper", _TAMPER_MSG) from None
@@ -664,15 +719,19 @@ _SU_VALUE_FLAGS: frozenset[str] = frozenset(
 )
 
 
-def _extract_shell_c_payload(tokens: list[str], start_idx: int) -> str | None:
+def _extract_shell_c_payload(
+    tokens: list[str], start_idx: int, *, allow_leading_user: bool = False
+) -> str | None:
     """Extract the command string for `-c` / `--command` on sh/bash/zsh/dash/ksh/fish/su.
 
     In POSIX shells `-c` is a boolean flag and the command string is the first positional
     operand after all options (including `--` or subsequent flags like `-e`).
+    For `su`, a positional username may precede `-c` (e.g. `su root -c "..."`).
     """
     i = start_idx
     n = len(tokens)
     saw_c = False
+    skipped_user = False
     while i < n:
         tok = tokens[i]
         if tok == "--":
@@ -683,6 +742,10 @@ def _extract_shell_c_payload(tokens: list[str], start_idx: int) -> str | None:
             i += 1
             continue
         if not tok.startswith("-") and not tok.startswith("+"):
+            if allow_leading_user and not saw_c and not skipped_user:
+                skipped_user = True
+                i += 1
+                continue
             break
         if tok.startswith("--command="):
             return tok.split("=", 1)[1]
@@ -1063,7 +1126,7 @@ def _unwrap_tokens_impl(
                 idx += 1
             continue
         if base in _SHELL_BINS or base == "su":
-            payload = _extract_shell_c_payload(tokens, idx + 1)
+            payload = _extract_shell_c_payload(tokens, idx + 1, allow_leading_user=(base == "su"))
             if payload is not None:
                 return _parse_inner_clauses(
                     payload,
@@ -1754,6 +1817,14 @@ def _check_bash_mutation_tokens(
         )
 
     if base == "tar":
+        is_extract = _has_flag(
+            rest,
+            short_chars="x",
+            long_flags=frozenset({"--extract", "--get"}),
+            short_value_chars="fCT",
+        ) or (bool(rest) and not rest[0].startswith("-") and "x" in rest[0])
+        if not is_extract:
+            return False
         i = 0
         while i < len(rest):
             tok = rest[i]
@@ -1801,7 +1872,7 @@ def _check_bash_mutation_tokens(
             if tok in ("-readonly", "--readonly"):
                 return False
 
-    if base in ("cp", "ln"):
+    if base in ("cp", "ln", "rsync"):
         # Only inspect destination operand(s) — reading a protected file as source is harmless.
         target_dir: str | None = None
         positionals: list[str] = []
@@ -1911,7 +1982,7 @@ def check_destructive_command(subcmd: str) -> tuple[str, str, str] | None:
         return None
 
     try:
-        tokens = shlex.split(subcmd, comments=True, posix=True)
+        tokens = _shlex_split_posix(subcmd)
     except ValueError:
         if _GUARDED_CLI_HINT_RE.search(subcmd):
             return ("block", "destructive-command-unparseable", _UNPARSEABLE_MSG)
@@ -1967,7 +2038,7 @@ def check_protected_state_write(
             return ("block", "safe-clean-state-tamper", _TAMPER_MSG)
 
         try:
-            tokens = shlex.split(command, comments=True, posix=True)
+            tokens = _shlex_split_posix(command)
         except ValueError:
             if _STATE_PATH_HINT_RE.search(command):
                 return ("block", "safe-clean-state-tamper", _TAMPER_MSG)
@@ -2038,7 +2109,7 @@ def check_bash_segment(
         return ("block", "safe-clean-state-tamper", _TAMPER_MSG)
 
     try:
-        tokens = shlex.split(subcmd, comments=True, posix=True)
+        tokens = _shlex_split_posix(subcmd)
     except ValueError:
         if _STATE_PATH_HINT_RE.search(subcmd):
             return ("block", "safe-clean-state-tamper", _TAMPER_MSG)
@@ -2103,6 +2174,24 @@ def check_bash_segment(
     return deferred_ask
 
 
+def _expand_printf_payloads(fmt: str, fmt_args: list[str]) -> list[str]:
+    """Assemble shell-printf `%s`/`%b` format output plus individual args for inspection."""
+    payloads: list[str] = [fmt, *fmt_args]
+    if fmt_args:
+        arg_iter = iter(fmt_args)
+        rendered = re.sub(
+            r"%(?:[-+#0 ]*\d*(?:\.\d+)?)[sb]",
+            lambda _m: next(arg_iter, ""),
+            fmt.replace("\\n", "\n"),
+        )
+        remaining = list(arg_iter)
+        if remaining:
+            rendered = f"{rendered} {' '.join(remaining)}"
+        payloads.insert(0, rendered)
+        payloads.append(" ".join(fmt_args))
+    return payloads
+
+
 def check_piped_shell_input(
     producer_seg: str,
     consumer_seg: str,
@@ -2113,7 +2202,7 @@ def check_piped_shell_input(
 ) -> tuple[str, str, str] | None:
     """Inspect `echo`/`printf` string payloads piped directly into a shell (`| sh`/`| bash`)."""
     try:
-        consumer_toks = shlex.split(consumer_seg, comments=True, posix=True)
+        consumer_toks = _shlex_split_posix(consumer_seg)
     except ValueError:
         return None
     if not consumer_toks:
@@ -2123,7 +2212,7 @@ def check_piped_shell_input(
         return None
 
     try:
-        prod_toks = shlex.split(producer_seg, comments=True, posix=True)
+        prod_toks = _shlex_split_posix(producer_seg)
     except ValueError:
         if _STATE_PATH_HINT_RE.search(producer_seg):
             return ("block", "safe-clean-state-tamper", _TAMPER_MSG)
@@ -2141,13 +2230,13 @@ def check_piped_shell_input(
         args = [a for a in args if not re.fullmatch(r"-[neE]+", a)]
         payloads = [" ".join(args)] if args else []
     else:
-        # printf [format] arg1 arg2 ... — check format string and each non-flag arg
         idx = 0
         while idx < len(args) and args[idx].startswith("-") and args[idx] != "--":
             idx += 2 if args[idx] == "-v" else 1
         if idx < len(args) and args[idx] == "--":
             idx += 1
-        payloads = args[idx:]
+        rem = args[idx:]
+        payloads = _expand_printf_payloads(rem[0], rem[1:]) if rem else []
 
     for payload in payloads:
         for clause in _split_shell_clauses(payload):
