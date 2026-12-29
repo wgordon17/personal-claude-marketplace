@@ -6,6 +6,7 @@ Processes that the ownership tests need are started here, sleep, and are stopped
 
 import contextlib
 import importlib
+import io
 import json
 import os
 import signal
@@ -297,6 +298,7 @@ class TestOwnershipRules:
             ("node", ("node", "/opt/lib/Claude-Code/cli.js")),
             ("bun", ("bun", "/opt/claude/cli.js")),
             ("/home/u/.local/share/claude/versions/2.1.0", ("x",)),
+            ("/opt/homebrew/bin/claude", ("claude",)),
         ],
     )
     def test_finds_the_sessions_claude(self, kg, name, argv):
@@ -487,7 +489,9 @@ class TestOwnershipRules:
         table = {600: kg.Process(1, 600, "/opt/bin/server")}
         assert not kg.Session(SESSION, table, own_pid=1, read_info=lambda _: None).owns(600)
 
-    @pytest.mark.parametrize("name", ["opencode", "openssl", "t3x", "claudette", "adbd2"])
+    @pytest.mark.parametrize(
+        "name", ["opencode", "openssl", "t3x", "claudette", "adbd2", "my-tmux"]
+    )
     def test_similar_names_are_not_shared(self, kg, name):
         assert self.session(kg, {600: (1, 600, f"/opt/bin/{name}")}).owns(600)
 
@@ -523,6 +527,27 @@ class TestOwnershipRules:
         data = (2).to_bytes(4, sys.byteorder) + b"/opt/bin/node\0\0\0"
         info = kg._parse_procargs(data + arguments + environment + apple)
         assert info == kg.StartInfo("/opt/bin/node", argv, (SESSION,))
+
+    @pytest.mark.parametrize("readable", [True, False])
+    def test_reads_linux_processes(self, kg, monkeypatch, readable):
+        files = {
+            "/proc/600/cmdline": b"node\0server.js\0\0",
+            "/proc/600/environ": b"A=1\0CLAUDE_CODE_SESSION_ID=%s\0" % SESSION.encode(),
+        }
+
+        def fake_open(path, mode):
+            assert mode == "rb"
+            if path not in files or not readable and path.endswith("environ"):
+                raise PermissionError(path)
+            return io.BytesIO(files[path])
+
+        monkeypatch.setattr(kg, "open", fake_open, raising=False)
+        monkeypatch.setattr(kg.os, "readlink", lambda path: "/usr/bin/node")
+        monkeypatch.setattr(kg.sys, "platform", "linux")
+        argv = ("node", "server.js", "")
+        expected = kg.StartInfo("/usr/bin/node", argv, (SESSION,))
+        assert kg.read_start_info(600) == (expected if readable else kg.StartInfo("", argv, ()))
+        assert kg.read_start_info(601) is None
 
     def test_keeps_every_marker(self, kg):
         env = [b"CLAUDE_CODE_SESSION_ID=a", b"X=1", b"CLAUDE_CODE_SESSION_ID=b"]
@@ -584,6 +609,13 @@ class TestReadingCommands:
             ("sudo --user root --group=wheel kill 5", [5]),
             ("sudo -uroot kill 5", [5]),
             ("sudo X=1 kill 5", [5]),
+            ("env | grep x; kill 5", [5]),
+            ("cat f | head -5\nkill 5", [5]),
+            ("fish -c 'echo (x); kill 5; f ()'", [5]),
+            ('cat <<E"O"F\n$(kill 7)\nEOF\nkill 5', [5]),
+            ("srv |\n  tee log &\nkill 5", [5]),
+            ("srv | P=5; kill 6", [6]),
+            ("f() { :; }\ng ( ) { kill 5; }", [5]),
             ("timeout $((60*5)) kill 5; env $(cat .env | xargs) kill 6", [5, 6]),
             ("cd x && \\\n  for p in 5 6; do kill $p; done", [5, 6]),
             ("sudo $OPTS kill -9 5; nice $N -n 5 A=1 kill 6", [5, 6]),
@@ -799,6 +831,8 @@ class TestReadingCommands:
             ("pkill --signal=HUP --older 5 foo", ("foo",)),
             ("pkill -SIGTERM -P 5", ("-P", "5")),
             ("pkill -- -x", ("--", "-x")),
+            ("pkill -f a,b", ("-f", "a,b")),
+            ('pkill -f "a \\(10\\*5"', ("-f", "a \\(10\\*5")),
             ("sudo $OPTS pkill -f vite", ("-f", "vite")),
             ('pkill -f ""', ("-f", "")),
             ('args=(-f); args+=("vite --port 1"); pkill "${args[@]}"', ("-f", "vite --port 1")),
@@ -864,6 +898,29 @@ class TestReadingCommands:
             assert "and 3 more" in decision.message, command
         (decision,) = kg.review(f"kill {' '.join(pids[:5])}", SESSION)
         assert "more" not in decision.message
+
+    def test_the_question_shows_both_kinds_of_targets(self, kg, monkeypatch):
+        ours, other = int(GONE), int(GONE) - 1
+        table = {
+            400: kg.Process(1, 400, "claude"),
+            os.getpid(): kg.Process(400, 400, "python"),
+            ours: kg.Process(400, 600, "/x/ours"),
+            other: kg.Process(1, 700, "/x/other"),
+        }
+        monkeypatch.setattr(kg, "list_processes", lambda: table)
+        found = subprocess.CompletedProcess([], 0, f"{ours}\n{other}\n", "")
+        monkeypatch.setattr(kg.subprocess, "run", lambda *_, **__: found)
+        (decision,) = kg.review("pkill -f server", SESSION)
+        assert f"  This session's: PID {ours} (/x/ours)" in decision.message
+        assert f"  Not this session's: PID {other} (/x/other)" in decision.message
+        assert "ALL matching" in decision.message
+        assert "ALL matching" not in kg.review(f"kill {other}", SESSION)[0].message
+        assert "no running process" in kg.review("kill -- -12345", SESSION)[0].message
+
+    def test_twenty_searches_are_still_looked_up(self, kg, monkeypatch):
+        monkeypatch.setattr(kg, "list_processes", lambda: {1: kg.Process(0, 1, "init")})
+        monkeypatch.setattr(kg, "_pgrep", lambda args: [])
+        assert kg.review("; ".join(f"pkill x{n}" for n in range(20)), SESSION) == []
 
     def test_every_kill_asks_for_itself_when_nothing_can_be_looked_up(self, kg, monkeypatch):
         # Trust that covers one of them must not cover the others.
@@ -1164,7 +1221,7 @@ class TestReadingCommands:
             ("pkill node vite", [("node", "vite")]),
             ("pkill -9 -f -- vite next", [("-f", "--", "vite", "next")]),
             ("killall -- node vite", [("-a", "-x", "--", "node"), ("-a", "-x", "--", "vite")]),
-            ("killall -9 node vite", [("-a", "-x", "--", "node"), ("-a", "-x", "--", "vite")]),
+            ("killall a b c", [("-a", "-x", "--", name) for name in "abc"]),
         ],
     )
     def test_every_name_is_looked_up(self, kg, monkeypatch, command, searches):
@@ -1418,6 +1475,9 @@ class TestUnclearTargetsBlock:
             "fish -c 'set -l p 5; set p $argv; kill $p'",
             "printf 'cd x\\nkill 5\\n' | sh",
             "jobs -l | xargs kill",
+            "kill $(jobs -p; lsof -ti :3000)",
+            "srv > out 2>&1 & sleep 1; kill $(cat pid)",
+            "srv & kill $1",
             "pgrep x | xargs -i sh -c 'kill {}'",
             "pgrep x | xargs --replace=% sh -c 'kill %'",
             "pgrep -f vite | xargs -J % kill -9 %",
@@ -1538,6 +1598,9 @@ class TestMustNotTouch:
             'for i in 1 2; do sleep 5 & P+="$! "; done; for p in $P; do kill $p; done',
             'for i in 1 2; do sleep 5 & P="$P$! "; done; kill $P',
             "fd kill -x true",
+            "bash -s <<'E' &\nsleep 1\nE\np=$!; kill $p",
+            'srv >/dev/null 2>&1 &\n  P=$!\n  trap "kill $P" EXIT',
+            "fish -c '\nset -l out (mktemp)\nsrv > $out &\nkill $last_pid'",
             'printf -v PY "%s/bin/python" "$V"; $PY -m pytest -k kill',
             "pkill -hup NO_SUCH",
             "fish -c 'sleep 5 &; set -l p $last_pid; kill $p'",
