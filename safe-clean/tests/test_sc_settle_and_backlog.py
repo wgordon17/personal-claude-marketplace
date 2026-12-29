@@ -497,7 +497,9 @@ class TestOnSettle:
 
 
 _EXAMPLE_USERNAMES = frozenset({"user", "username", "alice", "bob", "example", "dev", "you"})
-_ABS_HOME_RE = re.compile(r"(?<![A-Za-z0-9._/-])/(?:Users|home)/([A-Za-z0-9_][A-Za-z0-9._-]*)/")
+_ABS_HOME_RE = re.compile(
+    r"(?:(?<=file://)|(?<![A-Za-z0-9._/-]))/(?:Users|home)/([A-Za-z0-9_][A-Za-z0-9._-]*)/"
+)
 _INTERNAL_HOST_RE = re.compile(
     r"\b[a-z0-9.-]+\.(?:corp|internal|intranet|cee\.[a-z0-9.-]+)\b", re.IGNORECASE
 )
@@ -617,6 +619,7 @@ def test_public_repo_hygiene() -> None:
     """Scan safe-clean and dev-guard files for real home paths, internal hosts, or denylist hits."""
     # Self-test the regexes without embedding literal matches in this tracked file.
     assert _ABS_HOME_RE.search("/" + "Users/" + "realperson/project") is not None
+    assert _ABS_HOME_RE.search("file://" + "/Users/" + "realperson/project") is not None
     assert _ABS_HOME_RE.search("PATH=/" + "home/" + "j.doe/bin") is not None
     assert _ABS_HOME_RE.search("/fake/" + "home/.cache/agent-scratch/s/e") is None
     assert _ABS_HOME_RE.search("/" + "home/.cache/foo") is None
