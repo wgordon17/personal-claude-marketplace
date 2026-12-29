@@ -49,7 +49,7 @@ roadmap (several plans) ──► swarm ──► pr-review ──► fix ──
 | vscode-html-css-npx | 1.1.2 | HTML/CSS language servers (requires vscode-langservers-extracted on PATH) |
 | rust-analyzer-rustup | 1.1.0 | Rust language server (requires rust-analyzer via rustup) |
 
-### dev-guard (v1.74.5)
+### dev-guard (v1.75.0)
 
 Development environment policy enforcement: tool selection guard, commit validation, URL fetch guard, trust management, oc/kubectl introspection, subagent…
 
@@ -81,7 +81,7 @@ Development environment policy enforcement: tool selection guard, commit validat
 | `references/token-efficiency.LICENSE` | token-efficiency.md |
 | `references/token-efficiency.md` | hooks.json, inject-reference.sh |
 
-### code-quality (v3.39.14)
+### code-quality (v3.39.15)
 
 Code quality agents, development utilities, learned review rules (review-rules CLI, UserPromptSubmit prompt capture hook, local history and GitHub review…
 
@@ -329,7 +329,7 @@ Advisory SessionStart nudge (for OSAC repos) and unrestricted /chai-bot command 
 |---|---|
 | `references/chai-guidance.md` | /chai-bot, session-start.sh |
 
-### standup (v0.1.3)
+### standup (v0.1.4)
 
 Daily standup digest from git, PRs, Jira, Slack, Google Workspace, and project memory, with config-driven collectors and a Slack-ready draft
 
@@ -399,7 +399,7 @@ Feature delivery across T3 Code threads: one orchestrator, single-cycle worker t
 | `skills/feature-delivery/references/slack-format.md` | feature-delivery |
 | `skills/feature-delivery/references/state-and-cli.md` | feature-delivery |
 
-### tech-radar (v0.1.2)
+### tech-radar (v0.1.3)
 
 Scheduled personal tech radar: new features you could use, compromises, lifecycle risks, superior replacements and relevant new tools across your machine…
 

@@ -122,7 +122,7 @@ The guard includes approximately 90 built-in rules across several categories:
 - **Git ask rules** (8): Stash drop, filter-repo, reflog delete/expire, remote removal, config modifications (can be trusted)
 - **oc/kubectl introspection** (~4): Critical, high, medium, low risk assessments (dynamic)
 
-All rule names and guidance messages are defined in the source file `dev-guard/hooks/tool-selection-guard.py`.
+All rule names and guidance messages are defined in the source file `dev-guard/hooks/tool-selection-guard.py`, those of the kill guard in `dev-guard/hooks/kill_guard.py`.
 
 ## Customization
 
@@ -306,6 +306,7 @@ stdin JSON → parse → session state → hook dispatch (PreToolUse or PostTool
   WebFetch URL check → Bash command analysis →
     split_commands (&&, ||, ;, newline) →
     per-subcmd: pipes → subshells → command rules → oc introspection →
+    kill check on the whole command →
   passthrough exit(0)
 ```
 
@@ -324,8 +325,8 @@ stdin JSON → parse → session state → hook dispatch (PreToolUse or PostTool
    - Check subshells recursively
    - Check full subcommand against all rules
    - Introspect oc/kubectl commands for resource risk
-   - Validate kill/killall/pkill targets against Claude session process tree
-8. **Logging:** Audit events recorded to SQLite with category, action, rule, command
+8. **Kill check:** kill/killall/pkill anywhere in the command, checked against this session's processes
+9. **Logging:** Audit events recorded to SQLite with category, action, rule, command
 
 ## RTK Compression
 
@@ -383,34 +384,44 @@ Mutating `oc` and `kubectl` commands receive automatic risk assessment based on 
 
 ## Kill Command Guard
 
-Validates `kill`, `killall`, and `pkill` commands against the Claude Code session process tree. Commands targeting Claude-spawned child processes are allowed silently. Commands targeting external processes or unresolvable targets trigger an ask prompt with process context.
-
-**Covered commands:**
-- `kill <PID>` — Single PID termination
-- `killall <name>` — Kill by process name
-- `pkill <pattern>` — Kill by pattern match
-
-**Behavior matrix:**
+Checks every `kill`, `killall` and `pkill` in a command before it runs. Killing this session's own processes needs no question. If the command doesn't show what it would kill, the agent has to look up the PID first. The user is asked about processes that aren't known to be this session's, and about kills too broad to check, such as `kill -1`.
 
 | Scenario | Behavior |
 |----------|----------|
-| PID is Claude-spawned child | Allow silently |
-| PID is external (not Claude child) | Ask prompt with context |
-| Job reference (`kill %1`) | Allow silently (always Claude-spawned) |
-| Informational flags (`kill -l`, `kill -L`) | Allow silently |
-| Signal-0 liveness checks (`kill -0`, `kill -s 0`, `kill -n 0`) | Allow silently |
-| `xargs kill` or pipe-to-kill | Ask prompt (can't verify statically) |
-| 50+ resolved PIDs | Ask prompt (DoS protection) |
-| Mixed ownership (some Claude, some external) | Ask prompt showing both lists |
+| All targets belong to this session | Allow silently |
+| `$!` after `&`, `$$`, `$(jobs -p)`, `jobs -p \| xargs kill`, `pkill -P $$`, job references (`kill %1`) | Allow silently (started by the same command) |
+| Informational flags (`kill -l`, `kill -L`) and signal 0 (`kill -0`, `kill -s 0`, `kill -n 0`), with any target | Allow silently |
+| A known target isn't this session's, or can't be identified | Ask, listing the processes |
+| The running processes can't be listed (`ps` or `pgrep` fails or takes more than 5 seconds) | Ask, saying so |
+| `kill -1` (every process of the user), `kill 0`, more than 50 targets or 20 different `pkill`/`killall` searches | Ask |
+| Filters by user, group, session or terminal (`pkill -u`, `pkill -g`, `killall -u`, ...), and `pkill -n` or `-o` without a name | Ask |
+| The target can't be told from the command: `kill $(...)`, `xargs kill`, `kill $PID` with a PID from elsewhere, `kill "$1"` in a function, `pkill "$NAME"`, and on macOS options after the name (`pkill -f vite -9`), which its `pkill` takes as more names | Block, with the advice to look up the PID and run `kill <number>` |
 
-**Process tree validation:**
-- Uses `ps` to walk the OS process tree — no state tracking needed
-- Resolves job references and named patterns to PIDs via `pgrep`
-- Shows Claude vs. external process lists in ask prompts
+One target that can't be told decides for the whole command.
 
-**Custom rule interaction:**
-- Custom command rules take priority (checked earlier in `_check_rules()`)
-- Users can trust the ask rule for auto-approval
+**Which processes are this session's:**
+- Descendants of the session's `claude` process.
+- Processes that aren't descendants any more, because their parent is gone, if they were started with exactly this session's `CLAUDE_CODE_SESSION_ID`. Claude Code sets it for everything the Bash tool starts, subagents included.
+- A process group, if every member is this session's.
+
+The session ID doesn't count for `claude` and T3 processes, for helpers that several sessions share, or for anything running below one of those. These need to be descendants. Such helpers are, for example, `gpg-agent`, `ssh-agent`, `tmux`, `screen`, `adb`, Docker, `podman`, `ollama`, `pm2`, `bazel`, the Gradle daemon, MCP servers that listen on a port, and anything started with the argument `daemon`, such as `op daemon`. Installed macOS apps count as helpers too, because an app that `open` started passes the ID on to everything you run in it. The session's own `claude` process always asks.
+
+**Processes of your own that still ask,** once the Bash call that started them has ended:
+- On macOS, Apple's own programs (`/bin/sleep`, `/bin/sh` and the like), because macOS hides their environment. `npm run` keeps such an `sh` for a script with several commands (`tsc && node server.js`). A process group asks if one of these is in it.
+- Programs started with a cleaned environment (`env -i`), and programs that write their title over their environment (`redis-server`).
+- Programs started before `/clear`, or by the session that this one was forked from, because the session has another ID now.
+
+**How commands are read:** the guard follows quotes, variables, `for` loops, pipes, subshells, functions, `eval`, `trap`, `sh -c`, here-documents fed to a shell, `find -exec`, `fd -x`, `xargs`, `parallel`, `su -c`, `watch`, awk code that hands a kill to a shell (`system("kill " $1)`, `print "kill " $1 | "sh"`), and wrappers such as `command`, `env`, `nohup`, `time`, `timeout`, `nice`, `flock` and `sudo`. A variable counts with every value that the command gives it anywhere, and as unknown if a sourced file, `eval "$(...)"` or `export $(...)` may have changed it. In fish text, `set NAME value` counts too. Unquoted file globs (`scripts/*.sh`) count as unknown too, so quote a pattern for `pkill`. `~` and `$HOME` are your home folder; other variables from outside the command, such as `$PWD`, count as unknown. Nothing in the command is run to find a value.
+
+**What it can't see:** a command's text shows only the kills that are written in it. Everything else passes without a check, for example:
+- Kills inside another program or language (apart from awk), such as `os.kill` in Python, `process.kill` in Node, or `kill` in Perl.
+- Scripts, `make` targets and aliases that kill.
+- Tools that kill under another name, such as `fuser -k`, `npx kill-port`, `launchctl kill` or `docker kill`.
+- Processes that appear later: `sleep 600; pkill vite` is checked against what runs now, not in ten minutes.
+- Commands for other machines and containers (`ssh host 'kill 1'`, `docker exec web kill 1`), which don't touch local processes.
+- Commands whose program comes from a variable set elsewhere (`$RUN kill 1`, though `$SUDO kill 1` is understood), that run through a wrapper the guard doesn't know or a function of your own (`try() { "$@"; }; try kill 1`), or that are put together while the command runs, such as lines that a `while read` loop hands to `eval`.
+
+**Custom rules:** a command rule that speaks up for a command takes the place of this check for each kill in it that the rule matches, unless its exception matches too. The ask can be trusted (`kill-non-claude-process`); the block (`kill-target-unclear`) can't. `GUARD_BYPASS=1` skips both.
 
 ## Trustable Rule Names
 
@@ -433,7 +444,7 @@ Users can trust these built-in ask-type rules with `/dev-guard:trust add <rule-n
 - `oc-medium` — Medium-risk resource modifications
 
 **Kill command guard rules (ask actions):**
-- `kill-non-claude-process` — Killing processes not spawned by this Claude session
+- `kill-non-claude-process` — Killing processes that aren't known to be this Claude session's
 
 **MCP guard rules (ask actions):**
 - `fetchaller-fetch-mutating-call` — Mutating (`POST`) or custom-header/body calls to `fetchaller-mcp`'s `fetch` tool
