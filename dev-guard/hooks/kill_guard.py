@@ -1920,6 +1920,10 @@ class Session:
         text = "".join(c if c.isprintable() else " " for c in text)
         return f"PID {pid} ({text[:100] + '...' if len(text) > 100 else text})"
 
+    def describe_all(self, pids: list[int]) -> str:
+        shown = ", ".join(map(self.describe, pids[:5]))
+        return f"{shown}, and {len(pids) - 5} more" if len(pids) > 5 else shown
+
 
 def _pgrep(args: tuple[str, ...]) -> list[int] | None:
     """PIDs that match, or None if that can't be found out."""
@@ -1996,12 +2000,11 @@ def _ask_reason(
         return None
     lines = ["This targets processes that aren't known to belong to this Claude session."]
     if ours:
-        lines.append("  This session's: " + ", ".join(map(session.describe, ours[:5])))
+        lines.append("  This session's: " + session.describe_all(ours))
     if others:
-        lines.append("  Not this session's: " + ", ".join(map(session.describe, others[:5])))
+        lines.append("  Not this session's: " + session.describe_all(others))
     for group in foreign_groups[:5]:
-        members = session.group_members(group)
-        shown = ", ".join(map(session.describe, members[:5])) or "no running process"
+        shown = session.describe_all(session.group_members(group)) or "no running process"
         lines.append(f"  Process group {group}: {shown}")
     if call.searches:
         lines.append("  Approving signals ALL matching processes.")

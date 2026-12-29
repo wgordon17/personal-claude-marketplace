@@ -851,6 +851,18 @@ class TestReadingCommands:
         assert decision.action == "ask"
         assert CANT_LIST in decision.message
 
+    def test_the_question_says_how_many_it_leaves_out(self, kg, monkeypatch):
+        first = int(GONE)
+        pids = [str(first - n) for n in range(8)]
+        table = {int(pid): kg.Process(1, first, "x") for pid in pids}
+        monkeypatch.setattr(kg, "list_processes", lambda: table)
+        for command in (f"kill {' '.join(pids)}", f"kill -- -{first}"):
+            (decision,) = kg.review(command, SESSION)
+            assert pids[4] in decision.message and pids[5] not in decision.message
+            assert "and 3 more" in decision.message, command
+        (decision,) = kg.review(f"kill {' '.join(pids[:5])}", SESSION)
+        assert "more" not in decision.message
+
     def test_every_kill_asks_for_itself_when_nothing_can_be_looked_up(self, kg, monkeypatch):
         # Trust that covers one of them must not cover the others.
         monkeypatch.setattr(kg, "list_processes", dict)
@@ -1015,6 +1027,8 @@ class TestReadingCommands:
             "find . -okdir kill 5 ';'",
             "gfind . -exec kill 5 ';'",
             "gstdbuf -oL kill 5",
+            "gnice -n 5 kill 5",
+            "bash -O extglob -c 'kill 5'",
             "env -S'kill 5'",
             "env --split-string='kill 5'",
             "fish --command='kill 5'",
@@ -1335,6 +1349,9 @@ class TestUnclearTargetsBlock:
             "fish -c 'set -l p 5; set p $argv; kill $p'",
             "printf 'cd x\\nkill 5\\n' | sh",
             "jobs -l | xargs kill",
+            "pgrep -f vite | xargs -J % kill -9 %",
+            "pgrep x | xargs -J % sh -c 'kill %'",
+            "echo kill 5 |& sh",
             "echo 'kill 5' | bash -",
             "echo 'kill 5' | bash /dev/stdin",
             "ps ax | awk --assign=c=kill '{system(c \" \" $1)}'",
@@ -1502,6 +1519,12 @@ class TestMustNotTouch:
             "{ true; } | sh",
             "kill -0 $$; curl -s x | sh",
             "command -v pkill killall",
+            # other variables that grow without an end
+            'sleep 5 & P=$!; d=$PWD; while [ ! -f "$d/x" ]; do up="$d/.."; d="$up"; done; kill $P',
+            'sleep 5 & P=$!; while read -r l; do new="$a $l"; a="$new"; done < f; kill $P',
+            # here-documents without expansions, in every way of writing them
+            'git commit -m "$(cat <<"EOF"\nfix: x\n\nStop it with `kill $PID`.\nEOF\n)"',
+            "tee notes.md <<\\EOF\nStop it with `kill $PID`.\nEOF",
             'source "$LIB" --kill',
             "sleep 9 & \\\nP=$!; kill $P",
             "git commit -F - <<'E'\nfix kill guard\nE\nprintf 'ls' | sh",
@@ -1591,6 +1614,8 @@ class TestRulesAndTrust:
             f"find . -exec kill {GONE} ';' -delete",
             f"sudo kill {GONE}",
             f"kill {GONE} > notes.txt",
+            f"kill {GONE} 2>/dev/null > notes.txt",
+            f"kill {GONE} 2>/dev/null-notes.txt",
             f"kill {GONE} && rm -rf x",
             f"kill {GONE} | tee x",
             f'X="$(rm -rf build)" kill {GONE}',
@@ -1620,7 +1645,8 @@ class TestRulesAndTrust:
     def test_trusted_rule_allows(self, verdict, trust):
         assert verdict(f"kill {GONE}")[0] == "ask"
         trust()
-        assert verdict(f"kill {GONE}")[0] == "allow"
+        for harmless in ("", " 2>/dev/null", " >/dev/null 2>&1", " &>/dev/null"):
+            assert verdict(f"kill {GONE}{harmless}")[0] == "allow", harmless
         assert verdict("kill $p")[0] == "block"
 
     def test_hook_and_module_agree(self, kg):

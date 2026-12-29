@@ -4050,6 +4050,12 @@ _KILL_ASK_RULE = "kill-non-claude-process"
 _KILL_WORD_RE = re.compile(r"(?:(?<!\w)|(?<=\\n))(?:g?p|g)?kill(?:all)?(?!\w)")
 
 
+# A kill that does nothing else, apart from hiding its output.
+_PLAIN_KILL_RE = re.compile(
+    r"(?:p?kill|killall)\s[^$`<>]*(?:(?:&|\b[12])?>\s*/dev/null(?!\S)\s*|\b2>&1(?!\S)\s*)*"
+)
+
+
 def _check_kills(command: str) -> set[str]:
     """Check every kill/pkill/killall in the whole command (see kill_guard.py).
 
@@ -5415,8 +5421,7 @@ def _handle_bash_command(command: str) -> NoReturn:
     # A subcommand that is nothing but a kill that was asked about counts as covered.
     # `find -exec kill` or `sudo kill` do more than that.
     covered_subcmds += sum(
-        s in asked_kills and re.fullmatch(r"(?:p?kill|killall)\s[^$`<>]*", s) is not None
-        for s in uncovered
+        s in asked_kills and _PLAIN_KILL_RE.fullmatch(s) is not None for s in uncovered
     )
 
     all_subcmds_covered = bool(subcmds) and (covered_subcmds == len(subcmds))
