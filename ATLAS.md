@@ -399,7 +399,7 @@ Feature delivery across T3 Code threads: one orchestrator, single-cycle worker t
 | `skills/feature-delivery/references/slack-format.md` | feature-delivery |
 | `skills/feature-delivery/references/state-and-cli.md` | feature-delivery |
 
-### tech-radar (v0.1.2)
+### tech-radar (v0.1.3)
 
 Scheduled personal tech radar: new features you could use, compromises, lifecycle risks, superior replacements and relevant new tools across your machine…
 
