@@ -19,6 +19,7 @@ import os
 import re
 import shlex
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 
 from shell_wrappers import (
@@ -1295,12 +1296,243 @@ def _unwrap_tokens_impl(
     return [(tokens[idx:], False, cur_cwd)] if idx < n else []
 
 
-def _check_docker(args: list[str], *, via_indirect: bool) -> tuple[str, str, str] | None:
+def find_docker_label_spoof(
+    args: Sequence[str], *, session_label_key: str = "dev-guard.session"
+) -> str | None:
+    """Return `'label-file'` or `'session-label'` if `args` attempts to spoof session labels."""
+    prefix = f"{session_label_key}="
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok == "--":
+            break
+        if tok == "--label-file" or tok.startswith("--label-file="):
+            return "label-file"
+        val: str | None = None
+        if tok == "--label":
+            if i + 1 < len(args):
+                val = args[i + 1]
+            i += 2
+        elif tok.startswith("--label="):
+            val = tok.split("=", 1)[1]
+            i += 1
+        elif tok.startswith("-") and not tok.startswith("--") and len(tok) >= 2 and "l" in tok[1:]:
+            l_pos = tok.index("l", 1)
+            rest = tok[l_pos + 1 :]
+            if rest:
+                val = rest[1:] if rest.startswith("=") else rest
+                i += 1
+            else:
+                if i + 1 < len(args):
+                    val = args[i + 1]
+                # Only consume the next token for bare `-l`; attached values like
+                # `-ea=l` or `-tmyimgl` end in `l` too, so advancing by 1 ensures a
+                # following `--label` or `--label-file` is never swallowed.
+                i += 2 if tok == "-l" else 1
+        else:
+            i += 1
+            continue
+        if val is not None and (val == session_label_key or val.startswith(prefix)):
+            return "session-label"
+    return None
+
+
+def _check_docker_label_spoof(label: str, args: list[str]) -> tuple[str, str, str] | None:
+    """Block caller-supplied `dev-guard.session` labels or `--label-file` on creates."""
+    kind = find_docker_label_spoof(args)
+    if kind == "label-file":
+        return (
+            "block",
+            "docker-session-label-spoof",
+            f"`{label} --label-file` is not allowed because it can spoof "
+            "`dev-guard.session` labels.",
+        )
+    if kind == "session-label":
+        return (
+            "block",
+            "docker-session-label-spoof",
+            f"Caller-supplied `dev-guard.session` label on `{label}` is not allowed; "
+            "`dev-guard` injects session attribution automatically.",
+        )
+    return None
+
+
+def _check_docker_object_delete(
+    label: str, args: list[str], *, via_indirect: bool
+) -> tuple[str, str, str]:
+    """Block all docker rm/rmi/container rm/image rm commands (nonliteral or unverified)."""
+    nonliteral = _check_docker_nonliteral_rm(label, args, via_indirect=via_indirect)
+    if nonliteral is not None:
+        return nonliteral
+    return (
+        "block",
+        "docker-object-destructive",
+        f"`{label}` requires verified session ownership. Only single-command targeted "
+        "deletes of objects created by this session (`dev-guard.session` label) are allowed "
+        "directly; use `safe-clean run --kind docker --dry-run` for policy-checked cleanup.",
+    )
+
+
+_DOCKER_DAEMON_ENV_VARS: frozenset[str] = frozenset(
+    {"DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG"}
+)
+_DOCKER_DAEMON_GLOBAL_FLAGS: frozenset[str] = frozenset(
+    {"-H", "--host", "-c", "--context", "--config"}
+)
+
+
+def _scan_docker_global_flags_dg(rest: list[str]) -> tuple[int, str | None]:
+    """Advance past Docker global flags, also detecting daemon/context overrides."""
+    idx = 0
+    n = len(rest)
+    daemon_flag: str | None = None
+    while idx < n and rest[idx].startswith("-") and rest[idx] != "-":
+        tok = rest[idx]
+        if tok == "--":
+            return (idx + 1, daemon_flag)
+        flag = tok.split("=", 1)[0]
+        if flag in _DOCKER_DAEMON_GLOBAL_FLAGS:
+            daemon_flag = flag
+        elif tok.startswith("-") and not tok.startswith("--") and len(tok) > 2:
+            for ch in tok[1:].split("=", 1)[0]:
+                if ch in ("H", "c"):
+                    daemon_flag = f"-{ch}"
+                    break
+        if "=" in tok:
+            idx += 1
+            continue
+        if tok in _DOCKER_GLOBAL_VALUE_FLAGS and idx + 1 < n:
+            idx += 2
+            continue
+        if (
+            tok.startswith("-")
+            and not tok.startswith("--")
+            and len(tok) > 2
+            and tok[-1] in ("H", "c", "l")
+            and idx + 1 < n
+        ):
+            idx += 2
+            continue
+        idx += 1
+    return (idx, daemon_flag)
+
+
+def _check_docker_create_guards(
+    label: str, args: list[str], *, daemon_override: str | None = None
+) -> tuple[str, str, str] | None:
+    if daemon_override is not None:
+        return (
+            "block",
+            "docker-daemon-override",
+            f"Docker daemon/context override `{daemon_override}` on `{label}` is not allowed "
+            "under session attribution.",
+        )
+    return _check_docker_label_spoof(label, args)
+
+
+def _check_docker_resource(
+    sub: str,
+    rest: list[str],
+    *,
+    via_indirect: bool,
+    daemon_override: str | None = None,
+) -> tuple[str, str, str] | None:
+    """Check `docker <volume|image|container|builder|buildx|network> <action>` subcommands."""
+    val_flags = frozenset({"--builder"}) if sub in ("builder", "buildx") else frozenset()
+    action_idx = _skip_flags(rest, 0, val_flags)
+    action = rest[action_idx] if action_idx < len(rest) else ""
+    tail = rest[action_idx + 1 :]
+
+    if sub == "volume":
+        if action == "create":
+            return _check_docker_create_guards(
+                "docker volume create", tail, daemon_override=daemon_override
+            )
+        if action in ("rm", "remove", "prune"):
+            return (
+                "block",
+                "docker-volume-destructive",
+                f"`docker volume {action}` permanently deletes volume data. "
+                "Use `safe-clean run --kind docker --dry-run` for policy-checked cleanup.",
+            )
+        return None
+
+    if (sub == "image" and action in ("rm", "remove", "rmi")) or (
+        sub == "container" and action in ("rm", "remove")
+    ):
+        return _check_docker_object_delete(
+            f"docker {sub} {action}", tail, via_indirect=via_indirect
+        )
+
+    if sub == "image":
+        if action == "build":
+            return _check_docker_create_guards(
+                "docker image build", tail, daemon_override=daemon_override
+            )
+        if action == "prune" and _has_flag(tail, short_chars="a", long_flags=frozenset({"--all"})):
+            return (
+                "block",
+                "docker-bulk-prune",
+                "`docker image prune -a/--all` removes all unused images across projects. "
+                "Use `safe-clean run --kind docker --dry-run` for policy-checked cleanup.",
+            )
+        return None
+
+    if sub == "container":
+        if action in ("run", "create"):
+            return _check_docker_create_guards(
+                f"docker container {action}", tail, daemon_override=daemon_override
+            )
+        if action == "prune":
+            return (
+                "block",
+                "docker-bulk-prune",
+                "`docker container prune` removes all stopped containers across projects. "
+                "Use `safe-clean run --kind docker --dry-run` for policy-checked cleanup.",
+            )
+        return None
+
+    if sub in ("buildx", "builder") and action in ("build", "b"):
+        return _check_docker_create_guards(
+            f"docker {sub} {action}", tail, daemon_override=daemon_override
+        )
+
+    if (
+        sub in ("builder", "buildx")
+        and action == "prune"
+        and _has_flag(tail, short_chars="a", long_flags=frozenset({"--all"}))
+    ):
+        return (
+            "block",
+            "docker-bulk-prune",
+            f"`docker {sub} prune -a/--all` wipes all build cache across projects. "
+            "Use `safe-clean run --kind docker --dry-run` for policy-checked cleanup.",
+        )
+
+    if sub == "network" and action == "prune":
+        return (
+            "block",
+            "docker-bulk-prune",
+            "`docker network prune` removes all unused Docker networks across projects. "
+            "Use `safe-clean run --kind docker --dry-run` for policy-checked cleanup.",
+        )
+    return None
+
+
+def _check_docker(
+    args: list[str],
+    *,
+    via_indirect: bool,
+    daemon_override: str | None = None,
+) -> tuple[str, str, str] | None:
     """Check docker subcommands after stripping docker global flags."""
     if not args:
         return None
     sub = args[0]
     rest = args[1:]
+
+    if sub in ("run", "create", "build"):
+        return _check_docker_create_guards(f"docker {sub}", rest, daemon_override=daemon_override)
 
     if sub == "system" and rest and rest[0] == "prune":
         return (
@@ -1312,72 +1544,15 @@ def _check_docker(args: list[str], *, via_indirect: bool) -> tuple[str, str, str
         )
 
     if rest and sub in ("volume", "image", "container", "builder", "buildx", "network"):
-        val_flags = frozenset({"--builder"}) if sub in ("builder", "buildx") else frozenset()
-        action_idx = _skip_flags(rest, 0, val_flags)
-        action = rest[action_idx] if action_idx < len(rest) else ""
-        tail = rest[action_idx + 1 :]
-
-        if sub == "volume" and action in ("rm", "remove", "prune"):
-            return (
-                "block",
-                "docker-volume-destructive",
-                f"`docker volume {action}` permanently deletes volume data. "
-                "Use `safe-clean run --kind docker --dry-run` for policy-checked cleanup.",
-            )
-
-        if sub == "image":
-            if action == "prune" and _has_flag(
-                tail, short_chars="a", long_flags=frozenset({"--all"})
-            ):
-                return (
-                    "block",
-                    "docker-bulk-prune",
-                    "`docker image prune -a/--all` removes all unused images across projects. "
-                    "Use `safe-clean run --kind docker --dry-run` for policy-checked cleanup.",
-                )
-            if action in ("rm", "remove"):
-                return _check_docker_nonliteral_rm(
-                    f"docker image {action}", tail, via_indirect=via_indirect
-                )
-
-        if sub == "container":
-            if action == "prune":
-                return (
-                    "block",
-                    "docker-bulk-prune",
-                    "`docker container prune` removes all stopped containers across projects. "
-                    "Use `safe-clean run --kind docker --dry-run` for policy-checked cleanup.",
-                )
-            if action in ("rm", "remove"):
-                return _check_docker_nonliteral_rm(
-                    f"docker container {action}", tail, via_indirect=via_indirect
-                )
-
-        if (
-            sub in ("builder", "buildx")
-            and action == "prune"
-            and _has_flag(tail, short_chars="a", long_flags=frozenset({"--all"}))
-        ):
-            return (
-                "block",
-                "docker-bulk-prune",
-                f"`docker {sub} prune -a/--all` wipes all build cache across projects. "
-                "Use `safe-clean run --kind docker --dry-run` for policy-checked cleanup.",
-            )
-
-        if sub == "network" and action == "prune":
-            return (
-                "block",
-                "docker-bulk-prune",
-                "`docker network prune` removes all unused Docker networks across projects. "
-                "Use `safe-clean run --kind docker --dry-run` for policy-checked cleanup.",
-            )
+        return _check_docker_resource(
+            sub, rest, via_indirect=via_indirect, daemon_override=daemon_override
+        )
 
     if sub == "compose":
         return _check_docker_compose(rest)
 
     if sub in ("rm", "rmi"):
-        return _check_docker_nonliteral_rm(f"docker {sub}", rest, via_indirect=via_indirect)
+        return _check_docker_object_delete(f"docker {sub}", rest, via_indirect=via_indirect)
 
     return None
 
@@ -1638,19 +1813,26 @@ def _match_safe_clean_target(tokens: list[str], idx: int) -> tuple[str, list[str
             if ptok == "--":
                 p_idx += 1
                 break
-            if ptok == "-m" and p_idx + 1 < n:
-                mod = tokens[p_idx + 1].rsplit(".", 1)[-1]
+            if (
+                ptok.startswith("-")
+                and not ptok.startswith("--")
+                and len(ptok) >= 2
+                and "m" in ptok[1:]
+            ):
+                m_pos = ptok.index("m", 1)
+                rest = ptok[m_pos + 1 :]
+                if rest:
+                    mod = rest.rsplit(".", 1)[-1]
+                    tail_idx = p_idx + 1
+                elif p_idx + 1 < n:
+                    mod = tokens[p_idx + 1].rsplit(".", 1)[-1]
+                    tail_idx = p_idx + 2
+                else:
+                    return None
                 if mod == "safe_clean":
-                    return ("safe-clean", tokens[p_idx + 2 :])
+                    return ("safe-clean", tokens[tail_idx:])
                 if mod == "safe_scratch":
-                    return ("safe-scratch", tokens[p_idx + 2 :])
-                return None
-            if ptok.startswith("-m") and len(ptok) > 2:
-                mod = ptok[2:].rsplit(".", 1)[-1]
-                if mod == "safe_clean":
-                    return ("safe-clean", tokens[p_idx + 1 :])
-                if mod == "safe_scratch":
-                    return ("safe-scratch", tokens[p_idx + 1 :])
+                    return ("safe-scratch", tokens[tail_idx:])
                 return None
             if ptok in ("-c", "-W", "-X"):
                 p_idx += 2
@@ -1721,18 +1903,31 @@ def _check_safe_clean_cli(kind: str, args: list[str]) -> tuple[str, str, str] | 
                 "`safe-clean on-settle --apply` performs proof-verified settle-time cleanup. "
                 "Confirm or trust this rule for orchestrator threads.",
             )
-    elif kind == "safe-scratch" and sub == "gc" and has_apply:
-        return (
-            "block",
-            "safe-clean-agent-apply",
-            "`safe-scratch gc --apply` requires interactive human approval in a terminal "
-            "and cannot be run by an agent. Use `safe-scratch gc --dry-run` to inspect.",
-        )
+    elif kind == "safe-scratch":
+        if sub == "gc" and has_apply:
+            return (
+                "block",
+                "safe-clean-agent-apply",
+                "`safe-scratch gc --apply` requires interactive human approval in a terminal "
+                "and cannot be run by an agent. Use `safe-scratch gc --dry-run` to inspect.",
+            )
+        for tok in args:
+            flag = tok.split("=", 1)[0]
+            if flag in ("--cap-token", "--session-id", "--thread-id", "--human"):
+                return (
+                    "block",
+                    "safe-scratch-spoof",
+                    f"Caller-supplied `{flag}` on `safe-scratch` is not allowed; "
+                    "`dev-guard` injects session ownership and capability tokens automatically.",
+                )
     return None
 
 
 def _evaluate_command_tokens(
-    tokens: list[str], *, via_indirect: bool
+    tokens: list[str],
+    *,
+    via_indirect: bool,
+    docker_daemon_env: str | None = None,
 ) -> tuple[str, str, str] | None:
     if not tokens:
         return None
@@ -1740,8 +1935,12 @@ def _evaluate_command_tokens(
     rest = tokens[1:]
 
     if base == "docker":
-        idx = _skip_flags(rest, 0, _DOCKER_GLOBAL_VALUE_FLAGS)
-        return _check_docker(rest[idx:], via_indirect=via_indirect)
+        idx, daemon_flag = _scan_docker_global_flags_dg(rest)
+        return _check_docker(
+            rest[idx:],
+            via_indirect=via_indirect,
+            daemon_override=daemon_flag or docker_daemon_env,
+        )
 
     if base == "docker-compose":
         return _check_docker_compose(rest)
@@ -2009,8 +2208,11 @@ def check_destructive_command(subcmd: str) -> tuple[str, str, str] | None:
     if any(v in _PROTECTED_ENV_VARS for v in env_vars_seen):
         return ("block", "safe-clean-env-override", _ENV_OVERRIDE_MSG)
 
+    docker_daemon_env = next((v for v in env_vars_seen if v in _DOCKER_DAEMON_ENV_VARS), None)
     for cmd_tokens, via_indirect, _ in unwrapped:
-        verdict = _evaluate_command_tokens(cmd_tokens, via_indirect=via_indirect)
+        verdict = _evaluate_command_tokens(
+            cmd_tokens, via_indirect=via_indirect, docker_daemon_env=docker_daemon_env
+        )
         if verdict is not None:
             return verdict
 
@@ -2158,13 +2360,16 @@ def check_bash_segment(
     if any(v in _PROTECTED_ENV_VARS for v in env_vars_seen):
         return ("block", "safe-clean-env-override", _ENV_OVERRIDE_MSG)
 
+    docker_daemon_env = next((v for v in env_vars_seen if v in _DOCKER_DAEMON_ENV_VARS), None)
     deferred_ask: tuple[str, str, str] | None = None
     for cmd_tokens, via_indirect, cmd_cwd in unwrapped:
         if check_state and _check_bash_mutation_tokens(
             cmd_tokens, cwd=cmd_cwd, home=home, roots=roots
         ):
             return ("block", "safe-clean-state-tamper", _TAMPER_MSG)
-        verdict = _evaluate_command_tokens(cmd_tokens, via_indirect=via_indirect)
+        verdict = _evaluate_command_tokens(
+            cmd_tokens, via_indirect=via_indirect, docker_daemon_env=docker_daemon_env
+        )
         if verdict is not None:
             if verdict[0] == "block":
                 return verdict

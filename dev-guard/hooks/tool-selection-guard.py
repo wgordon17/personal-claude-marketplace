@@ -21,7 +21,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import NamedTuple, NoReturn
 
@@ -276,9 +276,10 @@ RULES: list[CommandRule] = [
         "tmp-path",
         re.compile(r"/tmp/"),
         re.compile(r"hack/tmp"),
-        "Use `hack/tmp/` (gitignored) instead of `/tmp/` for temporary files. "
-        "Native tools (Read/Write/Edit) work without Bash permissions on local files. "
-        "Clean up when done.",
+        "Use `safe-scratch create <label>` (standalone command, then use the printed path, "
+        "and `safe-scratch remove <id>` when done) or `hack/tmp/` (gitignored) instead of `/tmp/` "
+        "for temporary files. Native tools (Read/Write/Edit) work without Bash permissions on "
+        "local files.",
     ),
     # ── Category D: Encourage simpler patterns ──
     CommandRule(
@@ -358,6 +359,7 @@ else:
     _xdg = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
     _RTK_TEE_DIR = Path(_xdg) / "rtk" / "tee"
 
+_CAP_TOKEN_RE = re.compile(r"(--cap-token(?:=|\s+))\S+")
 _SECRET_PATTERN = re.compile(
     r"((?:password|token|secret|key|auth|bearer|api[_-]?key|credentials)"
     r"[\s=:]+)\S{8,}",
@@ -366,10 +368,11 @@ _SECRET_PATTERN = re.compile(
 
 
 def _redact_secrets(text: str | None) -> str | None:
-    """Redact potential credentials from text before audit logging."""
+    """Redact potential credentials and capability tokens from text before audit logging."""
     if text is None:
         return None
-    return _SECRET_PATTERN.sub(r"\1[REDACTED]", text)
+    redacted = _CAP_TOKEN_RE.sub(r"\1[REDACTED]", text)
+    return _SECRET_PATTERN.sub(r"\1[REDACTED]", redacted)
 
 
 def _init_db() -> sqlite3.Connection | None:
@@ -667,7 +670,10 @@ def _exit_with_decision(
 
 
 def _flush_pending_decisions(
-    all_subcmds_covered: bool = True, *, rtk_original_cmd: str | None = None
+    all_subcmds_covered: bool = True,
+    *,
+    rtk_original_cmd: str | None = None,
+    pending_updated_input: dict[str, object] | None = None,
 ) -> None:
     """Resolve and emit deferred non-block ('ask'/'allow') decisions.
 
@@ -711,12 +717,13 @@ def _flush_pending_decisions(
             matched_segment=first.matched_segment,
             category=first.category,
             detail=first.detail,
+            updated_input=pending_updated_input,
         )
     elif allows_or_trusted:
         if all_subcmds_covered:
             first = allows_or_trusted[0]
-            updated_input: dict[str, object] | None = None
-            if rtk_original_cmd is not None:
+            updated_input: dict[str, object] | None = pending_updated_input
+            if updated_input is None and rtk_original_cmd is not None:
                 rtk_cmd = _rtk_rewrite(rtk_original_cmd)
                 if rtk_cmd is not None:
                     _log_rtk_event("compressed", command=rtk_original_cmd, rtk_command=rtk_cmd)
@@ -5208,6 +5215,17 @@ def _handle_session_end() -> int:
     if not session_id:
         return 0
 
+    # Mark session scratch entries as session_ended and stamp sessions.ended_at (best-effort).
+    # Lazy-import scratch_guard only when scratch.db exists to avoid startup cost otherwise.
+    scratch_db_path = Path.home() / ".local" / "share" / "safe-clean" / "scratch.db"
+    if scratch_db_path.exists() or scratch_db_path.is_symlink():
+        try:
+            import scratch_guard
+
+            scratch_guard.mark_session_scratch_ended(session_id)
+        except Exception as e:
+            print(f"Warning: scratch session-end update failed: {e}", file=sys.stderr)
+
     conn = _init_db()
     if not conn:
         return 0
@@ -5530,7 +5548,115 @@ def _iter_bypass_segments(
     return segments
 
 
-def _handle_bash_command(command: str, *, is_monitor: bool = False) -> NoReturn:
+_SCRATCH_GUARD_HINT_RE = re.compile(r"\b(?:safe-scratch|safe_scratch(?:\.py)?)\b")
+_DOCKER_ATTRIBUTION_HINT_RE = re.compile(r"\bdocker\b")
+
+
+def _handle_attribution_result(
+    result: Mapping[str, object], *, command: str, default_rule: str
+) -> dict[str, object]:
+    """Handle a block, allow, or deferred updatedInput-only attribution result.
+
+    Exits immediately on `block` or explicit `permissionDecision`. Returns the
+    `updatedInput` dict when the guard only spliced input (e.g. Docker label
+    injection) so downstream rules still evaluate the command before emitting.
+    """
+    if result.get("action") == "block":
+        rule = str(result.get("rule") or default_rule)
+        reason = str(result.get("reason") or "Blocked by ownership guard.")
+        _exit_with_decision(reason, "block", rule_name=rule, matched_segment=command[:200])
+
+    decision = result.get("permissionDecision")
+    updated_input = result.get("updatedInput")
+    updated_dict = updated_input if isinstance(updated_input, dict) else None
+    reason = str(result.get("permissionDecisionReason") or "")
+
+    if isinstance(decision, str):
+        log_cmd = (
+            str(updated_dict.get("command", command))[:200]
+            if updated_dict is not None
+            else command[:200]
+        )
+        _log_event("guard", "allowed", rule=default_rule, command=log_cmd)
+        print(_hook_output(decision, reason, updated_input=updated_dict))
+        sys.exit(0)
+
+    if updated_dict is not None:
+        return updated_dict
+
+    _exit_with_decision(
+        f"Malformed guard result from {default_rule}; blocking fail-closed.",
+        "block",
+        rule_name=f"{default_rule}-error",
+        matched_segment=command[:200],
+    )
+    raise AssertionError("unreachable")
+
+
+def _check_scratch_and_docker_attribution(
+    command: str, tool_input: dict[str, object]
+) -> tuple[dict[str, object], str] | None:
+    """Run scratch_guard and docker_attribution before destructive_guard and RTK rewrite.
+
+    Returns `(updated_input, rule_name)` when creation-time label splicing produced
+    an `updatedInput` without a `permissionDecision` (so downstream checks still run).
+    """
+    probe = (
+        command.replace('"', "").replace("'", "").replace("\\", "")
+        if any(ch in command for ch in ('"', "'", "\\"))
+        else command
+    )
+    if _SCRATCH_GUARD_HINT_RE.search(command) or (
+        probe is not command and _SCRATCH_GUARD_HINT_RE.search(probe)
+    ):
+        try:
+            import scratch_guard
+
+            scratch_result = scratch_guard.check_scratch_command(tool_input, _session_id)
+        except Exception as e:
+            _exit_with_decision(
+                f"Scratch ownership guard failed ({type(e).__name__}: {e}); blocking fail-closed.",
+                "block",
+                rule_name="scratch-guard-error",
+                matched_segment=command[:200],
+            )
+            return None
+        if scratch_result is not None:
+            updated = _handle_attribution_result(
+                scratch_result, command=command, default_rule="scratch-guard"
+            )
+            return (updated, "scratch-guard")
+
+    if _DOCKER_ATTRIBUTION_HINT_RE.search(command) or (
+        probe is not command and _DOCKER_ATTRIBUTION_HINT_RE.search(probe)
+    ):
+        try:
+            import docker_attribution
+
+            docker_result = docker_attribution.check_docker_attribution(tool_input, _session_id)
+        except Exception as e:
+            _exit_with_decision(
+                f"Docker attribution guard failed ({type(e).__name__}: {e}); blocking fail-closed.",
+                "block",
+                rule_name="docker-attribution-error",
+                matched_segment=command[:200],
+            )
+            return None
+        if docker_result is not None:
+            updated = _handle_attribution_result(
+                docker_result, command=command, default_rule="docker-attribution"
+            )
+            return (updated, "docker-attribution")
+
+    return None
+
+
+def _handle_bash_command(
+    command: str,
+    *,
+    is_monitor: bool = False,
+    tool_input: dict[str, object] | None = None,
+) -> NoReturn:
     """Process a Bash or Monitor shell command through all guard checks. Always exits."""
     global _defer_decisions, _effective_git_cwds, _track_git_cwd
     _effective_git_cwds = set()
@@ -5580,6 +5706,16 @@ def _handle_bash_command(command: str, *, is_monitor: bool = False) -> NoReturn:
             )
         sys.exit(0)
 
+    # Session-owned scratch and Docker attribution run before destructive_guard and RTK
+    # rewrite on normal Bash calls (skipped on Monitor and GUARD_BYPASS=1 so those paths
+    # stay strictly fail-closed under destructive_guard).
+    pending_attribution: tuple[dict[str, object], str] | None = None
+    if not is_monitor:
+        effective_input: dict[str, object] = (
+            tool_input if tool_input is not None else {"command": command}
+        )
+        pending_attribution = _check_scratch_and_docker_attribution(command, effective_input)
+
     subcmd_pairs = _split_commands_with_delims(command)
     subcmds = [seg for seg, _ in subcmd_pairs]
 
@@ -5625,10 +5761,33 @@ def _handle_bash_command(command: str, *, is_monitor: bool = False) -> NoReturn:
         and "\n" not in command
     )
     _defer_decisions = False
+    pending_updated_input = pending_attribution[0] if pending_attribution is not None else None
     _flush_pending_decisions(
         all_subcmds_covered=all_subcmds_covered,
         rtk_original_cmd=command if (is_simple_cmd and not is_monitor) else None,
+        pending_updated_input=pending_updated_input,
     )
+
+    if pending_attribution is not None:
+        updated_dict, attr_rule = pending_attribution
+        if _GUARD_LOG_LEVEL == "all":
+            _log_event(
+                "guard",
+                "allowed",
+                rule=attr_rule,
+                command=str(updated_dict.get("command", command))[:200],
+            )
+        print(
+            json.dumps(
+                {
+                    "hookSpecificOutput": {
+                        "hookEventName": _HOOK_EVENT_NAME,
+                        "updatedInput": updated_dict,
+                    }
+                }
+            )
+        )
+        sys.exit(0)
 
     # ── RTK compression: rewrite commands that passed all deny rules ──
     # Runs AFTER deny rules so blocked commands never reach RTK.
@@ -5828,7 +5987,7 @@ def main() -> None:
         sys.exit(0)
 
     command = tool_input.get("command", "").strip()
-    _handle_bash_command(command, is_monitor=(tool_name == "Monitor"))
+    _handle_bash_command(command, is_monitor=(tool_name == "Monitor"), tool_input=tool_input)
 
 
 if __name__ == "__main__":
