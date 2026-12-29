@@ -132,12 +132,25 @@ def test_hook_checks_staged_content(repo: Path, staged: str, unstaged: str, code
     assert res.returncode == code, res.stderr
 
 
+def set_marker_size(repo_dir: Path, marker_size: int) -> None:
+    (repo_dir / ".gitattributes").write_text(f"kept.txt conflict-marker-size={marker_size}\n")
+    git(repo_dir, "add", ".gitattributes")
+    git(repo_dir, "commit", "-q", "-m", "chore: sets marker size")
+
+
+def assert_kept_conflict_caught(repo_dir: Path) -> None:
+    git(repo_dir, "add", "kept.txt")
+    git(repo_dir, "rm", "-q", "removed.txt")
+    res = run_hook(repo_dir)
+    assert res.returncode == 1
+    assert "  - kept.txt" in res.stderr
+    assert len(find_conflict_markers(repo_dir)) == 2
+
+
 @pytest.mark.parametrize("marker_size", [1, 3, 7, 12])
 def test_git_generated_markers_are_caught(repo: Path, marker_size: int) -> None:
-    """Labels other than HEAD and any conflict-marker-size must not hide a conflict."""
-    (repo / ".gitattributes").write_text(f"kept.txt conflict-marker-size={marker_size}\n")
-    git(repo, "add", ".gitattributes")
-    git(repo, "commit", "-q", "-m", "chore: sets marker size")
+    """Checkout-rewritten conflict markers of any conflict-marker-size must not hide a conflict."""
+    set_marker_size(repo, marker_size)
     git(repo, "switch", "-q", "-c", "feat/other")
     (repo / "kept.txt").write_text("theirs\n")
     git(repo, "commit", "-q", "-am", "feat: changes theirs")
@@ -148,18 +161,37 @@ def test_git_generated_markers_are_caught(repo: Path, marker_size: int) -> None:
         ["git", "merge", "feat/other"], cwd=repo, capture_output=True, text=True, check=False
     )
     assert merge.returncode == 1, merge.stderr
-    # Rewrite the markers with ours/theirs labels, then drop the merge state the hook skips.
+    # Rewrite the markers via checkout --conflict=merge (ours on git <2.98, HEAD on git >=2.98),
+    # then drop the merge state the hook skips.
     git(repo, "checkout", "--conflict=merge", "--", "kept.txt")
     conflict = (repo / "kept.txt").read_text()
-    assert conflict.startswith("<" * marker_size + " ours\n")
+    assert conflict.startswith(("<" * marker_size + " ours\n", "<" * marker_size + " HEAD\n")), (
+        conflict
+    )
     git(repo, "merge", "--abort")
     (repo / "kept.txt").write_text(conflict)
-    git(repo, "add", "kept.txt")
-    git(repo, "rm", "-q", "removed.txt")
-    res = run_hook(repo)
-    assert res.returncode == 1
-    assert "  - kept.txt" in res.stderr
-    assert len(find_conflict_markers(repo)) == 2
+    assert_kept_conflict_caught(repo)
+
+
+@pytest.mark.parametrize("marker_size", [1, 3, 7, 12])
+def test_stash_conflict_markers_are_caught(repo: Path, marker_size: int) -> None:
+    """Git-generated non-HEAD labels (Updated upstream) and any marker size are caught."""
+    set_marker_size(repo, marker_size)
+    (repo / "kept.txt").write_text("stashed\n")
+    git(repo, "stash", "push", "-q")
+    (repo / "kept.txt").write_text("working\n")
+    git(repo, "commit", "-q", "-am", "feat: changes working")
+    apply = subprocess.run(
+        ["git", "-c", "merge.conflictStyle=merge", "stash", "apply"],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert apply.returncode == 1, apply.stderr
+    conflict = (repo / "kept.txt").read_text()
+    assert conflict.startswith("<" * marker_size + " Updated upstream\n"), conflict
+    assert_kept_conflict_caught(repo)
 
 
 def test_short_markers_only_count_where_configured(repo: Path) -> None:
