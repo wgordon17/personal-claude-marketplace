@@ -3511,6 +3511,80 @@ def _guard_tmp_path(tool_name: str, tool_input: dict) -> None:
         )
 
 
+def _guard_protected_state_write(tool_name: str, tool_input: dict) -> None:
+    """Block Write/Edit/NotebookEdit mutations targeting safe-clean state/config fail-closed."""
+    if tool_name not in ("Write", "Edit", "NotebookEdit"):
+        return
+    file_path = (
+        tool_input.get("file_path", "")
+        or tool_input.get("path", "")
+        or tool_input.get("notebook_path", "")
+    )
+    if not file_path:
+        return
+    try:
+        import destructive_guard
+
+        result = destructive_guard.check_protected_state_write(tool_name, file_path, None)
+    except Exception as e:
+        _exit_with_decision(
+            f"Protected-state guard failed ({type(e).__name__}: {e}); blocking fail-closed.",
+            "block",
+            rule_name="safe-clean-state-tamper",
+            matched_segment=file_path[:200],
+        )
+        return
+    if result is not None:
+        action, rule_name, guidance = result
+        _exit_with_decision(guidance, action, rule_name=rule_name, matched_segment=file_path[:200])
+
+
+def _check_bash_protected_state_write(subcmd: str, *, tool_name: str = "Bash") -> None:
+    """Block Bash/Monitor mutations targeting safe-clean state/config fail-closed."""
+    try:
+        import destructive_guard
+
+        result = destructive_guard.check_protected_state_write(tool_name, None, subcmd)
+    except Exception as e:
+        _exit_with_decision(
+            f"Protected-state guard failed ({type(e).__name__}: {e}); blocking fail-closed.",
+            "block",
+            rule_name="safe-clean-state-tamper",
+            matched_segment=subcmd[:200],
+        )
+        return
+    if result is not None:
+        action, rule_name, guidance = result
+        _exit_with_decision(guidance, action, rule_name=rule_name, matched_segment=subcmd[:200])
+
+
+def _check_destructive_guard(subcmd: str, *, block_only: bool = False) -> bool:
+    """Run deterministic destructive-command checks fail-closed.
+
+    Returns True if a non-block ('ask') decision was recorded.
+    Block decisions and unexpected errors exit 2 immediately.
+    """
+    try:
+        import destructive_guard
+
+        result = destructive_guard.check_destructive_command(subcmd)
+    except Exception as e:
+        _exit_with_decision(
+            f"Destructive command guard failed ({type(e).__name__}: {e}); blocking fail-closed.",
+            "block",
+            rule_name="destructive-guard-error",
+            matched_segment=subcmd[:200],
+        )
+        return False
+    if result is None:
+        return False
+    action, rule_name, guidance = result
+    if block_only and action != "block":
+        return False
+    _exit_with_decision(guidance, action, rule_name=rule_name, matched_segment=subcmd[:200])
+    return action != "block"
+
+
 def _guard_plan_mode(tool_name: str) -> None:
     """Block EnterPlanMode, redirecting to incremental-planning skill."""
     if tool_name == "EnterPlanMode":
@@ -3788,6 +3862,9 @@ def _check_extracted_subshells(cmd: str, fetch_seen: bool, *, depth: int = 0) ->
                 inner_eval = _strip_top_level_heredoc_bodies(inner)
                 if inner_eval != inner and "PMG_" in inner:
                     check_pmg_safety(inner)
+                for inner_seg in split_pipes(inner_eval):
+                    _check_bash_protected_state_write(inner_seg)
+                    _check_destructive_guard(inner_seg)
                 inner_no_subshells = strip_subshells(inner_eval)
                 inner_skip = frozenset({"cat-heredoc"}) if ">" not in inner_eval else None
                 nested_covered = True
@@ -3855,6 +3932,9 @@ def _check_subcmd(subcmd: str, fetch_seen: bool) -> tuple[bool, bool]:
         for inner_sub in split_commands(inner_cmd):
             if _FETCH_PATTERN.search(inner_sub):
                 fetch_seen = True
+            for inner_seg in split_pipes(_strip_top_level_heredoc_bodies(inner_sub)):
+                _check_bash_protected_state_write(inner_seg)
+                _check_destructive_guard(inner_seg)
             _check_rules(inner_sub, fetch_seen)
         # bash -c wrapper itself causes a permission prompt — block it
         print(
@@ -3901,6 +3981,15 @@ def _check_subcmd(subcmd: str, fetch_seen: bool) -> tuple[bool, bool]:
     if subcmd_eval != subcmd and "PMG_" in subcmd:
         check_pmg_safety(subcmd)
 
+    # Deterministic destructive-command and protected-state checks run BEFORE
+    # strip_subshells so non-literal `docker rm $(...)` retains subshell tokens.
+    eval_pipe_segments = split_pipes(subcmd_eval)
+    destructive_matched = False
+    for eval_seg in eval_pipe_segments:
+        _check_bash_protected_state_write(eval_seg)
+        if _check_destructive_guard(eval_seg):
+            destructive_matched = True
+
     # Check pipe segments and subshells FIRST — deny/ask on dangerous segments
     # must happen before any "allow" rule on the full command can short-circuit.
     subcmd_no_subshells = strip_subshells(subcmd_eval)
@@ -3934,7 +4023,12 @@ def _check_subcmd(subcmd: str, fetch_seen: bool) -> tuple[bool, bool]:
         if re.match(r"^\s*(oc|kubectl)\b", normalized):
             _check_oc_introspection(subcmd_no_subshells)
 
-    outer_matched = fetch_matched or rule_matched or (len(_pending_decisions) > before_outer)
+    outer_matched = (
+        fetch_matched
+        or rule_matched
+        or destructive_matched
+        or (len(_pending_decisions) > before_outer)
+    )
     has_explicit_allow = any(d.action == "allow" for d in _pending_decisions[before_outer:])
     subcmd_covered = outer_matched and (pipes_covered or has_explicit_allow) and subshells_covered
     return fetch_seen, subcmd_covered
@@ -4581,6 +4675,8 @@ def _get_askable_rule_names() -> set[str]:
     names.add("branch-needs-fetch")
     # MCP fetchaller mutating call ask rule
     names.add("fetchaller-fetch-mutating-call")
+    # Destructive-command bounded ask rules
+    names.update(["tmutil-thin-snapshots", "safe-clean-on-settle"])
     return names
 
 
@@ -5353,8 +5449,8 @@ def _iter_bypass_segments(subcmd: str, *, depth: int = 0) -> list[str]:
     return segments
 
 
-def _handle_bash_command(command: str) -> NoReturn:
-    """Process a Bash command through all guard checks. Always exits."""
+def _handle_bash_command(command: str, *, is_monitor: bool = False) -> NoReturn:
+    """Process a Bash or Monitor shell command through all guard checks. Always exits."""
     global _defer_decisions, _effective_git_cwds, _track_git_cwd
     _effective_git_cwds = set()
     _track_git_cwd = bool(_TRUSTED_GIT_DIRS) or (
@@ -5369,7 +5465,8 @@ def _handle_bash_command(command: str) -> NoReturn:
         sys.exit(2)
 
     # Andon cord: GUARD_BYPASS=1 prefix skips tool-selection and ask rules,
-    # but still enforces hard deny rules (git safety, PMG bypass) and URL auth guards.
+    # but still enforces hard deny rules (git safety, PMG bypass, destructive bulk-wipes,
+    # protected-state tamper) and URL auth guards.
     if command.startswith("GUARD_BYPASS=1 "):
         _log_event("bypass", "bypassed", command=command)
         real_cmd = command[len("GUARD_BYPASS=1 ") :]
@@ -5380,6 +5477,11 @@ def _handle_bash_command(command: str) -> NoReturn:
             for seg in _iter_bypass_segments(subcmd):
                 _check_fetch_command(seg)
                 check_pmg_safety(strip_shell_keyword(seg))
+                for pipe_seg in split_pipes(seg):
+                    _check_bash_protected_state_write(
+                        pipe_seg, tool_name="Monitor" if is_monitor else "Bash"
+                    )
+                    _check_destructive_guard(pipe_seg, block_only=True)
                 stripped = strip_env_prefix(strip_shell_keyword(seg))
                 for name, check_fn, message in GIT_DENY_RULES:
                     if check_fn(stripped) or check_fn(seg):
@@ -5387,7 +5489,7 @@ def _handle_bash_command(command: str) -> NoReturn:
         _defer_decisions = False
         _flush_pending_decisions(all_subcmds_covered=False)
         # Explicit allow for multiline bypass commands (same rationale as below)
-        if "\n" in real_cmd:
+        if "\n" in real_cmd and not is_monitor:
             _exit_with_decision(
                 "Multiline bypass command reviewed — deny rules passed.",
                 "allow",
@@ -5438,14 +5540,14 @@ def _handle_bash_command(command: str) -> NoReturn:
     _defer_decisions = False
     _flush_pending_decisions(
         all_subcmds_covered=all_subcmds_covered,
-        rtk_original_cmd=command if is_simple_cmd else None,
+        rtk_original_cmd=command if (is_simple_cmd and not is_monitor) else None,
     )
 
     # ── RTK compression: rewrite commands that passed all deny rules ──
     # Runs AFTER deny rules so blocked commands never reach RTK.
-    # Only for simple commands (single, non-piped, non-subshell), and never
+    # Only for simple Bash commands (never Monitor, piped, or subshell), and never
     # when _flush_pending_decisions suppressed allow on a partially-covered command.
-    if is_simple_cmd and not (had_pending and not all_subcmds_covered):
+    if is_simple_cmd and not is_monitor and not (had_pending and not all_subcmds_covered):
         rtk_cmd = _rtk_rewrite(command)
         if rtk_cmd is not None:
             _exit_with_rtk_rewrite(command, rtk_cmd)
@@ -5456,7 +5558,7 @@ def _handle_bash_command(command: str) -> NoReturn:
     #   "Command contains newlines that could separate multiple commands"
     # By returning permissionDecision "allow" we tell Claude Code that we
     # already reviewed every subcommand and it's safe to execute.
-    if "\n" in command:
+    if "\n" in command and not is_monitor:
         _exit_with_decision(
             "Multiline command reviewed — all subcommands passed guard checks.",
             "allow",
@@ -5621,6 +5723,7 @@ def main() -> None:
     tool_input = data.get("tool_input", {})
 
     _guard_tmp_path(tool_name, tool_input)
+    _guard_protected_state_write(tool_name, tool_input)
     _guard_plan_mode(tool_name)
     _guard_claire_typo(tool_name, tool_input)
     _guard_comment_narration(tool_name, tool_input)
@@ -5634,11 +5737,11 @@ def main() -> None:
     if tool_name.startswith("mcp__"):
         _handle_mcp_tool(tool_name, tool_input)
 
-    if tool_name != "Bash":
+    if tool_name not in ("Bash", "Monitor"):
         sys.exit(0)
 
     command = tool_input.get("command", "").strip()
-    _handle_bash_command(command)
+    _handle_bash_command(command, is_monitor=(tool_name == "Monitor"))
 
 
 if __name__ == "__main__":
