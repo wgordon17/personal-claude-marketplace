@@ -166,7 +166,8 @@
         "chai-bot/**",
         "standup/**",
         "feature-delivery/**",
-        "tech-radar/**"
+        "tech-radar/**",
+        "safe-clean/**"
       ],
       "matchDatasources": [
         "pypi"
@@ -197,7 +198,8 @@
         "chai-bot/**",
         "standup/**",
         "feature-delivery/**",
-        "tech-radar/**"
+        "tech-radar/**",
+        "safe-clean/**"
       ],
       "matchDatasources": [
         "!pypi"

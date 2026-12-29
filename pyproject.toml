@@ -16,7 +16,7 @@ dev = [
 llm = ["anthropic[vertex]==2.23.0"]
 
 [tool.pytest.ini_options]
-testpaths = ["dev-guard/tests", "chai-bot/tests", "feature-delivery/tests", "tech-radar/tests"]
+testpaths = ["dev-guard/tests", "chai-bot/tests", "feature-delivery/tests", "tech-radar/tests", "safe-clean/tests"]
 addopts = "-v --tb=short -n4"
 markers = [
     "llm: marks tests that make real LLM API calls (deselect with '-m \"not llm\"')",
@@ -38,7 +38,7 @@ quote-style = "double"
 exclude = ["*.md"]
 
 [tool.pyright]
-include = ["dev-guard/hooks", "chai-bot/hooks", "code-quality/hooks", ".github/scripts", "git-tools/scripts", "feature-delivery/scripts", "tech-radar/skills/radar/scripts", ".claude/commands"]
-extraPaths = ["feature-delivery/scripts", ".claude/commands"]
+include = ["dev-guard/hooks", "chai-bot/hooks", "code-quality/hooks", ".github/scripts", "git-tools/scripts", "feature-delivery/scripts", "tech-radar/skills/radar/scripts", "safe-clean/scripts", ".claude/commands"]
+extraPaths = ["feature-delivery/scripts", "safe-clean/scripts", ".claude/commands"]
 pythonVersion = "3.13"
 typeCheckingMode = "basic"
