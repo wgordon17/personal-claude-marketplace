@@ -143,11 +143,6 @@ def parse_iso(ts: str) -> datetime | None:
     return parsed.astimezone(UTC)
 
 
-_utc_now = utc_now
-_format_iso = format_iso
-_parse_iso = parse_iso
-
-
 def _ensure_private_dir(path: Path) -> None:
     ensure_private_dir_nofollow(path, label="State directory", error_cls=RegistryError, mode=0o700)
 
@@ -367,7 +362,7 @@ def upsert_session(
 ) -> None:
     validate_session_id(session_id)
     validate_thread_id(thread_id)
-    ts = _format_iso(_utc_now(now))
+    ts = format_iso(utc_now(now))
     _upsert_session_row(conn, session_id, thread_id, ts)
     conn.commit()
 
@@ -379,7 +374,7 @@ def mark_session_ended(
     now: datetime | None = None,
 ) -> int:
     validate_session_id(session_id)
-    ts = _format_iso(_utc_now(now))
+    ts = format_iso(utc_now(now))
     conn.execute(
         """
         INSERT INTO sessions (session_id, thread_id, started_at, ended_at)
@@ -421,13 +416,13 @@ def register_entry(
     validate_label(label)
     valid_ttl = validate_ttl_hours(ttl_hours)
 
-    created_dt = _utc_now(now)
+    created_dt = utc_now(now)
     try:
         expires_dt = created_dt + timedelta(hours=valid_ttl)
     except OverflowError as exc:
         raise ValidationError(f"ttl_hours out of range: {ttl_hours!r}") from exc
-    created_s = _format_iso(created_dt)
-    expires_s = _format_iso(expires_dt)
+    created_s = format_iso(created_dt)
+    expires_s = format_iso(expires_dt)
     canon_s = str(canonical_path)
 
     _upsert_session_row(conn, session_id, thread_id, created_s)
@@ -528,7 +523,7 @@ def list_gc_candidates(
 
     Entries with unparseable timestamps or future created_at are skipped fail-closed.
     """
-    now_dt = _utc_now(now)
+    now_dt = utc_now(now)
     rows = conn.execute(
         """
         SELECT * FROM scratch_entries
@@ -539,8 +534,8 @@ def list_gc_candidates(
     candidates: list[ScratchEntry] = []
     for row in rows:
         entry = _row_to_entry(row)
-        created_dt = _parse_iso(entry.created_at)
-        expires_dt = _parse_iso(entry.expires_at)
+        created_dt = parse_iso(entry.created_at)
+        expires_dt = parse_iso(entry.expires_at)
         if created_dt is None or expires_dt is None:
             continue
         if created_dt > now_dt:

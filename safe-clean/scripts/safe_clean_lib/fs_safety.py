@@ -121,9 +121,6 @@ def open_dir_nofollow(
         ) from exc
 
 
-_open_dir_nofollow = open_dir_nofollow
-
-
 def _open_verified_entry(root: Path, session_id: str, entry_id: str) -> tuple[int, int, int, int]:
     """Open root -> session_id -> entry_id step-by-step with O_NOFOLLOW and st_dev checks.
 
@@ -135,12 +132,12 @@ def _open_verified_entry(root: Path, session_id: str, entry_id: str) -> tuple[in
     session_fd = -1
     entry_fd = -1
     try:
-        root_fd = _open_dir_nofollow(root)
+        root_fd = open_dir_nofollow(root)
         root_dev = os.fstat(root_fd).st_dev
-        session_fd = _open_dir_nofollow(session_id, dir_fd=root_fd)
+        session_fd = open_dir_nofollow(session_id, dir_fd=root_fd)
         if os.fstat(session_fd).st_dev != root_dev:
             raise CrossDeviceError(f"Session directory {session_id!r} is on a different filesystem")
-        entry_fd = _open_dir_nofollow(entry_id, dir_fd=session_fd)
+        entry_fd = open_dir_nofollow(entry_id, dir_fd=session_fd)
         if os.fstat(entry_fd).st_dev != root_dev:
             raise CrossDeviceError(f"Scratch entry {entry_id!r} is on a different filesystem")
         return root_fd, session_fd, entry_fd, root_dev
@@ -185,7 +182,7 @@ def _ensure_dir_nofollow(
     except OSError as exc:
         raise SafetyError(f"Failed to create directory {name!r}: {exc}") from exc
 
-    fd = _open_dir_nofollow(name, dir_fd=dir_fd)
+    fd = open_dir_nofollow(name, dir_fd=dir_fd)
     try:
         st = os.fstat(fd)
         if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
@@ -268,9 +265,6 @@ def open_rel_dir_nofollow(
         raise
 
 
-_open_rel_dir_nofollow = open_rel_dir_nofollow
-
-
 def _unlink_tree_at_fd(
     dir_fd: int,
     *,
@@ -298,7 +292,7 @@ def _unlink_tree_at_fd(
             remaining: list[str] = frame[2]  # type: ignore[assignment]
 
             if cur_fd is None:
-                cur_fd = _open_rel_dir_nofollow(dir_fd, rel_parts, expected_dev=expected_dev)
+                cur_fd = open_rel_dir_nofollow(dir_fd, rel_parts, expected_dev=expected_dev)
                 frame[1] = cur_fd
 
             if not remaining:
@@ -310,7 +304,7 @@ def _unlink_tree_at_fd(
                     parent_parts: list[str] = parent[0]  # type: ignore[assignment]
                     parent_fd: int | None = parent[1]  # type: ignore[assignment]
                     if parent_fd is None:
-                        parent_fd = _open_rel_dir_nofollow(
+                        parent_fd = open_rel_dir_nofollow(
                             dir_fd, parent_parts, expected_dev=expected_dev
                         )
                         parent[1] = parent_fd
@@ -320,7 +314,7 @@ def _unlink_tree_at_fd(
             name = remaining.pop()
             st = os.lstat(name, dir_fd=cur_fd)
             if stat.S_ISDIR(st.st_mode):
-                child_fd = _open_dir_nofollow(name, dir_fd=cur_fd)
+                child_fd = open_dir_nofollow(name, dir_fd=cur_fd)
                 try:
                     if os.fstat(child_fd).st_dev != expected_dev:
                         raise CrossDeviceError(
@@ -537,7 +531,7 @@ def _sweep_single_orphan(
         )
 
     try:
-        orphan_fd = _open_dir_nofollow(name, dir_fd=deleting_fd)
+        orphan_fd = open_dir_nofollow(name, dir_fd=deleting_fd)
     except SafetyError as exc:
         return _orphan_result(name, "skipped", reason=f"orphan vanished or changed: {exc}")
     lease_fd = -1
@@ -612,13 +606,13 @@ def sweep_orphaned_deleting(
         return []
 
     get_open_paths = snapshot_open_paths if open_paths_fn is None else open_paths_fn
-    root_fd = _open_dir_nofollow(root)
+    root_fd = open_dir_nofollow(root)
     deleting_fd = -1
     results: list[dict[str, object]] = []
     try:
         root_dev = os.fstat(root_fd).st_dev
         try:
-            deleting_fd = _open_dir_nofollow(DELETING_DIR_NAME, dir_fd=root_fd)
+            deleting_fd = open_dir_nofollow(DELETING_DIR_NAME, dir_fd=root_fd)
         except SafetyError:
             try:
                 os.lstat(DELETING_DIR_NAME, dir_fd=root_fd)
@@ -681,11 +675,11 @@ def safe_remove_tree_nofollow(
         raise SafetyError(f"Invalid directory entry name: {entry_name!r}")
 
     get_open_paths = snapshot_open_paths if open_paths_fn is None else open_paths_fn
-    parent_fd = _open_dir_nofollow(parent_dir)
+    parent_fd = open_dir_nofollow(parent_dir)
     target_fd = -1
     try:
         parent_dev = os.fstat(parent_fd).st_dev
-        target_fd = _open_dir_nofollow(entry_name, dir_fd=parent_fd)
+        target_fd = open_dir_nofollow(entry_name, dir_fd=parent_fd)
         target_st = os.fstat(target_fd)
         if target_st.st_dev != parent_dev:
             raise CrossDeviceError(f"Directory {entry_name!r} is on a different filesystem")
