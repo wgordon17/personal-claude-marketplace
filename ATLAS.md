@@ -49,7 +49,7 @@ roadmap (several plans) ──► swarm ──► pr-review ──► fix ──
 | vscode-html-css-npx | 1.1.2 | HTML/CSS language servers (requires vscode-langservers-extracted on PATH) |
 | rust-analyzer-rustup | 1.1.0 | Rust language server (requires rust-analyzer via rustup) |
 
-### dev-guard (v1.75.0)
+### dev-guard (v1.76.0)
 
 Development environment policy enforcement: tool selection guard, commit validation, URL fetch guard, trust management, oc/kubectl introspection, subagent…
 

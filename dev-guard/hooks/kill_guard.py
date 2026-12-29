@@ -21,6 +21,25 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import NamedTuple
 
+from shell_wrappers import (
+    ALSO_WITH_G as _ALSO_WITH_G,
+)
+from shell_wrappers import (
+    KEYWORDS as _KEYWORDS,
+)
+from shell_wrappers import (
+    PARALLEL_VALUE_OPTIONS as _PARALLEL_VALUE_OPTIONS,
+)
+from shell_wrappers import (
+    WATCH_VALUE_OPTIONS as _WATCH_VALUE_OPTIONS,
+)
+from shell_wrappers import (
+    WRAPPERS as _WRAPPERS,
+)
+from shell_wrappers import (
+    XARGS_VALUE_OPTIONS as _XARGS_VALUE_OPTIONS,
+)
+
 ASK_RULE = "kill-non-claude-process"
 BLOCK_RULE = "kill-target-unclear"
 
@@ -109,57 +128,11 @@ class _Command:
 
 
 _KILL_TOOLS = frozenset({"kill", "pkill", "killall"})
-# Homebrew installs the GNU versions of these with a "g" in front.
-_ALSO_WITH_G = frozenset(
-    {"kill", "pkill", "env", "find", "nice", "nohup", "stdbuf", "time", "timeout", "xargs"}
-)
 _SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ksh", "fish"})
 _AWKS = frozenset({"awk", "gawk", "mawk", "nawk"})
 _DECLARES = frozenset({"export", "declare", "typeset", "local", "readonly", "integer"})
 _SETS_VARIABLES = frozenset(
     {"read", "mapfile", "readarray", "getopts", "printf", "let", "vared", "wait"}
-)
-# Programs that run the command after them, with their options that take an argument.
-_WRAPPERS: dict[str, frozenset[str]] = {
-    "arch": frozenset({"-e", "-d"}),
-    "builtin": frozenset(),
-    "caffeinate": frozenset({"-t", "-w"}),
-    "chronic": frozenset(),
-    "command": frozenset(),
-    "doas": frozenset({"-C", "-u"}),
-    "env": frozenset({"-u", "-C", "-P", "--unset", "--chdir"}),
-    "exec": frozenset({"-a"}),
-    "flock": frozenset({"-w", "-E", "--timeout", "--wait", "--conflict-exit-code"}),
-    "ionice": frozenset({"-c", "-n", "--class", "--classdata"}),
-    "nice": frozenset({"-n", "--adjustment"}),
-    "nocorrect": frozenset(),
-    "noglob": frozenset(),
-    "nohup": frozenset(),
-    "rtk": frozenset(),
-    "runuser": frozenset({"-u", "-g", "-G", "--user", "--group"}),
-    "setsid": frozenset(),
-    "stdbuf": frozenset({"-i", "-o", "-e", "--input", "--output", "--error"}),
-    "sudo": frozenset(
-        {"-u", "-g", "-C", "-D", "-h", "-p", "-R", "-r", "-T", "-t", "-U"}
-        | {"--user", "--group", "--close-from", "--chdir", "--host", "--prompt", "--chroot"}
-        | {"--role", "--command-timeout", "--type", "--other-user"}
-    ),
-    "time": frozenset({"-f", "-o", "--format", "--output"}),
-    "timeout": frozenset({"-s", "-k", "--signal", "--kill-after"}),
-}
-_PARALLEL_VALUE_OPTIONS = frozenset(
-    {"-a", "-C", "-I", "-j", "-L", "-n", "-N", "-P", "-S", "--arg-file", "--colsep", "--delay"}
-    | {"--jobs", "--joblog", "--max-args", "--max-procs", "--retries", "--sshlogin", "--timeout"}
-)
-_WATCH_VALUE_OPTIONS = frozenset({"-n", "--interval", "-q", "--equexit"})
-_XARGS_VALUE_OPTIONS = frozenset(
-    {"-a", "-d", "-E", "-I", "-J", "-L", "-n", "-P", "-R", "-S", "-s"}
-    | {"--arg-file", "--delimiter", "--max-args", "--max-procs", "--max-chars"}
-    | {"--process-slot-var"}
-)
-_KEYWORDS = frozenset(
-    {"if", "then", "elif", "else", "fi", "while", "until", "do", "done", "{", "}", "!"}
-    | {"and", "or", "not"}  # fish
 )
 _INTERESTING = (
     _KILL_TOOLS
