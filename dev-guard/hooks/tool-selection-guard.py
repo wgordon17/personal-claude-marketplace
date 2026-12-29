@@ -3513,16 +3513,17 @@ def _guard_tmp_path(tool_name: str, tool_input: dict) -> None:
 
 _DESTRUCTIVE_GUARD_HINT_RE = re.compile(
     r"(?:\b(?:docker|docker-compose|podman|colima|orbctl|tart|simctl|tmutil|"
-    r"safe-clean|safe_clean\.py|safe-scratch|safe_scratch\.py|"
-    r"tee|rm|mv|cp|ln|chmod|chown|chflags|install|dd|truncate|sqlite3|touch|rmdir|unlink|shred|"
-    r"sed|perl|sh|bash|zsh|dash|ksh|fish|eval|ssh|env|flock|xargs|parallel|watch|find|fd)\b"
-    r"|docker\.sock|SAFE_CLEAN_(?:STATE|CONFIG)_DIR|safe-clean|>)"
+    r"safe-clean|safe_clean(?:\.py)?|safe-scratch|safe_scratch(?:\.py)?|uvx|"
+    r"g?(?:tee|rm|mv|cp|ln|chmod|chown|install|dd|truncate|touch|rmdir|unlink|shred|"
+    r"sed|env|find|xargs|nice|nohup|stdbuf|time|timeout)|"
+    r"chflags|sqlite3|perl|sh|bash|zsh|dash|ksh|fish|eval|ssh|flock|parallel|watch|fd)\b"
+    r"|docker\.sock|SAFE_CLEAN_(?:STATE|CONFIG)_DIR|(?i:safe-clean)|>)"
 )
 
 
 def _update_tracked_cd(subcmd: str, current_cwd: str | None) -> str | None:
     """Track simple `cd`/`pushd` target directories across compound subcommands."""
-    stripped = strip_shell_keyword(subcmd).strip()
+    stripped = strip_shell_keyword(subcmd).strip().lstrip("(").strip()
     if not stripped:
         return current_cwd
     if stripped in ("cd", "pushd"):
@@ -3543,7 +3544,7 @@ def _update_tracked_cd(subcmd: str, current_cwd: str | None) -> str | None:
         idx += 1
     if idx >= len(toks):
         return str(Path.home())
-    target = toks[idx]
+    target = toks[idx].rstrip(")")
     if target == "-":
         return None
     home = str(Path.home())
@@ -3570,7 +3571,7 @@ def _guard_protected_state_write(tool_name: str, tool_input: dict) -> None:
         home = str(Path.home())
         expanded = os.path.expanduser(file_path.replace("${HOME}", home).replace("$HOME", home))
         real = os.path.realpath(expanded)
-        if "safe-clean" not in expanded and "safe-clean" not in real:
+        if "safe-clean" not in expanded.lower() and "safe-clean" not in real.lower():
             return
         import destructive_guard
 
@@ -3600,7 +3601,8 @@ def _check_destructive_and_state_pipes(
     Returns True if a non-block ('ask') decision was recorded.
     Block decisions and unexpected errors exit 2 immediately.
     """
-    if not _DESTRUCTIVE_GUARD_HINT_RE.search(subcmd):
+    probe = subcmd.replace('""', "").replace("''", "").replace("\\", "")
+    if not (_DESTRUCTIVE_GUARD_HINT_RE.search(subcmd) or _DESTRUCTIVE_GUARD_HINT_RE.search(probe)):
         return False
     matched_ask = False
     for seg in split_pipes(subcmd):
@@ -3886,7 +3888,14 @@ def _check_pipes(
     return all_covered
 
 
-def _check_extracted_subshells(cmd: str, fetch_seen: bool, *, depth: int = 0) -> tuple[bool, bool]:
+def _check_extracted_subshells(
+    cmd: str,
+    fetch_seen: bool,
+    *,
+    depth: int = 0,
+    cwd: str | None = None,
+    tool_name: str = "Bash",
+) -> tuple[bool, bool]:
     """Recursively evaluate top-level `$(...)`, `<(...)`, `>(...)`, and `` `...` `` bodies.
 
     Evaluates nested substitutions while `_effective_git_cwds` reflects the enclosing
@@ -3899,6 +3908,7 @@ def _check_extracted_subshells(cmd: str, fetch_seen: bool, *, depth: int = 0) ->
     for raw_inner in extract_subshells(cmd):
         saved_cwds = set(_effective_git_cwds)
         inner_state = _CwdFlowState()
+        inner_cwd = cwd
         try:
             for inner, inner_prev_delim in _split_commands_with_delims(raw_inner):
                 inner_closes = _enter_cwd_scopes(inner, inner_state, prev_delim=inner_prev_delim)
@@ -3907,18 +3917,19 @@ def _check_extracted_subshells(cmd: str, fetch_seen: bool, *, depth: int = 0) ->
                 inner_eval = _strip_top_level_heredoc_bodies(inner)
                 if inner_eval != inner and "PMG_" in inner:
                     check_pmg_safety(inner)
-                _check_destructive_and_state_pipes(inner_eval)
+                _check_destructive_and_state_pipes(inner_eval, tool_name=tool_name, cwd=inner_cwd)
                 inner_no_subshells = strip_subshells(inner_eval)
                 inner_skip = frozenset({"cat-heredoc"}) if ">" not in inner_eval else None
                 nested_covered = True
                 if inner_no_subshells != inner_eval or inner_eval != inner:
                     fetch_seen, nested_covered = _check_extracted_subshells(
-                        inner, fetch_seen, depth=depth + 1
+                        inner, fetch_seen, depth=depth + 1, cwd=inner_cwd, tool_name=tool_name
                     )
                     if inner_no_subshells != inner_eval:
                         saved_pending = list(_pending_decisions)
                         _check_rules(inner_eval, fetch_seen, skip_rules=inner_skip)
                         _pending_decisions[:] = saved_pending
+                inner_cwd = _update_tracked_cd(inner, inner_cwd)
                 inner_pipes = split_pipes(inner_no_subshells)
                 before_inner_pipes = len(_pending_decisions)
                 inner_pipes_covered = _check_pipes(inner_no_subshells, fetch_seen)
@@ -4044,7 +4055,9 @@ def _check_subcmd(
     pipes_covered = _check_pipes(subcmd_no_subshells, fetch_seen)
     pipes_matched = len(_pending_decisions) > before_pipes
 
-    fetch_seen, subshells_covered = _check_extracted_subshells(subcmd, fetch_seen)
+    fetch_seen, subshells_covered = _check_extracted_subshells(
+        subcmd, fetch_seen, cwd=cwd, tool_name=tool_name
+    )
 
     # Check curl/wget on the leading segment (with subshells stripped) so piped
     # or subshell-bearing fetches require all segments and subshells to be covered.
@@ -5483,21 +5496,27 @@ def _handle_websearch(tool_input: dict) -> NoReturn:
     sys.exit(0)
 
 
-def _iter_bypass_segments(subcmd: str, *, depth: int = 0) -> list[str]:
+def _iter_bypass_segments(
+    subcmd: str, *, depth: int = 0, cwd: str | None = None
+) -> list[tuple[str, str | None]]:
     """Recursively expand pipes, bash -c, and nested substitutions for `GUARD_BYPASS=1`."""
     eval_cmd = _strip_top_level_heredoc_bodies(subcmd)
-    segments = [subcmd]
+    segments: list[tuple[str, str | None]] = [(subcmd, cwd)]
     if eval_cmd != subcmd:
-        segments.append(eval_cmd)
-    segments.extend(split_pipes(strip_subshells(eval_cmd))[1:])
+        segments.append((eval_cmd, cwd))
+    segments.extend((p, cwd) for p in split_pipes(strip_subshells(eval_cmd))[1:])
     if depth < 8:
         inner_cmd = extract_bash_c(subcmd)
         if inner_cmd:
+            inner_cwd = cwd
             for inner_sub in split_commands(inner_cmd):
-                segments.extend(_iter_bypass_segments(inner_sub, depth=depth + 1))
+                segments.extend(_iter_bypass_segments(inner_sub, depth=depth + 1, cwd=inner_cwd))
+                inner_cwd = _update_tracked_cd(inner_sub, inner_cwd)
         for raw_inner in extract_subshells(subcmd):
+            inner_cwd = cwd
             for inner_sub in split_commands(raw_inner):
-                segments.extend(_iter_bypass_segments(inner_sub, depth=depth + 1))
+                segments.extend(_iter_bypass_segments(inner_sub, depth=depth + 1, cwd=inner_cwd))
+                inner_cwd = _update_tracked_cd(inner_sub, inner_cwd)
     return segments
 
 
@@ -5528,11 +5547,11 @@ def _handle_bash_command(command: str, *, is_monitor: bool = False) -> NoReturn:
         bypass_cwd: str | None = None
         bypass_tool = "Monitor" if is_monitor else "Bash"
         for subcmd in subcmds:
-            for seg in _iter_bypass_segments(subcmd):
+            for seg, seg_cwd in _iter_bypass_segments(subcmd, cwd=bypass_cwd):
                 _check_fetch_command(seg)
                 check_pmg_safety(strip_shell_keyword(seg))
                 _check_destructive_and_state_pipes(
-                    seg, tool_name=bypass_tool, cwd=bypass_cwd, block_only=True
+                    seg, tool_name=bypass_tool, cwd=seg_cwd, block_only=True
                 )
                 stripped = strip_env_prefix(strip_shell_keyword(seg))
                 for name, check_fn, message in GIT_DENY_RULES:

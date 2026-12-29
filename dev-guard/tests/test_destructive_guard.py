@@ -259,6 +259,21 @@ class TestDestructiveGuardHook:
         [
             ("docker system prune -a --volumes", "docker-system-prune"),
             ("docker --context foo system prune -f", "docker-system-prune"),
+            ("docker -c default system prune -f", "docker-system-prune"),
+            ("env - docker system prune -f", "docker-system-prune"),
+            ("env -iu FOO docker system prune -f", "docker-system-prune"),
+            ('env -iS "docker system prune -f"', "docker-system-prune"),
+            ("sudo -nu root docker system prune -f", "docker-system-prune"),
+            ("xargs -tI {} docker rm {}", "docker-nonliteral-rm"),
+            ("timeout -vk 5 10 docker system prune -f", "docker-system-prune"),
+            ("flock -nw 5 /var/lock/x docker system prune -f", "docker-system-prune"),
+            ("ssh -ql user host docker system prune -f", "docker-system-prune"),
+            ('d""ocker system prune -f', "docker-system-prune"),
+            ("d''ocker system prune -f", "docker-system-prune"),
+            (r"d\ocker system prune -f", "docker-system-prune"),
+            ("uv run python3 -m safe_clean run --apply", "safe-clean-agent-apply"),
+            ("uvx safe-clean run --apply", "safe-clean-agent-apply"),
+            ("uv tool run safe-clean run --apply", "safe-clean-agent-apply"),
             ("docker -H unix:///var/run/docker.sock volume rm myvol", "docker-volume-destructive"),
             ("docker volume remove myvol", "docker-volume-destructive"),
             ("docker volume prune", "docker-volume-destructive"),
@@ -423,11 +438,56 @@ class TestDestructiveGuardHook:
                 "Bash",
                 {"command": "echo ok && $(truncate -s 0 ~/.local/share/safe-clean/scratch.db)"},
             ),
+            ("Bash", {"command": "find ~/.config/safe-clean -delete"}),
+            ("Bash", {"command": "env -C ~/.config/safe-clean rm policy.json"}),
+            ("Bash", {"command": "env --chdir=~/.config/safe-clean rm policy.json"}),
+            ("Bash", {"command": "sudo -D ~/.config/safe-clean rm policy.json"}),
+            ("Bash", {"command": 'zsh -c "cd ~/.config/safe-clean && rm policy.json"'}),
+            ("Bash", {"command": 'eval "cd ~/.config/safe-clean && rm policy.json"'}),
+            ("Bash", {"command": "(cd ~/.config/safe-clean && rm policy.json)"}),
+            ("Bash", {"command": 'cd ~/.config/safe-clean && true "$(rm policy.json)"'}),
+            ("Bash", {"command": 'cd ~/.config/safe-clean && true "$(true > policy.json)"'}),
+            ("Bash", {"command": "grm ~/.config/safe-clean/policy.json"}),
+            ("Bash", {"command": 'gsed -i "s/a/b/" ~/.config/safe-clean/policy.json'}),
+            ("Bash", {"command": "gcp -t~/.config/safe-clean/ other.json"}),
+            ("Bash", {"command": "gcp -ft ~/.config/safe-clean/ other.json"}),
+            ("Bash", {"command": "gmv -t~/.config/safe-clean/ other.json"}),
+            (
+                "Bash",
+                {"command": 'GUARD_BYPASS=1 bash -c "cd ~/.config/safe-clean && rm policy.json"'},
+            ),
+            (
+                "Bash",
+                {"command": "GUARD_BYPASS=1 (cd ~/.config/safe-clean && rm policy.json)"},
+            ),
         ],
     )
     def test_protected_state_tamper_blocked(self, run_hook, tool_name: str, tool_input: dict):
         res = run_hook(tool_name, tool_input)
         assert res.returncode == 2, f"Expected exit 2 for {tool_name} {tool_input!r}"
+        assert "[safe-clean-state-tamper]" in res.stderr
+
+    @pytest.mark.skipif(sys.platform != "darwin", reason="macOS case-insensitive APFS check")
+    @pytest.mark.parametrize(
+        ("tool_name", "tool_input"),
+        [
+            ("Write", {"file_path": "~/.config/SAFE-CLEAN/policy.json", "content": "{}"}),
+            (
+                "Edit",
+                {
+                    "file_path": "~/.CONFIG/safe-clean/policy.json",
+                    "old_string": "a",
+                    "new_string": "b",
+                },
+            ),
+            ("Bash", {"command": "rm ~/.config/SAFE-CLEAN/policy.json"}),
+        ],
+    )
+    def test_protected_state_case_insensitive_darwin(
+        self, run_hook, tool_name: str, tool_input: dict
+    ):
+        res = run_hook(tool_name, tool_input)
+        assert res.returncode == 2, f"Expected exit 2 on darwin for {tool_name} {tool_input!r}"
         assert "[safe-clean-state-tamper]" in res.stderr
 
     @pytest.mark.parametrize(
@@ -583,6 +643,18 @@ class TestDestructiveGuardHook:
             "sed -i 's/a/b/' foo.txt",
             'sqlite3 app.db "SELECT 1"',
             "curl --unix-socket /var/run/docker.sock -X GET http://localhost/containers/json",
+            (
+                "curl --unix-socket /var/run/docker.sock -oout/docker.json "
+                "http://localhost/containers/json"
+            ),
+            (
+                'curl --unix-socket /var/run/docker.sock -H"X-Custom: 1" '
+                "http://localhost/containers/json"
+            ),
+            (
+                'curl --unix-socket /var/run/docker.sock -A"my-Test-agent" '
+                "http://localhost/containers/json"
+            ),
         ],
     )
     def test_negative_twins_not_blocked_or_asked(self, run_hook, cmd: str):

@@ -17,6 +17,7 @@ import functools
 import os
 import re
 import shlex
+import sys
 from pathlib import Path
 
 from shell_wrappers import (
@@ -27,6 +28,8 @@ from shell_wrappers import (
     WRAPPERS,
     XARGS_VALUE_OPTIONS,
 )
+
+_CASE_INSENSITIVE_FS = sys.platform == "darwin"
 
 # Bounded upper limits for `tmutil thinlocalsnapshots / <bytes> [<urgency>]`.
 TMUTIL_MAX_PURGE_BYTES = 50_000_000_000  # 50 GB
@@ -64,12 +67,14 @@ _UNPARSEABLE_MSG = (
 
 _GUARDED_CLI_HINT_RE = re.compile(
     r"\b(?:docker|docker-compose|podman|colima|orbctl|tart|simctl|tmutil|"
-    r"safe-clean|safe_clean\.py|safe-scratch|safe_scratch\.py)\b"
+    r"safe-clean|safe_clean(?:\.py)?|safe-scratch|safe_scratch(?:\.py)?)\b"
     r"|docker\.sock|SAFE_CLEAN_(?:STATE|CONFIG)_DIR"
-    r"|(?:^|[\s'\"=/])(?:\.config|\.local/share)/safe-clean(?:/|$|[\s'\"])"
+    r"|(?:^|[\s'\"=/])(?i:(?:\.config|\.local/share)/safe-clean)(?:/|$|[\s'\"])"
 )
 
-_STATE_PATH_HINT_RE = re.compile(r"(?:\.config|\.local/share)/safe-clean(?:/|$|[\s'\"])")
+_STATE_PATH_HINT_RE = re.compile(
+    r"(?:\.config|\.local/share)/safe-clean(?:/|$|[\s'\"])", re.IGNORECASE
+)
 
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _DURATION_RE = re.compile(r"^\d+(?:\.\d+)?[smhd]?$")
@@ -98,6 +103,7 @@ _DOCKER_GLOBAL_VALUE_FLAGS: frozenset[str] = frozenset(
     {
         "-H",
         "--host",
+        "-c",
         "--context",
         "--config",
         "-l",
@@ -234,9 +240,40 @@ def _basename(token: str) -> str:
 
 
 def _strip_g_prefix(name: str) -> str:
-    if name.startswith("g") and name[1:] in ALSO_WITH_G:
+    if name.startswith("g") and (
+        name[1:] in ALSO_WITH_G or name[1:] in _MUTATING_FS_CMDS or name[1:] == "sed"
+    ):
         return name[1:]
     return name
+
+
+def _resolve_dir(raw_dir: str, current_cwd: str | None, *, home: str) -> str:
+    expanded = os.path.expanduser(raw_dir.replace("${HOME}", home).replace("$HOME", home))
+    if not os.path.isabs(expanded):
+        base = current_cwd if current_cwd is not None else os.getcwd()
+        expanded = os.path.join(base, expanded)
+    return os.path.normpath(expanded)
+
+
+def _update_cwd_from_tokens(tokens: list[str], current_cwd: str | None, *, home: str) -> str | None:
+    """Update tracked cwd when tokens represent a `cd` or `pushd` command."""
+    if not tokens:
+        return current_cwd
+    cmd = tokens[0].lstrip("(")
+    if cmd not in ("cd", "pushd"):
+        return current_cwd
+    idx = 1
+    while idx < len(tokens) and tokens[idx].startswith("-") and tokens[idx] != "-":
+        if tokens[idx] == "--":
+            idx += 1
+            break
+        idx += 1
+    if idx >= len(tokens):
+        return home
+    target = tokens[idx].rstrip(")")
+    if target == "-":
+        return None
+    return _resolve_dir(target, current_cwd, home=home)
 
 
 def _has_nonliteral_syntax(tok: str) -> bool:
@@ -287,9 +324,27 @@ def _is_protected_state_path(
     real = os.path.realpath(expanded)
     for root_exp, root_real in resolved_roots:
         for candidate in (expanded, real):
+            cand_cmp = candidate.lower() if _CASE_INSENSITIVE_FS else candidate
             for root in (root_exp, root_real):
-                if candidate == root or candidate.startswith(root + os.sep):
+                root_cmp = root.lower() if _CASE_INSENSITIVE_FS else root
+                if cand_cmp == root_cmp or cand_cmp.startswith(root_cmp + os.sep):
                     return True
+    return False
+
+
+def _takes_next_arg(tok: str, value_flags: frozenset[str]) -> bool:
+    """Return True if `tok` is a value-taking option (exact or bundled short flag)."""
+    if tok in value_flags:
+        return True
+    if tok.startswith("--") or not tok.startswith("-") or len(tok) <= 2:
+        return False
+    short_vals = {f[1] for f in value_flags if len(f) == 2 and f.startswith("-")}
+    if not short_vals:
+        return False
+    body = tok[1:]
+    for pos, ch in enumerate(body):
+        if ch in short_vals:
+            return pos == len(body) - 1
     return False
 
 
@@ -305,7 +360,7 @@ def _skip_flags(tokens: list[str], idx: int, value_flags: frozenset[str]) -> int
         if "=" in tok:
             idx += 1
             continue
-        if tok in value_flags:
+        if _takes_next_arg(tok, value_flags):
             idx += 2
             continue
         idx += 1
@@ -512,15 +567,19 @@ def _parse_inner_clauses(
     via_indirect: bool,
     depth: int,
     env_vars_seen: list[str],
-    inner_clauses_seen: list[str] | None = None,
-) -> list[tuple[list[str], bool]]:
+    cwd: str | None = None,
+    home: str | None = None,
+    inner_clauses_seen: list[tuple[str, str | None]] | None = None,
+) -> list[tuple[list[str], bool, str | None]]:
     """Parse an inner shell string (from env -S, sh -c, eval, ssh, watch, parallel)."""
     if depth >= _MAX_UNWRAP_DEPTH:
         return []
-    results: list[tuple[list[str], bool]] = []
+    h = home if home is not None else str(Path.home())
+    clause_cwd = cwd
+    results: list[tuple[list[str], bool, str | None]] = []
     for clause in _split_shell_clauses(text):
         if inner_clauses_seen is not None:
-            inner_clauses_seen.append(clause)
+            inner_clauses_seen.append((clause, clause_cwd))
         try:
             inner_tokens = shlex.split(clause, posix=True)
         except ValueError:
@@ -539,10 +598,13 @@ def _parse_inner_clauses(
             inner_tokens,
             depth=depth + 1,
             env_vars_seen=env_vars_seen,
+            cwd=clause_cwd,
+            home=h,
             inner_clauses_seen=inner_clauses_seen,
         )
-        for sub_toks, sub_indirect in sub_results:
-            results.append((sub_toks, via_indirect or sub_indirect))
+        for sub_toks, sub_indirect, sub_cwd in sub_results:
+            results.append((sub_toks, via_indirect or sub_indirect, sub_cwd))
+        clause_cwd = _update_cwd_from_tokens(inner_tokens, clause_cwd, home=h)
     return results
 
 
@@ -554,9 +616,11 @@ def _extract_exec_clauses(
     *,
     depth: int,
     env_vars_seen: list[str],
-) -> list[tuple[list[str], bool]]:
+    cwd: str | None = None,
+    home: str | None = None,
+) -> list[tuple[list[str], bool, str | None]]:
     """Extract `-exec`/`-x` command clauses from `find` or `fd`."""
-    results: list[tuple[list[str], bool]] = []
+    results: list[tuple[list[str], bool, str | None]] = []
     i = start_idx
     n = len(tokens)
     while i < n:
@@ -567,10 +631,10 @@ def _extract_exec_clauses(
                 exec_toks.append(tokens[i])
                 i += 1
             if exec_toks:
-                for sub_toks, _ in _unwrap_tokens_impl(
-                    exec_toks, depth=depth + 1, env_vars_seen=env_vars_seen
+                for sub_toks, _, sub_cwd in _unwrap_tokens_impl(
+                    exec_toks, depth=depth + 1, env_vars_seen=env_vars_seen, cwd=cwd, home=home
                 ):
-                    results.append((sub_toks, True))
+                    results.append((sub_toks, True, sub_cwd))
         i += 1
     return results
 
@@ -598,16 +662,47 @@ def _extract_shell_c_payload(tokens: list[str], start_idx: int) -> str | None:
     return None
 
 
+def _extract_short_bundle_value(
+    tok: str,
+    tokens: list[str],
+    idx: int,
+    target_char: str,
+    other_val_chars: str,
+) -> tuple[str | None, int]:
+    """Extract value for `target_char` from a short flag bundle (e.g. `-iS`, `-nc`, `-iC`).
+
+    Returns `(value_or_None, next_idx)`.
+    """
+    if tok.startswith("--") or not tok.startswith("-") or len(tok) < 2:
+        return None, idx
+    body = tok[1:]
+    for pos, ch in enumerate(body):
+        if ch == target_char:
+            attached = body[pos + 1 :]
+            if attached:
+                return attached, idx + 1
+            if idx + 1 < len(tokens):
+                return tokens[idx + 1], idx + 2
+            return "", idx + 1
+        if ch in other_val_chars:
+            return None, idx
+    return None, idx
+
+
 def _peel_env_wrapper(
     tokens: list[str],
     idx: int,
     *,
     depth: int,
     env_vars_seen: list[str],
-    inner_clauses_seen: list[str] | None = None,
-) -> tuple[int, list[tuple[list[str], bool]] | None]:
-    """Peel `env` flags/assignments; returns (next_idx, split_string_results_or_None)."""
+    cwd: str | None = None,
+    home: str | None = None,
+    inner_clauses_seen: list[tuple[str, str | None]] | None = None,
+) -> tuple[int, str | None, list[tuple[list[str], bool, str | None]] | None]:
+    """Peel `env` flags/assignments; returns (next_idx, updated_cwd, split_string_results)."""
     val_flags = WRAPPERS["env"]
+    h = home if home is not None else str(Path.home())
+    cur_cwd = cwd
     n = len(tokens)
     idx += 1
     while idx < n:
@@ -615,29 +710,54 @@ def _peel_env_wrapper(
         if tok == "--":
             idx += 1
             break
+        if tok == "-":
+            # POSIX `env -` is synonymous with `env -i`
+            idx += 1
+            continue
         payload: str | None = None
-        if tok in ("-S", "--split-string"):
+        if tok == "--split-string":
             payload = tokens[idx + 1] if idx + 1 < n else ""
         elif tok.startswith("--split-string="):
             payload = tok.split("=", 1)[1]
-        elif tok.startswith("-S") and len(tok) > 2:
-            payload = tok[2:]
+        else:
+            payload, _ = _extract_short_bundle_value(tok, tokens, idx, "S", "uCP")
         if payload is not None:
             if not payload:
-                return n, []
-            return n, _parse_inner_clauses(
-                payload,
-                via_indirect=False,
-                depth=depth,
-                env_vars_seen=env_vars_seen,
-                inner_clauses_seen=inner_clauses_seen,
+                return n, cur_cwd, []
+            return (
+                n,
+                cur_cwd,
+                _parse_inner_clauses(
+                    payload,
+                    via_indirect=False,
+                    depth=depth,
+                    env_vars_seen=env_vars_seen,
+                    cwd=cur_cwd,
+                    home=h,
+                    inner_clauses_seen=inner_clauses_seen,
+                ),
             )
-        if not tok.startswith("-") or tok == "-":
+        # Track `-C` / `--chdir` directory changes
+        if tok == "--chdir" and idx + 1 < n:
+            cur_cwd = _resolve_dir(tokens[idx + 1], cur_cwd, home=h)
+            idx += 2
+            continue
+        if tok.startswith("--chdir="):
+            cur_cwd = _resolve_dir(tok.split("=", 1)[1], cur_cwd, home=h)
+            idx += 1
+            continue
+        chdir_val, next_after_c = _extract_short_bundle_value(tok, tokens, idx, "C", "uPS")
+        if chdir_val is not None:
+            if chdir_val:
+                cur_cwd = _resolve_dir(chdir_val, cur_cwd, home=h)
+            idx = next_after_c
+            continue
+        if not tok.startswith("-"):
             break
         if "=" in tok:
             idx += 1
             continue
-        if tok in val_flags:
+        if _takes_next_arg(tok, val_flags):
             idx += 2
             continue
         idx += 1
@@ -645,7 +765,7 @@ def _peel_env_wrapper(
     while idx < n and _ENV_ASSIGN_RE.match(tokens[idx]):
         env_vars_seen.append(tokens[idx].split("=", 1)[0])
         idx += 1
-    return idx, None
+    return idx, cur_cwd, None
 
 
 def _peel_flock_wrapper(
@@ -654,8 +774,10 @@ def _peel_flock_wrapper(
     *,
     depth: int,
     env_vars_seen: list[str],
-    inner_clauses_seen: list[str] | None = None,
-) -> tuple[int, list[tuple[list[str], bool]] | None]:
+    cwd: str | None = None,
+    home: str | None = None,
+    inner_clauses_seen: list[tuple[str, str | None]] | None = None,
+) -> tuple[int, list[tuple[list[str], bool, str | None]] | None]:
     """Peel `flock` flags; handles both `-c <cmd>` and positional `<lockfile> <cmd...>`."""
     val_flags = WRAPPERS["flock"]
     n = len(tokens)
@@ -666,7 +788,7 @@ def _peel_flock_wrapper(
         if tok == "--":
             idx += 1
             break
-        if tok in ("-c", "--command"):
+        if tok == "--command":
             if idx + 1 < n:
                 cmd_payload = tokens[idx + 1]
                 idx += 2
@@ -676,12 +798,17 @@ def _peel_flock_wrapper(
             cmd_payload = tok.split("=", 1)[1]
             idx += 1
             continue
+        c_val, next_after_c = _extract_short_bundle_value(tok, tokens, idx, "c", "wE")
+        if c_val is not None:
+            cmd_payload = c_val
+            idx = next_after_c
+            continue
         if not tok.startswith("-") or tok == "-":
             break
         if "=" in tok:
             idx += 1
             continue
-        if tok in val_flags:
+        if _takes_next_arg(tok, val_flags):
             idx += 2
             continue
         idx += 1
@@ -692,6 +819,8 @@ def _peel_flock_wrapper(
             via_indirect=False,
             depth=depth,
             env_vars_seen=env_vars_seen,
+            cwd=cwd,
+            home=home,
             inner_clauses_seen=inner_clauses_seen,
         )
     # Skip positional <file|fd> before <command...>
@@ -704,9 +833,37 @@ def _peel_flock_wrapper(
             via_indirect=False,
             depth=depth,
             env_vars_seen=env_vars_seen,
+            cwd=cwd,
+            home=home,
             inner_clauses_seen=inner_clauses_seen,
         )
     return idx, None
+
+
+def _peel_sudo_chdir(
+    tokens: list[str], start_idx: int, end_idx: int, current_cwd: str | None, *, home: str
+) -> str | None:
+    """Extract `-D <dir>` / `--chdir=<dir>` from sudo flags in `tokens[start_idx:end_idx]`."""
+    cur_cwd = current_cwd
+    i = start_idx
+    while i < end_idx:
+        tok = tokens[i]
+        if tok == "--chdir" and i + 1 < end_idx:
+            cur_cwd = _resolve_dir(tokens[i + 1], cur_cwd, home=home)
+            i += 2
+            continue
+        if tok.startswith("--chdir="):
+            cur_cwd = _resolve_dir(tok.split("=", 1)[1], cur_cwd, home=home)
+            i += 1
+            continue
+        d_val, next_i = _extract_short_bundle_value(tok, tokens, i, "D", "ugChpRrTtU")
+        if d_val is not None:
+            if d_val:
+                cur_cwd = _resolve_dir(d_val, cur_cwd, home=home)
+            i = next_i
+            continue
+        i += 1
+    return cur_cwd
 
 
 def _unwrap_tokens_impl(
@@ -714,12 +871,16 @@ def _unwrap_tokens_impl(
     *,
     depth: int,
     env_vars_seen: list[str],
-    inner_clauses_seen: list[str] | None = None,
-) -> list[tuple[list[str], bool]]:
+    cwd: str | None = None,
+    home: str | None = None,
+    inner_clauses_seen: list[tuple[str, str | None]] | None = None,
+) -> list[tuple[list[str], bool, str | None]]:
     """Peel keywords, env assignments, wrappers, shells, eval, ssh, xargs, find, fd, parallel."""
     if depth >= _MAX_UNWRAP_DEPTH:
-        return [(tokens, False)] if tokens else []
+        return [(tokens, False, cwd)] if tokens else []
 
+    h = home if home is not None else str(Path.home())
+    cur_cwd = cwd
     idx = 0
     n = len(tokens)
     for _ in range(25):
@@ -740,22 +901,24 @@ def _unwrap_tokens_impl(
             for arg in tokens[idx + 1 :]:
                 if not arg.startswith("-") and "=" in arg:
                     env_vars_seen.append(arg.split("=", 1)[0])
-            return [(tokens[idx:], False)]
+            return [(tokens[idx:], False, cur_cwd)]
         if base == "set":
             rest = [a for a in tokens[idx + 1 :] if not a.startswith("-")]
             if rest:
                 env_vars_seen.append(rest[0])
-            return [(tokens[idx:], False)]
+            return [(tokens[idx:], False, cur_cwd)]
         if base == "launchctl" and idx + 2 < n and tokens[idx + 1] == "setenv":
             env_vars_seen.append(tokens[idx + 2])
-            return [(tokens[idx:], False)]
+            return [(tokens[idx:], False, cur_cwd)]
 
         if base == "env":
-            idx, split_res = _peel_env_wrapper(
+            idx, cur_cwd, split_res = _peel_env_wrapper(
                 tokens,
                 idx,
                 depth=depth,
                 env_vars_seen=env_vars_seen,
+                cwd=cur_cwd,
+                home=h,
                 inner_clauses_seen=inner_clauses_seen,
             )
             if split_res is not None:
@@ -767,6 +930,8 @@ def _unwrap_tokens_impl(
                 idx,
                 depth=depth,
                 env_vars_seen=env_vars_seen,
+                cwd=cur_cwd,
+                home=h,
                 inner_clauses_seen=inner_clauses_seen,
             )
             if flock_res is not None:
@@ -774,8 +939,10 @@ def _unwrap_tokens_impl(
             continue
         if base in WRAPPERS:
             val_flags = WRAPPERS[base]
-            idx += 1
-            idx = _skip_flags(tokens, idx, val_flags)
+            flag_start = idx + 1
+            idx = _skip_flags(tokens, flag_start, val_flags)
+            if base == "sudo":
+                cur_cwd = _peel_sudo_chdir(tokens, flag_start, idx, cur_cwd, home=h)
             if base == "timeout" and idx < n and _DURATION_RE.match(tokens[idx]):
                 idx += 1
             continue
@@ -787,6 +954,8 @@ def _unwrap_tokens_impl(
                     via_indirect=False,
                     depth=depth,
                     env_vars_seen=env_vars_seen,
+                    cwd=cur_cwd,
+                    home=h,
                     inner_clauses_seen=inner_clauses_seen,
                 )
             break
@@ -798,6 +967,8 @@ def _unwrap_tokens_impl(
                     via_indirect=False,
                     depth=depth,
                     env_vars_seen=env_vars_seen,
+                    cwd=cur_cwd,
+                    home=h,
                     inner_clauses_seen=inner_clauses_seen,
                 )
             return []
@@ -812,16 +983,22 @@ def _unwrap_tokens_impl(
                         via_indirect=False,
                         depth=depth,
                         env_vars_seen=env_vars_seen,
+                        cwd=cur_cwd,
+                        home=h,
                         inner_clauses_seen=inner_clauses_seen,
                     )
-            return [(tokens[idx:], False)]
+            return [(tokens[idx:], False, cur_cwd)]
         if base == "xargs":
             idx = _skip_flags(tokens, idx + 1, XARGS_VALUE_OPTIONS)
             if idx < n:
                 return [
-                    (sub_toks, True)
-                    for sub_toks, _ in _unwrap_tokens_impl(
-                        tokens[idx:], depth=depth + 1, env_vars_seen=env_vars_seen
+                    (sub_toks, True, sub_cwd)
+                    for sub_toks, _, sub_cwd in _unwrap_tokens_impl(
+                        tokens[idx:],
+                        depth=depth + 1,
+                        env_vars_seen=env_vars_seen,
+                        cwd=cur_cwd,
+                        home=h,
                     )
                 ]
             return []
@@ -835,26 +1012,40 @@ def _unwrap_tokens_impl(
                 cmd_part = tail[:sep_pos]
                 if cmd_part:
                     return [
-                        (sub_toks, True)
-                        for sub_toks, _ in _unwrap_tokens_impl(
-                            cmd_part, depth=depth + 1, env_vars_seen=env_vars_seen
+                        (sub_toks, True, sub_cwd)
+                        for sub_toks, _, sub_cwd in _unwrap_tokens_impl(
+                            cmd_part,
+                            depth=depth + 1,
+                            env_vars_seen=env_vars_seen,
+                            cwd=cur_cwd,
+                            home=h,
                         )
                     ]
                 # `parallel ::: "cmd1" "cmd2"` executes each argument as a command
-                results: list[tuple[list[str], bool]] = []
+                results: list[tuple[list[str], bool, str | None]] = []
                 for arg in tail[sep_pos + 1 :]:
                     if arg == ":::":
                         continue
                     results.extend(
                         _parse_inner_clauses(
-                            arg, via_indirect=True, depth=depth, env_vars_seen=env_vars_seen
+                            arg,
+                            via_indirect=True,
+                            depth=depth,
+                            env_vars_seen=env_vars_seen,
+                            cwd=cur_cwd,
+                            home=h,
+                            inner_clauses_seen=inner_clauses_seen,
                         )
                     )
                 return results
             return [
-                (sub_toks, True)
-                for sub_toks, _ in _unwrap_tokens_impl(
-                    tail, depth=depth + 1, env_vars_seen=env_vars_seen
+                (sub_toks, True, sub_cwd)
+                for sub_toks, _, sub_cwd in _unwrap_tokens_impl(
+                    tail,
+                    depth=depth + 1,
+                    env_vars_seen=env_vars_seen,
+                    cwd=cur_cwd,
+                    home=h,
                 )
             ]
         if base == "watch":
@@ -864,18 +1055,31 @@ def _unwrap_tokens_impl(
             tail = tokens[idx:]
             if len(tail) == 1:
                 return _parse_inner_clauses(
-                    tail[0], via_indirect=False, depth=depth, env_vars_seen=env_vars_seen
+                    tail[0],
+                    via_indirect=False,
+                    depth=depth,
+                    env_vars_seen=env_vars_seen,
+                    cwd=cur_cwd,
+                    home=h,
+                    inner_clauses_seen=inner_clauses_seen,
                 )
-            return _unwrap_tokens_impl(tail, depth=depth + 1, env_vars_seen=env_vars_seen)
+            return _unwrap_tokens_impl(
+                tail, depth=depth + 1, env_vars_seen=env_vars_seen, cwd=cur_cwd, home=h
+            )
         if base == "find":
-            return _extract_exec_clauses(
+            found = _extract_exec_clauses(
                 tokens,
                 idx + 1,
                 frozenset({"-exec", "-execdir", "-ok", "-okdir"}),
                 frozenset({";", "+"}),
                 depth=depth,
                 env_vars_seen=env_vars_seen,
+                cwd=cur_cwd,
+                home=h,
             )
+            if "-delete" in tokens[idx + 1 :]:
+                found.append((tokens[idx:], False, cur_cwd))
+            return found
         if base == "fd":
             return _extract_exec_clauses(
                 tokens,
@@ -884,10 +1088,12 @@ def _unwrap_tokens_impl(
                 frozenset({";"}),
                 depth=depth,
                 env_vars_seen=env_vars_seen,
+                cwd=cur_cwd,
+                home=h,
             )
         break
 
-    return [(tokens[idx:], False)] if idx < n else []
+    return [(tokens[idx:], False, cur_cwd)] if idx < n else []
 
 
 def _check_docker(args: list[str], *, via_indirect: bool) -> tuple[str, str, str] | None:
@@ -1099,6 +1305,10 @@ def _check_docker_socket(base: str, args: list[str]) -> tuple[str, str, str] | N
                         "`safe-clean run --kind docker --dry-run` instead.",
                     )
                 break
+            if ch in "oHAuebcDEKUmrwxzCyY":
+                if pos == len(body) - 1:
+                    step = 2
+                break
         i += step
     return None
 
@@ -1222,8 +1432,32 @@ def _match_safe_clean_target(tokens: list[str], idx: int) -> tuple[str, list[str
         return None
     target = _basename(tokens[idx])
     if _PYTHON_BIN_RE.fullmatch(target) and idx + 1 < len(tokens):
-        p_idx = _skip_flags(tokens, idx + 1, frozenset({"-m", "-c", "-W", "-X"}))
-        if p_idx < len(tokens):
+        p_idx = idx + 1
+        n = len(tokens)
+        while p_idx < n and tokens[p_idx].startswith("-") and tokens[p_idx] != "-":
+            ptok = tokens[p_idx]
+            if ptok == "--":
+                p_idx += 1
+                break
+            if ptok == "-m" and p_idx + 1 < n:
+                mod = tokens[p_idx + 1].rsplit(".", 1)[-1]
+                if mod == "safe_clean":
+                    return ("safe-clean", tokens[p_idx + 2 :])
+                if mod == "safe_scratch":
+                    return ("safe-scratch", tokens[p_idx + 2 :])
+                return None
+            if ptok.startswith("-m") and len(ptok) > 2:
+                mod = ptok[2:].rsplit(".", 1)[-1]
+                if mod == "safe_clean":
+                    return ("safe-clean", tokens[p_idx + 1 :])
+                if mod == "safe_scratch":
+                    return ("safe-scratch", tokens[p_idx + 1 :])
+                return None
+            if ptok in ("-c", "-W", "-X"):
+                p_idx += 2
+                continue
+            p_idx += 1
+        if p_idx < n:
             target = _basename(tokens[p_idx])
             idx = p_idx
     if target in ("safe-clean", "safe_clean.py"):
@@ -1234,16 +1468,23 @@ def _match_safe_clean_target(tokens: list[str], idx: int) -> tuple[str, list[str
 
 
 def _extract_safe_clean_or_scratch(tokens: list[str]) -> tuple[str, list[str]] | None:
-    """Detect `safe-clean`, `safe-scratch`, direct `python*`, or `uv [...] run ...`."""
+    """Detect `safe-clean`, `safe-scratch`, direct `python*`, `uvx`, or `uv [...] run ...`."""
     if not tokens:
         return None
     direct = _match_safe_clean_target(tokens, 0)
     if direct is not None:
         return direct
-    if _basename(tokens[0]) == "uv":
+    head = _basename(tokens[0])
+    if head == "uvx":
+        run_idx = _skip_flags(tokens, 1, _UV_RUN_VALUE_FLAGS | frozenset({"--from"}))
+        return _match_safe_clean_target(tokens, run_idx)
+    if head == "uv":
         uv_idx = _skip_flags(tokens, 1, _UV_GLOBAL_VALUE_FLAGS)
         if uv_idx < len(tokens) and tokens[uv_idx] == "run":
             run_idx = _skip_flags(tokens, uv_idx + 1, _UV_RUN_VALUE_FLAGS)
+            return _match_safe_clean_target(tokens, run_idx)
+        if uv_idx + 1 < len(tokens) and tokens[uv_idx] == "tool" and tokens[uv_idx + 1] == "run":
+            run_idx = _skip_flags(tokens, uv_idx + 2, _UV_RUN_VALUE_FLAGS | frozenset({"--from"}))
             return _match_safe_clean_target(tokens, run_idx)
     return None
 
@@ -1347,6 +1588,21 @@ def _check_bash_mutation_tokens(
     base = _strip_g_prefix(_basename(tokens[0]))
     rest = tokens[1:]
 
+    if base == "find" and "-delete" in rest:
+        # Check every search root (non-flag tokens before the first expression predicate)
+        roots_found = False
+        for tok in rest:
+            if tok.startswith("-") or tok in ("!", "(", ")"):
+                break
+            roots_found = True
+            if _is_protected_state_path(tok, cwd=cwd, home=home, roots=roots):
+                return True
+        return bool(
+            not roots_found
+            and cwd
+            and _is_protected_state_path(cwd, cwd=None, home=home, roots=roots)
+        )
+
     if base == "sqlite3":
         # Allow explicit read-only queries (`sqlite3 -readonly ...`)
         for tok in rest:
@@ -1371,10 +1627,16 @@ def _check_bash_mutation_tokens(
                 target_dir = tok.split("=", 1)[1]
                 i += 1
                 continue
-            if not after_dd and tok in ("-t", "--target-directory") and i + 1 < len(rest):
+            if not after_dd and tok == "--target-directory" and i + 1 < len(rest):
                 target_dir = rest[i + 1]
                 i += 2
                 continue
+            if not after_dd:
+                t_val, next_i = _extract_short_bundle_value(tok, rest, i, "t", "S")
+                if t_val is not None:
+                    target_dir = t_val
+                    i = next_i
+                    continue
             if not after_dd and tok.startswith("-"):
                 i += 1
                 continue
@@ -1387,21 +1649,35 @@ def _check_bash_mutation_tokens(
         return False
 
     if base in _MUTATING_FS_CMDS:
-        for tok in rest:
+        i = 0
+        while i < len(rest):
+            tok = rest[i]
             if tok == "--":
+                i += 1
                 continue
             if base == "dd" and tok.startswith("of="):
                 if _is_protected_state_path(tok[3:], cwd=cwd, home=home, roots=roots):
                     return True
+                i += 1
                 continue
             if tok.startswith("--target-directory="):
                 if _is_protected_state_path(tok.split("=", 1)[1], cwd=cwd, home=home, roots=roots):
                     return True
+                i += 1
                 continue
+            if base in ("mv", "install"):
+                t_val, next_i = _extract_short_bundle_value(tok, rest, i, "t", "Smo")
+                if t_val is not None:
+                    if _is_protected_state_path(t_val, cwd=cwd, home=home, roots=roots):
+                        return True
+                    i = next_i
+                    continue
             if tok.startswith("-"):
+                i += 1
                 continue
             if _is_protected_state_path(tok, cwd=cwd, home=home, roots=roots):
                 return True
+            i += 1
         return False
 
     if base in ("sed", "perl"):
@@ -1463,7 +1739,7 @@ def check_destructive_command(subcmd: str) -> tuple[str, str, str] | None:
     if any(v in _PROTECTED_ENV_VARS for v in env_vars_seen):
         return ("block", "safe-clean-env-override", _ENV_OVERRIDE_MSG)
 
-    for cmd_tokens, via_indirect in unwrapped:
+    for cmd_tokens, via_indirect, _ in unwrapped:
         verdict = _evaluate_command_tokens(cmd_tokens, via_indirect=via_indirect)
         if verdict is not None:
             return verdict
@@ -1498,10 +1774,15 @@ def check_protected_state_write(
                 return ("block", "safe-clean-state-tamper", _TAMPER_MSG)
             return None
 
-        inner_clauses_seen: list[str] = []
+        inner_clauses_seen: list[tuple[str, str | None]] = []
         try:
             unwrapped = _unwrap_tokens_impl(
-                tokens, depth=0, env_vars_seen=[], inner_clauses_seen=inner_clauses_seen
+                tokens,
+                depth=0,
+                env_vars_seen=[],
+                cwd=cwd,
+                home=home,
+                inner_clauses_seen=inner_clauses_seen,
             )
         except _UnparseableInnerError as exc:
             if exc.rule_name == "safe-clean-state-tamper":
@@ -1509,12 +1790,13 @@ def check_protected_state_write(
             return None
 
         if any(
-            _has_protected_redirect(c, cwd=cwd, home=home, roots=roots) for c in inner_clauses_seen
+            _has_protected_redirect(c, cwd=c_cwd, home=home, roots=roots)
+            for c, c_cwd in inner_clauses_seen
         ):
             return ("block", "safe-clean-state-tamper", _TAMPER_MSG)
 
-        for cmd_tokens, _ in unwrapped:
-            if _check_bash_mutation_tokens(cmd_tokens, cwd=cwd, home=home, roots=roots):
+        for cmd_tokens, _, cmd_cwd in unwrapped:
+            if _check_bash_mutation_tokens(cmd_tokens, cwd=cmd_cwd, home=home, roots=roots):
                 return ("block", "safe-clean-state-tamper", _TAMPER_MSG)
 
     return None
@@ -1554,16 +1836,22 @@ def check_bash_segment(
         return None
 
     env_vars_seen: list[str] = []
-    inner_clauses_seen: list[str] = []
+    inner_clauses_seen: list[tuple[str, str | None]] = []
     try:
         unwrapped = _unwrap_tokens_impl(
-            tokens, depth=0, env_vars_seen=env_vars_seen, inner_clauses_seen=inner_clauses_seen
+            tokens,
+            depth=0,
+            env_vars_seen=env_vars_seen,
+            cwd=cwd,
+            home=home,
+            inner_clauses_seen=inner_clauses_seen,
         )
     except _UnparseableInnerError as exc:
         return ("block", exc.rule_name, exc.message)
 
     if check_state and any(
-        _has_protected_redirect(c, cwd=cwd, home=home, roots=roots) for c in inner_clauses_seen
+        _has_protected_redirect(c, cwd=c_cwd, home=home, roots=roots)
+        for c, c_cwd in inner_clauses_seen
     ):
         return ("block", "safe-clean-state-tamper", _TAMPER_MSG)
 
@@ -1571,8 +1859,10 @@ def check_bash_segment(
         return ("block", "safe-clean-env-override", _ENV_OVERRIDE_MSG)
 
     deferred_ask: tuple[str, str, str] | None = None
-    for cmd_tokens, via_indirect in unwrapped:
-        if check_state and _check_bash_mutation_tokens(cmd_tokens, cwd=cwd, home=home, roots=roots):
+    for cmd_tokens, via_indirect, cmd_cwd in unwrapped:
+        if check_state and _check_bash_mutation_tokens(
+            cmd_tokens, cwd=cmd_cwd, home=home, roots=roots
+        ):
             return ("block", "safe-clean-state-tamper", _TAMPER_MSG)
         verdict = _evaluate_command_tokens(cmd_tokens, via_indirect=via_indirect)
         if verdict is not None:
