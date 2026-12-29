@@ -1024,10 +1024,12 @@ class TestAdversarialProtectionRegressions:
         t3_db = tmp_path / "statev2.sqlite"
         _create_t3_db(t3_db, [])
 
-        # Dirty untracked file inside submodule with ignore=all must STILL block.
+        # Dirty untracked file inside submodule with ignore=all must STILL block (even when old).
         (wt / "deps" / "sub" / "wip.txt").write_text("unsaved\n", encoding="utf-8")
+        _set_tree_mtime(wt, time.time() - 72 * 3600)
         cand_dirty = prove_worktree(wt, policy, open_paths=set(), t3_db_path=t3_db, cwd=tmp_path)
         assert not cand_dirty.eligible
+        assert "uncommitted" in (cand_dirty.skip_reason or "")
 
         # Commit inside submodule (not pushed to sub_origin), then record in superproject and push.
         _git(wt / "deps" / "sub", "add", "wip.txt")
@@ -1488,3 +1490,53 @@ class TestAdversarialProtectionRegressions:
         )
         assert r2.status == "skipped"
         assert "no longer ended" in (r2.skip_reason or "")
+
+        # TOCTOU 3: container started after dry-run + volume session resumed -> both skip!
+        docker_state["containers"] = [
+            {
+                "Id": "cid-start",
+                "Name": "/sess-start",
+                "State": {"Running": True},
+                "Config": {
+                    "Image": "alpine",
+                    "Labels": {"dev-guard.session": "sess-resumed"},
+                },
+                "Mounts": [],
+            }
+        ]
+        docker_state["volumes"] = [
+            {
+                "Name": "vol-sess-resumed",
+                "Labels": {"dev-guard.session": "sess-resumed"},
+            }
+        ]
+        state_file.write_text(json.dumps(docker_state), encoding="utf-8")
+        r3 = apply_docker_delete(
+            {
+                "kind": "docker",
+                "target": "container:sess-start",
+                "proof": "stopped",
+                "precondition": {"docker_type": "container", "object_id": "cid-start"},
+            },
+            policy,
+            run_id="run-0000000000000016",
+            state_dir=state_dir,
+            docker_bin=str(fake_docker),
+        )
+        assert r3.status == "skipped"
+        assert "started since dry-run" in (r3.skip_reason or "")
+
+        r4 = apply_docker_delete(
+            {
+                "kind": "docker",
+                "target": "volume:vol-sess-resumed",
+                "proof": "ended",
+                "precondition": {"docker_type": "volume", "object_id": "vol-sess-resumed"},
+            },
+            policy,
+            run_id="run-0000000000000017",
+            state_dir=state_dir,
+            docker_bin=str(fake_docker),
+        )
+        assert r4.status == "skipped"
+        assert "session active" in (r4.skip_reason or "")

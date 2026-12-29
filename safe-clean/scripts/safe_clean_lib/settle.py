@@ -598,6 +598,7 @@ def run_on_settle(
             )
 
             # 3. Worktree (if provided).
+            would_remove_wt_branch: str | None = None
             if worktree is not None:
                 if policy is None:
                     actions.append(
@@ -619,6 +620,10 @@ def run_on_settle(
                         cwd=cwd,
                         now_epoch=now_epoch,
                     )
+                    if not apply and wt_cand.eligible:
+                        wt_br = wt_cand.metadata.get("branch")
+                        if isinstance(wt_br, str) and wt_br:
+                            would_remove_wt_branch = wt_br
                     actions.append(
                         _apply_or_preview_candidate(
                             wt_cand,
@@ -663,7 +668,16 @@ def run_on_settle(
                         )
                     )
                 else:
-                    br_cand = prove_branch(resolved_repo, branch, policy, now_epoch=now_epoch)
+                    dry_checked_out: set[str] | None = None
+                    if not apply and would_remove_wt_branch == branch:
+                        dry_checked_out = set()
+                    br_cand = prove_branch(
+                        resolved_repo,
+                        branch,
+                        policy,
+                        now_epoch=now_epoch,
+                        checked_out=dry_checked_out,
+                    )
                     actions.append(
                         _apply_or_preview_candidate(
                             br_cand,

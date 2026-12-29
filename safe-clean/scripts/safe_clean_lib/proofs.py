@@ -320,8 +320,11 @@ def resolve_main_repo_for_worktree(worktree_path: Path) -> Path | None:
     return Path(os.path.realpath(entries[0]["path"]))
 
 
-def _check_submodules_clean_and_pushed(wt_real: Path) -> tuple[bool, str | None]:
-    """Verify initialized submodules have no uncommitted/untracked/unpushed work."""
+def _check_submodules_clean_and_pushed(
+    wt_real: Path,
+    disposable_globs: Sequence[str],
+) -> tuple[bool, str | None]:
+    """Verify initialized submodules have no uncommitted/untracked/ignored/unpushed work."""
     gitmodules = wt_real / ".gitmodules"
     if not gitmodules.exists() and not gitmodules.is_symlink():
         return True, None
@@ -349,14 +352,21 @@ def _check_submodules_clean_and_pushed(wt_real: Path) -> tuple[bool, str | None]
                 "status",
                 "--porcelain=v2",
                 "--untracked-files=all",
+                "--ignored=matching",
                 "--ignore-submodules=none",
                 "-z",
             ]
         )
         if sub_status.returncode != 0:
             return False, f"submodule {sub_rel} git status failed"
-        if sub_status.stdout:
-            return False, f"submodule {sub_rel} has uncommitted or untracked changes"
+        for rec in sub_status.stdout.split("\x00"):
+            if not rec:
+                continue
+            if rec.startswith("! "):
+                if not _matches_disposable_glob(rec[2:], disposable_globs):
+                    return False, f"submodule {sub_rel} has unrecognized ignored file: {rec[2:]}"
+            else:
+                return False, f"submodule {sub_rel} has uncommitted or untracked changes"
 
         head_proc = _run_cmd(["git", "-C", str(sub_path), "rev-parse", "--verify", "HEAD"])
         if head_proc.returncode != 0:
@@ -412,7 +422,7 @@ def _check_git_status_clean_and_allowlisted(
         else:
             return False, f"unexpected git status entry: {rec[:40]}"
 
-    return _check_submodules_clean_and_pushed(wt_real)
+    return _check_submodules_clean_and_pushed(wt_real, disposable_globs)
 
 
 def _load_t3_active_worktrees(
@@ -434,48 +444,48 @@ def _load_t3_active_worktrees(
         return {}, f"T3 state DB error (fail-closed): {exc}"
 
     conn.row_factory = sqlite3.Row
+    active_by_wt: dict[str, list[str]] = {}
     try:
         conn.execute("PRAGMA busy_timeout = 5000")
-        rows = conn.execute(
+        cursor = conn.execute(
             """
             SELECT thread_id, archived_at, deleted_at, payload_json
             FROM orchestration_v2_projection_threads
             """
-        ).fetchall()
+        )
+        for row in cursor:
+            tid = str(row["thread_id"])
+            raw_payload = row["payload_json"]
+            if not isinstance(raw_payload, str):
+                return {}, f"T3 thread {tid} has non-string payload_json (fail-closed)"
+            try:
+                payload = json.loads(raw_payload)
+            except json.JSONDecodeError as exc:
+                return {}, f"T3 thread {tid} has malformed payload_json (fail-closed): {exc}"
+            if not isinstance(payload, dict):
+                return {}, f"T3 thread {tid} payload_json is not a JSON object (fail-closed)"
+
+            wt_field = payload.get("worktreePath")
+            if not _is_nonempty_str(wt_field):
+                continue
+
+            archived = _is_nonempty_str(row["archived_at"])
+            deleted = _is_nonempty_str(row["deleted_at"])
+            settled = _is_nonempty_str(payload.get("settledAt"))
+            unsettled = _is_nonempty_str(payload.get("unsettledAt"))
+            session_obj = payload.get("session")
+            session_running = (
+                isinstance(session_obj, dict)
+                and str(session_obj.get("status", "")).lower() in _ACTIVE_T3_SESSION_STATUSES
+            )
+            if not archived and not deleted and (not settled or unsettled or session_running):
+                # Resolve realpath only for active/unsettled rows (avoids syscalls on history).
+                candidate_real = os.path.realpath(os.path.expanduser(str(wt_field)))
+                active_by_wt.setdefault(candidate_real, []).append(tid)
     except sqlite3.Error as exc:
         return {}, f"T3 state DB query error (fail-closed): {exc}"
     finally:
         conn.close()
-
-    active_by_wt: dict[str, list[str]] = {}
-    for row in rows:
-        tid = str(row["thread_id"])
-        raw_payload = row["payload_json"]
-        if not isinstance(raw_payload, str):
-            return {}, f"T3 thread {tid} has non-string payload_json (fail-closed)"
-        try:
-            payload = json.loads(raw_payload)
-        except json.JSONDecodeError as exc:
-            return {}, f"T3 thread {tid} has malformed payload_json (fail-closed): {exc}"
-        if not isinstance(payload, dict):
-            return {}, f"T3 thread {tid} payload_json is not a JSON object (fail-closed)"
-
-        wt_field = payload.get("worktreePath")
-        if not _is_nonempty_str(wt_field):
-            continue
-        candidate_real = os.path.realpath(os.path.expanduser(str(wt_field)))
-
-        archived = _is_nonempty_str(row["archived_at"])
-        deleted = _is_nonempty_str(row["deleted_at"])
-        settled = _is_nonempty_str(payload.get("settledAt"))
-        unsettled = _is_nonempty_str(payload.get("unsettledAt"))
-        session_obj = payload.get("session")
-        session_running = (
-            isinstance(session_obj, dict)
-            and str(session_obj.get("status", "")).lower() in _ACTIVE_T3_SESSION_STATUSES
-        )
-        if not archived and not deleted and (not settled or unsettled or session_running):
-            active_by_wt.setdefault(candidate_real, []).append(tid)
 
     return active_by_wt, None
 
@@ -898,25 +908,24 @@ def _resolve_base_ref(repo_real: Path, base_ref: str | None) -> str | None:
     )
     if sym.returncode == 0:
         ref = sym.stdout.strip()
-        if ref.startswith("refs/remotes/"):
-            candidate = ref[len("refs/remotes/") :]
-            if (
-                _run_cmd(
-                    [
-                        "git",
-                        "-C",
-                        str(repo_real),
-                        "rev-parse",
-                        "--verify",
-                        "--end-of-options",
-                        candidate,
-                    ]
-                ).returncode
-                == 0
-            ):
-                return candidate
+        if (
+            ref.startswith("refs/remotes/")
+            and _run_cmd(
+                [
+                    "git",
+                    "-C",
+                    str(repo_real),
+                    "rev-parse",
+                    "--verify",
+                    "--end-of-options",
+                    ref,
+                ]
+            ).returncode
+            == 0
+        ):
+            return ref
 
-    for candidate in ("origin/main", "origin/master"):
+    for candidate in ("refs/remotes/origin/main", "refs/remotes/origin/master"):
         if (
             _run_cmd(
                 [
@@ -1900,7 +1909,10 @@ def apply_scratch_cache_delete(
         orphan_name = str(pre["orphan_name"])
         try:
             preview = sweep_orphaned_deleting(
-                scratch_root, dry_run=True, open_paths_fn=open_paths_fn
+                scratch_root,
+                dry_run=True,
+                open_paths_fn=open_paths_fn,
+                target_names={orphan_name},
             )
         except (SafetyError, RegistryError, OSError) as exc:
             return ApplyResult("cache", target, "skipped", proof=proof, skip_reason=str(exc))
@@ -1924,7 +1936,10 @@ def apply_scratch_cache_delete(
         )
         try:
             swept = sweep_orphaned_deleting(
-                scratch_root, dry_run=False, open_paths_fn=open_paths_fn
+                scratch_root,
+                dry_run=False,
+                open_paths_fn=open_paths_fn,
+                target_names={orphan_name},
             )
             matched = [r for r in swept if str(r["name"]) == orphan_name]
             if matched and matched[0]["status"] == "removed":
@@ -2776,7 +2791,15 @@ def apply_docker_delete(
     bytes_est = int(plan_item.get("bytes_estimate", 0))
 
     if docker_type == "build_cache":
-        until_hours = int(pre.get("until_hours", policy.docker_until_hours))
+        raw_until = pre.get("until_hours", policy.docker_until_hours)
+        if isinstance(raw_until, bool) or not isinstance(raw_until, int) or raw_until <= 0:
+            return ApplyResult(
+                "docker",
+                target,
+                "skipped",
+                skip_reason=f"invalid build_cache until_hours: {raw_until!r}",
+            )
+        until_hours = max(raw_until, policy.docker_until_hours)
         append_audit_record(
             state_dir,
             run_id=run_id,
@@ -2824,9 +2847,12 @@ def apply_docker_delete(
     if not object_id or object_id.startswith("-"):
         return ApplyResult("docker", target, "skipped", skip_reason="invalid Docker object_id")
 
-    # Re-verify container references and object state right before deleting.
+    # Re-verify container references (for images/volumes) and object state right before deleting.
     try:
-        _, ref_images, ref_volumes = _collect_docker_container_refs(docker_bin)
+        if docker_type in ("image", "volume"):
+            _, ref_images, ref_volumes = _collect_docker_container_refs(docker_bin)
+        else:
+            ref_images, ref_volumes = set(), set()
         inspected = _docker_inspect(docker_bin, docker_type, [object_id])
     except ProofError as exc:
         return ApplyResult(

@@ -600,6 +600,7 @@ def sweep_orphaned_deleting(
     *,
     dry_run: bool = False,
     open_paths_fn: OpenPathsFn | None = None,
+    target_names: set[str] | None = None,
 ) -> list[dict[str, object]]:
     """Recover `.deleting/<staged>` directories left behind by interrupted runs."""
     if not root.exists() and not root.is_symlink():
@@ -624,6 +625,8 @@ def sweep_orphaned_deleting(
             raise CrossDeviceError(f"{DELETING_DIR_NAME} is on a different filesystem")
 
         names = sorted(os.listdir(deleting_fd))
+        if target_names is not None:
+            names = [n for n in names if n in target_names]
         if not names:
             return []
 
