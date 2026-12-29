@@ -8,12 +8,12 @@ that do not invoke kill.
 from __future__ import annotations
 
 # Homebrew installs the GNU versions of these with a "g" in front.
-_ALSO_WITH_G: frozenset[str] = frozenset(
+ALSO_WITH_G: frozenset[str] = frozenset(
     {"kill", "pkill", "env", "find", "nice", "nohup", "stdbuf", "time", "timeout", "xargs"}
 )
 
 # Programs that run the command after them, with their options that take an argument.
-_WRAPPERS: dict[str, frozenset[str]] = {
+WRAPPERS: dict[str, frozenset[str]] = {
     "arch": frozenset({"-e", "-d"}),
     "builtin": frozenset(),
     "caffeinate": frozenset({"-t", "-w"}),
@@ -41,20 +41,20 @@ _WRAPPERS: dict[str, frozenset[str]] = {
     "timeout": frozenset({"-s", "-k", "--signal", "--kill-after"}),
 }
 
-_PARALLEL_VALUE_OPTIONS: frozenset[str] = frozenset(
+PARALLEL_VALUE_OPTIONS: frozenset[str] = frozenset(
     {"-a", "-C", "-I", "-j", "-L", "-n", "-N", "-P", "-S", "--arg-file", "--colsep", "--delay"}
     | {"--jobs", "--joblog", "--max-args", "--max-procs", "--retries", "--sshlogin", "--timeout"}
 )
 
-_WATCH_VALUE_OPTIONS: frozenset[str] = frozenset({"-n", "--interval", "-q", "--equexit"})
+WATCH_VALUE_OPTIONS: frozenset[str] = frozenset({"-n", "--interval", "-q", "--equexit"})
 
-_XARGS_VALUE_OPTIONS: frozenset[str] = frozenset(
+XARGS_VALUE_OPTIONS: frozenset[str] = frozenset(
     {"-a", "-d", "-E", "-I", "-J", "-L", "-n", "-P", "-R", "-S", "-s"}
     | {"--arg-file", "--delimiter", "--max-args", "--max-procs", "--max-chars"}
     | {"--process-slot-var"}
 )
 
-_KEYWORDS: frozenset[str] = frozenset(
+KEYWORDS: frozenset[str] = frozenset(
     {"if", "then", "elif", "else", "fi", "while", "until", "do", "done", "{", "}", "!"}
     | {"and", "or", "not"}  # fish
 )

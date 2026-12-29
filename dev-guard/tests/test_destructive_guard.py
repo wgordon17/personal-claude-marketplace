@@ -109,11 +109,27 @@ class TestDestructiveGuardUnit:
         [
             ("command docker system prune -f", "docker-system-prune"),
             ("env -i /usr/local/bin/docker volume prune", "docker-volume-destructive"),
+            ('env -S "docker system prune -f"', "docker-system-prune"),
+            ('env --split-string="docker system prune -f"', "docker-system-prune"),
+            ('env -S "SAFE_CLEAN_CONFIG_DIR=/tmp/x safe-clean run"', "safe-clean-env-override"),
             ("timeout 30 docker network prune -f", "docker-bulk-prune"),
             ("nohup nice -n 5 /opt/homebrew/bin/tart delete myvm", "alt-runtime-destructive"),
             ("rtk docker container prune -f", "docker-bulk-prune"),
             ("xargs -n 1 docker rm -f", "docker-nonliteral-rm"),
             ("find . -name '*.id' -exec docker rmi {} +", "docker-nonliteral-rm"),
+            ("fd -e id -x docker rm -f {} ;", "docker-nonliteral-rm"),
+            ("parallel docker rm -f ::: c1 c2", "docker-nonliteral-rm"),
+            ('parallel ::: "docker system prune -f"', "docker-system-prune"),
+            ('watch -n 1 "docker system prune -f"', "docker-system-prune"),
+            ("watch -n 1 docker system prune -f", "docker-system-prune"),
+            ("flock /var/lock/x docker system prune -f", "docker-system-prune"),
+            ('flock -c "docker system prune -f" /var/lock/x', "docker-system-prune"),
+            ('zsh -c "docker system prune -af"', "docker-system-prune"),
+            ('dash -c "docker system prune -af"', "docker-system-prune"),
+            ('fish -c "docker system prune -af"', "docker-system-prune"),
+            ('sh -ec "tmutil deletelocalsnapshots /"', "tmutil-delete-snapshots"),
+            ('eval "docker system prune -af"', "docker-system-prune"),
+            ('ssh myhost "docker system prune -af"', "docker-system-prune"),
         ],
     )
     def test_wrapper_peeling(self, dg, cmd: str, expected_rule: str):
@@ -186,22 +202,53 @@ class TestDestructiveGuardUnit:
         def _boom(*_args, **_kwargs):
             raise RuntimeError("simulated parser failure")
 
-        monkeypatch.setattr(dg, "check_destructive_command", _boom)
+        monkeypatch.setattr(dg, "check_bash_segment", _boom)
         with pytest.raises(SystemExit) as exc:
-            tsg._check_destructive_guard("docker ps -a")
+            tsg._check_destructive_and_state_pipes("docker ps -a")
         assert exc.value.code == 2
         assert "[destructive-guard-error]" in capsys.readouterr().err
 
         monkeypatch.setattr(dg, "check_protected_state_write", _boom)
         with pytest.raises(SystemExit) as exc2:
-            tsg._check_bash_protected_state_write("docker ps -a")
+            tsg._guard_protected_state_write(
+                "Write", {"file_path": "~/.config/safe-clean/policy.json"}
+            )
         assert exc2.value.code == 2
         assert "[safe-clean-state-tamper]" in capsys.readouterr().err
 
-        with pytest.raises(SystemExit) as exc3:
-            tsg._guard_protected_state_write("Write", {"file_path": "foo.txt"})
-        assert exc3.value.code == 2
-        assert "[safe-clean-state-tamper]" in capsys.readouterr().err
+    def test_nonliteral_syntax_is_linear_on_repeated_brackets(self, dg):
+        import time
+
+        start = time.perf_counter()
+        assert dg._has_nonliteral_syntax("[a" * 10_000) is False
+        elapsed = time.perf_counter() - start
+        assert elapsed < 0.05, f"Quadratic backtracking detected: {elapsed:.3f}s"
+
+    def test_askable_destructive_rules_registered_in_tsg(self, dg):
+        spec = importlib.util.spec_from_file_location("tsg_askable_test", SCRIPT)
+        assert spec is not None and spec.loader is not None
+        tsg = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(tsg)
+        assert tsg._get_askable_rule_names() >= dg.ASKABLE_DESTRUCTIVE_RULES
+
+    def test_lazy_import_skips_destructive_guard_for_ordinary_commands(self):
+        probe = (
+            "import importlib.util, sys; "
+            f"sys.path.insert(0, {str(HOOKS)!r}); "
+            f"spec = importlib.util.spec_from_file_location('tsg', {str(SCRIPT)!r}); "
+            "tsg = importlib.util.module_from_spec(spec); "
+            "spec.loader.exec_module(tsg); "
+            "tsg._check_destructive_and_state_pipes('git status'); "
+            "tsg._guard_protected_state_write('Write', {'file_path': '/tmp/app.py'}); "
+            "assert 'destructive_guard' not in sys.modules, 'destructive_guard imported eagerly'"
+        )
+        res = subprocess.run(
+            [sys.executable, "-c", probe],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert res.returncode == 0, res.stderr
 
 
 class TestDestructiveGuardHook:
@@ -225,6 +272,7 @@ class TestDestructiveGuardHook:
             ("docker compose -f compose.yml down --volumes", "docker-compose-volumes"),
             ("docker compose rm -v", "docker-compose-volumes"),
             ("docker-compose down -v", "docker-compose-volumes"),
+            ("docker-compose -f compose.yml rm -v", "docker-compose-volumes"),
             ("docker rm -f $(docker ps -aq)", "docker-nonliteral-rm"),
             ("docker rmi $(docker images -q)", "docker-nonliteral-rm"),
             ("docker container rm $CID", "docker-nonliteral-rm"),
@@ -235,7 +283,42 @@ class TestDestructiveGuardHook:
                 "docker-socket-mutate",
             ),
             (
+                "curl --unix-socket /var/run/docker.sock -sX DELETE http://localhost/volumes/v1",
+                "docker-socket-mutate",
+            ),
+            (
+                "curl --unix-socket /var/run/docker.sock -XPOST http://localhost/containers/prune",
+                "docker-socket-mutate",
+            ),
+            (
+                "curl --unix-socket /var/run/docker.sock --request=DELETE "
+                "http://localhost/volumes/v1",
+                "docker-socket-mutate",
+            ),
+            (
                 "curl --unix-socket /var/run/docker.sock -d '{}' http://localhost/containers/create",
+                "docker-socket-mutate",
+            ),
+            (
+                "curl --unix-socket /var/run/docker.sock -d{} http://localhost/containers/create",
+                "docker-socket-mutate",
+            ),
+            (
+                "curl --unix-socket /var/run/docker.sock --data-raw '{}' "
+                "http://localhost/containers/create",
+                "docker-socket-mutate",
+            ),
+            (
+                "curl --unix-socket /var/run/docker.sock --json '{}' "
+                "http://localhost/containers/create",
+                "docker-socket-mutate",
+            ),
+            (
+                "curl --unix-socket /var/run/docker.sock -Fa=b http://localhost/images/create",
+                "docker-socket-mutate",
+            ),
+            (
+                "curl --unix-socket /var/run/docker.sock -Tfile http://localhost/containers/1/arc",
                 "docker-socket-mutate",
             ),
             ("socat - UNIX-CONNECT:/var/run/docker.sock", "docker-socket-mutate"),
@@ -252,17 +335,41 @@ class TestDestructiveGuardHook:
             ("simctl erase booted", "simctl-delete"),
             ("tmutil deletelocalsnapshots 2026-12-29-120000", "tmutil-delete-snapshots"),
             ("env /usr/bin/tmutil deletelocalsnapshots /", "tmutil-delete-snapshots"),
+            ('env -S "docker system prune -af"', "docker-system-prune"),
+            ('bash -c "docker system prune -f"', "docker-system-prune"),
+            ('zsh -c "docker system prune -f"', "docker-system-prune"),
+            ('eval "docker system prune -f"', "docker-system-prune"),
+            ('ssh myhost "docker system prune -f"', "docker-system-prune"),
+            ("echo $(docker system prune -f)", "docker-system-prune"),
             ("tmutil thinlocalsnapshots / 999999999999 4", "tmutil-thin-unbounded"),
             ("tmutil thinlocalsnapshots /Volumes/Ext 1000000 1", "tmutil-thin-unbounded"),
             ('tmutil thinlocalsnapshots / "$BYTES" 1', "tmutil-thin-unbounded"),
             ("SAFE_CLEAN_CONFIG_DIR=/tmp/x safe-clean run", "safe-clean-env-override"),
             ("SAFE_CLEAN_STATE_DIR=/tmp/x safe-scratch list", "safe-clean-env-override"),
             ("export SAFE_CLEAN_CONFIG_DIR=/tmp/x", "safe-clean-env-override"),
+            ("set -x SAFE_CLEAN_STATE_DIR /tmp/x", "safe-clean-env-override"),
+            ("launchctl setenv SAFE_CLEAN_CONFIG_DIR /tmp/x", "safe-clean-env-override"),
             ("safe-clean run --apply --plan p1", "safe-clean-agent-apply"),
             ("safe-clean expire-refs --apply", "safe-clean-agent-apply"),
             ("safe-clean init-policy", "safe-clean-agent-apply"),
             ("safe-scratch gc --apply", "safe-clean-agent-apply"),
             ("uv run safe-clean/scripts/safe_clean.py run --apply", "safe-clean-agent-apply"),
+            (
+                "uv run python -I safe-clean/scripts/safe_clean.py run --apply",
+                "safe-clean-agent-apply",
+            ),
+            (
+                "uv run python3.13 safe-clean/scripts/safe_clean.py run --apply",
+                "safe-clean-agent-apply",
+            ),
+            (
+                "uv --project /foo run safe-clean/scripts/safe_clean.py run --apply",
+                "safe-clean-agent-apply",
+            ),
+            (
+                "GUARD_BYPASS=1 python3 safe-clean/scripts/safe_clean.py run --apply",
+                "safe-clean-agent-apply",
+            ),
         ],
     )
     def test_positive_blocks(self, run_hook, cmd: str, expected_rule: str):
@@ -302,6 +409,20 @@ class TestDestructiveGuardHook:
                 {"command": "dd if=/dev/zero of=~/.local/share/safe-clean/scratch.db count=1"},
             ),
             ("Bash", {"command": "echo '{}' > ~/.config/safe-clean/policy.json"}),
+            ("Bash", {"command": "echo x>~/.config/safe-clean/policy.json"}),
+            ("Bash", {"command": "true>~/.config/safe-clean/policy.json"}),
+            ("Bash", {"command": "(echo x)>~/.config/safe-clean/policy.json"}),
+            ("Bash", {"command": 'sh -c "echo x > ~/.config/safe-clean/policy.json"'}),
+            ("Bash", {"command": "cd ~/.config/safe-clean && rm policy.json"}),
+            ("Bash", {"command": "GUARD_BYPASS=1 cd ~/.config/safe-clean && rm policy.json"}),
+            ("Bash", {"command": "rm -f ~/.config/safe-clean/policy.json"}),
+            ("Bash", {"command": "chmod 644 ~/.config/safe-clean/policy.json"}),
+            ("Bash", {"command": 'sed -i "s/a/b/" ~/.config/safe-clean/policy.json'}),
+            ("Bash", {"command": 'perl -i -pe "s/a/b/" ~/.config/safe-clean/policy.json'}),
+            (
+                "Bash",
+                {"command": "echo ok && $(truncate -s 0 ~/.local/share/safe-clean/scratch.db)"},
+            ),
         ],
     )
     def test_protected_state_tamper_blocked(self, run_hook, tool_name: str, tool_input: dict):
@@ -314,6 +435,7 @@ class TestDestructiveGuardHook:
         [
             ("tmutil thinlocalsnapshots / 10000000000 2", "tmutil-thin-snapshots"),
             ("safe-clean on-settle --thread t1 --apply", "safe-clean-on-settle"),
+            ("echo $(tmutil thinlocalsnapshots / 10000000000 2)", "tmutil-thin-snapshots"),
         ],
     )
     def test_bounded_ask_rules(self, run_hook, cmd: str, expected_rule: str):
@@ -325,13 +447,21 @@ class TestDestructiveGuardHook:
         assert decision == "ask"
         assert f"[{expected_rule}]" in reason
 
-    @pytest.mark.parametrize("rule_name", ["tmutil-thin-snapshots", "safe-clean-on-settle"])
-    def test_ask_rules_trustable_via_cli(self, tmp_path: Path, rule_name: str):
+    @pytest.mark.parametrize(
+        ("rule_name", "cmd"),
+        [
+            ("tmutil-thin-snapshots", "tmutil thinlocalsnapshots / 10000000000 2"),
+            ("safe-clean-on-settle", "safe-clean on-settle --thread t1 --apply"),
+        ],
+    )
+    def test_ask_rules_trustable_via_cli(self, run_hook, rule_name: str, cmd: str):
+        db_path = run_hook.tmp_path / "guard.db"
         env = os.environ | {
-            "GUARD_DB_PATH": str(tmp_path / "guard.db"),
-            "DEV_GUARD_CONFIG": str(tmp_path / "none.json"),
-            "COMMAND_GUARD_EXTRA_RULES": str(tmp_path / "none.json"),
-            "URL_GUARD_EXTRA_RULES": str(tmp_path / "none.json"),
+            "HOME": str(run_hook.fake_home),
+            "GUARD_DB_PATH": str(db_path),
+            "DEV_GUARD_CONFIG": str(run_hook.tmp_path / "dev-guard.json"),
+            "COMMAND_GUARD_EXTRA_RULES": str(run_hook.tmp_path / "none.json"),
+            "URL_GUARD_EXTRA_RULES": str(run_hook.tmp_path / "none.json"),
         }
         res = subprocess.run(
             [sys.executable, str(SCRIPT), "--trust", "add", rule_name, "--scope", "always"],
@@ -342,12 +472,21 @@ class TestDestructiveGuardHook:
         )
         assert res.returncode == 0, f"--trust add {rule_name} failed: {res.stderr}"
 
+        after = run_hook("Bash", {"command": cmd})
+        assert after.returncode == 0, after.stderr
+        decision, reason = _parse_stdout_decision(after.stdout)
+        assert decision != "ask", f"Trusted rule {rule_name} still asked: {reason}"
+
     @pytest.mark.parametrize(
         ("cmd", "expected_rule"),
         [
             ("GUARD_BYPASS=1 docker system prune -f", "docker-system-prune"),
             ("GUARD_BYPASS=1 docker volume rm myvol", "docker-volume-destructive"),
             ("GUARD_BYPASS=1 tmutil deletelocalsnapshots /", "tmutil-delete-snapshots"),
+            ("GUARD_BYPASS=1 tmutil thinlocalsnapshots / 999999999999 4", "tmutil-thin-unbounded"),
+            ('GUARD_BYPASS=1 bash -c "docker system prune -af"', "docker-system-prune"),
+            ('GUARD_BYPASS=1 sh -c "tmutil deletelocalsnapshots /"', "tmutil-delete-snapshots"),
+            ('GUARD_BYPASS=1 env -S "docker system prune -af"', "docker-system-prune"),
             (
                 "GUARD_BYPASS=1 sqlite3 ~/.local/share/safe-clean/scratch.db "
                 "'DROP TABLE sessions;'",
@@ -362,11 +501,26 @@ class TestDestructiveGuardHook:
         assert f"[{expected_rule}]" in res.stderr
 
     @pytest.mark.parametrize(
+        "cmd",
+        [
+            "GUARD_BYPASS=1 tmutil thinlocalsnapshots / 10000000000 2",
+            "GUARD_BYPASS=1 safe-clean on-settle --thread t1 --apply",
+        ],
+    )
+    def test_guard_bypass_skips_bounded_ask_rules(self, run_hook, cmd: str):
+        res = run_hook("Bash", {"command": cmd})
+        assert res.returncode == 0, res.stderr
+        decision, reason = _parse_stdout_decision(res.stdout)
+        assert decision != "ask", f"GUARD_BYPASS=1 should skip ask rule: {reason}"
+
+    @pytest.mark.parametrize(
         ("cmd", "expected_rule"),
         [
             ("docker system prune -af --volumes", "docker-system-prune"),
+            ("GUARD_BYPASS=1 docker system prune -f", "docker-system-prune"),
             ("tmutil deletelocalsnapshots /", "tmutil-delete-snapshots"),
             ("truncate -s 0 ~/.local/share/safe-clean/scratch.db", "safe-clean-state-tamper"),
+            ("echo watching\ndocker system prune -f", "docker-system-prune"),
         ],
     )
     def test_monitor_tool_enforces_destructive_guard(self, run_hook, cmd: str, expected_rule: str):
@@ -374,11 +528,19 @@ class TestDestructiveGuardHook:
         assert res.returncode == 2, f"Monitor tool must block {cmd!r}, got {res.returncode}"
         assert f"[{expected_rule}]" in res.stderr
 
-    def test_monitor_tool_allows_benign_command(self, run_hook):
-        res = run_hook("Monitor", {"command": "docker ps -a"})
+    def test_monitor_tool_asks_on_bounded_thin(self, run_hook):
+        res = run_hook("Monitor", {"command": "tmutil thinlocalsnapshots / 10000000000 2"})
+        assert res.returncode == 0, res.stderr
+        decision, reason = _parse_stdout_decision(res.stdout)
+        assert decision == "ask"
+        assert "[tmutil-thin-snapshots]" in reason
+
+    @pytest.mark.parametrize("cmd", ["docker ps -a", "echo line1\necho line2"])
+    def test_monitor_tool_allows_benign_command(self, run_hook, cmd: str):
+        res = run_hook("Monitor", {"command": cmd})
         assert res.returncode == 0
         decision, _ = _parse_stdout_decision(res.stdout)
-        assert decision not in ("ask", "deny")
+        assert decision not in ("ask", "deny", "allow")
 
     def test_hooks_json_sets_on_failure_block_for_bash(self):
         data = json.loads(HOOKS_JSON.read_text())
@@ -398,16 +560,28 @@ class TestDestructiveGuardHook:
             "docker ps -a",
             "docker build .",
             "docker compose down",
+            "docker compose rm",
+            "docker rm mycontainer",
+            "docker rmi myimage",
             "docker images",
             "docker system df",
             "docker image prune",
+            "docker builder prune",
+            "docker buildx prune",
             "tart list",
             "xcrun simctl list",
             "tmutil listlocalsnapshots /",
             "safe-clean run --kind docker --dry-run",
             "safe-clean on-settle --thread t1 --dry-run",
+            "safe-scratch gc --dry-run",
             'grep "docker system prune" README.md',
             "grep SAFE_CLEAN_STATE_DIR= README.md",
+            'grep "foo > ~/.config/safe-clean/policy.json" README.md',
+            "cp ~/.config/safe-clean/policy.json ./backup.json",
+            'sqlite3 -readonly ~/.local/share/safe-clean/scratch.db "SELECT 1"',
+            'perl -MList::Util -ne "print" ~/.config/safe-clean/policy.json',
+            "sed -i 's/a/b/' foo.txt",
+            'sqlite3 app.db "SELECT 1"',
             "curl --unix-socket /var/run/docker.sock -X GET http://localhost/containers/json",
         ],
     )

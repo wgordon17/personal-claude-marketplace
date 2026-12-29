@@ -22,12 +22,22 @@ from dataclasses import dataclass, field
 from typing import NamedTuple
 
 from shell_wrappers import (
-    _ALSO_WITH_G,
-    _KEYWORDS,
-    _PARALLEL_VALUE_OPTIONS,
-    _WATCH_VALUE_OPTIONS,
-    _WRAPPERS,
-    _XARGS_VALUE_OPTIONS,
+    ALSO_WITH_G as _ALSO_WITH_G,
+)
+from shell_wrappers import (
+    KEYWORDS as _KEYWORDS,
+)
+from shell_wrappers import (
+    PARALLEL_VALUE_OPTIONS as _PARALLEL_VALUE_OPTIONS,
+)
+from shell_wrappers import (
+    WATCH_VALUE_OPTIONS as _WATCH_VALUE_OPTIONS,
+)
+from shell_wrappers import (
+    WRAPPERS as _WRAPPERS,
+)
+from shell_wrappers import (
+    XARGS_VALUE_OPTIONS as _XARGS_VALUE_OPTIONS,
 )
 
 ASK_RULE = "kill-non-claude-process"
