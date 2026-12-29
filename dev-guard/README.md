@@ -1,6 +1,6 @@
 # Dev Guard Plugin
 
-Development environment policy enforcement: tool selection guard, commit validation, URL fetch guard, trust management, oc/kubectl introspection, subagent completion verification, decision persistence, anti-deferral enforcement, shared behavioral feedback, path hallucination guard, narrative comment guard, token efficiency guidance.
+Development environment policy enforcement: tool selection guard, commit validation, URL fetch guard, trust management, oc/kubectl introspection, subagent completion verification, decision persistence, anti-deferral enforcement, shared behavioral feedback, path hallucination guard, narrative comment guard, token efficiency guidance, destructive command guard.
 
 ## Commands (2)
 
@@ -19,6 +19,7 @@ Development environment policy enforcement: tool selection guard, commit validat
 - **Scratch/tmp script exemptions** — Exempts `.claude/plugins/`, `.t3/scratch/`, `.cache/scratch/`, and `hack/tmp/` helper scripts from `bash-script`/`direct-script` (blocking `..` traversal and trailing-arg spoofing)
 - **Python tooling** — Enforces `uv run`/`uvx` over bare `python`/`pip`
 - **Git safety** — Blocks force pushes, branch deletions, commits to main, and other destructive operations
+- **Destructive command guard** — Fail-closed (`onFailure: "block"` on `Bash` and `Monitor` coverage) deterministic blocks for bulk-wipe Docker/Podman/Colima/OrbStack/Tart/simctl/`tmutil deletelocalsnapshots` commands, protected `~/.config/safe-clean/` & `~/.local/share/safe-clean/` state writes, and bounded `ask` rules for `tmutil thinlocalsnapshots` and `safe-clean on-settle --apply`
 - **SafeDep PMG bypass blocking** — Hard-blocks (`PMG_DENY_RULES`) setting any `PMG_*` config override (as `VAR=x cmd`, `env`, `export`/`declare -x`, fish `set -x`, `launchctl setenv`, or written to a file), except the stricter `PMG_PARANOID=true` and `PMG_PROXY_INSTALL_ONLY=false`; `--skip-dependency-cooldown` on PMG-guarded commands; package managers run by path outside the PMG shim and `~/.config/fish/bin` wrapper directories, or with `PATH` overridden; pip installs that skip PMG's bare-name `pip`/`pip3` shim (`python -m pip`, `.venv/bin/pip`, `pip3.12`, `uv run pip`); and `pmg remove`, `pmg setup remove`, `pmg setup cert uninstall`, and `pmg config set|edit`. Reading the variables (`grep`, `echo $VAR`, `printenv`) and `uv pip install`/`uv add` stay allowed
 - **URL fetch guard** — Blocks or redirects WebFetch, WebSearch domain filters, and curl/wget for authenticated services and bot-blocked public sites (extensible via `URL_GUARD_EXTRA_RULES`)
 - **Command guard** — User-defined command blocking rules (via `COMMAND_GUARD_EXTRA_RULES`)
@@ -423,6 +424,37 @@ The session ID doesn't count for `claude` and T3 processes, for helpers that sev
 
 **Custom rules:** a command rule that speaks up for a command takes the place of this check for each kill in it that the rule matches, unless its exception matches too. The ask can be trusted (`kill-non-claude-process`); the block (`kill-target-unclear`) can't. `GUARD_BYPASS=1` skips both.
 
+## Destructive Command Guard
+
+Deterministic, fail-closed PreToolUse guard (`hooks/destructive_guard.py`, wired into `tool-selection-guard.py`) that blocks unprotected bulk-wipe CLIs across `Bash` and `Monitor` shell commands, including under `GUARD_BYPASS=1` and `bypassPermissions` subagents. The `Bash` matcher in `hooks/hooks.json` sets `"onFailure": "block"` so hook crashes or timeouts fail closed, and unexpected parser/guard exceptions also exit `2`.
+
+**Hard-blocked rules (`exit 2`, non-trustable, enforced even under `GUARD_BYPASS=1`):**
+
+| Rule | What it blocks |
+|------|----------------|
+| `docker-system-prune` | `docker system prune` (any flags, including global `--context`/`-H` prefixes) |
+| `docker-volume-destructive` | `docker volume rm`, `docker volume remove`, `docker volume prune` |
+| `docker-bulk-prune` | `docker image prune -a/--all`, `docker container prune`, `docker builder`/`buildx prune -a/--all`, `docker network prune` |
+| `docker-compose-volumes` | `docker compose down`/`rm` and `docker-compose down`/`rm` with `-v`/`--volumes` |
+| `docker-nonliteral-rm` | `docker rm`/`rmi`/`container rm`/`image rm` with subshells (`$(...)`, `` `...` ``), variables (`$...`), globs (`*`, `?`, `[...]`), or via `xargs`/`find -exec`/`parallel` |
+| `docker-socket-mutate` | Mutating `curl` (`-X POST`/`DELETE`/`PUT`, `-d`/`--data`, etc.) or raw `socat`/`nc` against `docker.sock` |
+| `alt-runtime-destructive` | `podman system prune`, `podman volume rm`/`prune`, `colima delete`, `orbctl delete`, `tart delete` |
+| `simctl-delete` | `xcrun simctl delete`/`erase` and `simctl delete`/`erase` |
+| `tmutil-delete-snapshots` | `tmutil deletelocalsnapshots` (deletes across all volumes) |
+| `tmutil-thin-unbounded` | `tmutil thinlocalsnapshots` outside strict bounds (`mount == /`, literal integer `0 < bytes <= 50_000_000_000`, optional literal urgency `1` or `2`) |
+| `safe-clean-env-override` | Setting `SAFE_CLEAN_STATE_DIR` or `SAFE_CLEAN_CONFIG_DIR` via inline assignments, `env`, `export`/`declare`, fish `set`, or `launchctl setenv` |
+| `safe-clean-agent-apply` | Agent-invoked `safe-clean run --apply`, `safe-clean expire-refs --apply`, `safe-clean init-policy`, or `safe-scratch gc --apply` (`--dry-run` stays allowed) |
+| `safe-clean-state-tamper` | Any `Write`, `Edit`, `NotebookEdit`, `Bash`, or `Monitor` mutation (`>`, `>>`, `tee`, `rm`, `mv`, `cp`, `ln`, `chmod`, `install`, `dd`, `truncate`, `sqlite3`, etc., with `os.path.realpath` symlink resolution) targeting `~/.config/safe-clean/**` or `~/.local/share/safe-clean/**` |
+| `destructive-command-unparseable` / `destructive-guard-error` | Unparseable quoting on a command mentioning a guarded CLI, or any unexpected guard exception (fail-closed) |
+
+**Bounded `ask` rules (trustable via `/dev-guard:trust`):**
+- `tmutil-thin-snapshots` — `tmutil thinlocalsnapshots / <bytes> [<urgency>]` within bounds (`0 < bytes <= 50 GB`, urgency `1` or `2`). Resource-management threads can trust it with `/dev-guard:trust add tmutil-thin-snapshots --scope session`.
+- `safe-clean-on-settle` — `safe-clean on-settle --apply ...` for orchestrator threads performing proof-verified settle-time cleanup (`/dev-guard:trust add safe-clean-on-settle --scope session`).
+
+**Same-UID residual risk:** Because agents run under the same macOS UID as the user, an arbitrary interpreter invocation (for example `uv run python3 -c "..."`) outside guarded tools cannot be 100% prevented by command-line matching alone. `destructive_guard.py` closes accidental and tool-level bulk wipes and direct state tampering; `safe-clean`'s file-permission checks and fail-closed proofs bound blast radius.
+
+**Note on `CC_SAFETY_NET_WORKTREE=1` and `git-branchless`:** `cc-safety-net` v2.12.7 (`dist/bin/core.js:2208-2210`) treats any `[include] path = ...` entry in `.git/config` — including the include added by `git-branchless` — as `recursiveSubmodules: true`, which disables worktree relaxation repo-wide. `dev-guard` does not work around or weaken `cc-safety-net`; raw `rm -rf` outside CWD stays fail-closed.
+
 ## Trustable Rule Names
 
 Users can trust these built-in ask-type rules with `/dev-guard:trust add <rule-name>`:
@@ -449,11 +481,15 @@ Users can trust these built-in ask-type rules with `/dev-guard:trust add <rule-n
 **MCP guard rules (ask actions):**
 - `fetchaller-fetch-mutating-call` — Mutating (`POST`) or custom-header/body calls to `fetchaller-mcp`'s `fetch` tool
 
+**Destructive command guard rules (ask actions):**
+- `tmutil-thin-snapshots` — Bounded APFS local snapshot thinning (`tmutil thinlocalsnapshots / <bytes> [<urgency>]`, `<= 50 GB`, urgency `1` or `2`)
+- `safe-clean-on-settle` — Proof-verified settle-time cleanup (`safe-clean on-settle --apply`)
+
 ### Bypass Mechanisms
 
 | Prefix | Scope | Use case |
 |--------|-------|----------|
-| `GUARD_BYPASS=1` | All Bash rules except GIT_DENY_RULES and PMG_DENY_RULES | Override tool selection and command guard rules; GIT_DENY_RULES (reset --hard, force push, branch -D, etc.) and PMG_DENY_RULES (SafeDep PMG bypasses) are always enforced — GIT_ASK_RULES (e.g. stash-drop) is bypassed like everything else |
+| `GUARD_BYPASS=1` | All Bash rules except `GIT_DENY_RULES`, `PMG_DENY_RULES`, and destructive/protected-state blocks | Override tool selection and ask rules; `GIT_DENY_RULES`, `PMG_DENY_RULES`, destructive bulk-wipe blocks, and `safe-clean-state-tamper` are always enforced — ask rules (e.g. `stash-drop`, `tmutil-thin-snapshots`) are bypassed |
 | `ALLOW_FETCH=1` | URL rules (curl/wget only) | Fetch an authenticated URL after confirming alternatives |
 
 ## OMP Compatibility
