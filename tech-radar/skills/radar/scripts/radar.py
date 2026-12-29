@@ -1,8 +1,8 @@
 # /// script
 # requires-python = ">=3.13"
-# dependencies = ["pyyaml==6.0.4", "defusedxml==0.7.1"]
+# dependencies = ["pyyaml==6.0.5", "defusedxml==0.7.1"]
 # [tool.uv]
-# exclude-newer = "2026-12-23T01:33:36Z"
+# exclude-newer = "2026-12-29T01:15:02Z"
 # ///
 """tech-radar CLI entry. Argument parsing only; all logic lives in tech_radar.cli."""
 

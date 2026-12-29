@@ -172,7 +172,7 @@
     },
     {
       "name": "tech-radar",
-      "version": "0.1.2",
+      "version": "0.1.3",
       "source": "./tech-radar",
       "description": "Scheduled personal tech radar: new features you could use, compromises, lifecycle risks, superior replacements and relevant new tools across your machine, projects and AI harness",
       "category": "productivity",
