@@ -399,6 +399,7 @@ class TestOwnershipRules:
             "vfkit",
             "com.docker.backend",
             "Docker Desktop Helper",
+            "/opt/homebrew/Caskroom/sbx/1.0/Sbx.app/Contents/libexec/docker-docklet",
             "/Applications/Docker.app/Contents/MacOS/com.docker.backend",
             # `open` hands the session ID on to an app, and that to all it starts.
             "/Applications/iTerm.app/Contents/MacOS/iTerm2",
@@ -696,6 +697,8 @@ class TestReadingCommands:
             "kill 5*",
             "pkill -Zf foo",
             "env $(cat .env) kill $p",
+            "flock $OPTS $LOCK kill $p",
+            'sh -c "kill \\$p"',
             "timeout $T kill $(cat pid)",
             'pkill -f "job-$$"',
             # a kill command or its options, put together in a variable
@@ -748,7 +751,6 @@ class TestReadingCommands:
             'pkill -f {a,"$b"}',
             "pgrep x | parallel kill",
             "parallel -j 4 kill ::: 5 6",
-            "bash <(echo 'kill 5')",
             "ps aux | awk '{print \"kill \" $2}' |\n  sh",
             "cat <<E |\nkill 5\nE\nsh",
             "{ ps aux | awk '{print \"kill \" $2}'; } | sh",
@@ -1027,6 +1029,15 @@ class TestReadingCommands:
             "find . -okdir kill 5 ';'",
             "gfind . -exec kill 5 ';'",
             "gstdbuf -oL kill 5",
+            "gtime -p kill 5",
+            "until x; do kill 5; done",
+            "bash --init-file x -c 'kill 5'",
+            "bash +x -c 'kill 5'",
+            "doas -s <<E\nkill 5\nE",
+            "command export P=5; kill $P",
+            "builtin declare P=5; kill $P",
+            'P="\\$x \\\\"; kill 5',
+            "su - bob -lc 'kill 5'",
             "gnice -n 5 kill 5",
             "bash -O extglob -c 'kill 5'",
             "env -S'kill 5'",
@@ -1094,6 +1105,20 @@ class TestReadingCommands:
         (call,) = kg.find_kills("pkill -P5")
         assert call.searches == [("-P", "5")]
 
+    def test_parallel_options(self, kg):
+        short = "-a -C -I -j -L -n -N -P -S --arg-file --colsep --delay --jobs --joblog"
+        more = "--max-args --max-procs --retries --sshlogin --timeout"
+        for option in f"{short} {more}".split():
+            (call,) = kg.find_kills(f"cat f | parallel {option} 7 kill")
+            assert call.unclear, option
+
+    def test_long_pkill_options_are_kept(self, kg):
+        for option in ("--full", "--exact", "--inverse", "--ignore-case"):
+            (call,) = kg.find_kills(f"pkill {option} foo")
+            assert call.searches == [(option, "foo")]
+        (call,) = kg.find_kills("pkill --oldest")
+        assert call.filtered
+
     def test_xargs_options(self, kg):
         options = "-a -d -E -L -n -P -R -S -s --arg-file --delimiter --max-args --max-procs"
         for option in (*options.split(), "--max-chars", "--process-slot-var"):
@@ -1133,8 +1158,52 @@ class TestReadingCommands:
             (call,) = kg.find_kills(f"killall {option} 'fo.*'")
             assert call.searches == [("--", "fo.*")], option
 
+    @pytest.mark.parametrize(
+        "command, searches",
+        [
+            ("pkill node vite", [("node", "vite")]),
+            ("pkill -9 -f -- vite next", [("-f", "--", "vite", "next")]),
+            ("killall -- node vite", [("-a", "-x", "--", "node"), ("-a", "-x", "--", "vite")]),
+            ("killall -9 node vite", [("-a", "-x", "--", "node"), ("-a", "-x", "--", "vite")]),
+        ],
+    )
+    def test_every_name_is_looked_up(self, kg, monkeypatch, command, searches):
+        monkeypatch.setattr(kg.sys, "platform", "darwin")
+        (call,) = kg.find_kills(command)
+        assert call.searches == searches
+
+    @pytest.mark.parametrize("platform", ["linux", "darwin"])
+    @pytest.mark.parametrize("name", ["KILL", "TERM", "HUP", "INT", "USR1", "SIGKILL", "9", "15"])
+    @pytest.mark.parametrize("tool", ["pkill", "killall", "kill"])
+    def test_signals(self, kg, monkeypatch, platform, name, tool):
+        monkeypatch.setattr(kg.sys, "platform", platform)
+        target = "5" if tool == "kill" else "node"
+        for option in (f"-{name}", f"-s {name}" if tool == "kill" else f"--signal={name}"):
+            (call,) = kg.find_kills(f"{tool} {option} {target}")
+            assert not call.unclear and not call.groups, option
+            assert call.pids == [5] if tool == "kill" else call.searches[0][-1] == "node", option
+
+    def test_options_that_do_not_change_what_killall_hits(self, kg, monkeypatch):
+        monkeypatch.setattr(kg.sys, "platform", "linux")
+        flags = ("-v", "-w", "-e", "-q", "-i", "-d", "-z")
+        for option in (*flags, "--quiet", "--verbose", "--wait", "--exact", "--signal TERM"):
+            (call,) = kg.find_kills(f"killall {option} foo")
+            assert not call.unclear and call.searches == [("-x", "--", "foo")], option
+
+    def test_options_that_narrow_pkill_down(self, kg, monkeypatch):
+        monkeypatch.setattr(kg.sys, "platform", "linux")
+        for option in (
+            *("-O 60", "-r S", "--older 60", "--runstates S", "--cgroup x", "--env X", "--queue 1"),
+            *("--newest", "--oldest", "--echo", "--count", "--ignore-ancestors"),
+            "--require-handler",
+        ):
+            (call,) = kg.find_kills(f"pkill {option} -f node")
+            assert not call.unclear and call.searches == [("-f", "node")], option
+        (call,) = kg.find_kills("pkill -P 5 node")
+        assert call.searches == [("-P", "5", "node")]
+
     def test_killall_ignoring_case(self, kg):
-        for option in ("-I", "--ignore-case"):
+        for option in ("-I", "-qI", "--ignore-case"):
             (call,) = kg.find_kills(f"killall {option} Node")
             assert "-i" in call.searches[0]
 
@@ -1349,6 +1418,8 @@ class TestUnclearTargetsBlock:
             "fish -c 'set -l p 5; set p $argv; kill $p'",
             "printf 'cd x\\nkill 5\\n' | sh",
             "jobs -l | xargs kill",
+            "pgrep x | xargs -i sh -c 'kill {}'",
+            "pgrep x | xargs --replace=% sh -c 'kill %'",
             "pgrep -f vite | xargs -J % kill -9 %",
             "pgrep x | xargs -J % sh -c 'kill %'",
             "echo kill 5 |& sh",

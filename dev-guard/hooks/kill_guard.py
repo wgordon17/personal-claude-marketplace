@@ -34,7 +34,7 @@ _PROCESS_TIMEOUT_SEC = 5
 
 # Stand-ins inside word values. None of them can occur in a real command line.
 _UNKNOWN = "\x00"  # text the command doesn't show
-_OWN = "\x01"  # PID of something this command starts: $!, $$, $(jobs -p)
+_OWN = "\x01"  # PID of this command's own shell or jobs: $$, $!, $(jobs -p)
 _SPLIT = "\x02"  # word boundary from an unquoted expansion
 
 # Limits on work per command; anything beyond them counts as unknown.
@@ -1803,7 +1803,7 @@ def list_processes() -> dict[int, Process]:
 # Started once and then used by every session, whichever one happened to start them.
 _SHARED_HELPERS_RE = re.compile(
     r"(?:gpg-agent|dirmngr|keyboxd|scdaemon|ssh-agent|tmux|screen|zellij|adb|dockerd|containerd"
-    r"|com\.docker|docker desktop|colima|limactl|watchman|gradle"
+    r"|com\.docker|docker desktop|docker-docklet|colima|limactl|watchman|gradle"
     r"|podman|gvproxy|vfkit|bazel|buck2d|pm2|sccache|ollama|orbstack|itermserver|ssh:)(?![a-z])",
     re.IGNORECASE,
 )
@@ -1812,8 +1812,8 @@ _CLAUDE_T3_OR_SHARED_PATH_RE = re.compile(
     r"/claude/versions/|/\.t3/runtime/|(?:^|/)Applications/.*\.app/Contents/MacOS/|@anthropic-ai/claude"
     r"|/nx/src/daemon/"
 )
-# An MCP server with a port: a word whose last path part has a part "mcp", and the option,
-# or the configuration file that names the port.
+# An MCP server with a port: a word whose last path part has a part "mcp", and an option
+# or configuration file for a port.
 _MCP_RE = re.compile(r"(?<![a-z0-9])mcp(?![a-z0-9])", re.IGNORECASE)
 _LISTENS_RE = re.compile(r"\s--(?:port|transport|http)\b|\.mcp\.json(?!\S)")
 _INTERPRETERS = frozenset({"node", "bun", "deno", "java"})
