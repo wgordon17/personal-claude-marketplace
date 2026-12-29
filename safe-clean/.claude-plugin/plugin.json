@@ -1,0 +1,8 @@
+{
+  "name": "safe-clean",
+  "description": "Fail-closed session-owned scratch CLI (safe-scratch), policy schema, dynamic launchers, and symlink-safe dir_fd deletion for coding agents",
+  "version": "0.1.0",
+  "author": {
+    "name": "wgordon17"
+  }
+}

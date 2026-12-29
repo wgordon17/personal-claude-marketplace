@@ -3,7 +3,7 @@
   "name": "personal-claude-marketplace",
   "metadata": {
     "description": "Personal Claude Code plugins: LSP servers (uvx/npx) and custom agents",
-    "version": "3.10.0"
+    "version": "3.11.0"
   },
   "owner": {
     "name": "wgordon17"
@@ -177,6 +177,15 @@
       "description": "Scheduled personal tech radar: new features you could use, compromises, lifecycle risks, superior replacements and relevant new tools across your machine, projects and AI harness",
       "category": "productivity",
       "tags": ["tech-radar", "dependencies", "security", "discovery"],
+      "author": { "name": "wgordon17" }
+    },
+    {
+      "name": "safe-clean",
+      "version": "0.1.0",
+      "source": "./safe-clean",
+      "description": "Fail-closed session-owned scratch CLI (safe-scratch), policy schema, dynamic launchers, and symlink-safe dir_fd deletion for coding agents",
+      "category": "productivity",
+      "tags": ["scratch", "cleanup", "safety", "cli"],
       "author": { "name": "wgordon17" }
     }
   ]

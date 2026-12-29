@@ -1,6 +1,6 @@
 # Personal Claude Marketplace
 
-Personal Claude Code and Agent Plugins v1 marketplace with 16 plugins: LSP servers, code quality agents and orchestration skills, development policy guards, git tools, GitHub MCP integration, Jira issue tracking, draw.io diagramming, Fetchaller web fetching, Red Hat Chai Bot integration, daily standup digests, multi-thread feature delivery, and a scheduled personal tech radar.
+Personal Claude Code and Agent Plugins v1 marketplace with 17 plugins: LSP servers, code quality agents and orchestration skills, development policy guards, git tools, GitHub MCP integration, Jira issue tracking, draw.io diagramming, Fetchaller web fetching, Red Hat Chai Bot integration, daily standup digests, multi-thread feature delivery, a scheduled personal tech radar, and fail-closed session scratch management.
 
 ## Dual-Harness Support (Claude Code + OMP + Agent Plugins v1)
 
@@ -15,7 +15,7 @@ github-mcp, and chai-bot cover their own single-hook bridges directly in their o
 
 New plugins that ship hooks are not required to ship an omp bridge; the four bridges above are maintained as-is.
 
-All 16 plugins also ship dual manifests: Claude Code manifests in `<plugin>/.claude-plugin/plugin.json` (plus `.claude-plugin/marketplace.json`) and [Agent Plugins v1](https://agent-plugins.org) manifests in `<plugin>/plugin.json` (plus `<plugin>/mcp.json` and `.agents/plugins/marketplace.json`).
+All 17 plugins also ship dual manifests: Claude Code manifests in `<plugin>/.claude-plugin/plugin.json` (plus `.claude-plugin/marketplace.json`) and [Agent Plugins v1](https://agent-plugins.org) manifests in `<plugin>/plugin.json` (plus `<plugin>/mcp.json` and `.agents/plugins/marketplace.json`).
 
 ## Plugins
 
@@ -161,6 +161,14 @@ Uses Atlassian Rovo MCP for all Jira operations. Defaults to OSAC scope (project
 
 **Skill:** `/tech-radar:radar` — Scheduled daily/weekly/monthly radar runs, first-time bootstrap interview, and out-of-band notification-confirmed decision/feedback staging.
 
+### Safe Clean
+
+| Plugin | Description | Components | Docs |
+|--------|-------------|------------|------|
+| safe-clean | Fail-closed session-owned scratch CLI (`safe-scratch`), policy schema, dynamic launchers, and symlink-safe `dir_fd` deletion for coding agents | 1 skill, 2 stdlib CLIs (`safe-scratch`, `safe-clean`) | [README](safe-clean/README.md) |
+
+**Skill:** `/safe-clean:safe-clean` — Two-step session-owned scratch directory workflow without raw `rm -rf`.
+
 ### Development Guard
 
 | Plugin | Description | Components | Docs |
@@ -196,6 +204,7 @@ claude plugin install chai-bot@personal-claude-marketplace
 claude plugin install standup@personal-claude-marketplace
 claude plugin install feature-delivery@personal-claude-marketplace
 claude plugin install tech-radar@personal-claude-marketplace
+claude plugin install safe-clean@personal-claude-marketplace
 
 # Install LSP plugins (pick what you need)
 claude plugin install pyright-uvx@personal-claude-marketplace
@@ -367,6 +376,7 @@ Rows = plugins, columns = dependencies. **HARD** = breaks without it. **soft** =
 | **standup** | -- | -- | -- | -- | -- | HARD | -- | -- | soft |
 | **feature-delivery** | -- | -- | -- | -- | -- | HARD | -- | -- | -- |
 | **tech-radar** | -- | -- | -- | -- | -- | HARD | -- | -- | -- |
+| **safe-clean** | -- | -- | -- | -- | -- | HARD | -- | -- | -- |
 | **LSP plugins** | -- | -- | -- | -- | -- | HARD* | -- | -- | -- |
 
 *LSP plugins require their language server on `PATH`; see each plugin's README.

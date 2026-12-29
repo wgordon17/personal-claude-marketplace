@@ -1,0 +1,9 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "safe-clean",
+  "version": "0.1.0",
+  "description": "Fail-closed session-owned scratch CLI (safe-scratch), policy schema, dynamic launchers, and symlink-safe dir_fd deletion for coding agents",
+  "author": {
+    "name": "wgordon17"
+  }
+}
