@@ -313,10 +313,13 @@ def _unlink_tree_at_fd(
                     os.close(child_fd)
                     raise
 
-                # Cap simultaneously open directory FDs to prevent EMFILE on deep trees.
-                if len(stack) >= _MAX_OPEN_DEPTH_FDS and cur_fd != dir_fd:
-                    os.close(cur_fd)
-                    frame[1] = None
+                # Cap simultaneously open directory FDs to prevent EMFILE on deep trees:
+                # evict the shallowest open non-root frame so deep/wide parents stay warm.
+                open_frames = [f for f in stack[1:] if isinstance(f[1], int)]
+                if len(open_frames) >= _MAX_OPEN_DEPTH_FDS - 1:
+                    evict = open_frames[0]
+                    os.close(evict[1])  # type: ignore[arg-type]
+                    evict[1] = None
 
                 stack.append([[*rel_parts, name], child_fd, child_names])
             else:

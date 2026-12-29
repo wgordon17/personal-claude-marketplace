@@ -1887,3 +1887,185 @@ class TestHardeningAndEdgeCases:
             == 0
         )
         assert capsys.readouterr().out == ""
+
+    def test_orphan_missing_lease_and_open_fd_guards(self, tmp_path: Path) -> None:
+        scratch_root = tmp_path / "scratch_orphan_guards"
+        deleting_dir = scratch_root / DELETING_DIR_NAME
+        deleting_dir.mkdir(parents=True, mode=0o700)
+
+        # 1. Non-empty valid-named orphan without .lease.lock MUST be skipped fail-closed.
+        nonempty = deleting_dir / "sc-111122223333-aaaa1111bbbb2222"
+        nonempty.mkdir(mode=0o700)
+        (nonempty / "data.txt").write_text("keep", encoding="utf-8")
+
+        # 2. Empty valid-named orphan without .lease.lock (post-unlink crash) IS removed.
+        empty_orphan = deleting_dir / "sc-111122223334-aaaa1111bbbb2223"
+        empty_orphan.mkdir(mode=0o700)
+
+        # 3. Valid-named orphan with .lease.lock and open FD is skipped in both dry-run and apply.
+        busy_orphan = deleting_dir / "sc-111122223335-aaaa1111bbbb2224"
+        busy_orphan.mkdir(mode=0o700)
+        (busy_orphan / LEASE_FILENAME).write_text("", encoding="utf-8")
+        (busy_orphan / "in_use.txt").write_text("active", encoding="utf-8")
+        busy_path = str((busy_orphan / "in_use.txt").resolve())
+
+        dry = sweep_orphaned_deleting(scratch_root, dry_run=True, open_paths_fn=lambda: {busy_path})
+        by_name_dry = {str(r["name"]): r for r in dry}
+        assert by_name_dry[busy_orphan.name]["status"] == "skipped"
+        assert "open file descriptors" in str(by_name_dry[busy_orphan.name]["reason"])
+
+        applied = sweep_orphaned_deleting(
+            scratch_root, dry_run=False, open_paths_fn=lambda: {busy_path}
+        )
+        by_name = {str(r["name"]): r for r in applied}
+        assert by_name[nonempty.name]["status"] == "skipped"
+        assert ".lease.lock" in str(by_name[nonempty.name]["reason"])
+        assert (nonempty / "data.txt").read_text(encoding="utf-8") == "keep"
+        assert by_name[empty_orphan.name]["status"] == "removed"
+        assert not empty_orphan.exists()
+        assert by_name[busy_orphan.name]["status"] == "skipped"
+        assert (busy_orphan / "in_use.txt").read_text(encoding="utf-8") == "active"
+
+    def test_clean_partial_failure_continues_and_exits_nonzero(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        state_dir, scratch_root = _make_dirs(tmp_path)
+        assert (
+            safe_scratch.main(
+                ["create", "ok-entry", "--session-id", "sess_part"],
+                state_dir=state_dir,
+                scratch_root=scratch_root,
+            )
+            == 0
+        )
+        ok_id, ok_path = _parse_create_output(capsys.readouterr().out)
+        assert (
+            safe_scratch.main(
+                ["create", "busy-entry", "--session-id", "sess_part"],
+                state_dir=state_dir,
+                scratch_root=scratch_root,
+            )
+            == 0
+        )
+        busy_id, busy_path = _parse_create_output(capsys.readouterr().out)
+
+        conn = connect_registry(state_dir, create=False)
+        try:
+            tok = mint_capability(conn, op="clean", target_id="*", session_id="sess_part")
+        finally:
+            conn.close()
+
+        busy_fd = os.open(str(busy_path), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        lease_fd = acquire_lease(busy_fd)
+        try:
+            rc = safe_scratch.main(
+                ["clean", "--cap-token", tok],
+                state_dir=state_dir,
+                scratch_root=scratch_root,
+                open_paths_fn=set,
+            )
+            captured = capsys.readouterr()
+        finally:
+            os.close(lease_fd)
+            os.close(busy_fd)
+
+        assert rc == 1
+        assert f"failed {busy_id}:" in captured.err
+        assert "removed 1 entries" in captured.out
+        assert not ok_path.exists()
+        assert busy_path.is_dir()
+        conn = connect_registry(state_dir, create=False)
+        try:
+            ok_row = get_entry(conn, ok_id)
+            busy_row = get_entry(conn, busy_id)
+            assert ok_row is not None and ok_row.state == "removed"
+            assert busy_row is not None and busy_row.state == "active"
+        finally:
+            conn.close()
+
+    def test_gc_apply_marked_removed_symlink_refusal_and_open_fd_skip(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        state_dir, scratch_root = _make_dirs(tmp_path)
+        t0 = datetime(2026, 12, 29, 10, 0, 0, tzinfo=UTC)
+
+        ids: dict[str, tuple[str, Path]] = {}
+        for lbl in ("absent", "sym", "busy"):
+            assert (
+                safe_scratch.main(
+                    ["create", lbl, "--session-id", f"s_gc_{lbl}", "--ttl-hours", "1"],
+                    state_dir=state_dir,
+                    scratch_root=scratch_root,
+                    now=t0,
+                )
+                == 0
+            )
+            ids[lbl] = _parse_create_output(capsys.readouterr().out)
+
+        # Absent dir -> marked_removed on --apply.
+        (ids["absent"][1] / LEASE_FILENAME).unlink()
+        ids["absent"][1].rmdir()
+
+        # Symlinked entry -> skipped with error, outside target untouched.
+        outside = tmp_path / "outside_gc_victim"
+        outside.mkdir()
+        (outside / "safe.txt").write_text("intact", encoding="utf-8")
+        (ids["sym"][1] / LEASE_FILENAME).unlink()
+        ids["sym"][1].rmdir()
+        os.symlink(outside, ids["sym"][1])
+
+        # Open FD entry -> skipped cleanly.
+        busy_file = ids["busy"][1] / "open.txt"
+        busy_file.write_text("busy", encoding="utf-8")
+        busy_str = str(busy_file.resolve())
+
+        rc = safe_scratch.main(
+            ["gc", "--apply", "--human"],
+            state_dir=state_dir,
+            scratch_root=scratch_root,
+            stdin_isatty=lambda: True,
+            open_paths_fn=lambda: {busy_str},
+            now=t0 + timedelta(hours=2),
+        )
+        captured = capsys.readouterr()
+        assert rc == 1
+        assert f"marked_removed {ids['absent'][0]}" in captured.out
+        assert f"skip {ids['busy'][0]}: open FDs" in captured.out
+        assert f"skip {ids['sym'][0]}: symlink detected" in captured.err
+        assert (outside / "safe.txt").read_text(encoding="utf-8") == "intact"
+        assert busy_file.read_text(encoding="utf-8") == "busy"
+        conn = connect_registry(state_dir, create=False)
+        try:
+            absent_row = get_entry(conn, ids["absent"][0])
+            assert absent_row is not None and absent_row.state == "removed"
+        finally:
+            conn.close()
+
+    def test_init_policy_overwrite_replaces_existing_file_atomically(self, tmp_path: Path) -> None:
+        config_dir = tmp_path / "cfg_overwrite"
+        assert (
+            safe_clean.main(
+                ["init-policy", "--human"],
+                config_dir=config_dir,
+                stdin_isatty=lambda: True,
+            )
+            == 0
+        )
+        policy_path = config_dir / "policy.json"
+        policy_path.write_text(
+            json.dumps({"schema_version": 1, "max_items_per_run": 5}), encoding="utf-8"
+        )
+        os.chmod(policy_path, 0o600)
+        assert load_policy(config_dir).max_items_per_run == 5
+
+        assert (
+            safe_clean.main(
+                ["init-policy", "--human", "--overwrite"],
+                config_dir=config_dir,
+                stdin_isatty=lambda: True,
+            )
+            == 0
+        )
+        assert load_policy(config_dir).max_items_per_run == 20
+        assert stat.S_IMODE(os.lstat(policy_path).st_mode) == 0o600
+        assert [p.name for p in config_dir.iterdir()] == ["policy.json"]

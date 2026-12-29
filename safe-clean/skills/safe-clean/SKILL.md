@@ -47,6 +47,6 @@ Always invoke `safe-scratch` as a standalone single command — never inside `$(
 
 ## Rules
 
-- Never pass `--cap-token`, `--session-id`, `--thread-id`, or `--human` yourself when running inside an agent session.
+- Never pass `--cap-token`, `--session-id`, `--thread-id`, or `--human` yourself when running inside an agent session (`dev-guard`'s PreToolUse hook injects session identity and single-use capability tokens automatically; interactive humans run with `--human` in a TTY).
 - Never run `safe-scratch gc --apply` or `safe-clean init-policy` from an agent session — those require interactive human execution in a TTY.
 - Never use `rm -rf` to delete a scratch directory; always use `safe-scratch remove <id>` or `safe-scratch clean`.

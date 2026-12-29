@@ -36,7 +36,7 @@ Scratch directories are created under `~/.cache/agent-scratch/<session_id>/<id>/
 | `safe-scratch list --session-id <sid> [--include-removed]` | List `active` and `session_ended` entries (plus `removed` with `--include-removed`) for `<sid>` |
 | `safe-scratch remove <id> (--cap-token <tok> \| --human)` | Remove a single scratch entry after ownership, `flock`, `lsof`, and `O_NOFOLLOW` verification |
 | `safe-scratch clean (--cap-token <tok> \| --human)` | Remove all non-removed scratch entries owned by the token's session (or `human` in an interactive TTY) |
-| `safe-scratch gc [--dry-run \| --apply --human]` | Inspect or remove expired / `session_ended` scratch entries and orphaned `.deleting/<uuid>` crash leftovers (`--apply` requires `--human` and an interactive TTY) |
+| `safe-scratch gc [--dry-run \| --apply --human]` | Inspect or remove expired / `session_ended` scratch entries and orphaned `.deleting/<id>-<16hex>` crash leftovers (`--apply` requires `--human` and an interactive TTY) |
 
 ### Two-Step Agent Workflow
 
@@ -66,4 +66,4 @@ Key fields:
 - **No env-var state/config redirection:** Production CLI entrypoints ignore `SAFE_CLEAN_STATE_DIR` and `SAFE_CLEAN_CONFIG_DIR` environment variables.
 - **Single-use capability tokens & TTY gates:** `remove` and `clean` require either an atomic single-use capability token from `scratch.db` (`UPDATE ... RETURNING session_id`) or interactive `--human` TTY confirmation. `gc --apply` and `init-policy` require `--human` and an interactive TTY (`sys.stdin.isatty()`).
 - **Symlink-safe, `dir_fd`-pinned deletion:** `safe_remove_scratch_dir` opens the scratch root, session directory, entry directory, and `.deleting` staging directory step-by-step with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW`, acquires a non-blocking `flock(LOCK_EX | LOCK_NB)` on `.lease.lock`, checks open file descriptors via a single `lsof -nP -F pfn` snapshot (excluding its own PID) both before and after atomic `os.rename(..., src_dir_fd=..., dst_dir_fd=...)` (failing closed on `EXDEV`, rolling back on post-rename FD detection), and unlinks recursively relative to the already-open pinned `entry_fd` without ever calling `shutil.rmtree` or following symlinks.
-- **Crash recovery:** If a process is killed after staging into `.deleting/<uuid>`, `safe-scratch gc` detects and safely sweeps orphaned `.deleting/<uuid>` entries once open-FD checks pass.
+- **Crash recovery:** If a process is killed after staging into `.deleting/<id>-<16hex>`, `safe-scratch gc` detects and safely sweeps orphaned `.deleting/<id>-<16hex>` entries once open-FD checks pass.
