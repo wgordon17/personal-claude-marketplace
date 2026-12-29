@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import fcntl
+import math
 import os
 import re
 import secrets
@@ -15,7 +17,11 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Literal
 
-from safe_clean_lib import DB_USER_VERSION
+from safe_clean_lib import (
+    DB_USER_VERSION,
+    ensure_private_dir_nofollow,
+    verify_private_path,
+)
 
 SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 ENTRY_ID_RE = re.compile(r"^sc-[0-9a-f]{12}$")
@@ -94,6 +100,17 @@ def validate_thread_id(thread_id: str | None) -> str | None:
     return thread_id
 
 
+def validate_ttl_hours(ttl_hours: float) -> float:
+    if (
+        isinstance(ttl_hours, bool)
+        or not isinstance(ttl_hours, (int, float))
+        or not math.isfinite(ttl_hours)
+        or ttl_hours <= 0
+    ):
+        raise ValidationError(f"ttl_hours must be a positive finite number, got {ttl_hours!r}")
+    return float(ttl_hours)
+
+
 def _validate_capability_target(op: str, target_id: str) -> None:
     if op == "clean":
         if target_id != "*":
@@ -127,146 +144,207 @@ def _parse_iso(ts: str) -> datetime | None:
 
 
 def _ensure_private_dir(path: Path) -> None:
-    if path.exists() or path.is_symlink():
-        st = os.lstat(path)
-        if stat.S_ISLNK(st.st_mode):
-            raise RegistryError(f"Refusing symlink state directory: {path}")
-        if not stat.S_ISDIR(st.st_mode):
-            raise RegistryError(f"State path is not a directory: {path}")
-        if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
-            raise RegistryError(f"State directory not owned by current user: {path}")
-        if stat.S_IMODE(st.st_mode) & 0o077:
-            raise RegistryError(
-                f"State directory {path} has overly permissive mode "
-                f"{oct(stat.S_IMODE(st.st_mode))}; expected 0o700"
-            )
-        return
-
-    path.mkdir(parents=True, mode=0o700, exist_ok=True)
-    os.chmod(path, 0o700)
-    st = os.lstat(path)
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-        raise RegistryError(f"State directory verification failed: {path}")
+    ensure_private_dir_nofollow(path, label="State directory", error_cls=RegistryError, mode=0o700)
 
 
 def _verify_private_file(path: Path) -> None:
-    st = os.lstat(path)
-    if stat.S_ISLNK(st.st_mode):
-        raise RegistryError(f"Refusing symlink registry database: {path}")
-    if not stat.S_ISREG(st.st_mode):
-        raise RegistryError(f"Registry database is not a regular file: {path}")
-    if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
-        raise RegistryError(f"Registry database not owned by current user: {path}")
-    if stat.S_IMODE(st.st_mode) & 0o077:
+    verify_private_path(path, is_dir=False, label="Registry database", error_cls=RegistryError)
+
+
+_SCHEMA_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS scratch_entries (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        thread_id TEXT,
+        label TEXT NOT NULL,
+        canonical_path TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        state TEXT NOT NULL CHECK(state IN ('active', 'session_ended', 'removed'))
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_scratch_entries_session_state
+        ON scratch_entries (session_id, state)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS capability_tokens (
+        token TEXT PRIMARY KEY,
+        op TEXT NOT NULL,
+        target_id TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        expires_at REAL NOT NULL,
+        used INTEGER NOT NULL DEFAULT 0
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS sessions (
+        session_id TEXT PRIMARY KEY,
+        thread_id TEXT,
+        started_at TEXT NOT NULL,
+        ended_at TEXT
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS dry_run_plans (
+        plan_id TEXT PRIMARY KEY,
+        mode TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        items_json TEXT NOT NULL
+    )
+    """,
+)
+
+
+def _prepare_db_file(resolved_dir: Path, db_path: Path, *, create: bool) -> None:
+    if not create:
+        if not resolved_dir.exists() and not resolved_dir.is_symlink():
+            raise RegistryError(f"Scratch registry does not exist: {db_path}")
+        _ensure_private_dir(resolved_dir)
+        if not db_path.exists() and not db_path.is_symlink():
+            raise RegistryError(f"Scratch registry does not exist: {db_path}")
+        _verify_private_file(db_path)
+        return
+
+    _ensure_private_dir(resolved_dir)
+    if db_path.exists() or db_path.is_symlink():
+        _verify_private_file(db_path)
+        return
+
+    try:
+        fd = os.open(
+            os.fspath(db_path),
+            os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW,
+            0o600,
+        )
+    except FileExistsError:
+        _verify_private_file(db_path)
+        return
+    except OSError as exc:
+        raise RegistryError(f"Failed to create registry database {db_path}: {exc}") from exc
+
+    try:
+        os.fchmod(fd, 0o600)
+    finally:
+        os.close(fd)
+
+
+def _init_or_verify_schema(conn: sqlite3.Connection, *, create: bool) -> None:
+    version_row = conn.execute("PRAGMA user_version").fetchone()
+    user_version = int(version_row[0]) if version_row is not None else -1
+
+    if user_version == DB_USER_VERSION:
+        return
+    if user_version != 0:
         raise RegistryError(
-            f"Registry database {path} has overly permissive mode {oct(stat.S_IMODE(st.st_mode))}; "
-            "expected 0o600"
+            f"Unsupported scratch.db user_version={user_version}; expected {DB_USER_VERSION}"
         )
 
+    if not create:
+        existing_tables = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'"
+        ).fetchall()
+        if existing_tables:
+            raise RegistryError(
+                "Scratch registry has tables but PRAGMA user_version == 0; refusing to proceed"
+            )
+        raise RegistryError("Scratch registry is uninitialized (user_version == 0)")
 
-_SCHEMA_SQL = """
-CREATE TABLE IF NOT EXISTS scratch_entries (
-    id TEXT PRIMARY KEY,
-    session_id TEXT NOT NULL,
-    thread_id TEXT,
-    label TEXT NOT NULL,
-    canonical_path TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    expires_at TEXT NOT NULL,
-    state TEXT NOT NULL CHECK(state IN ('active', 'session_ended', 'removed'))
-);
+    # Serialize first-time schema creation + user_version update in a single transaction
+    # so concurrent creators do not race and a crash cannot leave tables with version 0.
+    conn.execute("BEGIN EXCLUSIVE")
+    try:
+        recheck_row = conn.execute("PRAGMA user_version").fetchone()
+        recheck_version = int(recheck_row[0]) if recheck_row is not None else -1
+        if recheck_version == DB_USER_VERSION:
+            conn.rollback()
+            return
+        if recheck_version != 0:
+            raise RegistryError(
+                f"Unsupported scratch.db user_version={recheck_version}; expected {DB_USER_VERSION}"
+            )
+        existing_tables = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'"
+        ).fetchall()
+        if existing_tables:
+            raise RegistryError(
+                "Scratch registry has tables but PRAGMA user_version == 0; refusing to proceed"
+            )
+        for stmt in _SCHEMA_STATEMENTS:
+            conn.execute(stmt)
+        conn.execute(f"PRAGMA user_version = {DB_USER_VERSION}")
+        conn.commit()
+    except Exception:
+        with contextlib.suppress(sqlite3.Error):
+            conn.rollback()
+        raise
 
-CREATE INDEX IF NOT EXISTS idx_scratch_entries_session_state
-    ON scratch_entries (session_id, state);
 
-CREATE TABLE IF NOT EXISTS capability_tokens (
-    token TEXT PRIMARY KEY,
-    op TEXT NOT NULL,
-    target_id TEXT NOT NULL,
-    session_id TEXT NOT NULL,
-    expires_at REAL NOT NULL,
-    used INTEGER NOT NULL DEFAULT 0
-);
-
-CREATE TABLE IF NOT EXISTS sessions (
-    session_id TEXT PRIMARY KEY,
-    thread_id TEXT,
-    started_at TEXT NOT NULL,
-    ended_at TEXT
-);
-
-CREATE TABLE IF NOT EXISTS dry_run_plans (
-    plan_id TEXT PRIMARY KEY,
-    mode TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    expires_at TEXT NOT NULL,
-    items_json TEXT NOT NULL
-);
-"""
+def _tighten_wal_sidecars(db_path: Path) -> None:
+    for suffix in ("-wal", "-shm"):
+        sidecar = Path(f"{db_path}{suffix}")
+        try:
+            fd = os.open(os.fspath(sidecar), os.O_RDONLY | os.O_NOFOLLOW)
+        except OSError:
+            continue
+        try:
+            st = os.fstat(fd)
+            if stat.S_ISREG(st.st_mode) and (stat.S_IMODE(st.st_mode) & 0o077):
+                with contextlib.suppress(OSError):
+                    os.fchmod(fd, 0o600)
+        finally:
+            os.close(fd)
 
 
 def connect_registry(state_dir: Path | None = None, *, create: bool = True) -> sqlite3.Connection:
     """Open scratch.db with WAL mode, 0700/0600 checks, and user_version == 1."""
     resolved_dir = default_state_dir() if state_dir is None else Path(state_dir)
     db_path = resolved_dir / DB_FILENAME
+    _prepare_db_file(resolved_dir, db_path, create=create)
 
-    if not create:
-        if not resolved_dir.exists() or not db_path.exists():
-            raise RegistryError(f"Scratch registry does not exist: {db_path}")
-        _ensure_private_dir(resolved_dir)
-        _verify_private_file(db_path)
-    else:
-        _ensure_private_dir(resolved_dir)
-        if db_path.exists() or db_path.is_symlink():
-            _verify_private_file(db_path)
-        else:
-            fd = os.open(
-                str(db_path),
-                os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW,
-                0o600,
-            )
-            os.close(fd)
-            os.chmod(db_path, 0o600)
+    try:
+        conn = sqlite3.connect(str(db_path), timeout=5.0)
+    except sqlite3.Error as exc:
+        raise RegistryError(f"Failed to open scratch registry {db_path}: {exc}") from exc
 
-    conn = sqlite3.connect(str(db_path), timeout=5.0)
     conn.row_factory = sqlite3.Row
     try:
         conn.execute("PRAGMA busy_timeout = 5000")
         conn.execute("PRAGMA foreign_keys = ON")
         conn.execute("PRAGMA journal_mode = WAL")
-
-        version_row = conn.execute("PRAGMA user_version").fetchone()
-        user_version = int(version_row[0]) if version_row is not None else -1
-
-        if user_version == 0:
-            existing_tables = conn.execute(
-                "SELECT name FROM sqlite_master WHERE type = 'table'"
-            ).fetchall()
-            if existing_tables:
-                raise RegistryError(
-                    "Scratch registry has tables but PRAGMA user_version == 0; refusing to proceed"
-                )
-            if not create:
-                raise RegistryError("Scratch registry is uninitialized (user_version == 0)")
-            conn.executescript(_SCHEMA_SQL)
-            conn.execute(f"PRAGMA user_version = {DB_USER_VERSION}")
-            conn.commit()
-        elif user_version != DB_USER_VERSION:
-            raise RegistryError(
-                f"Unsupported scratch.db user_version={user_version}; expected {DB_USER_VERSION}"
-            )
+        _init_or_verify_schema(conn, create=create)
+    except RegistryError:
+        conn.close()
+        raise
+    except sqlite3.Error as exc:
+        conn.close()
+        raise RegistryError(f"Scratch registry error ({db_path}): {exc}") from exc
     except Exception:
         conn.close()
         raise
 
-    # Tighten WAL/SHM sidecars if created under a looser umask.
-    for suffix in ("-wal", "-shm"):
-        sidecar = Path(f"{db_path}{suffix}")
-        if sidecar.exists() and not sidecar.is_symlink():
-            with contextlib.suppress(OSError):
-                os.chmod(sidecar, 0o600)
-
+    _tighten_wal_sidecars(db_path)
     return conn
+
+
+def _upsert_session_row(
+    conn: sqlite3.Connection,
+    session_id: str,
+    thread_id: str | None,
+    ts: str,
+) -> None:
+    conn.execute(
+        """
+        INSERT INTO sessions (session_id, thread_id, started_at, ended_at)
+        VALUES (?, ?, ?, NULL)
+        ON CONFLICT(session_id) DO UPDATE SET
+            thread_id = COALESCE(excluded.thread_id, sessions.thread_id),
+            ended_at = NULL
+        """,
+        (session_id, thread_id, ts),
+    )
 
 
 def upsert_session(
@@ -279,16 +357,7 @@ def upsert_session(
     validate_session_id(session_id)
     validate_thread_id(thread_id)
     ts = _format_iso(_utc_now(now))
-    conn.execute(
-        """
-        INSERT INTO sessions (session_id, thread_id, started_at, ended_at)
-        VALUES (?, ?, ?, NULL)
-        ON CONFLICT(session_id) DO UPDATE SET
-            thread_id = COALESCE(excluded.thread_id, sessions.thread_id),
-            ended_at = NULL
-        """,
-        (session_id, thread_id, ts),
-    )
+    _upsert_session_row(conn, session_id, thread_id, ts)
     conn.commit()
 
 
@@ -339,25 +408,18 @@ def register_entry(
     validate_session_id(session_id)
     validate_thread_id(thread_id)
     validate_label(label)
-    if ttl_hours <= 0:
-        raise ValidationError(f"ttl_hours must be positive, got {ttl_hours!r}")
+    valid_ttl = validate_ttl_hours(ttl_hours)
 
     created_dt = _utc_now(now)
-    expires_dt = created_dt + timedelta(hours=ttl_hours)
+    try:
+        expires_dt = created_dt + timedelta(hours=valid_ttl)
+    except OverflowError as exc:
+        raise ValidationError(f"ttl_hours out of range: {ttl_hours!r}") from exc
     created_s = _format_iso(created_dt)
     expires_s = _format_iso(expires_dt)
     canon_s = str(canonical_path)
 
-    conn.execute(
-        """
-        INSERT INTO sessions (session_id, thread_id, started_at, ended_at)
-        VALUES (?, ?, ?, NULL)
-        ON CONFLICT(session_id) DO UPDATE SET
-            thread_id = COALESCE(excluded.thread_id, sessions.thread_id),
-            ended_at = NULL
-        """,
-        (session_id, thread_id, created_s),
-    )
+    _upsert_session_row(conn, session_id, thread_id, created_s)
     conn.execute(
         """
         INSERT INTO scratch_entries
@@ -490,10 +552,18 @@ def mint_capability(
     """Mint a single-use capability token bound to (op, target_id, session_id)."""
     _validate_capability_target(op, target_id)
     validate_session_id(session_id)
-    if ttl_seconds <= 0:
-        raise ValidationError(f"ttl_seconds must be positive, got {ttl_seconds!r}")
+    if (
+        isinstance(ttl_seconds, bool)
+        or not isinstance(ttl_seconds, (int, float))
+        or not math.isfinite(ttl_seconds)
+        or ttl_seconds <= 0
+    ):
+        raise ValidationError(f"ttl_seconds must be a positive finite number, got {ttl_seconds!r}")
+    base_epoch = time.time() if now_epoch is None else now_epoch
+    if not math.isfinite(base_epoch):
+        raise ValidationError(f"now_epoch must be finite, got {base_epoch!r}")
     token = secrets.token_hex(32)
-    expires_at = (time.time() if now_epoch is None else now_epoch) + ttl_seconds
+    expires_at = base_epoch + float(ttl_seconds)
     conn.execute(
         """
         INSERT INTO capability_tokens (token, op, target_id, session_id, expires_at, used)
@@ -534,19 +604,23 @@ def consume_capability(
     return validate_session_id(str(row["session_id"]))
 
 
-def acquire_lease(entry_dir_fd: int) -> int:
+def acquire_lease(entry_dir_fd: int, *, create: bool = True) -> int:
     """Acquire a non-blocking exclusive flock on .lease.lock inside entry_dir_fd.
 
     Returns the open file descriptor holding the lock; caller must close it.
+    When `create=False`, raises `FileNotFoundError` if `.lease.lock` does not exist.
     """
+    flags = os.O_RDWR | os.O_NOFOLLOW | (os.O_CREAT if create else 0)
     try:
         fd = os.open(
             LEASE_FILENAME,
-            os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW,
+            flags,
             0o600,
             dir_fd=entry_dir_fd,
         )
     except OSError as exc:
+        if not create and exc.errno == errno.ENOENT:
+            raise FileNotFoundError(LEASE_FILENAME) from exc
         raise RegistryError(f"Failed to open {LEASE_FILENAME}: {exc}") from exc
 
     try:
@@ -563,10 +637,15 @@ def acquire_lease(entry_dir_fd: int) -> int:
     return fd
 
 
-def check_lease_free(entry_dir_fd: int) -> bool:
-    """Return True if .lease.lock can be exclusively locked without blocking."""
+def check_lease_free(entry_dir_fd: int, *, create: bool = False) -> bool:
+    """Return True if .lease.lock can be exclusively locked without blocking.
+
+    Defaults to `create=False` so read-only / dry-run inspection never mutates disk.
+    """
     try:
-        fd = acquire_lease(entry_dir_fd)
+        fd = acquire_lease(entry_dir_fd, create=create)
+    except FileNotFoundError:
+        return True
     except LeaseHeldError:
         return False
     os.close(fd)

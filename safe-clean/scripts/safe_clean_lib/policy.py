@@ -4,14 +4,19 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import os
 import secrets
 import stat
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
-from safe_clean_lib import POLICY_SCHEMA_VERSION
+from safe_clean_lib import (
+    POLICY_SCHEMA_VERSION,
+    ensure_private_dir_nofollow,
+    verify_private_fd,
+)
 
 POLICY_FILENAME = "policy.json"
 
@@ -115,6 +120,10 @@ def default_policy_dict() -> dict[str, Any]:
     }
 
 
+def _reject_non_finite_json(token: str) -> NoReturn:
+    raise PolicyError(f"Non-finite JSON constant {token!r} is not allowed in policy.json")
+
+
 def _check_str_list(data: dict[str, Any], key: str, default: tuple[str, ...]) -> tuple[str, ...]:
     if key not in data:
         return default
@@ -137,45 +146,38 @@ def _check_positive_float(data: dict[str, Any], key: str, default: float) -> flo
     if key not in data:
         return default
     raw = data[key]
-    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or raw <= 0:
-        raise PolicyError(f"Policy field {key!r} must be a positive number")
+    if (
+        isinstance(raw, bool)
+        or not isinstance(raw, (int, float))
+        or not math.isfinite(raw)
+        or raw <= 0
+    ):
+        raise PolicyError(f"Policy field {key!r} must be a positive finite number")
     return float(raw)
 
 
-def _verify_config_dir_permissions(config_dir: Path) -> None:
+def _open_verified_config_dir(config_dir: Path) -> int:
     try:
-        st = os.lstat(config_dir)
+        dir_fd = os.open(os.fspath(config_dir), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except OSError as exc:
+        try:
+            st = os.lstat(config_dir)
+        except OSError:
+            raise PolicyError(f"Policy directory not accessible: {config_dir}: {exc}") from exc
+        if stat.S_ISLNK(st.st_mode):
+            raise PolicyError(f"Refusing symlink policy directory: {config_dir}") from exc
+        if not stat.S_ISDIR(st.st_mode):
+            raise PolicyError(f"Policy config path is not a directory: {config_dir}") from exc
         raise PolicyError(f"Policy directory not accessible: {config_dir}: {exc}") from exc
-    if stat.S_ISLNK(st.st_mode):
-        raise PolicyError(f"Refusing symlink policy directory: {config_dir}")
-    if not stat.S_ISDIR(st.st_mode):
-        raise PolicyError(f"Policy config path is not a directory: {config_dir}")
-    if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
-        raise PolicyError(f"Policy directory not owned by current user: {config_dir}")
-    if stat.S_IMODE(st.st_mode) & 0o077:
-        raise PolicyError(
-            f"Policy directory {config_dir} has overly permissive mode "
-            f"{oct(stat.S_IMODE(st.st_mode))}; expected 0o700"
-        )
 
-
-def _verify_policy_file_permissions(policy_path: Path) -> None:
     try:
-        st = os.lstat(policy_path)
-    except OSError as exc:
-        raise PolicyError(f"Policy file missing or inaccessible: {policy_path}: {exc}") from exc
-    if stat.S_ISLNK(st.st_mode):
-        raise PolicyError(f"Refusing symlink policy file: {policy_path}")
-    if not stat.S_ISREG(st.st_mode):
-        raise PolicyError(f"Policy path is not a regular file: {policy_path}")
-    if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
-        raise PolicyError(f"Policy file not owned by current user: {policy_path}")
-    if stat.S_IMODE(st.st_mode) & 0o077:
-        raise PolicyError(
-            f"Policy file {policy_path} has overly permissive mode "
-            f"{oct(stat.S_IMODE(st.st_mode))}; expected 0o600"
+        verify_private_fd(
+            dir_fd, config_dir, is_dir=True, label="Policy directory", error_cls=PolicyError
         )
+    except Exception:
+        os.close(dir_fd)
+        raise
+    return dir_fd
 
 
 def load_policy(
@@ -183,17 +185,46 @@ def load_policy(
     *,
     require_docker_prefixes: bool = False,
 ) -> Policy:
-    """Load and validate ~/.config/safe-clean/policy.json (fail-closed)."""
+    """Load and validate ~/.config/safe-clean/policy.json (fail-closed, dir_fd-pinned)."""
     resolved_dir = default_config_dir() if config_dir is None else Path(config_dir)
     policy_path = resolved_dir / POLICY_FILENAME
 
-    _verify_config_dir_permissions(resolved_dir)
-    _verify_policy_file_permissions(policy_path)
+    dir_fd = _open_verified_config_dir(resolved_dir)
+    try:
+        try:
+            file_fd = os.open(POLICY_FILENAME, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
+        except OSError as exc:
+            try:
+                st = os.lstat(POLICY_FILENAME, dir_fd=dir_fd)
+            except OSError:
+                raise PolicyError(
+                    f"Policy file missing or inaccessible: {policy_path}: {exc}"
+                ) from exc
+            if stat.S_ISLNK(st.st_mode):
+                raise PolicyError(f"Refusing symlink policy file: {policy_path}") from exc
+            raise PolicyError(f"Policy file missing or inaccessible: {policy_path}: {exc}") from exc
+
+        try:
+            verify_private_fd(
+                file_fd, policy_path, is_dir=False, label="Policy file", error_cls=PolicyError
+            )
+            with os.fdopen(file_fd, "r", encoding="utf-8") as fh:
+                file_fd = -1
+                raw_text = fh.read()
+        except PolicyError:
+            if file_fd >= 0:
+                os.close(file_fd)
+            raise
+        except (OSError, UnicodeDecodeError) as exc:
+            if file_fd >= 0:
+                os.close(file_fd)
+            raise PolicyError(f"Failed to read policy file {policy_path}: {exc}") from exc
+    finally:
+        os.close(dir_fd)
 
     try:
-        raw_text = policy_path.read_text(encoding="utf-8")
-        data = json.loads(raw_text)
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        data = json.loads(raw_text, parse_constant=_reject_non_finite_json)
+    except json.JSONDecodeError as exc:
         raise PolicyError(f"Failed to parse policy file {policy_path}: {exc}") from exc
 
     if not isinstance(data, dict):
@@ -243,38 +274,47 @@ def load_policy(
 def init_policy(config_dir: Path | None = None, *, overwrite: bool = False) -> Path:
     """Create a starter policy.json with 0700 directory and 0600 file permissions."""
     resolved_dir = default_config_dir() if config_dir is None else Path(config_dir)
-    if resolved_dir.exists() or resolved_dir.is_symlink():
-        _verify_config_dir_permissions(resolved_dir)
-    else:
-        resolved_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
-        os.chmod(resolved_dir, 0o700)
-        _verify_config_dir_permissions(resolved_dir)
+    ensure_private_dir_nofollow(
+        resolved_dir, label="Policy directory", error_cls=PolicyError, mode=0o700
+    )
 
     policy_path = resolved_dir / POLICY_FILENAME
-    if policy_path.is_symlink():
-        raise PolicyError(f"Refusing to write symlink policy path: {policy_path}")
-    if policy_path.exists() and not overwrite:
-        raise PolicyError(
-            f"Policy file already exists: {policy_path} (pass --overwrite to replace)"
-        )
-
-    payload = (json.dumps(default_policy_dict(), indent=2) + "\n").encode("utf-8")
-    tmp_path = resolved_dir / f".{POLICY_FILENAME}.{secrets.token_hex(8)}.tmp"
-    fd = os.open(
-        str(tmp_path),
-        os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
-        0o600,
-    )
+    dir_fd = _open_verified_config_dir(resolved_dir)
     try:
-        os.write(fd, payload)
-        os.fsync(fd)
-    except Exception:
-        os.close(fd)
-        with contextlib.suppress(OSError):
-            os.unlink(tmp_path)
-        raise
-    os.close(fd)
-    os.chmod(tmp_path, 0o600)
-    os.replace(tmp_path, policy_path)
-    os.chmod(policy_path, 0o600)
+        try:
+            existing_st = os.lstat(POLICY_FILENAME, dir_fd=dir_fd)
+        except FileNotFoundError:
+            existing_st = None
+        if existing_st is not None:
+            if stat.S_ISLNK(existing_st.st_mode):
+                raise PolicyError(f"Refusing to write symlink policy path: {policy_path}")
+            if not overwrite:
+                raise PolicyError(
+                    f"Policy file already exists: {policy_path} (pass --overwrite to replace)"
+                )
+
+        payload = (json.dumps(default_policy_dict(), indent=2) + "\n").encode("utf-8")
+        tmp_name = f".{POLICY_FILENAME}.{secrets.token_hex(8)}.tmp"
+        fd = os.open(
+            tmp_name,
+            os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
+            0o600,
+            dir_fd=dir_fd,
+        )
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fd = -1
+                fh.write(payload)
+                fh.flush()
+                os.fchmod(fh.fileno(), 0o600)
+                os.fsync(fh.fileno())
+            os.rename(tmp_name, POLICY_FILENAME, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        except Exception:
+            if fd >= 0:
+                os.close(fd)
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_name, dir_fd=dir_fd)
+            raise
+    finally:
+        os.close(dir_fd)
     return policy_path

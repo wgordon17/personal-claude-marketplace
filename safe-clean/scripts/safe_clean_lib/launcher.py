@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import secrets
 import stat
 from pathlib import Path
 
@@ -105,7 +107,7 @@ def _resolve_plugin_root() -> str | None:
                 candidate = os.path.abspath(install_path.strip())
                 if os.path.isfile(os.path.join(candidate, "scripts", SCRIPT_NAME)):
                     return candidate
-    except (OSError, json.JSONDecodeError, TypeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, TypeError):
         pass
     return None
 
@@ -130,6 +132,30 @@ if __name__ == "__main__":
 """
 
 
+def _atomic_write_executable(bin_fd: int, name: str, payload: bytes) -> None:
+    tmp_name = f".{name}.{secrets.token_hex(8)}.tmp"
+    fd = os.open(
+        tmp_name,
+        os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
+        0o700,
+        dir_fd=bin_fd,
+    )
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fd = -1
+            fh.write(payload)
+            fh.flush()
+            os.fchmod(fh.fileno(), 0o700)
+            os.fsync(fh.fileno())
+        os.rename(tmp_name, name, src_dir_fd=bin_fd, dst_dir_fd=bin_fd)
+    except Exception:
+        if fd >= 0:
+            os.close(fd)
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name, dir_fd=bin_fd)
+        raise
+
+
 def install_launchers(
     *,
     bin_dir: Path | None = None,
@@ -139,18 +165,33 @@ def install_launchers(
     target_bin = default_bin_dir() if bin_dir is None else Path(os.path.abspath(os.fspath(bin_dir)))
     if target_bin.is_symlink():
         raise LauncherError(f"Refusing to install launchers into symlink directory: {target_bin}")
-    target_bin.mkdir(parents=True, exist_ok=True)
-    st = os.lstat(target_bin)
-    if not stat.S_ISDIR(st.st_mode):
-        raise LauncherError(f"Target bin path is not a directory: {target_bin}")
+    if not target_bin.exists():
+        target_bin.parent.mkdir(parents=True, exist_ok=True)
+        with contextlib.suppress(FileExistsError):
+            os.mkdir(os.fspath(target_bin), 0o755)
+
+    try:
+        bin_fd = os.open(os.fspath(target_bin), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as exc:
+        raise LauncherError(
+            f"Target bin path is not a safe directory: {target_bin}: {exc}"
+        ) from exc
 
     installed: list[Path] = []
-    for launcher_name, script_name in LAUNCHERS:
-        launcher_path = target_bin / launcher_name
-        if launcher_path.is_symlink():
-            raise LauncherError(f"Refusing to overwrite symlink launcher: {launcher_path}")
-        content = _render_launcher(script_name, installed_plugins_path=installed_plugins_path)
-        launcher_path.write_text(content, encoding="utf-8")
-        os.chmod(launcher_path, 0o700)
-        installed.append(launcher_path)
+    try:
+        for launcher_name, script_name in LAUNCHERS:
+            launcher_path = target_bin / launcher_name
+            try:
+                existing_st = os.lstat(launcher_name, dir_fd=bin_fd)
+            except FileNotFoundError:
+                existing_st = None
+            if existing_st is not None and stat.S_ISLNK(existing_st.st_mode):
+                raise LauncherError(f"Refusing to overwrite symlink launcher: {launcher_path}")
+            content = _render_launcher(
+                script_name, installed_plugins_path=installed_plugins_path
+            ).encode("utf-8")
+            _atomic_write_executable(bin_fd, launcher_name, content)
+            installed.append(launcher_path)
+    finally:
+        os.close(bin_fd)
     return installed

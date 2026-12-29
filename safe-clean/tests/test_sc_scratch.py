@@ -58,7 +58,12 @@ from safe_clean_lib.registry import (  # noqa: E402
     get_entry,
     mark_session_ended,
     mint_capability,
+    register_entry,
     upsert_session,
+    validate_entry_id,
+    validate_label,
+    validate_session_id,
+    validate_thread_id,
 )
 
 
@@ -586,10 +591,11 @@ class TestSwappedFoldersAndCrossVolume:
             return set()
 
         # os.rmdir on the symlink fails with ENOTDIR, proving we never traversed victim_dir.
-        with pytest.raises(OSError):
+        with pytest.raises(OSError) as exc_info:
             safe_remove_scratch_dir(
                 scratch_root, "sess_stage", entry_id, open_paths_fn=swap_during_post_check
             )
+        assert exc_info.value.errno == errno.ENOTDIR
 
         assert victim_file.read_text(encoding="utf-8") == "must survive"
         # Original pinned scratch contents were unlinked (not victim's!).
@@ -738,7 +744,8 @@ class TestConcurrencyLsofAndCrashRecovery:
     ) -> None:
         state_dir, scratch_root = _make_dirs(tmp_path)
         deleting_dir = scratch_root / DELETING_DIR_NAME
-        orphan = deleting_dir / "sc-deadbeef0001-12345678"
+        orphan_name = "sc-deadbeef0001-1234567890abcdef"
+        orphan = deleting_dir / orphan_name
         orphan.mkdir(parents=True)
         (orphan / "leftover.txt").write_text("orphan data", encoding="utf-8")
         (orphan / LEASE_FILENAME).write_text("", encoding="utf-8")
@@ -760,7 +767,7 @@ class TestConcurrencyLsofAndCrashRecovery:
             == 0
         )
         out = capsys.readouterr().out
-        assert "would_remove_orphan sc-deadbeef0001-12345678" in out
+        assert f"would_remove_orphan {orphan_name}" in out
         assert "skip_orphan evil_symlink" in out
         assert orphan.exists()
 
@@ -795,14 +802,16 @@ class TestConcurrencyLsofAndCrashRecovery:
             os.close(entry_fd)
 
         # Also verify held flock blocks sweep_orphaned_deleting.
-        orphan = scratch_root / DELETING_DIR_NAME / "sc-343434343434-aaaa"
+        orphan = scratch_root / DELETING_DIR_NAME / "sc-343434343434-aaaabbbbccccdddd"
         orphan.mkdir(parents=True)
         (orphan / "a.txt").write_text("x", encoding="utf-8")
         ofd = os.open(str(orphan), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         lfd = acquire_lease(ofd)
         try:
             results = sweep_orphaned_deleting(scratch_root, dry_run=False, open_paths_fn=set)
-            assert any(r["status"] == "skipped" for r in results)
+            assert any(
+                r["status"] == "skipped" and "lease" in str(r["reason"]).lower() for r in results
+            )
             assert (orphan / "a.txt").exists()
         finally:
             os.close(lfd)
@@ -1179,3 +1188,702 @@ class TestLaunchers:
         with pytest.raises(LauncherError, match="symlink launcher"):
             install_launchers(bin_dir=real_dir)
         assert target_file.read_text(encoding="utf-8") == "keep"
+
+
+class TestHardeningAndEdgeCases:
+    """Adversarial hardening, concurrency, ENOSPC, symlink, and CLI edge-case tests."""
+
+    @pytest.mark.parametrize("bad_val", [float("nan"), float("inf"), float("-inf"), 0.0, -1.0])
+    def test_nan_inf_and_nonpositive_ttl_rejected(self, tmp_path: Path, bad_val: float) -> None:
+        state_dir, scratch_root = _make_dirs(tmp_path)
+        conn = connect_registry(state_dir, create=True)
+        try:
+            with pytest.raises(ValidationError):
+                register_entry(
+                    conn,
+                    entry_id="sc-000011112222",
+                    session_id="sess_ttl",
+                    thread_id=None,
+                    label="bad-ttl",
+                    canonical_path=scratch_root / "sess_ttl" / "sc-000011112222",
+                    ttl_hours=bad_val,
+                )
+            with pytest.raises(ValidationError):
+                mint_capability(
+                    conn,
+                    op="remove",
+                    target_id="sc-000011112222",
+                    session_id="sess_ttl",
+                    ttl_seconds=bad_val,
+                )
+        finally:
+            conn.close()
+
+        # CLI rejects --ttl-hours nan/inf cleanly without creating any directory.
+        rc = safe_scratch.main(
+            ["create", "bad", "--session-id", "sess_ttl", f"--ttl-hours={bad_val}"],
+            state_dir=state_dir,
+            scratch_root=scratch_root,
+        )
+        assert rc == 1
+        assert not (scratch_root / "sess_ttl").exists()
+
+    @pytest.mark.parametrize(
+        "raw_json",
+        [
+            '{"schema_version": 1, "max_gb_per_run": NaN}',
+            '{"schema_version": 1, "max_gb_per_run": Infinity}',
+            '{"schema_version": 1, "max_gb_per_run": -Infinity}',
+            '{"schema_version": 1, "max_gb_per_run": -5}',
+            '{"schema_version": 1, "max_gb_per_run": true}',
+            '{"schema_version": 1, "worktree_idle_hours": 0}',
+            '{"schema_version": 1, "worktree_idle_hours": true}',
+            '{"schema_version": 1, "protected_docker_prefixes": [""]}',
+        ],
+    )
+    def test_policy_rejects_nan_inf_and_invalid_fields(self, tmp_path: Path, raw_json: str) -> None:
+        config_dir = tmp_path / "cfg"
+        config_dir.mkdir(mode=0o700)
+        os.chmod(config_dir, 0o700)
+        pfile = config_dir / "policy.json"
+        pfile.write_text(raw_json, encoding="utf-8")
+        os.chmod(pfile, 0o600)
+        with pytest.raises(PolicyError):
+            load_policy(config_dir)
+
+    def test_clean_human_and_remove_human_edge_cases(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        state_dir, scratch_root = _make_dirs(tmp_path)
+
+        # Create two human entries.
+        assert (
+            safe_scratch.main(
+                ["create", "h1", "--human"],
+                state_dir=state_dir,
+                scratch_root=scratch_root,
+                stdin_isatty=lambda: True,
+            )
+            == 0
+        )
+        e1_id, e1_path = _parse_create_output(capsys.readouterr().out)
+        assert (
+            safe_scratch.main(
+                ["create", "h2", "--human"],
+                state_dir=state_dir,
+                scratch_root=scratch_root,
+                stdin_isatty=lambda: True,
+            )
+            == 0
+        )
+        _e2_id, e2_path = _parse_create_output(capsys.readouterr().out)
+
+        # remove --human without TTY fails closed.
+        assert (
+            safe_scratch.main(
+                ["remove", e1_id, "--human"],
+                state_dir=state_dir,
+                scratch_root=scratch_root,
+                stdin_isatty=lambda: False,
+                open_paths_fn=set,
+            )
+            == 1
+        )
+        assert Path(e1_path).is_dir()
+
+        # remove --human on missing ID fails cleanly.
+        assert (
+            safe_scratch.main(
+                ["remove", "sc-ffffffffffff", "--human"],
+                state_dir=state_dir,
+                scratch_root=scratch_root,
+                stdin_isatty=lambda: True,
+                open_paths_fn=set,
+            )
+            == 1
+        )
+
+        # clean --human without TTY fails closed.
+        assert (
+            safe_scratch.main(
+                ["clean", "--human"],
+                state_dir=state_dir,
+                scratch_root=scratch_root,
+                stdin_isatty=lambda: False,
+                open_paths_fn=set,
+            )
+            == 1
+        )
+
+        # clean --human declined leaves both entries intact.
+        assert (
+            safe_scratch.main(
+                ["clean", "--human"],
+                state_dir=state_dir,
+                scratch_root=scratch_root,
+                stdin_isatty=lambda: True,
+                confirm_fn=lambda _prompt: False,
+                open_paths_fn=set,
+            )
+            == 1
+        )
+        assert Path(e1_path).is_dir() and Path(e2_path).is_dir()
+
+        # clean --human accepted removes both entries.
+        assert (
+            safe_scratch.main(
+                ["clean", "--human"],
+                state_dir=state_dir,
+                scratch_root=scratch_root,
+                stdin_isatty=lambda: True,
+                confirm_fn=lambda _prompt: True,
+                open_paths_fn=set,
+            )
+            == 0
+        )
+        assert not Path(e1_path).exists() and not Path(e2_path).exists()
+
+        # clean --human on empty session returns 0.
+        capsys.readouterr()
+        assert (
+            safe_scratch.main(
+                ["clean", "--human"],
+                state_dir=state_dir,
+                scratch_root=scratch_root,
+                stdin_isatty=lambda: True,
+                confirm_fn=lambda _prompt: False,
+                open_paths_fn=set,
+            )
+            == 0
+        )
+        assert "removed 0 entries" in capsys.readouterr().out
+
+    def test_concurrent_create_on_fresh_db_succeeds(self, tmp_path: Path) -> None:
+        state_dir, scratch_root = _make_dirs(tmp_path)
+        barrier = threading.Barrier(2)
+        results: list[int] = []
+        lock = threading.Lock()
+
+        def worker(idx: int) -> None:
+            barrier.wait(timeout=5)
+            rc = safe_scratch.main(
+                ["create", f"race-{idx}", "--session-id", f"sess_{idx}"],
+                state_dir=state_dir,
+                scratch_root=scratch_root,
+            )
+            with lock:
+                results.append(rc)
+
+        t1 = threading.Thread(target=worker, args=(1,))
+        t2 = threading.Thread(target=worker, args=(2,))
+        t1.start()
+        t2.start()
+        t1.join(timeout=10)
+        t2.join(timeout=10)
+        assert results == [0, 0]
+
+    def test_corrupted_db_and_unexpected_schema_states_fail_closed(self, tmp_path: Path) -> None:
+        state_dir, scratch_root = _make_dirs(tmp_path)
+        state_dir.mkdir(mode=0o700)
+        os.chmod(state_dir, 0o700)
+        db_path = state_dir / DB_FILENAME
+
+        # 1. Garbage bytes in scratch.db -> clean exit 1, no traceback.
+        db_path.write_bytes(b"not a valid sqlite database at all")
+        os.chmod(db_path, 0o600)
+        with pytest.raises(RegistryError):
+            connect_registry(state_dir, create=False)
+        assert safe_scratch.main(["list", "--session-id", "s1"], state_dir=state_dir) == 1
+
+        # 2. Empty SQLite DB (user_version=0) opened with create=False fails closed.
+        db_path.unlink()
+        raw_conn = sqlite3.connect(str(db_path))
+        raw_conn.close()
+        os.chmod(db_path, 0o600)
+        with pytest.raises(RegistryError, match="uninitialized"):
+            connect_registry(state_dir, create=False)
+
+        # 3. Tables present with user_version == 0 fails closed even with create=True.
+        raw_conn = sqlite3.connect(str(db_path))
+        raw_conn.execute("CREATE TABLE stray (id TEXT)")
+        raw_conn.commit()
+        raw_conn.close()
+        with pytest.raises(RegistryError, match="user_version == 0"):
+            connect_registry(state_dir, create=True)
+
+    def test_gc_edge_cases_and_readonly_dry_run(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        state_dir, scratch_root = _make_dirs(tmp_path)
+        t0 = datetime(2026, 12, 29, 10, 0, 0, tzinfo=UTC)
+
+        # Create 3 entries: session_ended, absent dir, and held-lease expired.
+        for lbl in ("ended", "absent", "locked"):
+            assert (
+                safe_scratch.main(
+                    ["create", lbl, "--session-id", f"s_{lbl}", "--ttl-hours", "1"],
+                    state_dir=state_dir,
+                    scratch_root=scratch_root,
+                    now=t0,
+                )
+                == 0
+            )
+        conn = connect_registry(state_dir, create=False)
+        try:
+            mark_session_ended(conn, "s_ended", now=t0)
+            rows = {
+                r["label"]: (r["id"], Path(r["canonical_path"]))
+                for r in conn.execute("SELECT id, label, canonical_path FROM scratch_entries")
+            }
+            # Insert a corrupted-timestamp row (must be skipped fail-closed).
+            conn.execute(
+                """
+                INSERT INTO scratch_entries (
+                    id, session_id, thread_id, label,
+                    canonical_path, created_at, expires_at, state
+                ) VALUES (
+                    'sc-bad000000001', 's_corrupt', NULL, 'c',
+                    '/x', 'not-a-date', 'not-a-date', 'active'
+                )
+                """
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        # Remove the absent entry's directory externally.
+        absent_dir = rows["absent"][1]
+        (absent_dir / LEASE_FILENAME).unlink()
+        absent_dir.rmdir()
+
+        # Remove .lease.lock from ended entry to verify dry-run does NOT recreate it.
+        ended_dir = rows["ended"][1]
+        (ended_dir / LEASE_FILENAME).unlink()
+
+        # Hold flock on locked entry.
+        locked_fd = os.open(str(rows["locked"][1]), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        lease_fd = acquire_lease(locked_fd)
+        try:
+            capsys.readouterr()
+            assert (
+                safe_scratch.main(
+                    ["gc", "--dry-run"],
+                    state_dir=state_dir,
+                    scratch_root=scratch_root,
+                    open_paths_fn=set,
+                    now=t0 + timedelta(hours=2),
+                )
+                == 0
+            )
+            out = capsys.readouterr().out
+            assert f"would_remove {rows['ended'][0]} (session_ended)" in out
+            assert f"would_mark_removed {rows['absent'][0]}" in out
+            assert f"skip {rows['locked'][0]}: lease held" in out
+            assert "sc-bad000000001" not in out
+            # Dry-run MUST NOT mutate disk by recreating .lease.lock.
+            assert not (ended_dir / LEASE_FILENAME).exists()
+        finally:
+            os.close(lease_fd)
+            os.close(locked_fd)
+
+        # Broken symlink scratch_root fails closed in sweep_orphaned_deleting.
+        broken_root = tmp_path / "broken_root"
+        os.symlink(tmp_path / "nonexistent_target", broken_root)
+        with pytest.raises(SafetyError):
+            sweep_orphaned_deleting(broken_root, dry_run=True, open_paths_fn=set)
+
+    def test_hard_links_inside_scratch_preserve_outside_target(self, tmp_path: Path) -> None:
+        scratch_root = tmp_path / "scratch"
+        outside_file = tmp_path / "outside_important.txt"
+        outside_file.write_text("must survive hardlink unlink", encoding="utf-8")
+
+        entry_id = "sc-112233445566"
+        entry_path = create_scratch_dir(scratch_root, "sess_hl", entry_id)
+        os.link(outside_file, entry_path / "hardlink.txt")
+
+        safe_remove_scratch_dir(scratch_root, "sess_hl", entry_id, open_paths_fn=set)
+        assert not entry_path.exists()
+        assert outside_file.read_text(encoding="utf-8") == "must survive hardlink unlink"
+
+    @pytest.mark.parametrize(
+        "bad_value",
+        [
+            "valid\n",
+            "val\nid",
+            "val\rid",
+            "val\x00id",
+            "аbc",  # Cyrillic 'а'
+            "foo\u200bbar",  # zero-width space
+            "foo／bar",  # fullwidth slash
+        ],
+    )
+    def test_line_breaks_null_bytes_and_unicode_confusables_rejected(self, bad_value: str) -> None:
+        with pytest.raises(ValidationError):
+            validate_session_id(bad_value)
+        with pytest.raises(ValidationError):
+            validate_entry_id(bad_value)
+        with pytest.raises(ValidationError):
+            validate_label(bad_value)
+        with pytest.raises(ValidationError):
+            validate_thread_id(bad_value)
+
+    def test_enospc_and_write_failure_cleanup(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        # 1. init_policy cleans up temp file on ENOSPC.
+        cfg_dir = tmp_path / "cfg_enospc"
+        real_fsync = os.fsync
+
+        def fail_fsync(_fd: int) -> None:
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        monkeypatch.setattr(os, "fsync", fail_fsync)
+        with pytest.raises(OSError) as exc_info:
+            init_policy(cfg_dir)
+        assert exc_info.value.errno == errno.ENOSPC
+        monkeypatch.setattr(os, "fsync", real_fsync)
+        assert list(cfg_dir.iterdir()) == []
+
+        # 2. _cmd_create with bad state_dir leaves ZERO orphan scratch dirs.
+        bad_state = tmp_path / "bad_state"
+        bad_state.mkdir(mode=0o755)
+        os.chmod(bad_state, 0o755)
+        scratch_root = tmp_path / "scratch_no_orphan"
+        assert (
+            safe_scratch.main(
+                ["create", "orphan-test", "--session-id", "sess_no_orphan"],
+                state_dir=bad_state,
+                scratch_root=scratch_root,
+            )
+            == 1
+        )
+        assert not scratch_root.exists()
+
+        # 3. _cmd_create logs warning to stderr if rollback itself fails.
+        good_state = tmp_path / "good_state"
+
+        def fail_register(*_args: object, **_kwargs: object) -> None:
+            raise sqlite3.OperationalError("database or disk is full")
+
+        def fail_remove(*_args: object, **_kwargs: object) -> int:
+            raise SafetyError("simulated rollback lsof failure")
+
+        monkeypatch.setattr(safe_scratch, "register_entry", fail_register)
+        monkeypatch.setattr(safe_scratch, "safe_remove_scratch_dir", fail_remove)
+        capsys.readouterr()
+        assert (
+            safe_scratch.main(
+                ["create", "rb-warn", "--session-id", "sess_rb"],
+                state_dir=good_state,
+                scratch_root=scratch_root,
+            )
+            == 1
+        )
+        err = capsys.readouterr().err
+        assert "rollback warning" in err
+
+    def test_rename_toctou_swap_and_rollback_collision_fail_closed(self, tmp_path: Path) -> None:
+        # 1. Swap entry_id with a real non-empty victim dir during pre-rename lsof window.
+        scratch_root = tmp_path / "scratch_swap"
+        entry_id = "sc-aaaa11112222"
+        entry_path = create_scratch_dir(scratch_root, "sess_swap", entry_id)
+        (entry_path / "orig.txt").write_text("orig", encoding="utf-8")
+
+        victim_dir = tmp_path / "real_victim"
+        victim_dir.mkdir()
+        (victim_dir / "precious.txt").write_text("do not delete", encoding="utf-8")
+        moved_orig = tmp_path / "moved_orig"
+
+        def swap_before_rename() -> set[str]:
+            os.rename(entry_path, moved_orig)
+            os.rename(victim_dir, entry_path)
+            return set()
+
+        with pytest.raises(SafetyError, match="swap detected during staging rename"):
+            safe_remove_scratch_dir(
+                scratch_root, "sess_swap", entry_id, open_paths_fn=swap_before_rename
+            )
+        # Victim file survived intact (neither unlinked nor rmdir'd) and orig was not unlinked!
+        staged_dirs = list((scratch_root / DELETING_DIR_NAME).iterdir())
+        assert len(staged_dirs) == 1
+        assert (staged_dirs[0] / "precious.txt").read_text(encoding="utf-8") == "do not delete"
+        assert (moved_orig / "orig.txt").read_text(encoding="utf-8") == "orig"
+
+        # 2. Rollback refuses to overwrite a new directory created at entry_id.
+        scratch_root2 = tmp_path / "scratch_rb"
+        entry_id2 = "sc-bbbb33334444"
+        entry_path2 = create_scratch_dir(scratch_root2, "sess_rb2", entry_id2)
+        calls = {"n": 0}
+
+        def post_busy_with_recreate() -> set[str]:
+            calls["n"] += 1
+            if calls["n"] == 2:
+                # Recreate an empty directory at entry_path2 before rollback runs.
+                entry_path2.mkdir()
+                return {str(entry_path2 / "busy.txt")}
+            return set()
+
+        with pytest.raises(SafetyError, match="Refusing rollback rename"):
+            safe_remove_scratch_dir(
+                scratch_root2, "sess_rb2", entry_id2, open_paths_fn=post_busy_with_recreate
+            )
+        assert entry_path2.is_dir()
+
+    def test_symlinked_state_db_config_lease_and_deleting_refused(self, tmp_path: Path) -> None:
+        # Symlinked state_dir
+        real_state = tmp_path / "real_state"
+        real_state.mkdir(mode=0o700)
+        os.chmod(real_state, 0o700)
+        sym_state = tmp_path / "sym_state"
+        os.symlink(real_state, sym_state)
+        with pytest.raises(RegistryError, match="symlink"):
+            connect_registry(sym_state, create=True)
+
+        # Symlinked scratch.db
+        db_state = tmp_path / "db_state"
+        db_state.mkdir(mode=0o700)
+        os.chmod(db_state, 0o700)
+        real_db = tmp_path / "other.db"
+        real_db.write_bytes(b"")
+        os.chmod(real_db, 0o600)
+        os.symlink(real_db, db_state / DB_FILENAME)
+        with pytest.raises(RegistryError, match="symlink"):
+            connect_registry(db_state, create=True)
+
+        # Symlinked config_dir and symlinked policy.json on init_policy
+        real_cfg = tmp_path / "real_cfg"
+        real_cfg.mkdir(mode=0o700)
+        os.chmod(real_cfg, 0o700)
+        sym_cfg = tmp_path / "sym_cfg"
+        os.symlink(real_cfg, sym_cfg)
+        with pytest.raises(PolicyError, match="symlink"):
+            init_policy(sym_cfg)
+
+        target_p = tmp_path / "target_policy.json"
+        target_p.write_text("{}", encoding="utf-8")
+        os.symlink(target_p, real_cfg / "policy.json")
+        with pytest.raises(PolicyError, match="symlink"):
+            init_policy(real_cfg, overwrite=True)
+
+        # Symlinked .lease.lock
+        scratch_root = tmp_path / "scratch_sym_lease"
+        entry_id = "sc-cccc55556666"
+        entry_path = create_scratch_dir(scratch_root, "sess_sl", entry_id)
+        (entry_path / LEASE_FILENAME).unlink()
+        outside_lock = tmp_path / "outside.lock"
+        outside_lock.write_text("", encoding="utf-8")
+        os.symlink(outside_lock, entry_path / LEASE_FILENAME)
+        with pytest.raises(RegistryError):
+            safe_remove_scratch_dir(scratch_root, "sess_sl", entry_id, open_paths_fn=set)
+
+        # Symlinked .deleting directory
+        scratch_root_del = tmp_path / "scratch_sym_del"
+        scratch_root_del.mkdir(mode=0o700)
+        real_del = tmp_path / "real_del"
+        real_del.mkdir(mode=0o700)
+        os.symlink(real_del, scratch_root_del / DELETING_DIR_NAME)
+        with pytest.raises(SafetyError):
+            sweep_orphaned_deleting(scratch_root_del, dry_run=True, open_paths_fn=set)
+
+    def test_snapshot_open_paths_errors_and_split_newline(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def raise_timeout(*_args: object, **_kwargs: object) -> object:
+            raise subprocess.TimeoutExpired(cmd=["lsof"], timeout=1.0)
+
+        monkeypatch.setattr(subprocess, "run", raise_timeout)
+        with pytest.raises(SafetyError, match="lsof"):
+            snapshot_open_paths(timeout=1.0)
+
+        def return_rc2(*_args: object, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(args=["lsof"], returncode=2, stdout="", stderr="err")
+
+        monkeypatch.setattr(subprocess, "run", return_rc2)
+        with pytest.raises(SafetyError, match="status 2"):
+            snapshot_open_paths()
+
+        def return_rc1_empty(*_args: object, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(args=["lsof"], returncode=1, stdout="", stderr="")
+
+        monkeypatch.setattr(subprocess, "run", return_rc1_empty)
+        with pytest.raises(SafetyError, match="empty output"):
+            snapshot_open_paths()
+
+        # Embedded \r in a filename must NOT split a record into fake p/n lines.
+        def return_cr_path(*_args: object, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(
+                args=["lsof"],
+                returncode=0,
+                stdout="p999999\nn/tmp/foo\rn/bar\n",
+                stderr="",
+            )
+
+        monkeypatch.setattr(subprocess, "run", return_cr_path)
+        parsed = snapshot_open_paths(exclude_pids=set())
+        assert "/tmp/foo\rn/bar" in parsed
+        assert "/bar" not in parsed
+
+    def test_deep_tree_iterative_unlink_and_empty_deleting_skips_lsof(self, tmp_path: Path) -> None:
+        scratch_root = tmp_path / "scratch_deep"
+        entry_id = "sc-dddd77778888"
+        entry_path = create_scratch_dir(scratch_root, "sess_deep", entry_id)
+
+        # Build a 60-level nested tree (exceeds _MAX_OPEN_DEPTH_FDS=32 to exercise FD capping).
+        cur = entry_path
+        for i in range(60):
+            cur = cur / f"d{i}"
+            cur.mkdir()
+        (cur / "leaf.txt").write_text("deep", encoding="utf-8")
+
+        freed = safe_remove_scratch_dir(scratch_root, "sess_deep", entry_id, open_paths_fn=set)
+        assert freed == 4
+        assert not entry_path.exists()
+
+        # Empty .deleting/ must NOT invoke lsof at all.
+        lsof_calls = {"n": 0}
+
+        def count_lsof() -> set[str]:
+            lsof_calls["n"] += 1
+            return set()
+
+        assert sweep_orphaned_deleting(scratch_root, dry_run=True, open_paths_fn=count_lsof) == []
+        assert lsof_calls["n"] == 0
+
+        # Unrecognized directory name inside .deleting/ (even with .lease.lock) MUST be skipped.
+        stray_dir = scratch_root / DELETING_DIR_NAME / "not-a-staged-dir"
+        stray_dir.mkdir(parents=True)
+        (stray_dir / LEASE_FILENAME).write_text("", encoding="utf-8")
+        (stray_dir / "keep.txt").write_text("must survive", encoding="utf-8")
+        res = sweep_orphaned_deleting(scratch_root, dry_run=False, open_paths_fn=set)
+        assert any(
+            r["name"] == "not-a-staged-dir"
+            and r["status"] == "skipped"
+            and "unrecognized" in str(r["reason"])
+            for r in res
+        )
+        assert (stray_dir / "keep.txt").read_text(encoding="utf-8") == "must survive"
+
+    def test_cross_device_entry_fd_fails_closed(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        scratch_root = tmp_path / "scratch_xdev_entry"
+        entry_id = "sc-eeee99990000"
+        entry_path = create_scratch_dir(scratch_root, "sess_xdev", entry_id)
+        (entry_path / "keep.txt").write_text("stay", encoding="utf-8")
+
+        real_fstat = os.fstat
+        call_count = {"n": 0}
+
+        class _FakeStat:
+            def __init__(self, orig: os.stat_result, dev: int) -> None:
+                self._orig = orig
+                self.st_dev = dev
+
+            def __getattr__(self, name: str) -> object:
+                return getattr(self._orig, name)
+
+        def fake_fstat(fd: int) -> object:
+            st = real_fstat(fd)
+            call_count["n"] += 1
+            # 1st fstat: root_fd, 2nd: session_fd, 3rd: entry_fd -> simulate different st_dev.
+            if call_count["n"] == 3:
+                return _FakeStat(st, st.st_dev + 1)
+            return st
+
+        monkeypatch.setattr(os, "fstat", fake_fstat)
+        with pytest.raises(CrossDeviceError, match="different filesystem"):
+            safe_remove_scratch_dir(scratch_root, "sess_xdev", entry_id, open_paths_fn=set)
+        assert (entry_path / "keep.txt").read_text(encoding="utf-8") == "stay"
+
+    def test_tampered_canonical_path_rejected_in_path_and_ignored_in_prompt(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        state_dir, scratch_root = _make_dirs(tmp_path)
+        assert (
+            safe_scratch.main(
+                ["create", "tamp", "--session-id", "sess_tamp"],
+                state_dir=state_dir,
+                scratch_root=scratch_root,
+            )
+            == 0
+        )
+        created_id, created_path = _parse_create_output(capsys.readouterr().out)
+
+        conn = connect_registry(state_dir, create=False)
+        try:
+            conn.execute(
+                "UPDATE scratch_entries SET canonical_path = '/etc/passwd' WHERE id = ?",
+                (created_id,),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        # `path` refuses tampered canonical_path mismatch.
+        assert (
+            safe_scratch.main(
+                ["path", created_id, "--session-id", "sess_tamp"],
+                state_dir=state_dir,
+                scratch_root=scratch_root,
+            )
+            == 1
+        )
+
+        # `remove --human` prompt shows derived real path, never tampered `/etc/passwd`.
+        prompts: list[str] = []
+        assert (
+            safe_scratch.main(
+                ["remove", created_id, "--human"],
+                state_dir=state_dir,
+                scratch_root=scratch_root,
+                stdin_isatty=lambda: True,
+                confirm_fn=lambda p: prompts.append(p) or False,
+                open_paths_fn=set,
+            )
+            == 1
+        )
+        assert len(prompts) == 1
+        assert "/etc/passwd" not in prompts[0]
+        assert str(created_path) in prompts[0]
+
+    def test_launcher_corrupt_utf8_and_cli_install_launchers(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        bin_dir = tmp_path / "bin"
+        plugins_json = tmp_path / "installed_plugins.json"
+        plugins_json.write_bytes(b"\xff\xfe invalid utf-8")
+
+        assert (
+            safe_clean.main(
+                ["install-launchers"],
+                bin_dir=bin_dir,
+                installed_plugins_path=plugins_json,
+            )
+            == 0
+        )
+        out = capsys.readouterr().out
+        assert "installed launcher:" in out
+        assert resolve_plugin_root("safe_scratch.py", installed_plugins_path=plugins_json) is None
+
+        # Generated launcher on invalid UTF-8 prints INSTALL_HINT and exits 1 (no traceback).
+        proc = subprocess.run(
+            [str(bin_dir / "safe-scratch")],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        assert proc.returncode == 1
+        assert "safe-clean plugin is not installed" in proc.stderr
+
+        # `list` on missing DB exits 0 with empty stdout.
+        capsys.readouterr()
+        assert (
+            safe_scratch.main(
+                ["list", "--session-id", "sess_missing_db"],
+                state_dir=tmp_path / "no_such_state",
+                scratch_root=tmp_path / "no_such_scratch",
+            )
+            == 0
+        )
+        assert capsys.readouterr().out == ""

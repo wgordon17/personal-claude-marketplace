@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import errno
 import os
+import re
 import secrets
 import stat
 import subprocess
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from safe_clean_lib.registry import (
@@ -21,6 +22,8 @@ from safe_clean_lib.registry import (
 )
 
 DELETING_DIR_NAME = ".deleting"
+STAGED_NAME_RE = re.compile(r"^sc-[0-9a-f]{12}-[0-9a-f]{16}$")
+_MAX_OPEN_DEPTH_FDS = 32
 
 OpenPathsFn = Callable[[], set[str]]
 
@@ -70,7 +73,7 @@ def snapshot_open_paths(
 
     paths: set[str] = set()
     current_pid: int | None = None
-    for line in proc.stdout.splitlines():
+    for line in proc.stdout.split("\n"):
         if not line:
             continue
         prefix = line[0]
@@ -89,6 +92,13 @@ def snapshot_open_paths(
     return paths
 
 
+def filter_open_paths_under(root_canonical: Path, open_paths: set[str]) -> set[str]:
+    """Filter a full-system open-path set down to paths under `root_canonical`."""
+    root_str = str(root_canonical).rstrip(os.sep)
+    prefix = root_str + os.sep
+    return {p for p in open_paths if p == root_str or p.startswith(prefix)}
+
+
 def has_open_fds_under(target_canonical: Path, open_paths: set[str]) -> list[str]:
     """Return any open paths equal to or strictly beneath `target_canonical`."""
     target_str = str(target_canonical).rstrip(os.sep)
@@ -96,11 +106,22 @@ def has_open_fds_under(target_canonical: Path, open_paths: set[str]) -> list[str
     return sorted(p for p in open_paths if p == target_str or p.startswith(prefix))
 
 
-def inspect_entry_lease(root: Path, session_id: str, entry_id: str) -> tuple[bool, Path]:
-    """Open `<root>/<session_id>/<entry_id>` step-by-step with O_NOFOLLOW and check its flock.
+def _open_dir_nofollow(name: str | Path, *, dir_fd: int | None = None) -> int:
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        if dir_fd is None:
+            return os.open(os.fspath(name), flags)
+        return os.open(os.fspath(name), flags, dir_fd=dir_fd)
+    except OSError as exc:
+        raise SafetyError(
+            f"Refusing to open directory {name!r} without following symlinks: {exc}"
+        ) from exc
 
-    Returns `(lease_is_free, resolved_target_path)`. Raises `SafetyError` / `CrossDeviceError`
-    if any path component is a symlink, missing, or crosses filesystem boundaries.
+
+def _open_verified_entry(root: Path, session_id: str, entry_id: str) -> tuple[int, int, int, int]:
+    """Open root -> session_id -> entry_id step-by-step with O_NOFOLLOW and st_dev checks.
+
+    Caller owns and must close `(root_fd, session_fd, entry_fd)`.
     """
     validate_session_id(session_id)
     validate_entry_id(entry_id)
@@ -116,25 +137,28 @@ def inspect_entry_lease(root: Path, session_id: str, entry_id: str) -> tuple[boo
         entry_fd = _open_dir_nofollow(entry_id, dir_fd=session_fd)
         if os.fstat(entry_fd).st_dev != root_dev:
             raise CrossDeviceError(f"Scratch entry {entry_id!r} is on a different filesystem")
-        lease_free = check_lease_free(entry_fd)
+        return root_fd, session_fd, entry_fd, root_dev
+    except Exception:
+        for fd in (entry_fd, session_fd, root_fd):
+            if fd >= 0:
+                os.close(fd)
+        raise
+
+
+def inspect_entry_lease(root: Path, session_id: str, entry_id: str) -> tuple[bool, Path]:
+    """Open `<root>/<session_id>/<entry_id>` step-by-step with O_NOFOLLOW and check its flock.
+
+    Read-only: never creates `.lease.lock`.
+    Returns `(lease_is_free, resolved_target_path)`.
+    """
+    root_fd, session_fd, entry_fd, _ = _open_verified_entry(root, session_id, entry_id)
+    try:
+        lease_free = check_lease_free(entry_fd, create=False)
         resolved = (root.resolve(strict=True) / session_id / entry_id).resolve(strict=True)
         return lease_free, resolved
     finally:
         for fd in (entry_fd, session_fd, root_fd):
-            if fd >= 0:
-                os.close(fd)
-
-
-def _open_dir_nofollow(name: str | Path, *, dir_fd: int | None = None) -> int:
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    try:
-        if dir_fd is None:
-            return os.open(os.fspath(name), flags)
-        return os.open(os.fspath(name), flags, dir_fd=dir_fd)
-    except OSError as exc:
-        raise SafetyError(
-            f"Refusing to open directory {name!r} without following symlinks: {exc}"
-        ) from exc
+            os.close(fd)
 
 
 def _ensure_dir_nofollow(
@@ -208,31 +232,142 @@ def create_scratch_dir(root: Path, session_id: str, entry_id: str) -> Path:
                 os.close(fd)
 
 
-def _unlink_tree_at_fd(dir_fd: int, *, expected_dev: int) -> int:
-    """Recursively remove all entries inside an already-open `dir_fd`.
+def _open_rel_dir_nofollow(base_fd: int, rel_parts: Sequence[str], *, expected_dev: int) -> int:
+    """Re-open a subdirectory path relative to `base_fd` using O_NOFOLLOW and st_dev checks."""
+    current_fd = base_fd
+    owns_current = False
+    try:
+        for part in rel_parts:
+            next_fd = _open_dir_nofollow(part, dir_fd=current_fd)
+            if os.fstat(next_fd).st_dev != expected_dev:
+                os.close(next_fd)
+                raise CrossDeviceError(
+                    f"Refusing to traverse subdirectory {part!r} on another filesystem"
+                )
+            if owns_current:
+                os.close(current_fd)
+            current_fd = next_fd
+            owns_current = True
+        return current_fd
+    except Exception:
+        if owns_current:
+            os.close(current_fd)
+        raise
 
-    Never follows symlinks, never crosses filesystem devices, and never invokes `shutil.rmtree`.
+
+def _unlink_tree_at_fd(
+    dir_fd: int,
+    *,
+    expected_dev: int,
+    defer_top_name: str | None = None,
+) -> int:
+    """Iteratively remove all entries inside an already-open `dir_fd`.
+
+    Never follows symlinks, never crosses filesystem devices, never invokes `shutil.rmtree`,
+    bounds both Python stack depth (iterative) and open FDs (`_MAX_OPEN_DEPTH_FDS`), and
+    unlinks `defer_top_name` (e.g. `.lease.lock`) strictly last at the top level.
     """
     total_bytes = 0
-    for name in os.listdir(dir_fd):
-        st = os.lstat(name, dir_fd=dir_fd)
-        if stat.S_ISDIR(st.st_mode):
-            child_fd = _open_dir_nofollow(name, dir_fd=dir_fd)
-            try:
-                child_st = os.fstat(child_fd)
-                if child_st.st_dev != expected_dev:
-                    raise CrossDeviceError(
-                        f"Refusing to traverse subdirectory {name!r} on another filesystem"
-                    )
-                total_bytes += _unlink_tree_at_fd(child_fd, expected_dev=expected_dev)
-            finally:
-                os.close(child_fd)
-            os.rmdir(name, dir_fd=dir_fd)
-        else:
-            if stat.S_ISREG(st.st_mode):
-                total_bytes += st.st_size
-            os.unlink(name, dir_fd=dir_fd)
+    deferred_seen = False
+
+    initial_names = [
+        name for name in os.listdir(dir_fd) if not (defer_top_name and name == defer_top_name)
+    ]
+    if defer_top_name and defer_top_name in os.listdir(dir_fd):
+        deferred_seen = True
+
+    # Each stack frame: [rel_parts, open_fd_or_none, remaining_names]
+    stack: list[list[object]] = [[[], dir_fd, initial_names]]
+    try:
+        while stack:
+            frame = stack[-1]
+            rel_parts: list[str] = frame[0]  # type: ignore[assignment]
+            cur_fd: int | None = frame[1]  # type: ignore[assignment]
+            remaining: list[str] = frame[2]  # type: ignore[assignment]
+
+            if cur_fd is None:
+                cur_fd = _open_rel_dir_nofollow(dir_fd, rel_parts, expected_dev=expected_dev)
+                frame[1] = cur_fd
+
+            if not remaining:
+                stack.pop()
+                if cur_fd != dir_fd:
+                    os.close(cur_fd)
+                if stack:
+                    parent = stack[-1]
+                    parent_parts: list[str] = parent[0]  # type: ignore[assignment]
+                    parent_fd: int | None = parent[1]  # type: ignore[assignment]
+                    if parent_fd is None:
+                        parent_fd = _open_rel_dir_nofollow(
+                            dir_fd, parent_parts, expected_dev=expected_dev
+                        )
+                        parent[1] = parent_fd
+                    os.rmdir(rel_parts[-1], dir_fd=parent_fd)
+                continue
+
+            name = remaining.pop()
+            st = os.lstat(name, dir_fd=cur_fd)
+            if stat.S_ISDIR(st.st_mode):
+                child_fd = _open_dir_nofollow(name, dir_fd=cur_fd)
+                try:
+                    if os.fstat(child_fd).st_dev != expected_dev:
+                        raise CrossDeviceError(
+                            f"Refusing to traverse subdirectory {name!r} on another filesystem"
+                        )
+                    child_names = os.listdir(child_fd)
+                except Exception:
+                    os.close(child_fd)
+                    raise
+
+                # Cap simultaneously open directory FDs to prevent EMFILE on deep trees.
+                if len(stack) >= _MAX_OPEN_DEPTH_FDS and cur_fd != dir_fd:
+                    os.close(cur_fd)
+                    frame[1] = None
+
+                stack.append([[*rel_parts, name], child_fd, child_names])
+            else:
+                if stat.S_ISREG(st.st_mode):
+                    total_bytes += st.st_size
+                os.unlink(name, dir_fd=cur_fd)
+    finally:
+        for frame in stack:
+            fd = frame[1]
+            if isinstance(fd, int) and fd >= 0 and fd != dir_fd:
+                os.close(fd)
+
+    if deferred_seen and defer_top_name is not None:
+        st = os.lstat(defer_top_name, dir_fd=dir_fd)
+        if stat.S_ISREG(st.st_mode):
+            total_bytes += st.st_size
+        os.unlink(defer_top_name, dir_fd=dir_fd)
+
     return total_bytes
+
+
+def _try_safe_rollback_rename(
+    staged_name: str,
+    entry_id: str,
+    *,
+    deleting_fd: int,
+    session_fd: int,
+) -> None:
+    """Restore staged_name -> entry_id only if entry_id was not recreated during the window."""
+    try:
+        os.lstat(entry_id, dir_fd=session_fd)
+    except FileNotFoundError:
+        pass
+    else:
+        raise SafetyError(
+            f"Refusing rollback rename for {entry_id!r}: a new entry already exists at destination "
+            f"(staged directory left in {DELETING_DIR_NAME}/{staged_name})"
+        )
+
+    try:
+        os.rename(staged_name, entry_id, src_dir_fd=deleting_fd, dst_dir_fd=session_fd)
+    except OSError as rb_exc:
+        raise SafetyError(
+            f"Post-rename check failed AND rollback rename failed: {rb_exc}"
+        ) from rb_exc
 
 
 def safe_remove_scratch_dir(
@@ -241,39 +376,22 @@ def safe_remove_scratch_dir(
     entry_id: str,
     *,
     open_paths_fn: OpenPathsFn | None = None,
+    pre_open_paths: set[str] | None = None,
 ) -> int:
     """Safely remove `<root>/<session_id>/<entry_id>` using dir_fd pinning, flock, and lsof.
 
     Returns total regular-file bytes removed. Fails closed on symlinks, folder swaps,
     cross-device moves (EXDEV), held leases, or open file descriptors.
     """
-    validate_session_id(session_id)
-    validate_entry_id(entry_id)
     get_open_paths = snapshot_open_paths if open_paths_fn is None else open_paths_fn
-
-    root_fd = -1
-    session_fd = -1
-    entry_fd = -1
+    root_fd, session_fd, entry_fd, root_dev = _open_verified_entry(root, session_id, entry_id)
     deleting_fd = -1
     lease_fd = -1
 
     try:
-        root_fd = _open_dir_nofollow(root)
-        root_st = os.fstat(root_fd)
-        root_dev = root_st.st_dev
-
-        session_fd = _open_dir_nofollow(session_id, dir_fd=root_fd)
-        if os.fstat(session_fd).st_dev != root_dev:
-            raise CrossDeviceError(f"Session directory {session_id!r} is on a different filesystem")
-
-        entry_fd = _open_dir_nofollow(entry_id, dir_fd=session_fd)
         entry_st = os.fstat(entry_fd)
-        if entry_st.st_dev != root_dev:
-            raise CrossDeviceError(f"Scratch entry {entry_id!r} is on a different filesystem")
-
         deleting_fd = _ensure_dir_nofollow(DELETING_DIR_NAME, dir_fd=root_fd, mode=0o700)
-        deleting_st = os.fstat(deleting_fd)
-        if deleting_st.st_dev != root_dev:
+        if os.fstat(deleting_fd).st_dev != root_dev:
             raise CrossDeviceError(f"{DELETING_DIR_NAME} is on a different filesystem")
 
         try:
@@ -294,10 +412,14 @@ def safe_remove_scratch_dir(
                 f"Directory swap detected for {entry_id!r}: pinned inode differs from resolved path"
             )
 
-        lease_fd = acquire_lease(entry_fd)
+        lease_fd = acquire_lease(entry_fd, create=True)
 
         # Pre-rename lsof check so live processes are not disrupted if an FD is open.
-        open_before = get_open_paths()
+        open_before = (
+            filter_open_paths_under(root_resolved, get_open_paths())
+            if pre_open_paths is None
+            else pre_open_paths
+        )
         busy_before = has_open_fds_under(target_resolved, open_before)
         if busy_before:
             raise OpenFdError(
@@ -314,10 +436,27 @@ def safe_remove_scratch_dir(
                 ) from exc
             raise SafetyError(f"Failed to stage {entry_id} for deletion: {exc}") from exc
 
+        # Immediately verify the staged directory is the exact pinned inode (closes rename TOCTOU).
+        try:
+            staged_st = os.lstat(staged_name, dir_fd=deleting_fd)
+        except OSError as exc:
+            raise SafetyError(
+                f"Staged directory {staged_name!r} vanished after rename: {exc}"
+            ) from exc
+        if (
+            not stat.S_ISDIR(staged_st.st_mode)
+            or staged_st.st_ino != entry_st.st_ino
+            or staged_st.st_dev != entry_st.st_dev
+        ):
+            raise SafetyError(
+                f"Directory swap detected during staging rename for {entry_id!r}: "
+                f"staged inode differs from pinned directory; leaving {staged_name!r} untouched"
+            )
+
         # Post-rename lsof re-check; roll back rename on any open FD or lsof failure.
         staged_resolved = root_resolved / DELETING_DIR_NAME / staged_name
         try:
-            open_after = get_open_paths()
+            open_after = filter_open_paths_under(root_resolved, get_open_paths())
             busy_after = has_open_fds_under(staged_resolved, open_after) or has_open_fds_under(
                 target_resolved, open_after
             )
@@ -326,22 +465,116 @@ def safe_remove_scratch_dir(
                     f"Open file descriptor appeared during staging ({busy_after[0]}); rolled back"
                 )
         except Exception:
-            try:
-                os.rename(staged_name, entry_id, src_dir_fd=deleting_fd, dst_dir_fd=session_fd)
-            except OSError as rb_exc:
-                raise SafetyError(
-                    f"Post-rename check failed AND rollback rename failed: {rb_exc}"
-                ) from rb_exc
+            _try_safe_rollback_rename(
+                staged_name, entry_id, deleting_fd=deleting_fd, session_fd=session_fd
+            )
             raise
 
-        # Unlink recursively via the already-open pinned entry_fd (never re-open by path).
-        bytes_freed = _unlink_tree_at_fd(entry_fd, expected_dev=root_dev)
+        # Unlink recursively via the already-open pinned entry_fd (never re-open by path),
+        # deferring `.lease.lock` until last while `lease_fd` stays held past `os.rmdir`.
+        bytes_freed = _unlink_tree_at_fd(
+            entry_fd, expected_dev=root_dev, defer_top_name=LEASE_FILENAME
+        )
         os.rmdir(staged_name, dir_fd=deleting_fd)
         return bytes_freed
     finally:
         for fd in (lease_fd, entry_fd, deleting_fd, session_fd, root_fd):
             if fd >= 0:
                 os.close(fd)
+
+
+def _orphan_result(
+    name: str,
+    status: str,
+    *,
+    reason: str | None = None,
+    bytes_freed: int = 0,
+) -> dict[str, object]:
+    return {
+        "name": name,
+        "status": status,
+        "reason": reason,
+        "bytes_freed": bytes_freed,
+    }
+
+
+def _sweep_single_orphan(
+    name: str,
+    *,
+    deleting_fd: int,
+    root_dev: int,
+    root_resolved: Path,
+    dry_run: bool,
+    initial_open_paths: set[str],
+    get_open_paths: OpenPathsFn,
+) -> dict[str, object]:
+    if not STAGED_NAME_RE.fullmatch(name):
+        return _orphan_result(name, "skipped", reason="unrecognized staged directory name")
+
+    try:
+        st = os.lstat(name, dir_fd=deleting_fd)
+    except FileNotFoundError:
+        return _orphan_result(name, "skipped", reason="orphan vanished concurrently")
+
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        return _orphan_result(
+            name, "skipped", reason="not a real directory (refusing symlink/non-dir)"
+        )
+
+    orphan_fd = _open_dir_nofollow(name, dir_fd=deleting_fd)
+    lease_fd = -1
+    try:
+        orphan_st = os.fstat(orphan_fd)
+        if orphan_st.st_dev != root_dev:
+            return _orphan_result(name, "skipped", reason="different filesystem device")
+
+        orphan_resolved = root_resolved / DELETING_DIR_NAME / name
+        if dry_run:
+            try:
+                lease_free = check_lease_free(orphan_fd, create=False)
+            except RegistryError as exc:
+                return _orphan_result(name, "skipped", reason=str(exc))
+            if not lease_free:
+                return _orphan_result(name, "skipped", reason="lease held by another process")
+            busy = has_open_fds_under(orphan_resolved, initial_open_paths)
+            if busy:
+                return _orphan_result(
+                    name, "skipped", reason=f"open file descriptors detected ({busy[0]})"
+                )
+            return _orphan_result(name, "would_remove")
+
+        try:
+            lease_fd = acquire_lease(orphan_fd, create=False)
+        except FileNotFoundError:
+            # `.lease.lock` is unlinked strictly last; only an empty leftover may lack it.
+            if os.listdir(orphan_fd):
+                return _orphan_result(
+                    name, "skipped", reason="missing .lease.lock in non-empty orphan directory"
+                )
+        except (LeaseHeldError, RegistryError) as exc:
+            return _orphan_result(name, "skipped", reason=str(exc))
+
+        # Re-snapshot open FDs after acquiring the lease so no race opens files in between.
+        fresh_open_paths = filter_open_paths_under(root_resolved, get_open_paths())
+        busy = has_open_fds_under(orphan_resolved, fresh_open_paths)
+        if busy:
+            return _orphan_result(
+                name, "skipped", reason=f"open file descriptors detected ({busy[0]})"
+            )
+
+        current_st = os.lstat(name, dir_fd=deleting_fd)
+        if current_st.st_ino != orphan_st.st_ino or current_st.st_dev != orphan_st.st_dev:
+            return _orphan_result(name, "skipped", reason="orphan directory swapped concurrently")
+
+        bytes_freed = _unlink_tree_at_fd(
+            orphan_fd, expected_dev=root_dev, defer_top_name=LEASE_FILENAME
+        )
+        os.rmdir(name, dir_fd=deleting_fd)
+        return _orphan_result(name, "removed", bytes_freed=bytes_freed)
+    finally:
+        if lease_fd >= 0:
+            os.close(lease_fd)
+        os.close(orphan_fd)
 
 
 def sweep_orphaned_deleting(
@@ -351,7 +584,7 @@ def sweep_orphaned_deleting(
     open_paths_fn: OpenPathsFn | None = None,
 ) -> list[dict[str, object]]:
     """Recover `.deleting/<staged>` directories left behind by interrupted runs."""
-    if not root.exists():
+    if not root.exists() and not root.is_symlink():
         return []
 
     get_open_paths = snapshot_open_paths if open_paths_fn is None else open_paths_fn
@@ -363,97 +596,36 @@ def sweep_orphaned_deleting(
         try:
             deleting_fd = _open_dir_nofollow(DELETING_DIR_NAME, dir_fd=root_fd)
         except SafetyError:
-            # `.deleting` does not exist yet or is not accessible.
-            if (
-                not (root / DELETING_DIR_NAME).exists()
-                and not (root / DELETING_DIR_NAME).is_symlink()
-            ):
+            try:
+                os.lstat(DELETING_DIR_NAME, dir_fd=root_fd)
+            except FileNotFoundError:
                 return []
             raise
 
         if os.fstat(deleting_fd).st_dev != root_dev:
             raise CrossDeviceError(f"{DELETING_DIR_NAME} is on a different filesystem")
 
+        names = sorted(os.listdir(deleting_fd))
+        if not names:
+            return []
+
         root_resolved = root.resolve(strict=True)
-        open_paths = get_open_paths()
+        initial_open_paths = (
+            filter_open_paths_under(root_resolved, get_open_paths()) if dry_run else set()
+        )
 
-        for name in sorted(os.listdir(deleting_fd)):
-            st = os.lstat(name, dir_fd=deleting_fd)
-            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-                results.append(
-                    {
-                        "name": name,
-                        "status": "skipped",
-                        "reason": "not a real directory (refusing symlink/non-dir)",
-                        "bytes_freed": 0,
-                    }
+        for name in names:
+            results.append(
+                _sweep_single_orphan(
+                    name,
+                    deleting_fd=deleting_fd,
+                    root_dev=root_dev,
+                    root_resolved=root_resolved,
+                    dry_run=dry_run,
+                    initial_open_paths=initial_open_paths,
+                    get_open_paths=get_open_paths,
                 )
-                continue
-
-            orphan_fd = _open_dir_nofollow(name, dir_fd=deleting_fd)
-            lease_fd = -1
-            try:
-                if os.fstat(orphan_fd).st_dev != root_dev:
-                    results.append(
-                        {
-                            "name": name,
-                            "status": "skipped",
-                            "reason": "different filesystem device",
-                            "bytes_freed": 0,
-                        }
-                    )
-                    continue
-
-                try:
-                    lease_fd = acquire_lease(orphan_fd)
-                except (LeaseHeldError, RegistryError) as exc:
-                    results.append(
-                        {
-                            "name": name,
-                            "status": "skipped",
-                            "reason": str(exc),
-                            "bytes_freed": 0,
-                        }
-                    )
-                    continue
-
-                orphan_resolved = root_resolved / DELETING_DIR_NAME / name
-                busy = has_open_fds_under(orphan_resolved, open_paths)
-                if busy:
-                    results.append(
-                        {
-                            "name": name,
-                            "status": "skipped",
-                            "reason": f"open file descriptors detected ({busy[0]})",
-                            "bytes_freed": 0,
-                        }
-                    )
-                    continue
-
-                if dry_run:
-                    results.append(
-                        {
-                            "name": name,
-                            "status": "would_remove",
-                            "reason": None,
-                            "bytes_freed": 0,
-                        }
-                    )
-                else:
-                    bytes_freed = _unlink_tree_at_fd(orphan_fd, expected_dev=root_dev)
-                    os.rmdir(name, dir_fd=deleting_fd)
-                    results.append(
-                        {
-                            "name": name,
-                            "status": "removed",
-                            "reason": None,
-                            "bytes_freed": bytes_freed,
-                        }
-                    )
-            finally:
-                if lease_fd >= 0:
-                    os.close(lease_fd)
-                os.close(orphan_fd)
+            )
     finally:
         if deleting_fd >= 0:
             os.close(deleting_fd)

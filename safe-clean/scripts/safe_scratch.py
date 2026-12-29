@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 import argparse
-import contextlib
+import sqlite3
 import sys
 from collections.abc import Callable, Sequence
 from datetime import datetime
@@ -22,6 +22,7 @@ from safe_clean_lib.fs_safety import (  # noqa: E402
     OpenPathsFn,
     SafetyError,
     create_scratch_dir,
+    filter_open_paths_under,
     has_open_fds_under,
     inspect_entry_lease,
     safe_remove_scratch_dir,
@@ -31,6 +32,7 @@ from safe_clean_lib.fs_safety import (  # noqa: E402
 from safe_clean_lib.registry import (  # noqa: E402
     DB_FILENAME,
     RegistryError,
+    ScratchEntry,
     connect_registry,
     consume_capability,
     default_scratch_root,
@@ -45,6 +47,7 @@ from safe_clean_lib.registry import (  # noqa: E402
     validate_label,
     validate_session_id,
     validate_thread_id,
+    validate_ttl_hours,
 )
 
 IsattyFn = Callable[[], bool]
@@ -64,6 +67,13 @@ def _require_human_tty(human: bool, stdin_isatty: IsattyFn, action: str) -> None
         raise RegistryError(f"{action} requires --human in an interactive terminal")
     if not stdin_isatty():
         raise RegistryError(f"{action} requires an interactive TTY (stdin is not a TTY)")
+
+
+def _derived_entry_path(scratch_root: Path, entry: ScratchEntry) -> Path:
+    validate_session_id(entry.session_id)
+    validate_entry_id(entry.id)
+    base = scratch_root.resolve() if scratch_root.exists() else scratch_root
+    return base / entry.session_id / entry.id
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -114,6 +124,7 @@ def _cmd_create(
     state_dir: Path,
     scratch_root: Path,
     stdin_isatty: IsattyFn,
+    open_paths_fn: OpenPathsFn | None,
     now: datetime | None,
 ) -> int:
     if args.human:
@@ -127,11 +138,13 @@ def _cmd_create(
     validate_label(args.label)
     validate_session_id(session_id)
     validate_thread_id(args.thread_id)
+    valid_ttl = validate_ttl_hours(args.ttl_hours)
     entry_id = generate_entry_id()
 
-    canonical = create_scratch_dir(scratch_root, session_id, entry_id)
+    # Open and verify the registry BEFORE creating any directory on disk.
     conn = connect_registry(state_dir, create=True)
     try:
+        canonical = create_scratch_dir(scratch_root, session_id, entry_id)
         try:
             entry = register_entry(
                 conn,
@@ -140,12 +153,20 @@ def _cmd_create(
                 thread_id=args.thread_id,
                 label=args.label,
                 canonical_path=canonical,
-                ttl_hours=args.ttl_hours,
+                ttl_hours=valid_ttl,
                 now=now,
             )
         except Exception:
-            with contextlib.suppress(Exception):
-                safe_remove_scratch_dir(scratch_root, session_id, entry_id)
+            try:
+                safe_remove_scratch_dir(
+                    scratch_root, session_id, entry_id, open_paths_fn=open_paths_fn
+                )
+            except Exception as rb_exc:
+                print(
+                    f"safe-scratch rollback warning: failed to remove unregistered "
+                    f"directory {entry_id} ({canonical}): {rb_exc}",
+                    file=sys.stderr,
+                )
             raise
     finally:
         conn.close()
@@ -155,7 +176,7 @@ def _cmd_create(
     return 0
 
 
-def _cmd_path(args: argparse.Namespace, *, state_dir: Path) -> int:
+def _cmd_path(args: argparse.Namespace, *, state_dir: Path, scratch_root: Path) -> int:
     validate_entry_id(args.entry_id)
     validate_session_id(args.session_id)
     conn = connect_registry(state_dir, create=False)
@@ -167,11 +188,17 @@ def _cmd_path(args: argparse.Namespace, *, state_dir: Path) -> int:
     if entry is None or entry.state == "removed":
         print(f"Scratch entry {args.entry_id} not found for session", file=sys.stderr)
         return 1
-    print(entry.canonical_path)
+    derived = _derived_entry_path(scratch_root, entry)
+    if entry.canonical_path != str(derived):
+        raise RegistryError(
+            f"Scratch entry {entry.id} registry path mismatch "
+            "(refusing to emit unverified canonical_path)"
+        )
+    print(derived)
     return 0
 
 
-def _cmd_list(args: argparse.Namespace, *, state_dir: Path) -> int:
+def _cmd_list(args: argparse.Namespace, *, state_dir: Path, scratch_root: Path) -> int:
     validate_session_id(args.session_id)
     db_path = state_dir / DB_FILENAME
     if not db_path.exists() and not db_path.is_symlink():
@@ -184,7 +211,8 @@ def _cmd_list(args: argparse.Namespace, *, state_dir: Path) -> int:
         conn.close()
 
     for entry in entries:
-        print(f"{entry.id}\t{entry.state}\t{entry.label}\t{entry.canonical_path}")
+        derived = _derived_entry_path(scratch_root, entry)
+        print(f"{entry.id}\t{entry.state}\t{entry.label}\t{derived}")
     return 0
 
 
@@ -207,7 +235,8 @@ def _cmd_remove(
             if entry is None or entry.state not in ("active", "session_ended"):
                 print(f"Scratch entry {args.entry_id} is not removable", file=sys.stderr)
                 return 1
-            if not confirm_fn(f"Remove scratch entry {entry.id} ({entry.canonical_path})? [y/N]: "):
+            derived = _derived_entry_path(scratch_root, entry)
+            if not confirm_fn(f"Remove scratch entry {entry.id} ({derived})? [y/N]: "):
                 print("Aborted", file=sys.stderr)
                 return 1
         else:
@@ -275,6 +304,13 @@ def _cmd_clean(
             )
             entries = list_entries(conn, trusted_sid, include_removed=False)
 
+        get_open_paths = snapshot_open_paths if open_paths_fn is None else open_paths_fn
+        pre_open_paths: set[str] | None = None
+        if entries and scratch_root.exists() and not scratch_root.is_symlink():
+            pre_open_paths = filter_open_paths_under(
+                scratch_root.resolve(strict=True), get_open_paths()
+            )
+
         removed_count = 0
         total_bytes = 0
         had_errors = False
@@ -285,6 +321,7 @@ def _cmd_clean(
                     entry.session_id,
                     entry.id,
                     open_paths_fn=open_paths_fn,
+                    pre_open_paths=pre_open_paths,
                 )
                 mark_entry_removed(conn, entry.id)
                 removed_count += 1
@@ -297,6 +334,86 @@ def _cmd_clean(
 
     print(f"removed {removed_count} entries ({total_bytes} bytes)")
     return 1 if had_errors else 0
+
+
+def _gc_single_entry(
+    conn: sqlite3.Connection,
+    entry: ScratchEntry,
+    *,
+    scratch_root: Path,
+    apply_mode: bool,
+    open_paths: set[str],
+    open_paths_fn: OpenPathsFn | None,
+) -> bool:
+    """Process one GC candidate entry. Returns True if an error occurred."""
+    try:
+        validate_session_id(entry.session_id)
+        validate_entry_id(entry.id)
+    except RegistryError as exc:
+        print(f"skip {entry.id}: {exc}", file=sys.stderr)
+        return True
+
+    entry_path = scratch_root / entry.session_id / entry.id
+    if (
+        scratch_root.is_symlink()
+        or (scratch_root / entry.session_id).is_symlink()
+        or entry_path.is_symlink()
+    ):
+        print(f"skip {entry.id}: symlink detected in scratch path", file=sys.stderr)
+        return True
+
+    if not entry_path.exists():
+        if apply_mode:
+            mark_entry_removed(conn, entry.id)
+            print(f"marked_removed {entry.id} (directory already absent)")
+        else:
+            print(f"would_mark_removed {entry.id} (directory already absent)")
+        return False
+
+    try:
+        lease_free, resolved_entry = inspect_entry_lease(scratch_root, entry.session_id, entry.id)
+    except (RegistryError, SafetyError, OSError) as exc:
+        print(f"skip {entry.id}: {exc}", file=sys.stderr)
+        return True
+    if not lease_free:
+        print(f"skip {entry.id}: lease held")
+        return False
+
+    busy = has_open_fds_under(resolved_entry, open_paths)
+    if busy:
+        print(f"skip {entry.id}: open FDs ({busy[0]})")
+        return False
+
+    if not apply_mode:
+        print(f"would_remove {entry.id} ({entry.state}) {resolved_entry}")
+        return False
+
+    try:
+        freed = safe_remove_scratch_dir(
+            scratch_root,
+            entry.session_id,
+            entry.id,
+            open_paths_fn=open_paths_fn,
+            pre_open_paths=open_paths,
+        )
+        mark_entry_removed(conn, entry.id)
+        print(f"removed {entry.id} ({freed} bytes)")
+        return False
+    except (RegistryError, SafetyError, OSError) as exc:
+        print(f"failed {entry.id}: {exc}", file=sys.stderr)
+        return True
+
+
+def _report_orphan_results(orphan_results: Sequence[dict[str, object]]) -> None:
+    for item in orphan_results:
+        status = item["status"]
+        name = item["name"]
+        if status == "removed":
+            print(f"removed_orphan {name} ({item['bytes_freed']} bytes)")
+        elif status == "would_remove":
+            print(f"would_remove_orphan {name}")
+        else:
+            print(f"skip_orphan {name}: {item['reason']}")
 
 
 def _cmd_gc(
@@ -320,58 +437,22 @@ def _cmd_gc(
         conn = connect_registry(state_dir, create=False)
         try:
             candidates = list_gc_candidates(conn, now=now)
-            open_paths = get_open_paths() if candidates else set()
+            if candidates and scratch_root.exists() and not scratch_root.is_symlink():
+                open_paths = filter_open_paths_under(
+                    scratch_root.resolve(strict=True), get_open_paths()
+                )
+            else:
+                open_paths = set()
             for entry in candidates:
-                entry_path = scratch_root / entry.session_id / entry.id
-                if (
-                    scratch_root.is_symlink()
-                    or (scratch_root / entry.session_id).is_symlink()
-                    or entry_path.is_symlink()
+                if _gc_single_entry(
+                    conn,
+                    entry,
+                    scratch_root=scratch_root,
+                    apply_mode=apply_mode,
+                    open_paths=open_paths,
+                    open_paths_fn=open_paths_fn,
                 ):
-                    print(f"skip {entry.id}: symlink detected in scratch path", file=sys.stderr)
                     had_errors = True
-                    continue
-                if not entry_path.exists():
-                    if apply_mode:
-                        mark_entry_removed(conn, entry.id)
-                        print(f"marked_removed {entry.id} (directory already absent)")
-                    else:
-                        print(f"would_mark_removed {entry.id} (directory already absent)")
-                    continue
-
-                # Check O_NOFOLLOW step-by-step, flock, and open FDs before acting.
-                try:
-                    lease_free, resolved_entry = inspect_entry_lease(
-                        scratch_root, entry.session_id, entry.id
-                    )
-                except (RegistryError, SafetyError, OSError) as exc:
-                    print(f"skip {entry.id}: {exc}", file=sys.stderr)
-                    had_errors = True
-                    continue
-                if not lease_free:
-                    print(f"skip {entry.id}: lease held")
-                    continue
-
-                busy = has_open_fds_under(resolved_entry, open_paths)
-                if busy:
-                    print(f"skip {entry.id}: open FDs ({busy[0]})")
-                    continue
-
-                if not apply_mode:
-                    print(f"would_remove {entry.id} ({entry.state}) {entry.canonical_path}")
-                else:
-                    try:
-                        freed = safe_remove_scratch_dir(
-                            scratch_root,
-                            entry.session_id,
-                            entry.id,
-                            open_paths_fn=open_paths_fn,
-                        )
-                        mark_entry_removed(conn, entry.id)
-                        print(f"removed {entry.id} ({freed} bytes)")
-                    except (RegistryError, SafetyError, OSError) as exc:
-                        had_errors = True
-                        print(f"failed {entry.id}: {exc}", file=sys.stderr)
         finally:
             conn.close()
 
@@ -380,16 +461,7 @@ def _cmd_gc(
         dry_run=not apply_mode,
         open_paths_fn=open_paths_fn,
     )
-    for item in orphan_results:
-        status = item["status"]
-        name = item["name"]
-        if status == "removed":
-            print(f"removed_orphan {name} ({item['bytes_freed']} bytes)")
-        elif status == "would_remove":
-            print(f"would_remove_orphan {name}")
-        else:
-            print(f"skip_orphan {name}: {item['reason']}")
-
+    _report_orphan_results(orphan_results)
     return 1 if had_errors else 0
 
 
@@ -420,12 +492,13 @@ def main(
                 state_dir=resolved_state,
                 scratch_root=resolved_root,
                 stdin_isatty=isatty_check,
+                open_paths_fn=open_paths_fn,
                 now=now,
             )
         if args.command == "path":
-            return _cmd_path(args, state_dir=resolved_state)
+            return _cmd_path(args, state_dir=resolved_state, scratch_root=resolved_root)
         if args.command == "list":
-            return _cmd_list(args, state_dir=resolved_state)
+            return _cmd_list(args, state_dir=resolved_state, scratch_root=resolved_root)
         if args.command == "remove":
             return _cmd_remove(
                 args,
@@ -455,7 +528,7 @@ def main(
                 open_paths_fn=open_paths_fn,
                 now=now,
             )
-    except (RegistryError, SafetyError) as exc:
+    except (RegistryError, SafetyError, sqlite3.Error, OSError) as exc:
         print(f"safe-scratch error: {exc}", file=sys.stderr)
         return 1
 

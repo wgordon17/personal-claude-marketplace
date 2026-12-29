@@ -75,7 +75,7 @@ def main(
             for path in paths:
                 print(f"installed launcher: {path}")
             return 0
-    except (PolicyError, LauncherError) as exc:
+    except (PolicyError, LauncherError, OSError) as exc:
         print(f"safe-clean error: {exc}", file=sys.stderr)
         return 1
 
