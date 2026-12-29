@@ -57,6 +57,11 @@ _TAMPER_MSG = (
     "directly in an interactive terminal to change policy."
 )
 
+_UNPARSEABLE_MSG = (
+    "Could not parse command mentioning a guarded destructive CLI; blocking "
+    "fail-closed. Fix shell quoting and retry."
+)
+
 _GUARDED_CLI_HINT_RE = re.compile(
     r"\b(?:docker|docker-compose|podman|colima|orbctl|tart|simctl|tmutil|"
     r"safe-clean|safe_clean\.py|safe-scratch|safe_scratch\.py)\b"
@@ -610,30 +615,16 @@ def _peel_env_wrapper(
         if tok == "--":
             idx += 1
             break
+        payload: str | None = None
         if tok in ("-S", "--split-string"):
             payload = tokens[idx + 1] if idx + 1 < n else ""
-            if payload:
-                return n, _parse_inner_clauses(
-                    payload,
-                    via_indirect=False,
-                    depth=depth,
-                    env_vars_seen=env_vars_seen,
-                    inner_clauses_seen=inner_clauses_seen,
-                )
-            return n, []
-        if tok.startswith("--split-string="):
+        elif tok.startswith("--split-string="):
             payload = tok.split("=", 1)[1]
-            if payload:
-                return n, _parse_inner_clauses(
-                    payload,
-                    via_indirect=False,
-                    depth=depth,
-                    env_vars_seen=env_vars_seen,
-                    inner_clauses_seen=inner_clauses_seen,
-                )
-            return n, []
-        if tok.startswith("-S") and len(tok) > 2:
+        elif tok.startswith("-S") and len(tok) > 2:
             payload = tok[2:]
+        if payload is not None:
+            if not payload:
+                return n, []
             return n, _parse_inner_clauses(
                 payload,
                 via_indirect=False,
@@ -915,57 +906,52 @@ def _check_docker(args: list[str], *, via_indirect: bool) -> tuple[str, str, str
             "for policy-checked cleanup.",
         )
 
-    if sub == "volume" and rest:
-        vol_idx = _skip_flags(rest, 0, frozenset())
-        vol_action = rest[vol_idx] if vol_idx < len(rest) else ""
-        if vol_action in ("rm", "remove", "prune"):
+    if rest and sub in ("volume", "image", "container", "builder", "buildx", "network"):
+        val_flags = frozenset({"--builder"}) if sub in ("builder", "buildx") else frozenset()
+        action_idx = _skip_flags(rest, 0, val_flags)
+        action = rest[action_idx] if action_idx < len(rest) else ""
+        tail = rest[action_idx + 1 :]
+
+        if sub == "volume" and action in ("rm", "remove", "prune"):
             return (
                 "block",
                 "docker-volume-destructive",
-                f"`docker volume {vol_action}` permanently deletes volume data. "
+                f"`docker volume {action}` permanently deletes volume data. "
                 "Use `safe-clean run --kind docker --dry-run` for policy-checked cleanup.",
             )
 
-    if sub == "image" and rest:
-        img_idx = _skip_flags(rest, 0, frozenset())
-        img_action = rest[img_idx] if img_idx < len(rest) else ""
-        img_tail = rest[img_idx + 1 :]
-        if img_action == "prune" and _has_flag(
-            img_tail, short_chars="a", long_flags=frozenset({"--all"})
-        ):
-            return (
-                "block",
-                "docker-bulk-prune",
-                "`docker image prune -a/--all` removes all unused images across projects. "
-                "Use `safe-clean run --kind docker --dry-run` for policy-checked cleanup.",
-            )
-        if img_action in ("rm", "remove"):
-            return _check_docker_nonliteral_rm(
-                f"docker image {img_action}", img_tail, via_indirect=via_indirect
-            )
+        if sub == "image":
+            if action == "prune" and _has_flag(
+                tail, short_chars="a", long_flags=frozenset({"--all"})
+            ):
+                return (
+                    "block",
+                    "docker-bulk-prune",
+                    "`docker image prune -a/--all` removes all unused images across projects. "
+                    "Use `safe-clean run --kind docker --dry-run` for policy-checked cleanup.",
+                )
+            if action in ("rm", "remove"):
+                return _check_docker_nonliteral_rm(
+                    f"docker image {action}", tail, via_indirect=via_indirect
+                )
 
-    if sub == "container" and rest:
-        ctr_idx = _skip_flags(rest, 0, frozenset())
-        ctr_action = rest[ctr_idx] if ctr_idx < len(rest) else ""
-        ctr_tail = rest[ctr_idx + 1 :]
-        if ctr_action == "prune":
-            return (
-                "block",
-                "docker-bulk-prune",
-                "`docker container prune` removes all stopped containers across projects. "
-                "Use `safe-clean run --kind docker --dry-run` for policy-checked cleanup.",
-            )
-        if ctr_action in ("rm", "remove"):
-            return _check_docker_nonliteral_rm(
-                f"docker container {ctr_action}", ctr_tail, via_indirect=via_indirect
-            )
+        if sub == "container":
+            if action == "prune":
+                return (
+                    "block",
+                    "docker-bulk-prune",
+                    "`docker container prune` removes all stopped containers across projects. "
+                    "Use `safe-clean run --kind docker --dry-run` for policy-checked cleanup.",
+                )
+            if action in ("rm", "remove"):
+                return _check_docker_nonliteral_rm(
+                    f"docker container {action}", tail, via_indirect=via_indirect
+                )
 
-    if sub in ("builder", "buildx") and rest:
-        b_idx = _skip_flags(rest, 0, frozenset({"--builder"}))
-        b_action = rest[b_idx] if b_idx < len(rest) else ""
-        b_tail = rest[b_idx + 1 :]
-        if b_action == "prune" and _has_flag(
-            b_tail, short_chars="a", long_flags=frozenset({"--all"})
+        if (
+            sub in ("builder", "buildx")
+            and action == "prune"
+            and _has_flag(tail, short_chars="a", long_flags=frozenset({"--all"}))
         ):
             return (
                 "block",
@@ -974,10 +960,7 @@ def _check_docker(args: list[str], *, via_indirect: bool) -> tuple[str, str, str
                 "Use `safe-clean run --kind docker --dry-run` for policy-checked cleanup.",
             )
 
-    if sub == "network" and rest:
-        net_idx = _skip_flags(rest, 0, frozenset())
-        net_action = rest[net_idx] if net_idx < len(rest) else ""
-        if net_action == "prune":
+        if sub == "network" and action == "prune":
             return (
                 "block",
                 "docker-bulk-prune",
@@ -1438,6 +1421,19 @@ def _check_bash_mutation_tokens(
     return False
 
 
+def _has_protected_redirect(
+    text: str,
+    *,
+    cwd: str | None,
+    home: str,
+    roots: tuple[tuple[str, str], ...],
+) -> bool:
+    return any(
+        _is_protected_state_path(target, cwd=cwd, home=home, roots=roots)
+        for target in _extract_redirect_targets(text)
+    )
+
+
 def check_destructive_command(subcmd: str) -> tuple[str, str, str] | None:
     """Evaluate a single shell subcommand for deterministic destructive-command rules.
 
@@ -1452,12 +1448,7 @@ def check_destructive_command(subcmd: str) -> tuple[str, str, str] | None:
         tokens = shlex.split(subcmd, posix=True)
     except ValueError:
         if _GUARDED_CLI_HINT_RE.search(subcmd):
-            return (
-                "block",
-                "destructive-command-unparseable",
-                "Could not parse command mentioning a guarded destructive CLI; blocking "
-                "fail-closed. Fix shell quoting and retry.",
-            )
+            return ("block", "destructive-command-unparseable", _UNPARSEABLE_MSG)
         return None
 
     if not tokens:
@@ -1497,9 +1488,8 @@ def check_protected_state_write(
         return None
 
     if tool_name in ("Bash", "Monitor") and command:
-        for target in _extract_redirect_targets(command):
-            if _is_protected_state_path(target, cwd=cwd, home=home, roots=roots):
-                return ("block", "safe-clean-state-tamper", _TAMPER_MSG)
+        if _has_protected_redirect(command, cwd=cwd, home=home, roots=roots):
+            return ("block", "safe-clean-state-tamper", _TAMPER_MSG)
 
         try:
             tokens = shlex.split(command, posix=True)
@@ -1518,10 +1508,10 @@ def check_protected_state_write(
                 return ("block", exc.rule_name, exc.message)
             return None
 
-        for inner_clause in inner_clauses_seen:
-            for target in _extract_redirect_targets(inner_clause):
-                if _is_protected_state_path(target, cwd=cwd, home=home, roots=roots):
-                    return ("block", "safe-clean-state-tamper", _TAMPER_MSG)
+        if any(
+            _has_protected_redirect(c, cwd=cwd, home=home, roots=roots) for c in inner_clauses_seen
+        ):
+            return ("block", "safe-clean-state-tamper", _TAMPER_MSG)
 
         for cmd_tokens, _ in unwrapped:
             if _check_bash_mutation_tokens(cmd_tokens, cwd=cwd, home=home, roots=roots):
@@ -1546,11 +1536,10 @@ def check_bash_segment(
 
     home = str(Path.home())
     roots = _protected_roots_for_home(home)
+    check_state = tool_name in ("Bash", "Monitor")
 
-    if tool_name in ("Bash", "Monitor"):
-        for target in _extract_redirect_targets(subcmd):
-            if _is_protected_state_path(target, cwd=cwd, home=home, roots=roots):
-                return ("block", "safe-clean-state-tamper", _TAMPER_MSG)
+    if check_state and _has_protected_redirect(subcmd, cwd=cwd, home=home, roots=roots):
+        return ("block", "safe-clean-state-tamper", _TAMPER_MSG)
 
     try:
         tokens = shlex.split(subcmd, posix=True)
@@ -1558,12 +1547,7 @@ def check_bash_segment(
         if _STATE_PATH_HINT_RE.search(subcmd):
             return ("block", "safe-clean-state-tamper", _TAMPER_MSG)
         if _GUARDED_CLI_HINT_RE.search(subcmd):
-            return (
-                "block",
-                "destructive-command-unparseable",
-                "Could not parse command mentioning a guarded destructive CLI; blocking "
-                "fail-closed. Fix shell quoting and retry.",
-            )
+            return ("block", "destructive-command-unparseable", _UNPARSEABLE_MSG)
         return None
 
     if not tokens:
@@ -1578,20 +1562,17 @@ def check_bash_segment(
     except _UnparseableInnerError as exc:
         return ("block", exc.rule_name, exc.message)
 
-    if tool_name in ("Bash", "Monitor"):
-        for inner_clause in inner_clauses_seen:
-            for target in _extract_redirect_targets(inner_clause):
-                if _is_protected_state_path(target, cwd=cwd, home=home, roots=roots):
-                    return ("block", "safe-clean-state-tamper", _TAMPER_MSG)
+    if check_state and any(
+        _has_protected_redirect(c, cwd=cwd, home=home, roots=roots) for c in inner_clauses_seen
+    ):
+        return ("block", "safe-clean-state-tamper", _TAMPER_MSG)
 
     if any(v in _PROTECTED_ENV_VARS for v in env_vars_seen):
         return ("block", "safe-clean-env-override", _ENV_OVERRIDE_MSG)
 
     deferred_ask: tuple[str, str, str] | None = None
     for cmd_tokens, via_indirect in unwrapped:
-        if tool_name in ("Bash", "Monitor") and _check_bash_mutation_tokens(
-            cmd_tokens, cwd=cwd, home=home, roots=roots
-        ):
+        if check_state and _check_bash_mutation_tokens(cmd_tokens, cwd=cwd, home=home, roots=roots):
             return ("block", "safe-clean-state-tamper", _TAMPER_MSG)
         verdict = _evaluate_command_tokens(cmd_tokens, via_indirect=via_indirect)
         if verdict is not None:
