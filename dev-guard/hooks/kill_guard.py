@@ -95,9 +95,13 @@ def _kill_word_positions(text: str) -> list[int]:
                 offsets.append(i)
                 i += 2
                 continue
-        if c == "$" and i + 1 < n and text[i + 1] in ("'", '"'):
-            i += 1
-            continue
+        if c == "$":
+            j = i + 1
+            while j + 1 < n and text[j] == "\\" and text[j + 1] == "\n":
+                j += 2
+            if j < n and text[j] in ("'", '"'):
+                i = j
+                continue
         if c not in ("'", '"', "\\"):
             chars.append(c)
             offsets.append(i)
@@ -877,15 +881,21 @@ class _Reader:
         if follow and follow in "0123456789@*#?-":
             self.i = i + 2
             return [_Part("unknown")]
-        if follow == "'" and not quoted:
-            end = _ANSI_QUOTED_RE.match(s, i + 2)
-            assert end is not None
-            self.i = end.end() + 1
-            kind = "unknown" if "\\" in end[0] else "text"
-            return [_Part(kind, end[0], quoted=True)]
+        if not quoted:
+            j = i + 1
+            while s[j : j + 2] == "\\\n":
+                j += 2
+            quote = s[j : j + 1]
+            if quote == "'":
+                end = _ANSI_QUOTED_RE.match(s, j + 1)
+                assert end is not None
+                self.i = end.end() + 1
+                kind = "unknown" if "\\" in end[0] else "text"
+                return [_Part(kind, end[0], quoted=True)]
+            if quote == '"':
+                self.i = j
+                return self.double_quoted()
         self.i = i + 1
-        if follow == '"' and not quoted:
-            return self.double_quoted()
         return [_Part("text", "$", quoted=True)]
 
     def braces(self, *, quoted: bool) -> None:
@@ -1166,7 +1176,9 @@ class _Reader:
                 return
             if name in _WRAPPERS:
                 if name == "env" and (split_text := _env_split_string(args)) is not None:
-                    self.script(split_text, cmd)
+                    self.script(
+                        f"env {split_text}" if split_text.startswith("-") else split_text, cmd
+                    )
                     return
                 if name in ("env", "sudo", "doas") and any(_tool(a) in _SHELLS for a in args):
                     for m in filter(None, map(_ASSIGN_RE.match, args)):
@@ -1404,14 +1416,24 @@ def _expand_tilde(parts: list[_Part]) -> list[_Part]:
 def _value_option(option: str, value_options: frozenset[str]) -> tuple[str, str | None] | None:
     """The option in `option` that takes a value, with the value if it is attached.
 
-    Knows bundles: `-nu root` gives ("-u", None), `-n1` gives ("-n", "1").
+    Knows bundles: `-nu root` gives ("-u", None), `-n1` gives ("-n", "1"), and unambiguous
+    abbreviated GNU `getopt_long` prefixes (`--un` for `--unset`).
     """
+    if not option.startswith("-") or len(option) < 2:
+        return None
     if option in value_options:
         return option, None
-    if not option.startswith("--"):
-        for k, letter in enumerate(option[1:], start=2):
-            if "-" + letter in value_options:
-                return "-" + letter, option[k:] or None
+    if option.startswith("--"):
+        if (
+            "=" not in option
+            and len(option) >= 4
+            and any(vo.startswith(option) for vo in value_options if vo.startswith("--"))
+        ):
+            return option, None
+        return None
+    for k, letter in enumerate(option[1:], start=2):
+        if "-" + letter in value_options:
+            return "-" + letter, option[k:] or None
     return None
 
 
@@ -1487,6 +1509,8 @@ def _su_commands(args: list[str]) -> list[str]:
         if arg == "--" and not after_double_dash:
             after_double_dash = True
             continue
+        if not arg.startswith("-") or len(arg) < 2:
+            continue
         if not after_double_dash:
             parsed = _extract_long_flag(arg, args[i:], _SU_COMMAND_LONG)
             if parsed is not None:
@@ -1513,11 +1537,16 @@ def _unwrap_flock(args: list[str]) -> list[str]:
     """Unwrap `flock` options and lockfile, handling `-c`/`--command` before or after lockfile."""
     i = 0
     dropped_lockfile = False
+    cmd_texts: list[str] = []
+    saw_cmd_flag = False
     while i < len(args):
         arg = args[i]
         if not arg.startswith("-") or len(arg) == 1:
             if not dropped_lockfile:
                 dropped_lockfile = True
+                i += 1
+                continue
+            if saw_cmd_flag:
                 i += 1
                 continue
             break
@@ -1528,16 +1557,25 @@ def _unwrap_flock(args: list[str]) -> list[str]:
             break
         parsed = _extract_long_flag(arg, args[i:], _FLOCK_COMMAND_LONG)
         if parsed is not None:
-            text, _ = parsed
-            return ["sh", "-c", text] if text is not None else []
+            saw_cmd_flag = True
+            text, consumed = parsed
+            if text is not None:
+                cmd_texts.append(text)
+            i += consumed
+            continue
         found = _value_option(arg, _FLOCK_VALUE_AND_CMD)
         if found is not None:
             if found[0] == "-c":
+                saw_cmd_flag = True
                 if found[1] is not None:
-                    return ["sh", "-c", found[1]]
-                return ["sh", "-c", args[i]] if i < len(args) else []
-            if found[1] is None:
+                    cmd_texts.append(found[1])
+                elif i < len(args):
+                    cmd_texts.append(args[i])
+                    i += 1
+            elif found[1] is None:
                 i += 1
+    if saw_cmd_flag:
+        return ["sh", "-c", "\n".join(cmd_texts)] if cmd_texts else []
     return args[i:]
 
 
