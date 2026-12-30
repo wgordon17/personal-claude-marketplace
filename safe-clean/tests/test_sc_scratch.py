@@ -562,6 +562,77 @@ class TestScratchLifecycle:
         assert (staged / "data.txt").read_text(encoding="utf-8") == "precious"
         assert entry is not None and entry.state == "active"
 
+    def test_orphan_sweep_fails_closed_when_is_entry_active_raises(self, tmp_path: Path) -> None:
+        _, scratch_root = _make_dirs(tmp_path)
+        entry_id = "sc-112233445566"
+        scratch_root.mkdir(mode=0o700, exist_ok=True)
+        deleting_dir = scratch_root / ".deleting"
+        deleting_dir.mkdir(mode=0o700, exist_ok=True)
+        staged = deleting_dir / f"{entry_id}-{'d' * 16}"
+        staged.mkdir(mode=0o700)
+        (staged / ".lease.lock").write_text("", encoding="utf-8")
+        (staged / "keep.txt").write_text("safe", encoding="utf-8")
+
+        def _boom(_eid: str) -> bool:
+            raise sqlite3.OperationalError("database is locked")
+
+        results = sweep_orphaned_deleting(
+            scratch_root,
+            dry_run=False,
+            open_paths_fn=set,
+            is_entry_active=_boom,
+        )
+        assert len(results) == 1
+        assert results[0]["status"] == "skipped"
+        assert "cannot verify scratch.db state" in str(results[0]["reason"])
+        assert (staged / "keep.txt").read_text(encoding="utf-8") == "safe"
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root ignores chmod 0o000")
+    def test_gc_fails_closed_when_deleting_dir_unreadable(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        state_dir, scratch_root = _make_dirs(tmp_path)
+        t0 = datetime(2026, 12, 29, 10, 0, 0, tzinfo=UTC)
+        t1 = t0 + timedelta(hours=2)
+        assert (
+            safe_scratch.main(
+                ["create", "unreadable-del", "--session-id", "sess_unreadable_del"],
+                state_dir=state_dir,
+                scratch_root=scratch_root,
+                now=t0,
+            )
+            == 0
+        )
+        entry_id, entry_path = _parse_create_output(capsys.readouterr().out)
+        for child in entry_path.iterdir():
+            child.unlink()
+        entry_path.rmdir()
+        deleting_dir = scratch_root / ".deleting"
+        deleting_dir.mkdir(mode=0o700, exist_ok=True)
+
+        conn = connect_registry(state_dir, create=False)
+        try:
+            mark_session_ended(conn, "sess_unreadable_del", now=t0)
+            deleting_dir.chmod(0o000)
+            try:
+                rc = safe_scratch.main(
+                    ["gc", "--apply", "--human"],
+                    state_dir=state_dir,
+                    scratch_root=scratch_root,
+                    stdin_isatty=lambda: True,
+                    open_paths_fn=set,
+                    now=t1,
+                )
+            finally:
+                deleting_dir.chmod(0o700)
+            entry = get_entry(conn, entry_id)
+        finally:
+            conn.close()
+        out = capsys.readouterr().out
+        assert rc == 1
+        assert f"skip {entry_id}:" in out
+        assert entry is not None and entry.state == "session_ended"
+
     def test_clean_removes_all_non_removed_entries_for_session(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:

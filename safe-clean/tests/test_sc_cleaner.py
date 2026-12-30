@@ -1764,6 +1764,52 @@ class TestAdversarialProtectionRegressions:
         assert not ref_lock.exists()
         assert _git(repo, "stash", "list", "--format=%H").splitlines() == before
 
+    def test_stash_drop_fails_closed_on_inconsistent_reflog_and_vanished_oid(
+        self, tmp_path: Path
+    ) -> None:
+        repo, _ = _init_repo_with_origin(tmp_path)
+        policy = _write_policy(tmp_path / "cfg")
+        older_oid = self._store_empty_stash(repo, "older")
+        eligible_oid = self._store_empty_stash(repo, "eligible")
+        item = discover_stashes(repo)[0].to_plan_item()
+        log_path = repo / ".git" / "logs" / "refs" / "stash"
+        original_log = log_path.read_bytes()
+
+        # 1. Corrupt reflog so top entry disagrees with refs/stash.
+        log_path.write_bytes(original_log.splitlines(keepends=True)[0])
+        res_bad = apply_stash_delete(
+            item, policy, run_id="run-0000000000000047", state_dir=tmp_path / "state"
+        )
+        assert res_bad.status == "failed"
+        assert "inconsistent" in (res_bad.error or "")
+        assert _git(repo, "rev-parse", "refs/stash") == eligible_oid
+        assert not (repo / ".git" / "refs" / "stash.lock").exists()
+        assert not (repo / ".git" / "logs" / "refs" / "stash.lock").exists()
+
+        # 2. Restore reflog, then drop eligible_oid during backup-ref creation so OID vanishes.
+        log_path.write_bytes(original_log)
+        hook_dir = repo / ".git" / "hooks"
+        hook = hook_dir / "reference-transaction"
+        flag = tmp_path / "vanished.once"
+        hook.write_text(
+            "#!/bin/sh\n"
+            f'if [ "$1" = "committed" ] && [ ! -f "{flag}" ]; then\n'
+            f'  : > "{flag}"\n'
+            f'  git -C "{repo}" stash drop stash@{{0}} >/dev/null 2>&1 || true\n'
+            "fi\n",
+            encoding="utf-8",
+        )
+        hook.chmod(0o755)
+        res_vanished = apply_stash_delete(
+            item, policy, run_id="run-0000000000000048", state_dir=tmp_path / "state"
+        )
+        hook.unlink()
+        assert res_vanished.status == "failed"
+        assert "vanished" in (res_vanished.error or "")
+        assert _git(repo, "stash", "list", "--format=%H").splitlines() == [older_oid]
+        assert not (repo / ".git" / "refs" / "stash.lock").exists()
+        assert not (repo / ".git" / "logs" / "refs" / "stash.lock").exists()
+
     def test_plan_single_use_scope_binding_and_cleaner_lock(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:

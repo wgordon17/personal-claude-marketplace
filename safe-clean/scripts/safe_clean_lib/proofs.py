@@ -2094,11 +2094,14 @@ def _drop_stash_by_oid(repo_real: Path, expected_oid: str) -> str | None:
             new_top = entries[-1][1]
             if new_top != top:
                 _write(ref_fd, new_top + b"\n")
-                # Commit refs/stash before logs/refs/stash (matching git's own order).
-                os.replace(ref_lock, ref_path)
-                ref_lock = None
+            # Commit logs/refs/stash while refs/stash.lock is still held so a concurrent
+            # `git stash push` (which locks refs/stash.lock, not logs/refs/stash.lock) cannot
+            # append and be overwritten before refs/stash is replaced.
             os.replace(log_lock, log_path)
             log_lock = None
+            if new_top != top:
+                os.replace(ref_lock, ref_path)
+                ref_lock = None
             return None
     except OSError as exc:
         return f"cannot safely drop stash: {exc}"
