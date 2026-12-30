@@ -56,6 +56,8 @@ def _kill_probe(text: str) -> str:
         .replace("\\n", "\n")
         .replace("\\r", "\r")
         .replace("\\t", "\t")
+        .replace("$'", "'")
+        .replace('$"', '"')
         .translate(_STRIP_QUOTES)
     )
 
@@ -93,6 +95,9 @@ def _kill_word_positions(text: str) -> list[int]:
                 offsets.append(i)
                 i += 2
                 continue
+        if c == "$" and i + 1 < n and text[i + 1] in ("'", '"'):
+            i += 1
+            continue
         if c not in ("'", '"', "\\"):
             chars.append(c)
             offsets.append(i)
@@ -1424,9 +1429,27 @@ def _drop_options(args: list[str], value_options: frozenset[str]) -> list[str]:
 
 _ENV_SPLIT_OPTIONS = _WRAPPERS["env"] | {"-S"}
 _SU_VALUE_OPTIONS = frozenset({"-s", "-g", "-G", "--shell", "--group", "--supp-group"})
-_SU_COMMAND_LONG = ("--command", "--session-command")
-_FLOCK_COMMAND_LONG = ("--command",)
-_SHORT_COMMAND_RE = re.compile(r"-[a-zA-Z]*c(.*)$", re.DOTALL)
+_SU_VALUE_AND_CMD = _SU_VALUE_OPTIONS | {"-c"}
+_FLOCK_VALUE_AND_CMD = _WRAPPERS["flock"] | {"-c"}
+# (canonical_flag, min_unambiguous_prefix_len) for GNU/util-linux getopt_long
+_ENV_SPLIT_LONG = (("--split-string", 3),)
+_SU_COMMAND_LONG = (("--command", 3), ("--session-command", 4))
+_FLOCK_COMMAND_LONG = (("--command", 5),)
+
+
+def _extract_long_flag(
+    arg: str, rest: list[str], long_flags: tuple[tuple[str, int], ...]
+) -> tuple[str | None, int] | None:
+    """Match a full or unambiguous GNU `getopt_long` prefix in `long_flags`."""
+    if not arg.startswith("--") or len(arg) < 3:
+        return None
+    opt, sep, val = arg.partition("=")
+    for canonical, min_len in long_flags:
+        if len(opt) >= min_len and canonical.startswith(opt):
+            if sep:
+                return val, 0
+            return (rest[0], 1) if rest else (None, 0)
+    return None
 
 
 def _env_split_string(args: list[str]) -> str | None:
@@ -1439,10 +1462,10 @@ def _env_split_string(args: list[str]) -> str | None:
         if arg == "-":
             i += 1
             continue
-        if arg == "--split-string":
-            return " ".join(args[i + 1 :]).strip()
-        if arg.startswith("--split-string="):
-            return " ".join([arg.split("=", 1)[1], *args[i + 1 :]]).strip()
+        parsed = _extract_long_flag(arg, args[i + 1 :], _ENV_SPLIT_LONG)
+        if parsed is not None:
+            val, consumed = parsed
+            return " ".join([val or "", *args[i + 1 + consumed :]]).strip()
         found = _value_option(arg, _ENV_SPLIT_OPTIONS)
         if found is not None:
             if found[0] == "-S":
@@ -1453,42 +1476,36 @@ def _env_split_string(args: list[str]) -> str | None:
     return None
 
 
-def _parse_command_flag(
-    arg: str, rest: list[str], long_flags: tuple[str, ...]
-) -> tuple[str | None, int] | None:
-    """Parse `-c`/`-<flags>c...` or a `long_flags` option into `(text, extra_consumed)`."""
-    for flag in long_flags:
-        if arg == flag:
-            return (rest[0], 1) if rest else (None, 0)
-        if arg.startswith(flag + "="):
-            return arg.split("=", 1)[1], 0
-    if not arg.startswith("--") and (m := _SHORT_COMMAND_RE.match(arg)):
-        if m[1]:
-            return m[1], 0
-        return (rest[0], 1) if rest else (None, 0)
-    return None
-
-
 def _su_commands(args: list[str]) -> list[str]:
     """Return all `-c` / `--command` / `--session-command` script texts passed to `su`."""
     texts: list[str] = []
+    after_double_dash = False
     i = 0
     while i < len(args):
         arg = args[i]
         i += 1
-        if arg == "--":
-            break
-        found = _value_option(arg, _SU_VALUE_OPTIONS)
-        if found is not None:
-            if found[1] is None:
-                i += 1
+        if arg == "--" and not after_double_dash:
+            after_double_dash = True
             continue
-        parsed = _parse_command_flag(arg, args[i:], _SU_COMMAND_LONG)
-        if parsed is not None:
-            text, consumed = parsed
-            if text is not None:
-                texts.append(text)
-            i += consumed
+        if not after_double_dash:
+            parsed = _extract_long_flag(arg, args[i:], _SU_COMMAND_LONG)
+            if parsed is not None:
+                text, consumed = parsed
+                if text is not None:
+                    texts.append(text)
+                i += consumed
+                continue
+        opt_table = frozenset({"-c"}) if after_double_dash else _SU_VALUE_AND_CMD
+        found = _value_option(arg, opt_table)
+        if found is not None:
+            if found[0] == "-c":
+                if found[1] is not None:
+                    texts.append(found[1])
+                elif i < len(args):
+                    texts.append(args[i])
+                    i += 1
+            elif found[1] is None:
+                i += 1
     return texts
 
 
@@ -1509,15 +1526,18 @@ def _unwrap_flock(args: list[str]) -> list[str]:
             if not dropped_lockfile:
                 i += 1  # drop lockfile after `--`
             break
-        found = _value_option(arg, _WRAPPERS["flock"])
-        if found is not None:
-            if found[1] is None:
-                i += 1
-            continue
-        parsed = _parse_command_flag(arg, args[i:], _FLOCK_COMMAND_LONG)
+        parsed = _extract_long_flag(arg, args[i:], _FLOCK_COMMAND_LONG)
         if parsed is not None:
             text, _ = parsed
             return ["sh", "-c", text] if text is not None else []
+        found = _value_option(arg, _FLOCK_VALUE_AND_CMD)
+        if found is not None:
+            if found[0] == "-c":
+                if found[1] is not None:
+                    return ["sh", "-c", found[1]]
+                return ["sh", "-c", args[i]] if i < len(args) else []
+            if found[1] is None:
+                i += 1
     return args[i:]
 
 

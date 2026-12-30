@@ -4238,6 +4238,8 @@ def _has_kill_word(command: str) -> bool:
         .replace("\\n", "\n")
         .replace("\\r", "\r")
         .replace("\\t", "\t")
+        .replace("$'", "'")
+        .replace('$"', '"')
         .translate(_KILL_STRIP_QUOTES)
     )
     return "kill" in probe and _KILL_WORD_RE.search(probe) is not None
