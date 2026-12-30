@@ -11,6 +11,7 @@ import importlib
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -644,17 +645,18 @@ class TestDestructiveGuardHook:
         decision, _ = _parse_stdout_decision(res.stdout)
         assert decision not in ("ask", "deny", "allow")
 
-    def test_hooks_json_sets_on_failure_block_for_bash(self):
+    def test_hooks_json_sets_on_failure_block_for_bash_and_monitor(self):
         data = json.loads(HOOKS_JSON.read_text())
-        bash_entries = [
-            entry for entry in data["hooks"]["PreToolUse"] if entry.get("matcher") == "Bash"
-        ]
-        assert len(bash_entries) == 1
-        guard_hooks = [
-            h for h in bash_entries[0]["hooks"] if "tool-selection-guard.py" in h.get("command", "")
-        ]
-        assert len(guard_hooks) == 1
-        assert guard_hooks[0].get("onFailure") == "block"
+        for tool in ("Bash", "Monitor"):
+            guard_hooks = [
+                h
+                for entry in data["hooks"]["PreToolUse"]
+                if entry.get("matcher") and re.fullmatch(entry["matcher"], tool)
+                for h in entry["hooks"]
+                if "tool-selection-guard.py" in h.get("command", "")
+            ]
+            assert len(guard_hooks) == 1, f"Expected 1 guard hook for {tool}"
+            assert guard_hooks[0].get("onFailure") == "block"
 
     @pytest.mark.parametrize(
         "cmd",

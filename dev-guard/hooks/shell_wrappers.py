@@ -20,7 +20,7 @@ WRAPPERS: dict[str, frozenset[str]] = {
     "chronic": frozenset(),
     "command": frozenset(),
     "doas": frozenset({"-C", "-u"}),
-    "env": frozenset({"-u", "-C", "-P", "--unset", "--chdir"}),
+    "env": frozenset({"-a", "-u", "-C", "-P", "--argv0", "--unset", "--chdir"}),
     "exec": frozenset({"-a"}),
     "flock": frozenset({"-w", "-E", "--timeout", "--wait", "--conflict-exit-code"}),
     "ionice": frozenset({"-c", "-n", "--class", "--classdata"}),
