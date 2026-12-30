@@ -529,6 +529,65 @@ class TestScratchGuardSessionEnd:
         conn.close()
         assert row == ("active",)
 
+    def test_concurrent_session_resumes_succeed_without_lock_errors(self, hook_env, monkeypatch):
+        import threading
+
+        monkeypatch.syspath_prepend(str(HOOKS))
+        import scratch_guard
+
+        fake_home, _guard_db, _run = hook_env
+        db_path = _init_scratch_db(fake_home)
+        future, past = "2999-01-01T00:00:00.000000Z", "2000-01-01T00:00:00.000000Z"
+        _seed_entry(
+            db_path,
+            entry_id="sc-aaaa00000010",
+            session_id="sess-conc-1",
+            state="session_ended",
+            expires_at=future,
+        )
+        _seed_entry(
+            db_path,
+            entry_id="sc-aaaa00000011",
+            session_id="sess-conc-1",
+            state="session_ended",
+            expires_at=past,
+        )
+        conn = sqlite3.connect(str(db_path))
+        conn.execute("UPDATE sessions SET ended_at = started_at WHERE session_id = 'sess-conc-1'")
+        conn.commit()
+        conn.close()
+
+        monkeypatch.setenv("HOME", str(fake_home))
+        barrier = threading.Barrier(2)
+        errors: list[Exception] = []
+
+        def _worker() -> None:
+            try:
+                barrier.wait(timeout=5.0)
+                scratch_guard.upsert_session_record("sess-conc-1", create=False)
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=_worker) for _ in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10.0)
+
+        assert not errors
+        conn = sqlite3.connect(str(db_path))
+        states = dict(
+            conn.execute(
+                "SELECT id, state FROM scratch_entries WHERE session_id = 'sess-conc-1'"
+            ).fetchall()
+        )
+        ended = conn.execute(
+            "SELECT ended_at FROM sessions WHERE session_id = 'sess-conc-1'"
+        ).fetchone()
+        conn.close()
+        assert states == {"sc-aaaa00000010": "active", "sc-aaaa00000011": "session_ended"}
+        assert ended == (None,)
+
 
 class TestScratchGuardRoundTripWithSafeScratch:
     """Verify dev-guard hook and safe_scratch.py share exact DB/token contracts."""

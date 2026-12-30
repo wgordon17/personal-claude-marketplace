@@ -520,6 +520,7 @@ def _sweep_single_orphan(
     dry_run: bool,
     initial_open_paths: set[str],
     get_open_paths: OpenPathsFn,
+    is_entry_active: Callable[[str], bool] | None = None,
 ) -> dict[str, object]:
     if not STAGED_NAME_RE.fullmatch(name):
         return _orphan_result(name, "skipped", reason="unrecognized staged directory name")
@@ -585,6 +586,18 @@ def _sweep_single_orphan(
         if current_st.st_ino != orphan_st.st_ino or current_st.st_dev != orphan_st.st_dev:
             return _orphan_result(name, "skipped", reason="orphan directory swapped concurrently")
 
+        if is_entry_active is not None:
+            entry_id = name.rsplit("-", 1)[0]
+            try:
+                if is_entry_active(entry_id):
+                    return _orphan_result(
+                        name, "skipped", reason="entry is still active in scratch.db"
+                    )
+            except Exception as exc:
+                return _orphan_result(
+                    name, "skipped", reason=f"cannot verify scratch.db state: {exc}"
+                )
+
         bytes_freed = _unlink_tree_at_fd(
             orphan_fd, expected_dev=root_dev, defer_top_name=LEASE_FILENAME
         )
@@ -606,6 +619,7 @@ def sweep_orphaned_deleting(
     open_paths_fn: OpenPathsFn | None = None,
     target_names: set[str] | None = None,
     skip_entry_ids: set[str] | None = None,
+    is_entry_active: Callable[[str], bool] | None = None,
 ) -> list[dict[str, object]]:
     """Recover `.deleting/<staged>` directories left behind by interrupted runs."""
     if not root.exists() and not root.is_symlink():
@@ -659,6 +673,7 @@ def sweep_orphaned_deleting(
                     dry_run=dry_run,
                     initial_open_paths=initial_open_paths,
                     get_open_paths=get_open_paths,
+                    is_entry_active=is_entry_active,
                 )
             )
     finally:

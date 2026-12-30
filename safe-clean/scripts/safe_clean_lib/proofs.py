@@ -37,12 +37,14 @@ from safe_clean_lib.fs_safety import (
 from safe_clean_lib.policy import Policy, PolicyError
 from safe_clean_lib.registry import (
     DB_FILENAME,
+    NotEligibleError,
     RegistryError,
     claim_gc_entry,
     connect_registry,
     default_scratch_root,
     default_state_dir,
     format_iso,
+    is_entry_active,
     list_active_entry_ids,
     list_gc_candidates,
     utc_now,
@@ -90,6 +92,8 @@ _INACTIVE_T3_SESSION_STATUSES = frozenset(
 _STOPPED_DOCKER_STATUSES = frozenset({"exited", "dead", "created"})
 # Ignored entries that block worktree removal even inside a disposable directory.
 _PROTECTED_IGNORED_GLOBS: tuple[str, ...] = (
+    ".git",
+    ".git/",
     "hack/",
     ".env*",
     ".env*/",
@@ -322,14 +326,25 @@ def walk_size_and_max_mtime(
         os.close(root_fd)
 
 
-def _match_path_segments(parts: Sequence[str], pat_parts: Sequence[str]) -> bool:
+def _match_path_segments(
+    parts: Sequence[str], pat_parts: Sequence[str], *, case_insensitive: bool = False
+) -> bool:
     """Match path segments element-wise so `*` never spans `/` boundaries."""
-    return len(parts) == len(pat_parts) and all(
+    if len(parts) != len(pat_parts):
+        return False
+    if case_insensitive:
+        return all(
+            fnmatch.fnmatchcase(seg.casefold(), pat_seg.casefold())
+            for seg, pat_seg in zip(parts, pat_parts, strict=True)
+        )
+    return all(
         fnmatch.fnmatchcase(seg, pat_seg) for seg, pat_seg in zip(parts, pat_parts, strict=True)
     )
 
 
-def _matches_disposable_glob(rel_path: str, globs: Sequence[str]) -> bool:
+def _matches_disposable_glob(
+    rel_path: str, globs: Sequence[str], *, case_insensitive: bool = False
+) -> bool:
     is_dir = rel_path.endswith("/")
     rel = rel_path.rstrip("/")
     if not rel:
@@ -343,19 +358,34 @@ def _matches_disposable_glob(rel_path: str, globs: Sequence[str]) -> bool:
             if "/" in dir_pat:
                 pat_parts = dir_pat.split("/")
                 pat_len = len(pat_parts)
-                if (is_dir and _match_path_segments(parts, pat_parts)) or (
-                    len(parts) > pat_len and _match_path_segments(parts[:pat_len], pat_parts)
+                if (
+                    is_dir
+                    and _match_path_segments(parts, pat_parts, case_insensitive=case_insensitive)
+                ) or (
+                    len(parts) > pat_len
+                    and _match_path_segments(
+                        parts[:pat_len], pat_parts, case_insensitive=case_insensitive
+                    )
                 ):
                     return True
             else:
-                if any(fnmatch.fnmatchcase(part, dir_pat) for part in dir_parts):
+                if case_insensitive:
+                    dir_pat_cf = dir_pat.casefold()
+                    if any(fnmatch.fnmatchcase(part.casefold(), dir_pat_cf) for part in dir_parts):
+                        return True
+                elif any(fnmatch.fnmatchcase(part, dir_pat) for part in dir_parts):
                     return True
         elif not is_dir:
             if "/" in pattern:
-                if _match_path_segments(parts, pattern.split("/")):
+                if _match_path_segments(
+                    parts, pattern.split("/"), case_insensitive=case_insensitive
+                ):
                     return True
             else:
-                if fnmatch.fnmatchcase(leaf, pattern):
+                if case_insensitive:
+                    if fnmatch.fnmatchcase(leaf.casefold(), pattern.casefold()):
+                        return True
+                elif fnmatch.fnmatchcase(leaf, pattern):
                     return True
     return False
 
@@ -396,7 +426,7 @@ def _classify_ignored_child(
         return None, f"unrecognized ignored symlink: {child_rel}"
     if stat.S_ISDIR(st.st_mode):
         child_dir_rel = f"{child_rel}/"
-        if _matches_disposable_glob(child_dir_rel, _PROTECTED_IGNORED_GLOBS):
+        if _matches_disposable_glob(child_dir_rel, _PROTECTED_IGNORED_GLOBS, case_insensitive=True):
             return None, f"unrecognized ignored file: {child_dir_rel} (protected)"
         if not _matches_disposable_glob(child_dir_rel, globs) and not _has_nested_disposable_glob(
             child_rel, globs
@@ -407,7 +437,7 @@ def _classify_ignored_child(
         return child_parts, None
     if not stat.S_ISREG(st.st_mode):
         return None, f"unrecognized ignored non-regular file: {child_rel}"
-    if _matches_disposable_glob(child_rel, _PROTECTED_IGNORED_GLOBS):
+    if _matches_disposable_glob(child_rel, _PROTECTED_IGNORED_GLOBS, case_insensitive=True):
         return None, f"unrecognized ignored file: {child_rel} (protected)"
     if not _matches_disposable_glob(child_rel, globs):
         return None, f"unrecognized ignored file: {child_rel}"
@@ -436,41 +466,55 @@ def _verify_ignored_dir_allowlisted(
     except ProofWalkError as exc:
         return False, f"cannot inspect ignored directory {dir_rel}: {exc}"
 
-    stack: list[tuple[str, ...]] = [parts]
+    stack: list[tuple[tuple[str, ...], int, list[str]]] = []
     count = 0
     try:
         try:
             root_dev = os.fstat(root_fd).st_dev
-        except OSError as exc:
+            start_fd = _open_walk_rel_dir_nofollow(root_fd, parts, expected_dev=root_dev)
+            try:
+                start_names = os.listdir(start_fd)
+            except Exception:
+                os.close(start_fd)
+                raise
+            stack.append((parts, start_fd, start_names))
+        except (ProofWalkError, OSError) as exc:
             return False, f"cannot inspect ignored directory {dir_rel}: {exc}"
+
         while stack:
             if time.monotonic() > deadline:
                 return False, f"ignored directory scan timed out: {dir_rel}"
-            cur_parts = stack.pop()
-            cur_dir_rel = "/".join(cur_parts) + "/"
-            try:
-                fd = _open_walk_rel_dir_nofollow(root_fd, cur_parts, expected_dev=root_dev)
-            except ProofWalkError as exc:
-                return False, f"cannot inspect ignored directory {cur_dir_rel}: {exc}"
-            try:
+            cur_parts, cur_fd, remaining = stack[-1]
+            if not remaining:
+                stack.pop()
+                os.close(cur_fd)
+                continue
+            name = remaining.pop()
+            count += 1
+            if count > max_entries:
+                return False, f"ignored directory exceeds entry limit: {dir_rel}"
+            if count % 256 == 0 and time.monotonic() > deadline:
+                return False, f"ignored directory scan timed out: {dir_rel}"
+            child_parts, err = _classify_ignored_child(cur_fd, cur_parts, name, globs)
+            if err is not None:
+                return False, err
+            if child_parts is not None:
+                child_dir_rel = "/".join(child_parts) + "/"
                 try:
-                    names = sorted(os.listdir(fd))
-                except OSError as exc:
-                    return False, f"cannot inspect ignored directory {cur_dir_rel}: {exc}"
-                for name in names:
-                    count += 1
-                    if count > max_entries:
-                        return False, f"ignored directory exceeds entry limit: {dir_rel}"
-                    if count % 256 == 0 and time.monotonic() > deadline:
-                        return False, f"ignored directory scan timed out: {dir_rel}"
-                    child_parts, err = _classify_ignored_child(fd, cur_parts, name, globs)
-                    if err is not None:
-                        return False, err
-                    if child_parts is not None:
-                        stack.append(child_parts)
-            finally:
-                os.close(fd)
+                    child_fd = _open_walk_dir_nofollow(name, dir_fd=cur_fd)
+                    try:
+                        if os.fstat(child_fd).st_dev != root_dev:
+                            raise ProofWalkError("crosses filesystem boundary")
+                        child_names = os.listdir(child_fd)
+                    except Exception:
+                        os.close(child_fd)
+                        raise
+                except (ProofWalkError, OSError) as exc:
+                    return False, f"cannot inspect ignored directory {child_dir_rel}: {exc}"
+                stack.append((child_parts, child_fd, child_names))
     finally:
+        for _, fd, _ in stack:
+            os.close(fd)
         os.close(root_fd)
 
     return True, None
@@ -510,7 +554,7 @@ def _is_ignored_path_allowlisted(
     disposable_globs: Sequence[str],
 ) -> tuple[bool, str | None]:
     """Check whether an ignored path (or every entry in a collapsed dir) is disposable."""
-    if _matches_disposable_glob(ignored_path, _PROTECTED_IGNORED_GLOBS):
+    if _matches_disposable_glob(ignored_path, _PROTECTED_IGNORED_GLOBS, case_insensitive=True):
         return False, f"unrecognized ignored file: {ignored_path} (protected)"
     matched = _matches_disposable_glob(ignored_path, disposable_globs)
     if ignored_path.endswith("/") and (
@@ -2013,25 +2057,31 @@ def _drop_stash_by_oid(repo_real: Path, expected_oid: str) -> str | None:
     if paths_proc.returncode != 0 or len(paths) != 2:
         return paths_proc.stderr.strip() or "cannot locate stash reflog"
     ref_path, log_path = Path(paths[0]), Path(paths[1])
-    held: list[Path] = []
+    ref_lock: Path | None = None
+    log_lock: Path | None = None
+    ref_fd: int | None = None
+    log_fd: int | None = None
 
-    def _lock(path: Path, mode: int) -> int:
+    def _lock(path: Path, mode: int) -> tuple[Path, int]:
         lock_path = path.with_name(f"{path.name}.lock")
         fd = os.open(lock_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
-        held.append(lock_path)
-        os.fchmod(fd, mode)
-        return fd
+        try:
+            os.fchmod(fd, mode)
+        except Exception:
+            os.close(fd)
+            lock_path.unlink(missing_ok=True)
+            raise
+        return lock_path, fd
 
     def _write(fd: int, data: bytes) -> None:
         with os.fdopen(fd, "wb", closefd=False) as fh:
             fh.write(data)
         os.fsync(fd)
 
-    fds: list[int] = []
     try:
         mode = stat.S_IMODE(log_path.stat().st_mode)
-        fds.append(_lock(ref_path, mode))
-        fds.append(_lock(log_path, mode))
+        ref_lock, ref_fd = _lock(ref_path, mode)
+        log_lock, log_fd = _lock(log_path, mode)
 
         # Exit 1 means a regular ref; dropping through a symbolic one could hit another branch.
         if _run_cmd([*git, "symbolic-ref", "-q", "refs/stash"]).returncode != 1:
@@ -2061,23 +2111,25 @@ def _drop_stash_by_oid(repo_real: Path, expected_oid: str) -> str | None:
         if entries:
             if pos < len(entries):
                 entries[pos][0] = removed[0]  # Keep the old-OID chain contiguous.
-            _write(fds[1], b"".join(b" ".join(entry) for entry in entries))
+            _write(log_fd, b"".join(b" ".join(entry) for entry in entries))
             new_top = entries[-1][1]
             if new_top != top:
-                _write(fds[0], new_top + b"\n")
-            os.replace(held[1], log_path)
-            held.pop()
-            if new_top != top:
-                os.replace(held[0], ref_path)
-                held.pop()
+                _write(ref_fd, new_top + b"\n")
+                # Commit refs/stash before logs/refs/stash (matching git's own order).
+                os.replace(ref_lock, ref_path)
+                ref_lock = None
+            os.replace(log_lock, log_path)
+            log_lock = None
             return None
     except OSError as exc:
         return f"cannot safely drop stash: {exc}"
     finally:
-        for fd in fds:
-            os.close(fd)
-        for lock_path in reversed(held):
-            lock_path.unlink(missing_ok=True)
+        for fd in (log_fd, ref_fd):
+            if fd is not None:
+                os.close(fd)
+        for lock_path in (log_lock, ref_lock):
+            if lock_path is not None:
+                lock_path.unlink(missing_ok=True)
 
     # Sole entry: git must delete the ref itself (it may be packed), so release our locks first.
     return _delete_sole_stash(repo_real, log_path, expected_oid, log)
@@ -2338,6 +2390,15 @@ def apply_scratch_cache_delete(
             )
             return ApplyResult("cache", target, "skipped", proof=proof, skip_reason=reason)
 
+        def _check_orphan_entry_active(eid: str) -> bool:
+            if not db_path.exists() and not db_path.is_symlink():
+                return False
+            check_conn = connect_registry(resolved_state, create=False)
+            try:
+                return is_entry_active(check_conn, eid)
+            finally:
+                check_conn.close()
+
         append_audit_record(
             state_dir,
             run_id=run_id,
@@ -2354,6 +2415,7 @@ def apply_scratch_cache_delete(
                 open_paths_fn=open_paths_fn,
                 target_names={orphan_name},
                 skip_entry_ids=active_entry_ids,
+                is_entry_active=_check_orphan_entry_active,
             )
             matched = [r for r in swept if str(r["name"]) == orphan_name]
             if matched and matched[0]["status"] == "removed":
@@ -2370,6 +2432,18 @@ def apply_scratch_cache_delete(
                 )
                 return ApplyResult("cache", target, "removed", proof=proof, bytes_freed=freed)
             reason = str(matched[0].get("reason")) if matched else "orphan vanished"
+            if matched and matched[0]["status"] == "skipped":
+                append_audit_record(
+                    state_dir,
+                    run_id=run_id,
+                    kind="cache",
+                    target=target,
+                    status="failed",
+                    proof=proof,
+                    error=reason,
+                    now=now,
+                )
+                return ApplyResult("cache", target, "skipped", proof=proof, skip_reason=reason)
             append_audit_record(
                 state_dir,
                 run_id=run_id,
@@ -2455,6 +2529,18 @@ def apply_scratch_cache_delete(
             )
         finally:
             conn.close()
+    except NotEligibleError as exc:
+        append_audit_record(
+            state_dir,
+            run_id=run_id,
+            kind="cache",
+            target=target,
+            status="failed",
+            proof=proof,
+            error=str(exc),
+            now=now,
+        )
+        return ApplyResult("cache", target, "skipped", proof=proof, skip_reason=str(exc))
     except (SafetyError, RegistryError, sqlite3.Error, OSError) as exc:
         append_audit_record(
             state_dir,

@@ -526,6 +526,18 @@ def mark_entry_removed(conn: sqlite3.Connection, entry_id: str) -> None:
     conn.commit()
 
 
+def _is_entry_gc_eligible(entry: ScratchEntry, now_dt: datetime) -> bool:
+    """Return True if `entry` has valid non-future timestamps and is ended or expired."""
+    created_dt = parse_iso(entry.created_at)
+    expires_dt = parse_iso(entry.expires_at)
+    if created_dt is None or expires_dt is None:
+        return False
+    if created_dt > now_dt:
+        # Future created_at (clock skew or tampering): fail closed.
+        return False
+    return entry.state == "session_ended" or expires_dt < now_dt
+
+
 def list_gc_candidates(
     conn: sqlite3.Connection,
     *,
@@ -548,19 +560,7 @@ def list_gc_candidates(
         ORDER BY created_at ASC
         """
     ).fetchall()
-    candidates: list[ScratchEntry] = []
-    for row in rows:
-        entry = _row_to_entry(row)
-        created_dt = parse_iso(entry.created_at)
-        expires_dt = parse_iso(entry.expires_at)
-        if created_dt is None or expires_dt is None:
-            continue
-        if created_dt > now_dt:
-            # Future created_at (clock skew or tampering): fail closed.
-            continue
-        if entry.state == "session_ended" or expires_dt < now_dt:
-            candidates.append(entry)
-    return candidates
+    return [entry for row in rows if _is_entry_gc_eligible(entry := _row_to_entry(row), now_dt)]
 
 
 def list_active_entry_ids(conn: sqlite3.Connection) -> set[str]:
@@ -582,6 +582,30 @@ def list_active_entry_ids(conn: sqlite3.Connection) -> set[str]:
     return {str(row["id"]) for row in rows}
 
 
+def is_entry_active(conn: sqlite3.Connection, entry_id: str) -> bool:
+    """Return True if `entry_id` is currently active or owned by an active session."""
+    row = conn.execute(
+        """
+        SELECT 1 FROM scratch_entries
+        WHERE id = ?
+            AND (
+                state = 'active'
+                OR (
+                    state = 'session_ended'
+                    AND EXISTS (
+                        SELECT 1 FROM sessions
+                        WHERE sessions.session_id = scratch_entries.session_id
+                            AND sessions.ended_at IS NULL
+                    )
+                )
+            )
+        LIMIT 1
+        """,
+        (entry_id,),
+    ).fetchone()
+    return row is not None
+
+
 def claim_gc_entry(
     conn: sqlite3.Connection,
     entry_id: str,
@@ -593,9 +617,23 @@ def claim_gc_entry(
     The write lock serializes this with a concurrent session resume: either the resume
     lands first and this raises `NotEligibleError`, or the entry is already `removed`.
     """
+    now_dt = utc_now(now)
     conn.execute("BEGIN IMMEDIATE")
     try:
-        if all(entry.id != entry_id for entry in list_gc_candidates(conn, now=now)):
+        row = conn.execute(
+            """
+            SELECT * FROM scratch_entries
+            WHERE id = ?
+                AND state IN ('active', 'session_ended')
+                AND NOT EXISTS (
+                    SELECT 1 FROM sessions
+                    WHERE sessions.session_id = scratch_entries.session_id
+                        AND sessions.ended_at IS NULL
+                )
+            """,
+            (entry_id,),
+        ).fetchone()
+        if row is None or not _is_entry_gc_eligible(_row_to_entry(row), now_dt):
             raise NotEligibleError(f"Scratch entry {entry_id} is no longer eligible for GC")
         mark_entry_removed(conn, entry_id)
     except Exception:

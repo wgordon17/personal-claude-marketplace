@@ -21,6 +21,7 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import safe_clean  # noqa: E402
+from safe_clean_lib import proofs  # noqa: E402
 from safe_clean_lib.audit import (  # noqa: E402
     AuditError,
     CapExceededError,
@@ -632,6 +633,77 @@ class TestWorktreeProofs:
         cand = prove_worktree(wt, policy, open_paths=set(), t3_db_path=t3_db, cwd=tmp_path)
         assert not cand.eligible
         assert "(protected)" in (cand.skip_reason or "")
+
+    @pytest.mark.parametrize(
+        "rel_path",
+        [
+            "build/Hack/PROJECT.md",
+            "build/.ENV",
+            "build/secret.KEY",
+            "build/doc_CONFLICT_1.txt",
+            "build/nested/.git/HEAD",
+            "build/nested-wt/.git",
+        ],
+    )
+    def test_case_variant_protected_and_nested_git_inside_disposable_dir_block(
+        self, tmp_path: Path, rel_path: str
+    ) -> None:
+        wt, t3_db = self._worktree_with_ignored_build(tmp_path)
+        target = wt / rel_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("keep\n", encoding="utf-8")
+        _set_tree_mtime(wt, time.time() - 72 * 3600)
+
+        policy = _write_policy(tmp_path / "cfg", disposable_ignored_globs=["build/"])
+        cand = prove_worktree(wt, policy, open_paths=set(), t3_db_path=t3_db, cwd=tmp_path)
+        assert not cand.eligible
+        assert "(protected)" in (cand.skip_reason or "")
+
+    def test_ignored_file_became_directory_fails_closed(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        wt, t3_db = self._worktree_with_ignored_build(tmp_path)
+        swapped = wt / "notes.tmp"
+        swapped.mkdir()
+        (swapped / "secret.key").write_text("keep\n", encoding="utf-8")
+        _set_tree_mtime(wt, time.time() - 72 * 3600)
+
+        orig_run = proofs._run_cmd
+
+        def _fake_run(argv, **kwargs):
+            if "status" in argv and "--porcelain=v2" in argv:
+                return subprocess.CompletedProcess(
+                    args=list(argv),
+                    returncode=0,
+                    stdout="! notes.tmp\x00",
+                    stderr="",
+                )
+            return orig_run(argv, **kwargs)
+
+        monkeypatch.setattr(proofs, "_run_cmd", _fake_run)
+        policy = _write_policy(tmp_path / "cfg", disposable_ignored_globs=["*.tmp", "*.tmp/"])
+        cand = prove_worktree(wt, policy, open_paths=set(), t3_db_path=t3_db, cwd=tmp_path)
+        assert not cand.eligible
+        assert "ignored file became a directory" in (cand.skip_reason or "")
+
+    def test_non_utf8_filename_in_git_status_z_decoded_losslessly(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """_run_cmd(..., preserve_newlines=True) decodes non-UTF-8 bytes via os.fsdecode."""
+        raw_path = b"build/bad-\xff-name.key"
+
+        def _fake_subprocess_run(argv, **kwargs):
+            assert kwargs.get("text") is False
+            return subprocess.CompletedProcess(
+                args=list(argv),
+                returncode=0,
+                stdout=b"! " + raw_path + b"\x00",
+                stderr=b"",
+            )
+
+        monkeypatch.setattr(proofs.subprocess, "run", _fake_subprocess_run)
+        proc = proofs._run_cmd(["git", "status", "-z"], preserve_newlines=True)
+        assert proc.stdout == f"! {os.fsdecode(raw_path)}\x00"
 
     @staticmethod
     def _worktree_with_ignored_build(tmp_path: Path) -> tuple[Path, Path]:
@@ -1671,6 +1743,27 @@ class TestAdversarialProtectionRegressions:
         assert _git(repo, "stash", "list", "--format=%H").splitlines() == before
         assert not (repo / ".git" / "refs" / "stash.lock").exists()
 
+    def test_stash_drop_releases_ref_lock_when_log_lock_held(self, tmp_path: Path) -> None:
+        repo, _ = _init_repo_with_origin(tmp_path)
+        policy = _write_policy(tmp_path / "cfg")
+        self._store_empty_stash(repo, "older")
+        self._store_empty_stash(repo, "eligible")
+        item = discover_stashes(repo)[0].to_plan_item()
+        before = _git(repo, "stash", "list", "--format=%H").splitlines()
+
+        log_lock = repo / ".git" / "logs" / "refs" / "stash.lock"
+        ref_lock = repo / ".git" / "refs" / "stash.lock"
+        log_lock.write_text("held\n", encoding="utf-8")
+
+        res = apply_stash_delete(
+            item, policy, run_id="run-0000000000000046", state_dir=tmp_path / "state"
+        )
+
+        assert res.status == "failed"
+        assert log_lock.exists()
+        assert not ref_lock.exists()
+        assert _git(repo, "stash", "list", "--format=%H").splitlines() == before
+
     def test_plan_single_use_scope_binding_and_cleaner_lock(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
@@ -1865,10 +1958,67 @@ class TestAdversarialProtectionRegressions:
             entry = get_entry(conn, eid)
         finally:
             conn.close()
-        assert race_res.status == "failed"
-        assert "no longer eligible" in (race_res.error or "")
+        assert race_res.status == "skipped"
+        assert "no longer eligible" in (race_res.skip_reason or "")
         assert (sdir / "x.txt").exists()
         assert entry is not None and entry.state == "active"
+
+        # Active entry's `.deleting/` orphan must be skipped by prove_scratch_caches and apply.
+        deleting_dir = scratch_root / ".deleting"
+        deleting_dir.mkdir(mode=0o700, exist_ok=True)
+        orphan_name = f"{eid}-{'b' * 16}"
+        orphan_dir = deleting_dir / orphan_name
+        orphan_dir.mkdir(mode=0o700)
+        (orphan_dir / ".lease.lock").write_text("", encoding="utf-8")
+        (orphan_dir / "keep.txt").write_text("important\n", encoding="utf-8")
+
+        orphan_cands = prove_scratch_caches(
+            policy,
+            state_dir=state_dir,
+            scratch_root=scratch_root,
+            open_paths=set(),
+            now=t_expired,
+        )
+        assert not any(c.eligible and orphan_name in c.target for c in orphan_cands)
+
+        # Simulate session resuming between dry-run preview and apply unlink of the orphan.
+        conn = connect_registry(state_dir, create=False)
+        mark_session_ended(conn, "sess-recheck", now=t0)
+        conn.close()
+        orphan_cands_ended = prove_scratch_caches(
+            policy,
+            state_dir=state_dir,
+            scratch_root=scratch_root,
+            open_paths=set(),
+            now=t_expired,
+        )
+        orphan_cand = next(c for c in orphan_cands_ended if orphan_name in c.target)
+        assert orphan_cand.eligible
+
+        calls = 0
+
+        def _resume_on_second_snapshot() -> set[str]:
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                c2 = connect_registry(state_dir, create=False)
+                try:
+                    upsert_session(c2, "sess-recheck", now=t_expired)
+                finally:
+                    c2.close()
+            return set()
+
+        orphan_res = apply_scratch_cache_delete(
+            orphan_cand.to_plan_item(),
+            run_id="run-0000000000000015",
+            policy=policy,
+            state_dir=state_dir,
+            open_paths_fn=_resume_on_second_snapshot,
+            now=t_expired,
+        )
+        assert orphan_res.status == "skipped"
+        assert "still active" in (orphan_res.skip_reason or "")
+        assert (orphan_dir / "keep.txt").exists()
 
         # walk_size_and_max_mtime enforces max_entries and symlink refusal.
         with pytest.raises(ProofWalkError):

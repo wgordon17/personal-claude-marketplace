@@ -463,6 +463,105 @@ class TestScratchLifecycle:
         assert rc == 0
         assert entry is not None and entry.state == "session_ended"
 
+    def test_gc_absent_dir_skips_when_session_resumed_before_claim(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """If a session resumes before claim_gc_entry on an absent dir, GC skips it."""
+        state_dir, scratch_root = _make_dirs(tmp_path)
+        t0 = datetime(2026, 12, 29, 10, 0, 0, tzinfo=UTC)
+        t1 = t0 + timedelta(hours=2)
+        assert (
+            safe_scratch.main(
+                ["create", "absent-race", "--session-id", "sess_absent_race"],
+                state_dir=state_dir,
+                scratch_root=scratch_root,
+                now=t0,
+            )
+            == 0
+        )
+        entry_id, entry_path = _parse_create_output(capsys.readouterr().out)
+        # Remove the entry directory on disk (without staging it in `.deleting/`).
+        for child in entry_path.iterdir():
+            child.unlink()
+        entry_path.rmdir()
+
+        conn = connect_registry(state_dir, create=False)
+        try:
+            mark_session_ended(conn, "sess_absent_race", now=t0)
+
+            def _resume_during_open_paths() -> set[str]:
+                upsert_session(conn, "sess_absent_race", now=t1)
+                return set()
+
+            rc = safe_scratch.main(
+                ["gc", "--apply", "--human"],
+                state_dir=state_dir,
+                scratch_root=scratch_root,
+                stdin_isatty=lambda: True,
+                open_paths_fn=_resume_during_open_paths,
+                now=t1,
+            )
+            entry = get_entry(conn, entry_id)
+        finally:
+            conn.close()
+        out = capsys.readouterr().out
+        assert rc == 0
+        assert f"skip {entry_id}:" in out
+        assert entry is not None and entry.state == "active"
+
+    def test_gc_orphan_sweep_spares_entry_resumed_mid_sweep(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """If a session resumes after candidate loop during orphan sweep, orphan is spared."""
+        state_dir, scratch_root = _make_dirs(tmp_path)
+        t0 = datetime(2026, 12, 29, 10, 0, 0, tzinfo=UTC)
+        t1 = t0 + timedelta(hours=2)
+        assert (
+            safe_scratch.main(
+                ["create", "orphan-race", "--session-id", "sess_orphan_race"],
+                state_dir=state_dir,
+                scratch_root=scratch_root,
+                now=t0,
+            )
+            == 0
+        )
+        entry_id, entry_path = _parse_create_output(capsys.readouterr().out)
+        (entry_path / "data.txt").write_text("precious", encoding="utf-8")
+        deleting_dir = scratch_root / ".deleting"
+        deleting_dir.mkdir(mode=0o700, exist_ok=True)
+        staged = deleting_dir / f"{entry_id}-{'c' * 16}"
+        entry_path.rename(staged)
+
+        conn = connect_registry(state_dir, create=False)
+        try:
+            mark_session_ended(conn, "sess_orphan_race", now=t0)
+            calls = 0
+
+            def _resume_during_orphan_lsof() -> set[str]:
+                nonlocal calls
+                calls += 1
+                # Call 1 is candidate loop open_paths; call 2 is inside _sweep_single_orphan.
+                if calls >= 2:
+                    upsert_session(conn, "sess_orphan_race", now=t1)
+                return set()
+
+            rc = safe_scratch.main(
+                ["gc", "--apply", "--human"],
+                state_dir=state_dir,
+                scratch_root=scratch_root,
+                stdin_isatty=lambda: True,
+                open_paths_fn=_resume_during_orphan_lsof,
+                now=t1,
+            )
+            entry = get_entry(conn, entry_id)
+        finally:
+            conn.close()
+        out = capsys.readouterr().out
+        assert rc == 0
+        assert "entry is still active in scratch.db" in out
+        assert (staged / "data.txt").read_text(encoding="utf-8") == "precious"
+        assert entry is not None and entry.state == "active"
+
     def test_clean_removes_all_non_removed_entries_for_session(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
