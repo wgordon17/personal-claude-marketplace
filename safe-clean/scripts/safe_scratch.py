@@ -359,7 +359,6 @@ def _gc_single_entry(
     open_paths: set[str],
     open_paths_fn: OpenPathsFn | None,
     now: datetime | None,
-    get_staged_entry_ids: Callable[[], set[str] | None] | None = None,
 ) -> bool:
     """Process one GC candidate entry. Returns True if an error occurred."""
     try:
@@ -379,11 +378,7 @@ def _gc_single_entry(
         return True
 
     if not entry_path.exists():
-        staged = (
-            get_staged_entry_ids()
-            if get_staged_entry_ids is not None
-            else _staged_entry_ids_in_deleting(scratch_root)
-        )
+        staged = _staged_entry_ids_in_deleting(scratch_root)
         if staged is None or entry.id in staged:
             print(f"skip {entry.id}: directory currently staged in {DELETING_DIR_NAME}")
             return False
@@ -477,13 +472,6 @@ def _cmd_gc(
                 )
             else:
                 open_paths = set()
-            staged_cache: list[set[str] | None] = []
-
-            def _get_staged() -> set[str] | None:
-                if not staged_cache:
-                    staged_cache.append(_staged_entry_ids_in_deleting(scratch_root))
-                return staged_cache[0]
-
             for entry in candidates:
                 if _gc_single_entry(
                     conn,
@@ -493,7 +481,6 @@ def _cmd_gc(
                     open_paths=open_paths,
                     open_paths_fn=open_paths_fn,
                     now=now,
-                    get_staged_entry_ids=_get_staged,
                 ):
                     had_errors = True
             active_entry_ids = list_active_entry_ids(conn)
