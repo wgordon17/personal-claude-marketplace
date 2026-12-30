@@ -1180,10 +1180,17 @@ class _Reader:
                         f"env {split_text}" if split_text.startswith("-") else split_text, cmd
                     )
                     return
-                if name in ("env", "sudo", "doas") and any(_tool(a) in _SHELLS for a in args):
-                    for m in filter(None, map(_ASSIGN_RE.match, args)):
-                        self.scan.assign(m[1], (m.string[m.end() :],))
-                argv = _unwrap(name, args)
+                if name == "flock":
+                    flock_cmds, argv = _unwrap_flock(args)
+                    if flock_cmds is not None:
+                        for text in flock_cmds:
+                            self.script(text, cmd)
+                        return
+                else:
+                    if name in ("env", "sudo", "doas") and any(_tool(a) in _SHELLS for a in args):
+                        for m in filter(None, map(_ASSIGN_RE.match, args)):
+                            self.scan.assign(m[1], (m.string[m.end() :],))
+                    argv = _unwrap(name, args)
                 if not argv and name in ("sudo", "doas"):
                     self.nested_docs(cmd)  # sudo -s <<EOF
                 after_options = _drop_options(args, _WRAPPERS[name])
@@ -1450,13 +1457,15 @@ def _drop_options(args: list[str], value_options: frozenset[str]) -> list[str]:
 
 
 _ENV_SPLIT_OPTIONS = _WRAPPERS["env"] | {"-S"}
-_SU_VALUE_OPTIONS = frozenset({"-s", "-g", "-G", "--shell", "--group", "--supp-group"})
-_SU_VALUE_AND_CMD = _SU_VALUE_OPTIONS | {"-c"}
-_FLOCK_VALUE_AND_CMD = _WRAPPERS["flock"] | {"-c"}
+_ONLY_C = frozenset({"-c"})
+_SU_VALUE_AND_CMD = frozenset({"-c", "-s", "-g", "-G", "--shell", "--group", "--supp-group"})
+_FLOCK_VALUE_AND_CMD = _WRAPPERS["flock"] | _ONLY_C
 # (canonical_flag, min_unambiguous_prefix_len) for GNU/util-linux getopt_long
 _ENV_SPLIT_LONG = (("--split-string", 3),)
+_ENV_VALUE_LONG = (("--unset", 3), ("--chdir", 3), ("--argv0", 3))
 _SU_COMMAND_LONG = (("--command", 3), ("--session-command", 4))
 _FLOCK_COMMAND_LONG = (("--command", 5),)
+_FLOCK_VALUE_LONG = (("--timeout", 3), ("--wait", 3), ("--conflict-exit-code", 5))
 
 
 def _extract_long_flag(
@@ -1488,6 +1497,10 @@ def _env_split_string(args: list[str]) -> str | None:
         if parsed is not None:
             val, consumed = parsed
             return " ".join([val or "", *args[i + 1 + consumed :]]).strip()
+        long_val = _extract_long_flag(arg, args[i + 1 :], _ENV_VALUE_LONG)
+        if long_val is not None:
+            i += 1 + long_val[1]
+            continue
         found = _value_option(arg, _ENV_SPLIT_OPTIONS)
         if found is not None:
             if found[0] == "-S":
@@ -1519,7 +1532,7 @@ def _su_commands(args: list[str]) -> list[str]:
                     texts.append(text)
                 i += consumed
                 continue
-        opt_table = frozenset({"-c"}) if after_double_dash else _SU_VALUE_AND_CMD
+        opt_table = _ONLY_C if after_double_dash else _SU_VALUE_AND_CMD
         found = _value_option(arg, opt_table)
         if found is not None:
             if found[0] == "-c":
@@ -1533,8 +1546,8 @@ def _su_commands(args: list[str]) -> list[str]:
     return texts
 
 
-def _unwrap_flock(args: list[str]) -> list[str]:
-    """Unwrap `flock` options and lockfile, handling `-c`/`--command` before or after lockfile."""
+def _unwrap_flock(args: list[str]) -> tuple[list[str] | None, list[str]]:
+    """Unwrap `flock` options and lockfile into `(cmd_scripts, [])` or `(None, argv)`."""
     i = 0
     dropped_lockfile = False
     cmd_texts: list[str] = []
@@ -1563,6 +1576,10 @@ def _unwrap_flock(args: list[str]) -> list[str]:
                 cmd_texts.append(text)
             i += consumed
             continue
+        long_val = _extract_long_flag(arg, args[i:], _FLOCK_VALUE_LONG)
+        if long_val is not None:
+            i += long_val[1]
+            continue
         found = _value_option(arg, _FLOCK_VALUE_AND_CMD)
         if found is not None:
             if found[0] == "-c":
@@ -1575,16 +1592,14 @@ def _unwrap_flock(args: list[str]) -> list[str]:
             elif found[1] is None:
                 i += 1
     if saw_cmd_flag:
-        return ["sh", "-c", "\n".join(cmd_texts)] if cmd_texts else []
-    return args[i:]
+        return cmd_texts, []
+    return None, args[i:]
 
 
 def _unwrap(name: str, args: list[str]) -> list[str]:
     """Drop a wrapper's own options and arguments."""
     if name == "command" and args and re.fullmatch(r"-p?[vV]", args[0]):
         return []  # only looks the name up
-    if name == "flock":
-        return _unwrap_flock(args)
     args = _drop_options(args, _WRAPPERS[name])
     if name == "env" and args[:1] == ["-"]:
         args = args[1:]
