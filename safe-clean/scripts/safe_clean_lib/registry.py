@@ -358,11 +358,21 @@ def _upsert_session_row(
     conn.execute(
         """
         UPDATE scratch_entries
-        SET state = 'active'
+        SET state = 'active',
+            thread_id = COALESCE(?, thread_id)
         WHERE session_id = ? AND state = 'session_ended' AND expires_at >= ?
         """,
-        (session_id, ts),
+        (thread_id, session_id, ts),
     )
+    if thread_id is not None:
+        conn.execute(
+            """
+            UPDATE scratch_entries
+            SET thread_id = ?
+            WHERE session_id = ? AND state = 'active'
+            """,
+            (thread_id, session_id),
+        )
 
 
 def upsert_session(
@@ -538,6 +548,17 @@ def _is_entry_gc_eligible(entry: ScratchEntry, now_dt: datetime) -> bool:
     return entry.state == "session_ended" or expires_dt < now_dt
 
 
+def get_session_ended_at(conn: sqlite3.Connection, session_id: str) -> str | None:
+    """Return `sessions.ended_at` for `session_id`, or None if active/absent."""
+    row = conn.execute(
+        "SELECT ended_at FROM sessions WHERE session_id = ?",
+        (session_id,),
+    ).fetchone()
+    if row is None or row["ended_at"] is None:
+        return None
+    return str(row["ended_at"])
+
+
 def list_gc_candidates(
     conn: sqlite3.Connection,
     *,
@@ -545,6 +566,7 @@ def list_gc_candidates(
 ) -> list[ScratchEntry]:
     """Return entries eligible for GC (session_ended or expired, owning session not active).
 
+    The `human` session has no `SessionEnd` hook, so expired `human` entries remain eligible.
     Entries with unparseable timestamps or future created_at are skipped fail-closed.
     """
     now_dt = utc_now(now)
@@ -556,6 +578,7 @@ def list_gc_candidates(
                 SELECT 1 FROM sessions
                 WHERE sessions.session_id = scratch_entries.session_id
                     AND sessions.ended_at IS NULL
+                    AND sessions.session_id != 'human'
             )
         ORDER BY created_at ASC
         """
@@ -564,7 +587,7 @@ def list_gc_candidates(
 
 
 def list_active_entry_ids(conn: sqlite3.Connection) -> set[str]:
-    """Return entry IDs that are still active or owned by an active session."""
+    """Return entry IDs that are still active or owned by an active non-human session."""
     rows = conn.execute(
         """
         SELECT id FROM scratch_entries
@@ -575,6 +598,7 @@ def list_active_entry_ids(conn: sqlite3.Connection) -> set[str]:
                     SELECT 1 FROM sessions
                     WHERE sessions.session_id = scratch_entries.session_id
                         AND sessions.ended_at IS NULL
+                        AND sessions.session_id != 'human'
                 )
             )
         """
@@ -583,7 +607,7 @@ def list_active_entry_ids(conn: sqlite3.Connection) -> set[str]:
 
 
 def is_entry_active(conn: sqlite3.Connection, entry_id: str) -> bool:
-    """Return True if `entry_id` is currently active or owned by an active session."""
+    """Return True if `entry_id` is currently active or owned by an active non-human session."""
     row = conn.execute(
         """
         SELECT 1 FROM scratch_entries
@@ -596,6 +620,7 @@ def is_entry_active(conn: sqlite3.Connection, entry_id: str) -> bool:
                         SELECT 1 FROM sessions
                         WHERE sessions.session_id = scratch_entries.session_id
                             AND sessions.ended_at IS NULL
+                            AND sessions.session_id != 'human'
                     )
                 )
             )
@@ -629,12 +654,81 @@ def claim_gc_entry(
                     SELECT 1 FROM sessions
                     WHERE sessions.session_id = scratch_entries.session_id
                         AND sessions.ended_at IS NULL
+                        AND sessions.session_id != 'human'
                 )
             """,
             (entry_id,),
         ).fetchone()
         if row is None or not _is_entry_gc_eligible(_row_to_entry(row), now_dt):
             raise NotEligibleError(f"Scratch entry {entry_id} is no longer eligible for GC")
+        mark_entry_removed(conn, entry_id)
+    except Exception:
+        conn.rollback()
+        raise
+
+
+def claim_orphan_entry(conn: sqlite3.Connection, entry_id: str) -> bool:
+    """Atomically verify an orphaned `.deleting/` entry is not active and mark it removed.
+
+    Serialized under `BEGIN IMMEDIATE` against concurrent session resumes: if the entry is
+    active (or owned by an active non-human session), returns False without modifying state;
+    if it is `session_ended` for an ended session, transitions it to `removed` so a subsequent
+    resume cannot reactivate it, then returns True; if absent or already `removed`, returns True.
+    """
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        row = conn.execute(
+            "SELECT state, session_id FROM scratch_entries WHERE id = ?",
+            (entry_id,),
+        ).fetchone()
+        if row is None or str(row["state"]) == "removed":
+            conn.rollback()
+            return True
+        if str(row["state"]) != "session_ended":
+            conn.rollback()
+            return False
+        active_sess = conn.execute(
+            """
+            SELECT 1 FROM sessions
+            WHERE session_id = ? AND ended_at IS NULL AND session_id != 'human'
+            LIMIT 1
+            """,
+            (str(row["session_id"]),),
+        ).fetchone()
+        if active_sess is not None:
+            conn.rollback()
+            return False
+        mark_entry_removed(conn, entry_id)
+        return True
+    except Exception:
+        conn.rollback()
+        raise
+
+
+def claim_thread_scratch_entry(
+    conn: sqlite3.Connection,
+    entry_id: str,
+    thread_id: str,
+) -> None:
+    """Atomically verify `entry_id` still belongs to ended `thread_id` and mark it removed."""
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        row = conn.execute(
+            """
+            SELECT e.id FROM scratch_entries AS e
+            LEFT JOIN sessions AS s ON s.session_id = e.session_id
+            WHERE e.id = ?
+                AND e.state IN ('active', 'session_ended')
+                AND (e.thread_id IS NULL OR e.thread_id = ?)
+                AND (s.thread_id IS NULL OR s.thread_id = ?)
+                AND (s.session_id IS NULL OR s.ended_at IS NOT NULL)
+            """,
+            (entry_id, thread_id, thread_id),
+        ).fetchone()
+        if row is None:
+            raise NotEligibleError(
+                f"Scratch entry {entry_id} is active or no longer owned by thread {thread_id}"
+            )
         mark_entry_removed(conn, entry_id)
     except Exception:
         conn.rollback()

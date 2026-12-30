@@ -58,7 +58,6 @@ from safe_clean_lib.proofs import (  # noqa: E402
     prove_legacy_caches,
     prove_scratch_caches,
     prove_worktree,
-    prune_worktrees,
     restore_backup_ref,
 )
 from safe_clean_lib.registry import (  # noqa: E402
@@ -404,7 +403,6 @@ def _cmd_run(
             run_id = generate_run_id()
             ordered_items = sorted(plan.items, key=_apply_sort_key)
             results: list[ApplyResult] = []
-            affected_main_repos: set[str] = set()
             docker_helper_resolved: tuple[str | None] | None = None
             for item in ordered_items:
                 ikind = str(item.get("kind", ""))
@@ -422,10 +420,6 @@ def _cmd_run(
                         prune=False,
                     )
                     results.append(wt_res)
-                    if wt_res.status == "removed":
-                        main_repo = str(item.get("precondition", {}).get("main_repo", ""))
-                        if main_repo:
-                            affected_main_repos.add(main_repo)
                 elif ikind == "branch":
                     results.append(
                         apply_branch_delete(
@@ -499,9 +493,6 @@ def _cmd_run(
                             skip_reason="unknown kind",
                         )
                     )
-
-            for main_repo in sorted(affected_main_repos):
-                prune_worktrees(main_repo)
 
         removed = [r for r in results if r.status == "removed"]
         skipped = [r for r in results if r.status == "skipped"]

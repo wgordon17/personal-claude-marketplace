@@ -379,6 +379,52 @@ def _try_safe_rollback_rename(
         ) from rb_exc
 
 
+def staged_entry_ids_in_deleting(scratch_root: Path) -> set[str] | None:
+    """Return entry IDs currently staged in `.deleting/`, or None on error (fail closed)."""
+    deleting_dir = scratch_root / DELETING_DIR_NAME
+    if not deleting_dir.is_dir() or deleting_dir.is_symlink():
+        return set()
+    try:
+        return {p.name.rsplit("-", 1)[0] for p in deleting_dir.iterdir() if "-" in p.name}
+    except OSError:
+        return None
+
+
+def _max_mtime_at_fd(dir_fd: int, *, expected_dev: int) -> float:
+    """Compute recursive max mtime under an already-pinned dir_fd without following symlinks."""
+    max_mtime = os.fstat(dir_fd).st_mtime
+    stack: list[tuple[int, bool]] = [(dir_fd, False)]
+    try:
+        while stack:
+            cur_fd, should_close = stack.pop()
+            try:
+                for name in os.listdir(cur_fd):
+                    if name == LEASE_FILENAME:
+                        continue
+                    try:
+                        st = os.lstat(name, dir_fd=cur_fd)
+                    except FileNotFoundError:
+                        continue
+                    if st.st_mtime > max_mtime:
+                        max_mtime = st.st_mtime
+                    if stat.S_ISDIR(st.st_mode):
+                        child_fd = open_dir_nofollow(name, dir_fd=cur_fd)
+                        if os.fstat(child_fd).st_dev != expected_dev:
+                            os.close(child_fd)
+                            raise CrossDeviceError(
+                                f"Subdirectory {name!r} crosses filesystem boundary"
+                            )
+                        stack.append((child_fd, True))
+            finally:
+                if should_close:
+                    os.close(cur_fd)
+    finally:
+        for fd, should_close in stack:
+            if should_close:
+                os.close(fd)
+    return max_mtime
+
+
 def safe_remove_scratch_dir(
     root: Path,
     session_id: str,
@@ -387,10 +433,15 @@ def safe_remove_scratch_dir(
     open_paths_fn: OpenPathsFn | None = None,
     pre_open_paths: set[str] | None = None,
     before_unlink: Callable[[], None] | None = None,
+    expected_dev: int | None = None,
+    expected_ino: int | None = None,
+    max_allowed_mtime: float | None = None,
 ) -> int:
     """Safely remove `<root>/<session_id>/<entry_id>` using dir_fd pinning, flock, and lsof.
 
     `before_unlink` runs after the last open-file check; if it raises, staging is rolled back.
+    When `expected_dev`/`expected_ino` are supplied, refuses to stage if the pinned directory's
+    identity differs from the dry-run proof.
     Returns total regular-file bytes removed. Fails closed on symlinks, folder swaps,
     cross-device moves (EXDEV), held leases, or open file descriptors.
     """
@@ -401,6 +452,12 @@ def safe_remove_scratch_dir(
 
     try:
         entry_st = os.fstat(entry_fd)
+        if (expected_dev is not None and entry_st.st_dev != expected_dev) or (
+            expected_ino is not None and entry_st.st_ino != expected_ino
+        ):
+            raise SafetyError(
+                f"Scratch directory identity (dev/ino) changed since dry-run for {entry_id!r}"
+            )
         deleting_fd = _ensure_dir_nofollow(DELETING_DIR_NAME, dir_fd=root_fd, mode=0o700)
         if os.fstat(deleting_fd).st_dev != root_dev:
             raise CrossDeviceError(f"{DELETING_DIR_NAME} is on a different filesystem")
@@ -475,9 +532,15 @@ def safe_remove_scratch_dir(
                 raise OpenFdError(
                     f"Open file descriptor appeared during staging ({busy_after[0]}); rolled back"
                 )
+            if max_allowed_mtime is not None:
+                cur_max_mtime = _max_mtime_at_fd(entry_fd, expected_dev=root_dev)
+                if cur_max_mtime > max_allowed_mtime:
+                    raise SafetyError(
+                        f"Scratch directory {entry_id} modified after session ended; rolled back"
+                    )
             if before_unlink is not None:
                 before_unlink()
-        except Exception:
+        except BaseException:
             _try_safe_rollback_rename(
                 staged_name, entry_id, deleting_fd=deleting_fd, session_fd=session_fd
             )
@@ -521,6 +584,7 @@ def _sweep_single_orphan(
     initial_open_paths: set[str],
     get_open_paths: OpenPathsFn,
     is_entry_active: Callable[[str], bool] | None = None,
+    claim_orphan: Callable[[str], bool] | None = None,
 ) -> dict[str, object]:
     if not STAGED_NAME_RE.fullmatch(name):
         return _orphan_result(name, "skipped", reason="unrecognized staged directory name")
@@ -598,6 +662,18 @@ def _sweep_single_orphan(
                     name, "skipped", reason=f"cannot verify scratch.db state: {exc}"
                 )
 
+        if claim_orphan is not None:
+            entry_id = name.rsplit("-", 1)[0]
+            try:
+                if not claim_orphan(entry_id):
+                    return _orphan_result(
+                        name, "skipped", reason="entry is still active in scratch.db"
+                    )
+            except Exception as exc:
+                return _orphan_result(
+                    name, "skipped", reason=f"cannot verify scratch.db state: {exc}"
+                )
+
         bytes_freed = _unlink_tree_at_fd(
             orphan_fd, expected_dev=root_dev, defer_top_name=LEASE_FILENAME
         )
@@ -620,6 +696,7 @@ def sweep_orphaned_deleting(
     target_names: set[str] | None = None,
     skip_entry_ids: set[str] | None = None,
     is_entry_active: Callable[[str], bool] | None = None,
+    claim_orphan: Callable[[str], bool] | None = None,
 ) -> list[dict[str, object]]:
     """Recover `.deleting/<staged>` directories left behind by interrupted runs."""
     if not root.exists() and not root.is_symlink():
@@ -674,6 +751,7 @@ def sweep_orphaned_deleting(
                     initial_open_paths=initial_open_paths,
                     get_open_paths=get_open_paths,
                     is_entry_active=is_entry_active,
+                    claim_orphan=claim_orphan,
                 )
             )
     finally:

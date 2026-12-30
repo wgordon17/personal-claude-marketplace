@@ -440,11 +440,16 @@ class TestScratchLifecycle:
             == 0
         )
         entry_id, entry_path = _parse_create_output(capsys.readouterr().out)
-        # Simulate another GC having staged entry_path into .deleting/<entry_id>-<16hex>.
+        # Simulate another GC holding the lease while entry_path is staged in `.deleting/`.
         deleting_dir = scratch_root / ".deleting"
         deleting_dir.mkdir(mode=0o700, exist_ok=True)
         staged = deleting_dir / f"{entry_id}-{'a' * 16}"
         entry_path.rename(staged)
+        import fcntl
+
+        lease_path = staged / ".lease.lock"
+        lease_fd = os.open(os.fspath(lease_path), os.O_RDWR)
+        fcntl.flock(lease_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
         conn = connect_registry(state_dir, create=False)
         try:
@@ -460,6 +465,7 @@ class TestScratchLifecycle:
             entry = get_entry(conn, entry_id)
         finally:
             conn.close()
+            os.close(lease_fd)
         assert rc == 0
         assert entry is not None and entry.state == "session_ended"
 
@@ -632,6 +638,164 @@ class TestScratchLifecycle:
         assert rc == 1
         assert f"skip {entry_id}:" in out
         assert entry is not None and entry.state == "session_ended"
+
+    def test_gc_does_not_mark_removed_when_dir_rolled_back_during_deleting_scan(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        state_dir, scratch_root = _make_dirs(tmp_path)
+        t0 = datetime(2026, 12, 29, 10, 0, 0, tzinfo=UTC)
+        t1 = t0 + timedelta(hours=2)
+        assert (
+            safe_scratch.main(
+                ["create", "rollback-race", "--session-id", "sess_rb_race"],
+                state_dir=state_dir,
+                scratch_root=scratch_root,
+                now=t0,
+            )
+            == 0
+        )
+        entry_id, entry_path = _parse_create_output(capsys.readouterr().out)
+        (entry_path / "keep.txt").write_text("rolled-back", encoding="utf-8")
+        # Stage dir away so `not entry_path.exists()` is True, then restore during scan.
+        tmp_staged = tmp_path / "staged-away"
+        entry_path.rename(tmp_staged)
+
+        def _restore_during_scan(_root: Path) -> set[str]:
+            tmp_staged.rename(entry_path)
+            return set()
+
+        monkeypatch.setattr(safe_scratch, "_staged_entry_ids_in_deleting", _restore_during_scan)
+        conn = connect_registry(state_dir, create=False)
+        try:
+            mark_session_ended(conn, "sess_rb_race", now=t0)
+            rc = safe_scratch.main(
+                ["gc", "--apply", "--human"],
+                state_dir=state_dir,
+                scratch_root=scratch_root,
+                stdin_isatty=lambda: True,
+                open_paths_fn=set,
+                now=t1,
+            )
+            entry = get_entry(conn, entry_id)
+        finally:
+            conn.close()
+        assert rc == 0
+        assert entry is not None and entry.state == "session_ended"
+        assert (entry_path / "keep.txt").read_text(encoding="utf-8") == "rolled-back"
+
+    def test_claim_orphan_entry_atomically_prevents_post_claim_reactivation(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from safe_clean_lib.registry import claim_orphan_entry
+
+        state_dir, scratch_root = _make_dirs(tmp_path)
+        t0 = datetime(2026, 12, 29, 10, 0, 0, tzinfo=UTC)
+        t1 = t0 + timedelta(hours=1)
+        assert (
+            safe_scratch.main(
+                ["create", "atomic-orphan", "--session-id", "sess_atomic_orph"],
+                state_dir=state_dir,
+                scratch_root=scratch_root,
+                now=t0,
+            )
+            == 0
+        )
+        entry_id, _ = _parse_create_output(capsys.readouterr().out)
+        conn = connect_registry(state_dir, create=False)
+        try:
+            # Active entry cannot be claimed.
+            assert claim_orphan_entry(conn, entry_id) is False
+            # Ended session entry is atomically claimed and marked removed.
+            mark_session_ended(conn, "sess_atomic_orph", now=t0)
+            assert claim_orphan_entry(conn, entry_id) is True
+            # Subsequent resume cannot reactivate a claimed (removed) entry.
+            upsert_session(conn, "sess_atomic_orph", now=t1)
+            entry = get_entry(conn, entry_id)
+        finally:
+            conn.close()
+        assert entry is not None and entry.state == "removed"
+
+    def test_human_scratch_expires_after_ttl(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        state_dir, scratch_root = _make_dirs(tmp_path)
+        t0 = datetime(2026, 12, 29, 10, 0, 0, tzinfo=UTC)
+        t_expired = t0 + timedelta(hours=49)
+        assert (
+            safe_scratch.main(
+                ["create", "human-tmp", "--human"],
+                state_dir=state_dir,
+                scratch_root=scratch_root,
+                stdin_isatty=lambda: True,
+                now=t0,
+            )
+            == 0
+        )
+        entry_id, _ = _parse_create_output(capsys.readouterr().out)
+        rc = safe_scratch.main(
+            ["gc", "--dry-run"],
+            state_dir=state_dir,
+            scratch_root=scratch_root,
+            open_paths_fn=set,
+            now=t_expired,
+        )
+        assert rc == 0
+        assert f"would_remove {entry_id}" in capsys.readouterr().out
+
+    def test_gc_spares_scratch_modified_after_session_ended(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        state_dir, scratch_root = _make_dirs(tmp_path)
+        assert (
+            safe_scratch.main(
+                ["create", "two-terms", "--session-id", "sess_two_terms"],
+                state_dir=state_dir,
+                scratch_root=scratch_root,
+            )
+            == 0
+        )
+        entry_id, entry_path = _parse_create_output(capsys.readouterr().out)
+        conn = connect_registry(state_dir, create=False)
+        try:
+            mark_session_ended(conn, "sess_two_terms")
+        finally:
+            conn.close()
+        # Second terminal writes a file after first terminal ended the session.
+        f = entry_path / "live.txt"
+        f.write_text("still-working", encoding="utf-8")
+        future_epoch = time.time() + 10.0
+        os.utime(f, (future_epoch, future_epoch))
+
+        rc = safe_scratch.main(
+            ["gc", "--apply", "--human"],
+            state_dir=state_dir,
+            scratch_root=scratch_root,
+            stdin_isatty=lambda: True,
+            open_paths_fn=set,
+        )
+        assert rc == 1
+        assert f.read_text(encoding="utf-8") == "still-working"
+
+    def test_keyboard_interrupt_during_staging_rolls_back_scratch_dir(self, tmp_path: Path) -> None:
+        from safe_clean_lib.fs_safety import safe_remove_scratch_dir
+
+        _, scratch_root = _make_dirs(tmp_path)
+        entry_path = create_scratch_dir(scratch_root, "sess_kb", "sc-1234567890ab")
+        (entry_path / "keep.txt").write_text("safe", encoding="utf-8")
+        calls = 0
+
+        def _interrupt_on_second() -> set[str]:
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise KeyboardInterrupt()
+            return set()
+
+        with pytest.raises(KeyboardInterrupt):
+            safe_remove_scratch_dir(
+                scratch_root, "sess_kb", "sc-1234567890ab", open_paths_fn=_interrupt_on_second
+            )
+        assert (entry_path / "keep.txt").read_text(encoding="utf-8") == "safe"
 
     def test_clean_removes_all_non_removed_entries_for_session(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]

@@ -705,6 +705,202 @@ class TestWorktreeProofs:
         proc = proofs._run_cmd(["git", "status", "-z"], preserve_newlines=True)
         assert proc.stdout == f"! {os.fsdecode(raw_path)}\x00"
 
+    @pytest.mark.parametrize("flag", ["--assume-unchanged", "--skip-worktree"])
+    def test_assume_unchanged_and_skip_worktree_block_worktree(
+        self, tmp_path: Path, flag: str
+    ) -> None:
+        wt, t3_db = self._worktree_with_ignored_build(tmp_path)
+        _git(wt, "update-index", flag, "README.md")
+        (wt / "README.md").write_text("local hidden edit\n", encoding="utf-8")
+        _set_tree_mtime(wt, time.time() - 72 * 3600)
+
+        policy = _write_policy(tmp_path / "cfg")
+        cand = prove_worktree(wt, policy, open_paths=set(), t3_db_path=t3_db, cwd=tmp_path)
+        assert not cand.eligible
+        assert "assume-unchanged/skip-worktree" in (cand.skip_reason or "")
+
+    def test_non_empty_uninitialized_submodule_blocks_worktree(self, tmp_path: Path) -> None:
+        repo, _ = _init_repo_with_origin(tmp_path)
+        sub_origin = tmp_path / "sub-origin.git"
+        _git(tmp_path, "init", "--bare", str(sub_origin))
+        sub_seed = tmp_path / "sub-seed"
+        _git(tmp_path, "clone", str(sub_origin), str(sub_seed))
+        _git(sub_seed, "config", "user.email", "t@e.com")
+        _git(sub_seed, "config", "user.name", "T")
+        (sub_seed / "lib.txt").write_text("v1\n", encoding="utf-8")
+        _git(sub_seed, "add", "lib.txt")
+        _git(sub_seed, "commit", "-m", "sub init")
+        _git(sub_seed, "push", "origin", "HEAD:main")
+
+        _git(
+            repo,
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            str(sub_origin),
+            "deps/vendor",
+        )
+        _git(repo, "commit", "-m", "add submodule")
+        _git(repo, "push", "origin", "main")
+
+        wt = tmp_path / "wt-uninit-sub"
+        _git(repo, "worktree", "add", "-b", "feat/uninit-sub", str(wt), "main")
+        _git(wt, "push", "-u", "origin", "feat/uninit-sub")
+        # Leave submodule uninitialized, but drop a user file inside deps/vendor/.
+        (wt / "deps" / "vendor").mkdir(parents=True, exist_ok=True)
+        (wt / "deps" / "vendor" / ".env").write_text("SECRET=1\n", encoding="utf-8")
+        _set_tree_mtime(wt, time.time() - 72 * 3600)
+
+        t3_db = tmp_path / "statev2.sqlite"
+        _create_t3_db(t3_db, [])
+        policy = _write_policy(tmp_path / "cfg")
+        cand = prove_worktree(wt, policy, open_paths=set(), t3_db_path=t3_db, cwd=tmp_path)
+        assert not cand.eligible
+        assert "uninitialized submodule deps/vendor is non-empty" in (cand.skip_reason or "")
+
+    def test_apply_worktree_delete_stages_aside_and_rolls_back_on_concurrent_file(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        wt, t3_db = self._worktree_with_ignored_build(tmp_path)
+        (wt / "build").mkdir()
+        (wt / "build" / "out.o").write_text("ok", encoding="utf-8")
+        _set_tree_mtime(wt, time.time() - 72 * 3600)
+
+        policy = _write_policy(tmp_path / "cfg", disposable_ignored_globs=["build/"])
+        cand = prove_worktree(wt, policy, open_paths=set(), t3_db_path=t3_db, cwd=tmp_path)
+        assert cand.eligible
+
+        # Inject a protected file right before `git worktree move` runs.
+        orig_run = proofs._run_cmd
+        injected = False
+
+        def _inject_before_move(argv, **kwargs):
+            nonlocal injected
+            if not injected and "worktree" in argv and "move" in argv:
+                injected = True
+                (wt / "build" / ".env.local").write_text("TOP_SECRET=1\n", encoding="utf-8")
+            return orig_run(argv, **kwargs)
+
+        monkeypatch.setattr(proofs, "_run_cmd", _inject_before_move)
+        res = apply_worktree_delete(
+            cand.to_plan_item(),
+            policy,
+            run_id="run-0000000000000099",
+            state_dir=tmp_path / "state",
+            t3_db_path=t3_db,
+            open_paths_fn=set,
+            cwd=tmp_path,
+        )
+        assert injected
+        assert res.status == "skipped"
+        assert "post-stage re-verification failed (restored)" in (res.skip_reason or "")
+        assert (wt / "build" / ".env.local").read_text(encoding="utf-8") == "TOP_SECRET=1\n"
+
+    def test_bare_git_repo_inside_disposable_dir_blocks_worktree(self, tmp_path: Path) -> None:
+        wt, t3_db = self._worktree_with_ignored_build(tmp_path)
+        _git(wt, "init", "--bare", str(wt / "build" / "mirror.git"))
+        _set_tree_mtime(wt, time.time() - 72 * 3600)
+
+        policy = _write_policy(tmp_path / "cfg", disposable_ignored_globs=["build/"])
+        cand = prove_worktree(wt, policy, open_paths=set(), t3_db_path=t3_db, cwd=tmp_path)
+        assert not cand.eligible
+        assert "bare git repository" in (cand.skip_reason or "")
+
+    def test_apply_worktree_delete_does_not_prune_unrelated_moved_worktree(
+        self, tmp_path: Path
+    ) -> None:
+        repo, _ = _init_repo_with_origin(tmp_path)
+        wt_a = tmp_path / "wt-a"
+        wt_b = tmp_path / "wt-b"
+        _git(repo, "worktree", "add", "-b", "feat/a", str(wt_a), "main")
+        _git(wt_a, "push", "-u", "origin", "feat/a")
+        _git(repo, "worktree", "add", "-b", "feat/b", str(wt_b), "main")
+        _git(wt_b, "push", "-u", "origin", "feat/b")
+        _set_tree_mtime(wt_a, time.time() - 72 * 3600)
+
+        # Temporarily move wt_b away (simulating an unmounted volume).
+        wt_b_away = tmp_path / "wt-b-away"
+        wt_b.rename(wt_b_away)
+
+        t3_db = tmp_path / "statev2.sqlite"
+        _create_t3_db(t3_db, [])
+        policy = _write_policy(tmp_path / "cfg")
+        cand_a = prove_worktree(wt_a, policy, open_paths=set(), t3_db_path=t3_db, cwd=tmp_path)
+        assert cand_a.eligible
+
+        res = apply_worktree_delete(
+            cand_a.to_plan_item(),
+            policy,
+            run_id="run-0000000000000101",
+            state_dir=tmp_path / "state",
+            t3_db_path=t3_db,
+            open_paths_fn=set,
+            cwd=tmp_path,
+        )
+        assert res.status == "removed"
+        # Move wt_b back and verify its git admin data was NOT pruned!
+        wt_b_away.rename(wt_b)
+        assert _git(wt_b, "status", "--porcelain") == ""
+
+    def test_docker_container_inherited_session_label_and_case_insensitive_prefix(
+        self, tmp_path: Path
+    ) -> None:
+        state_dir = tmp_path / "state"
+        conn = connect_registry(state_dir, create=True)
+        upsert_session(conn, "sess-img")
+        mark_session_ended(conn, "sess-img")
+        conn.close()
+
+        docker_state = {
+            "containers": [
+                {
+                    "Id": "cid-inherited",
+                    "Name": "/user-mine",
+                    "Image": "sha256:agent-img",
+                    "State": {"Running": False, "Status": "exited"},
+                    "Config": {
+                        "Image": "app:latest",
+                        "Labels": {"dev-guard.session": "sess-img"},
+                    },
+                    "Mounts": [],
+                },
+                {
+                    "Id": "cid-mixedcase",
+                    "Name": "/Prod-db",
+                    "Image": "sha256:base-img",
+                    "State": {"Running": False, "Status": "exited"},
+                    "Config": {
+                        "Image": "postgres:16",
+                        "Labels": {"dev-guard.session": "sess-img"},
+                    },
+                    "Mounts": [],
+                },
+            ],
+            "images": [
+                {
+                    "Id": "sha256:agent-img",
+                    "RepoTags": ["app:latest"],
+                    "Size": 5000,
+                    "Created": "2026-12-29T00:00:00Z",
+                    "Config": {"Labels": {"dev-guard.session": "sess-img"}},
+                },
+            ],
+            "volumes": [],
+            "df": [],
+        }
+        sf = tmp_path / "docker-inh.json"
+        sf.write_text(json.dumps(docker_state), encoding="utf-8")
+        fake_docker = _make_fake_docker(tmp_path, sf, tmp_path / "docker-inh.log")
+        policy = _write_policy(tmp_path / "cfg", protected_docker_prefixes=["prod-"])
+
+        cands = prove_docker(policy, state_dir=state_dir, docker_bin=str(fake_docker))
+        by_target = {c.target: c for c in cands}
+        assert not by_target["container:user-mine"].eligible
+        assert "inherited" in (by_target["container:user-mine"].skip_reason or "")
+        assert not by_target["container:Prod-db"].eligible
+        assert "protected_docker_prefixes" in (by_target["container:Prod-db"].skip_reason or "")
+
     @staticmethod
     def _worktree_with_ignored_build(tmp_path: Path) -> tuple[Path, Path]:
         """Create a clean, pushed worktree that ignores `build/`, plus an empty T3 DB."""
@@ -1809,6 +2005,104 @@ class TestAdversarialProtectionRegressions:
         assert _git(repo, "stash", "list", "--format=%H").splitlines() == [older_oid]
         assert not (repo / ".git" / "refs" / "stash.lock").exists()
         assert not (repo / ".git" / "logs" / "refs" / "stash.lock").exists()
+
+    def test_stash_with_whitespace_only_untracked_filename_is_not_empty(
+        self, tmp_path: Path
+    ) -> None:
+        repo, _ = _init_repo_with_origin(tmp_path)
+        (repo / "   ").write_text("important\n", encoding="utf-8")
+        _git(repo, "stash", "push", "-u", "-m", "spaces-file")
+        cands = discover_stashes(repo)
+        assert len(cands) == 1
+        assert not cands[0].eligible
+        assert "untracked" in (cands[0].skip_reason or "")
+
+    def test_scratch_plan_rejects_replaced_dir_inode_and_protects_deleting_orphans(
+        self, tmp_path: Path
+    ) -> None:
+        state_dir = tmp_path / "state"
+        scratch_root = tmp_path / "scratch"
+        conn = connect_registry(state_dir, create=True)
+        eid = generate_entry_id()
+        sdir = create_scratch_dir(scratch_root, "sess-swap", eid)
+        (sdir / "old.txt").write_text("old\n", encoding="utf-8")
+        t0 = datetime(2026, 12, 29, 10, 0, tzinfo=UTC)
+        register_entry(
+            conn,
+            entry_id=eid,
+            session_id="sess-swap",
+            thread_id=None,
+            label="swap",
+            canonical_path=sdir,
+            ttl_hours=1.0,
+            now=t0,
+        )
+        mark_session_ended(conn, "sess-swap", now=t0)
+        conn.close()
+
+        t1 = t0 + timedelta(hours=2)
+        policy = _write_policy(tmp_path / "cfg")
+        cands = prove_scratch_caches(
+            policy, state_dir=state_dir, scratch_root=scratch_root, open_paths=set(), now=t1
+        )
+        assert len(cands) == 1 and cands[0].eligible
+        plan_item = cands[0].to_plan_item()
+        assert "dir_dev" in plan_item["precondition"] and "dir_ino" in plan_item["precondition"]
+
+        # Move original dir aside and replace with a new directory at the same path.
+        moved = tmp_path / "moved-orig"
+        sdir.rename(moved)
+        sdir.mkdir(mode=0o700)
+        (sdir / ".lease.lock").write_text("", encoding="utf-8")
+        (sdir / "new.txt").write_text("unapproved\n", encoding="utf-8")
+
+        swap_res = apply_scratch_cache_delete(
+            plan_item,
+            run_id="run-0000000000000097",
+            policy=policy,
+            state_dir=state_dir,
+            open_paths_fn=set,
+            now=t1,
+        )
+        assert swap_res.status == "failed"
+        assert "identity (dev/ino) changed" in (swap_res.error or "")
+        assert (sdir / "new.txt").read_text(encoding="utf-8") == "unapproved\n"
+
+        # Protected `.deleting/` orphan (by session_id or entry_id) is skipped in prove & apply.
+        deleting_dir = scratch_root / ".deleting"
+        deleting_dir.mkdir(mode=0o700, exist_ok=True)
+        orphan_name = f"{eid}-{'f' * 16}"
+        orphan_dir = deleting_dir / orphan_name
+        moved.rename(orphan_dir)
+
+        prot_policy = _write_policy(tmp_path / "cfg-prot", protected_cache_names=["sess-swap"])
+        prot_cands = prove_scratch_caches(
+            prot_policy, state_dir=state_dir, scratch_root=scratch_root, open_paths=set(), now=t1
+        )
+        orphan_cand = next(c for c in prot_cands if orphan_name in c.target)
+        assert not orphan_cand.eligible
+        assert orphan_cand.skip_reason == "matches protected_cache_names"
+
+        orphan_plan = {
+            "target": str(orphan_dir),
+            "proof": "orphan",
+            "precondition": {
+                "scratch_type": "orphan",
+                "orphan_name": orphan_name,
+                "scratch_root": str(scratch_root),
+            },
+        }
+        prot_res = apply_scratch_cache_delete(
+            orphan_plan,
+            run_id="run-0000000000000098",
+            policy=prot_policy,
+            state_dir=state_dir,
+            open_paths_fn=set,
+            now=t1,
+        )
+        assert prot_res.status == "skipped"
+        assert prot_res.skip_reason == "matches protected_cache_names"
+        assert (orphan_dir / "old.txt").read_text(encoding="utf-8") == "old\n"
 
     def test_plan_single_use_scope_binding_and_cleaner_lock(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]

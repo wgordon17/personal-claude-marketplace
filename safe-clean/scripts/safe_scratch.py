@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import sqlite3
 import sys
 from collections.abc import Callable, Sequence
@@ -19,6 +20,7 @@ if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
 from safe_clean_lib import require_human_tty  # noqa: E402
+from safe_clean_lib.audit import AuditError, acquire_cleaner_lock  # noqa: E402
 from safe_clean_lib.fs_safety import (  # noqa: E402
     DELETING_DIR_NAME,
     OpenPathsFn,
@@ -29,6 +31,7 @@ from safe_clean_lib.fs_safety import (  # noqa: E402
     inspect_entry_lease,
     safe_remove_scratch_dir,
     snapshot_open_paths,
+    staged_entry_ids_in_deleting,
     sweep_orphaned_deleting,
 )
 from safe_clean_lib.registry import (  # noqa: E402
@@ -37,17 +40,19 @@ from safe_clean_lib.registry import (  # noqa: E402
     RegistryError,
     ScratchEntry,
     claim_gc_entry,
+    claim_orphan_entry,
     connect_registry,
     consume_capability,
     default_scratch_root,
     default_state_dir,
     generate_entry_id,
     get_entry,
-    is_entry_active,
+    get_session_ended_at,
     list_active_entry_ids,
     list_entries,
     list_gc_candidates,
     mark_entry_removed,
+    parse_iso,
     register_entry,
     validate_entry_id,
     validate_label,
@@ -339,15 +344,7 @@ def _cmd_clean(
     return 1 if had_errors else 0
 
 
-def _staged_entry_ids_in_deleting(scratch_root: Path) -> set[str] | None:
-    """Return entry IDs currently staged in `.deleting/`, or None on error (fail closed)."""
-    deleting_dir = scratch_root / DELETING_DIR_NAME
-    if not deleting_dir.is_dir() or deleting_dir.is_symlink():
-        return set()
-    try:
-        return {p.name.rsplit("-", 1)[0] for p in deleting_dir.iterdir() if "-" in p.name}
-    except OSError:
-        return None  # Fail closed if `.deleting/` cannot be listed.
+_staged_entry_ids_in_deleting = staged_entry_ids_in_deleting
 
 
 def _gc_single_entry(
@@ -379,7 +376,7 @@ def _gc_single_entry(
 
     if not entry_path.exists():
         staged = _staged_entry_ids_in_deleting(scratch_root)
-        if staged is None or entry.id in staged:
+        if staged is None or entry.id in staged or entry_path.exists() or entry_path.is_symlink():
             print(f"skip {entry.id}: directory currently staged in {DELETING_DIR_NAME}")
             return False
         if apply_mode:
@@ -407,6 +404,10 @@ def _gc_single_entry(
         print(f"skip {entry.id}: open FDs ({busy[0]})")
         return False
 
+    ended_at_raw = get_session_ended_at(conn, entry.session_id)
+    ended_dt = parse_iso(ended_at_raw) if ended_at_raw else None
+    max_allowed_mtime = ended_dt.timestamp() if ended_dt is not None and now is None else None
+
     if not apply_mode:
         print(f"would_remove {entry.id} ({entry.state}) {resolved_entry}")
         return False
@@ -419,6 +420,7 @@ def _gc_single_entry(
             open_paths_fn=open_paths_fn,
             pre_open_paths=open_paths,
             before_unlink=lambda: claim_gc_entry(conn, entry.id, now=now),
+            max_allowed_mtime=max_allowed_mtime,
         )
         print(f"removed {entry.id} ({freed} bytes)")
         return False
@@ -459,42 +461,50 @@ def _cmd_gc(
     had_errors = False
     db_path = state_dir / DB_FILENAME
 
+    lock_cm = (
+        acquire_cleaner_lock(state_dir)
+        if apply_mode and state_dir.exists() and not state_dir.is_symlink()
+        else contextlib.nullcontext()
+    )
     active_entry_ids: set[str] = set()
-    conn: sqlite3.Connection | None = None
-    if db_path.exists() or db_path.is_symlink():
-        conn = connect_registry(state_dir, create=False)
-    try:
-        if conn is not None:
-            candidates = list_gc_candidates(conn, now=now)
-            if candidates and scratch_root.exists() and not scratch_root.is_symlink():
-                open_paths = filter_open_paths_under(
-                    scratch_root.resolve(strict=True), get_open_paths()
-                )
-            else:
-                open_paths = set()
-            for entry in candidates:
-                if _gc_single_entry(
-                    conn,
-                    entry,
-                    scratch_root=scratch_root,
-                    apply_mode=apply_mode,
-                    open_paths=open_paths,
-                    open_paths_fn=open_paths_fn,
-                    now=now,
-                ):
-                    had_errors = True
-            active_entry_ids = list_active_entry_ids(conn)
+    with lock_cm:
+        conn: sqlite3.Connection | None = None
+        if db_path.exists() or db_path.is_symlink():
+            conn = connect_registry(state_dir, create=False)
+        try:
+            if conn is not None:
+                candidates = list_gc_candidates(conn, now=now)
+                if candidates and scratch_root.exists() and not scratch_root.is_symlink():
+                    open_paths = filter_open_paths_under(
+                        scratch_root.resolve(strict=True), get_open_paths()
+                    )
+                else:
+                    open_paths = set()
+                for entry in candidates:
+                    if _gc_single_entry(
+                        conn,
+                        entry,
+                        scratch_root=scratch_root,
+                        apply_mode=apply_mode,
+                        open_paths=open_paths,
+                        open_paths_fn=open_paths_fn,
+                        now=now,
+                    ):
+                        had_errors = True
+                active_entry_ids = list_active_entry_ids(conn)
 
-        orphan_results = sweep_orphaned_deleting(
-            scratch_root,
-            dry_run=not apply_mode,
-            open_paths_fn=open_paths_fn,
-            skip_entry_ids=active_entry_ids,
-            is_entry_active=(lambda eid: is_entry_active(conn, eid)) if conn is not None else None,
-        )
-    finally:
-        if conn is not None:
-            conn.close()
+            orphan_results = sweep_orphaned_deleting(
+                scratch_root,
+                dry_run=not apply_mode,
+                open_paths_fn=open_paths_fn,
+                skip_entry_ids=active_entry_ids,
+                claim_orphan=(lambda eid: claim_orphan_entry(conn, eid))
+                if conn is not None
+                else None,
+            )
+        finally:
+            if conn is not None:
+                conn.close()
     _report_orphan_results(orphan_results)
     return 1 if had_errors else 0
 
@@ -562,7 +572,7 @@ def main(
                 open_paths_fn=open_paths_fn,
                 now=now,
             )
-    except (RegistryError, SafetyError, sqlite3.Error, OSError) as exc:
+    except (AuditError, RegistryError, SafetyError, sqlite3.Error, OSError) as exc:
         print(f"safe-scratch error: {exc}", file=sys.stderr)
         return 1
 

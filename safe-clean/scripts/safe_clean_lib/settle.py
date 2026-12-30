@@ -18,12 +18,14 @@ from safe_clean_lib.audit import (
     generate_run_id,
 )
 from safe_clean_lib.fs_safety import (
+    DELETING_DIR_NAME,
     OpenPathsFn,
     SafetyError,
     has_open_fds_under,
     inspect_entry_lease,
     safe_remove_scratch_dir,
     snapshot_open_paths,
+    staged_entry_ids_in_deleting,
 )
 from safe_clean_lib.policy import Policy, PolicyError, load_policy
 from safe_clean_lib.proofs import (
@@ -43,12 +45,13 @@ from safe_clean_lib.proofs import (
 )
 from safe_clean_lib.registry import (
     DB_FILENAME,
+    NotEligibleError,
     RegistryError,
     ScratchEntry,
+    claim_thread_scratch_entry,
     connect_registry,
     default_scratch_root,
     default_state_dir,
-    mark_entry_removed,
     validate_entry_id,
     validate_session_id,
     validate_thread_id,
@@ -205,20 +208,30 @@ def _list_thread_scratch_entries(
         if session_ids:
             placeholders = ", ".join("?" for _ in session_ids)
             query = f"""
-                SELECT * FROM scratch_entries
-                WHERE state IN ('active', 'session_ended')
-                  AND (thread_id = ? OR session_id IN ({placeholders}))
-                ORDER BY created_at ASC
+                SELECT e.* FROM scratch_entries AS e
+                LEFT JOIN sessions AS s ON s.session_id = e.session_id
+                WHERE e.state IN ('active', 'session_ended')
+                  AND (e.thread_id = ? OR e.session_id IN ({placeholders}))
+                  AND (e.thread_id IS NULL OR e.thread_id = ?)
+                  AND (s.thread_id IS NULL OR s.thread_id = ?)
+                  AND (s.session_id IS NULL OR s.ended_at IS NOT NULL)
+                ORDER BY e.created_at ASC
             """
-            rows = conn.execute(query, (thread_id, *sorted(session_ids))).fetchall()
+            rows = conn.execute(
+                query, (thread_id, *sorted(session_ids), thread_id, thread_id)
+            ).fetchall()
         else:
             rows = conn.execute(
                 """
-                SELECT * FROM scratch_entries
-                WHERE state IN ('active', 'session_ended') AND thread_id = ?
-                ORDER BY created_at ASC
+                SELECT e.* FROM scratch_entries AS e
+                LEFT JOIN sessions AS s ON s.session_id = e.session_id
+                WHERE e.state IN ('active', 'session_ended')
+                  AND e.thread_id = ?
+                  AND (s.thread_id IS NULL OR s.thread_id = ?)
+                  AND (s.session_id IS NULL OR s.ended_at IS NOT NULL)
+                ORDER BY e.created_at ASC
                 """,
-                (thread_id,),
+                (thread_id, thread_id),
             ).fetchall()
     except sqlite3.Error as exc:
         raise SettleError(f"Failed querying scratch_entries: {exc}") from exc
@@ -243,6 +256,7 @@ def _list_thread_scratch_entries(
 def _clean_thread_scratch(
     entries: list[ScratchEntry],
     *,
+    thread_id: str,
     apply: bool,
     run_id: str,
     state_dir: Path,
@@ -265,13 +279,34 @@ def _clean_thread_scratch(
 
         entry_path = scratch_root / entry.session_id / entry.id
         if not entry_path.exists() and not entry_path.is_symlink():
+            staged = staged_entry_ids_in_deleting(scratch_root)
+            if (
+                staged is None
+                or entry.id in staged
+                or entry_path.exists()
+                or entry_path.is_symlink()
+            ):
+                actions.append(
+                    _action(
+                        kind="cache",
+                        target=target,
+                        status="skipped",
+                        skip_reason=f"directory currently staged in {DELETING_DIR_NAME}",
+                    )
+                )
+                continue
             if apply:
                 try:
                     conn = connect_registry(state_dir, create=False)
                     try:
-                        mark_entry_removed(conn, entry.id)
+                        claim_thread_scratch_entry(conn, entry.id, thread_id)
                     finally:
                         conn.close()
+                except NotEligibleError as exc:
+                    actions.append(
+                        _action(kind="cache", target=target, status="skipped", skip_reason=str(exc))
+                    )
+                    continue
                 except (RegistryError, sqlite3.Error, OSError) as exc:
                     actions.append(
                         _action(kind="cache", target=target, status="error", skip_reason=str(exc))
@@ -353,14 +388,40 @@ def _clean_thread_scratch(
             now=now,
         )
         try:
-            freed = safe_remove_scratch_dir(
-                scratch_root, entry.session_id, entry.id, open_paths_fn=open_paths_fn
-            )
             conn = connect_registry(state_dir, create=False)
             try:
-                mark_entry_removed(conn, entry.id)
+                freed = safe_remove_scratch_dir(
+                    scratch_root,
+                    entry.session_id,
+                    entry.id,
+                    open_paths_fn=open_paths_fn,
+                    before_unlink=lambda c=conn, eid=entry.id: claim_thread_scratch_entry(
+                        c, eid, thread_id
+                    ),
+                )
             finally:
                 conn.close()
+        except NotEligibleError as exc:
+            append_audit_record(
+                state_dir,
+                run_id=run_id,
+                kind="cache",
+                target=str(resolved_entry),
+                status="failed",
+                proof=proof,
+                error=str(exc),
+                now=now,
+            )
+            actions.append(
+                _action(
+                    kind="cache",
+                    target=str(resolved_entry),
+                    status="skipped",
+                    proof=proof,
+                    skip_reason=str(exc),
+                )
+            )
+            continue
         except (SafetyError, RegistryError, sqlite3.Error, OSError) as exc:
             append_audit_record(
                 state_dir,
@@ -616,6 +677,7 @@ def run_on_settle(
             actions.extend(
                 _clean_thread_scratch(
                     scratch_entries,
+                    thread_id=thread_id,
                     apply=apply,
                     run_id=run_id,
                     state_dir=resolved_state,

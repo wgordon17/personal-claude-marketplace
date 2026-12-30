@@ -9,6 +9,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -20,7 +21,14 @@ if str(SCRIPTS_DIR) not in sys.path:
 import safe_clean  # noqa: E402
 from safe_clean_lib.fs_safety import create_scratch_dir  # noqa: E402
 from safe_clean_lib.policy import DEFAULT_PROTECTED_CACHE_NAMES, default_policy_dict  # noqa: E402
-from safe_clean_lib.registry import connect_registry, register_entry, upsert_session  # noqa: E402
+from safe_clean_lib.registry import (  # noqa: E402
+    connect_registry,
+    generate_entry_id,
+    get_entry,
+    mark_session_ended,
+    register_entry,
+    upsert_session,
+)
 from safe_clean_lib.settle import SETTLE_SCHEMA_VERSION, run_on_settle  # noqa: E402
 
 
@@ -356,6 +364,7 @@ class TestOnSettle:
             label="build",
             canonical_path=sc_path,
         )
+        mark_session_ended(conn, "sess-a")
         conn.close()
 
         t3_db = tmp_path / "statev2.sqlite"
@@ -536,6 +545,7 @@ def test_on_settle_apply_reproves_image_and_volume_freed_by_own_stopped_containe
 
     conn = connect_registry(state_dir, create=True)
     upsert_session(conn, "sess-own-stack", thread_id="thread-own-stack")
+    upsert_session(conn, "sess-own-build", thread_id="thread-own-stack")
     conn.close()
 
     t3_db = tmp_path / "statev2-own.sqlite"
@@ -560,7 +570,7 @@ def test_on_settle_apply_reproves_image_and_volume_freed_by_own_stopped_containe
                 "RepoTags": ["own:latest"],
                 "Size": 5000,
                 "Created": "2026-12-29T00:00:00Z",
-                "Config": {"Labels": {"dev-guard.session": "sess-own-stack"}},
+                "Config": {"Labels": {"dev-guard.session": "sess-own-build"}},
             }
         ],
         "volumes": [
@@ -602,12 +612,14 @@ def test_on_settle_docker_dry_run_matches_apply_and_retains_named_volume(tmp_pat
 
     conn = connect_registry(state_dir, create=True)
     upsert_session(conn, "sess-named", thread_id="thread-named")
+    upsert_session(conn, "sess-named-img", thread_id="thread-named")
     conn.close()
 
     t3_db = tmp_path / "statev2-named.sqlite"
     _create_full_t3_db(t3_db, threads=[], provider_threads=[])
 
     session_labels = {"dev-guard.session": "sess-named"}
+    image_session_labels = {"dev-guard.session": "sess-named-img"}
 
     def _container(cid: str, *, running: bool, image: str, volumes: list[str]) -> dict[str, object]:
         return {
@@ -624,7 +636,7 @@ def test_on_settle_docker_dry_run_matches_apply_and_retains_named_volume(tmp_pat
             "RepoTags": [f"{name}:latest"],
             "Size": 5000,
             "Created": "2026-12-29T00:00:00Z",
-            "Config": {"Labels": session_labels},
+            "Config": {"Labels": image_session_labels},
         }
 
     anon_labels = {**session_labels, "com.docker.volume.anonymous": ""}
@@ -687,6 +699,146 @@ def test_on_settle_docker_dry_run_matches_apply_and_retains_named_volume(tmp_pat
     assert removed == {"container:app-stopped", "image:img-freed:latest", "volume:anon-freed"}
     skipped = {t: reason for t, (status, reason) in preview.items() if status == "skipped"}
     assert skipped == {t: reason for t, (status, reason) in applied.items() if status == "skipped"}
+
+
+def test_on_settle_old_thread_spares_scratch_resumed_under_new_thread(tmp_path: Path) -> None:
+    """Resuming a session under thread2 reassigns scratch_entries so settling thread1 spares it."""
+    cfg_dir = tmp_path / "cfg"
+    state_dir = tmp_path / "state"
+    scratch_root = tmp_path / "scratch"
+    _write_policy(cfg_dir)
+
+    t0 = datetime(2026, 12, 29, 10, 0, tzinfo=UTC)
+    t1 = t0 + timedelta(hours=1)
+    conn = connect_registry(state_dir, create=True)
+    try:
+        eid = generate_entry_id()
+        sdir = create_scratch_dir(scratch_root, "sess-rethread", eid)
+        (sdir / "work.txt").write_text("keep-me\n", encoding="utf-8")
+        register_entry(
+            conn,
+            entry_id=eid,
+            session_id="sess-rethread",
+            thread_id="thread-old",
+            label="work",
+            canonical_path=sdir,
+            ttl_hours=24.0,
+            now=t0,
+        )
+        mark_session_ended(conn, "sess-rethread", now=t0)
+        # Resume under a different thread.
+        upsert_session(conn, "sess-rethread", thread_id="thread-new", now=t1)
+        row = get_entry(conn, eid)
+        assert row is not None and row.state == "active" and row.thread_id == "thread-new"
+    finally:
+        conn.close()
+
+    # T3 DB still records the historical link between thread-old and sess-rethread.
+    t3_db = tmp_path / "statev2.sqlite"
+    _create_full_t3_db(
+        t3_db,
+        threads=[],
+        provider_threads=[("thread-old", "sess-rethread", {})],
+    )
+
+    sf = tmp_path / "docker-empty.json"
+    sf.write_text(
+        json.dumps({"containers": [], "images": [], "volumes": [], "df": []}),
+        encoding="utf-8",
+    )
+    fake_docker = _make_fake_docker(tmp_path, sf)
+
+    rc, payload = run_on_settle(
+        thread_id="thread-old",
+        apply=True,
+        state_dir=state_dir,
+        scratch_root=scratch_root,
+        config_dir=cfg_dir,
+        t3_db_path=t3_db,
+        open_paths_fn=set,
+        docker_bin=str(fake_docker),
+        now=t1,
+    )
+    assert rc == 0
+    assert not any(a["kind"] == "cache" for a in payload["actions"])
+    assert (sdir / "work.txt").read_text(encoding="utf-8") == "keep-me\n"
+    conn = connect_registry(state_dir, create=False)
+    try:
+        after = get_entry(conn, eid)
+    finally:
+        conn.close()
+    assert after is not None and after.state == "active" and after.thread_id == "thread-new"
+
+
+def test_on_settle_skips_active_session_and_staged_deleting_entry(tmp_path: Path) -> None:
+    """on-settle skips entries whose session is active or staged in .deleting/."""
+    cfg_dir = tmp_path / "cfg"
+    state_dir = tmp_path / "state"
+    scratch_root = tmp_path / "scratch"
+    _write_policy(cfg_dir)
+
+    conn = connect_registry(state_dir, create=True)
+    try:
+        eid_active = generate_entry_id()
+        sdir_active = create_scratch_dir(scratch_root, "sess-still-live", eid_active)
+        (sdir_active / "live.txt").write_text("alive\n", encoding="utf-8")
+        register_entry(
+            conn,
+            entry_id=eid_active,
+            session_id="sess-still-live",
+            thread_id="thread-settle-guard",
+            label="live",
+            canonical_path=sdir_active,
+        )
+
+        eid_staged = generate_entry_id()
+        sdir_staged = create_scratch_dir(scratch_root, "sess-ended-staged", eid_staged)
+        register_entry(
+            conn,
+            entry_id=eid_staged,
+            session_id="sess-ended-staged",
+            thread_id="thread-settle-guard",
+            label="staged",
+            canonical_path=sdir_staged,
+        )
+        mark_session_ended(conn, "sess-ended-staged")
+    finally:
+        conn.close()
+
+    # Stage eid_staged into .deleting/ so it is absent at canonical path.
+    deleting_dir = scratch_root / ".deleting"
+    deleting_dir.mkdir(mode=0o700, exist_ok=True)
+    sdir_staged.rename(deleting_dir / f"{eid_staged}-{'e' * 16}")
+
+    t3_db = tmp_path / "statev2-guard.sqlite"
+    _create_full_t3_db(t3_db, threads=[], provider_threads=[])
+    sf = tmp_path / "docker-empty-guard.json"
+    sf.write_text(
+        json.dumps({"containers": [], "images": [], "volumes": [], "df": []}),
+        encoding="utf-8",
+    )
+    fake_docker = _make_fake_docker(tmp_path, sf)
+
+    rc, payload = run_on_settle(
+        thread_id="thread-settle-guard",
+        apply=True,
+        state_dir=state_dir,
+        scratch_root=scratch_root,
+        config_dir=cfg_dir,
+        t3_db_path=t3_db,
+        open_paths_fn=set,
+        docker_bin=str(fake_docker),
+    )
+    assert rc == 2  # skipped staged entry
+    assert (sdir_active / "live.txt").read_text(encoding="utf-8") == "alive\n"
+    staged_actions = [a for a in payload["actions"] if eid_staged in a["target"]]
+    assert len(staged_actions) == 1 and staged_actions[0]["status"] == "skipped"
+    conn = connect_registry(state_dir, create=False)
+    try:
+        assert get_entry(conn, eid_staged).state == "session_ended"  # type: ignore[union-attr]
+        assert get_entry(conn, eid_active).state == "active"  # type: ignore[union-attr]
+    finally:
+        conn.close()
 
 
 def test_on_settle_missing_provider_threads_table_fails_closed(tmp_path: Path) -> None:

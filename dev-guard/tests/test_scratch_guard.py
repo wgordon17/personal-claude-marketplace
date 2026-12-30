@@ -588,6 +588,32 @@ class TestScratchGuardSessionEnd:
         assert states == {"sc-aaaa00000010": "active", "sc-aaaa00000011": "session_ended"}
         assert ended == (None,)
 
+    def test_resume_under_new_thread_updates_scratch_entry_thread_id(self, hook_env, monkeypatch):
+        monkeypatch.syspath_prepend(str(HOOKS))
+        import scratch_guard
+
+        fake_home, _guard_db, _run = hook_env
+        db_path = _init_scratch_db(fake_home)
+        future = "2999-01-01T00:00:00.000000Z"
+        _seed_entry(
+            db_path,
+            entry_id="sc-aaaa00000020",
+            session_id="sess-rethread-hook",
+            thread_id="thread-1",
+            state="session_ended",
+            expires_at=future,
+        )
+        monkeypatch.setenv("HOME", str(fake_home))
+        scratch_guard.upsert_session_record(
+            "sess-rethread-hook", thread_id="thread-2", create=False
+        )
+        conn = sqlite3.connect(str(db_path))
+        row = conn.execute(
+            "SELECT state, thread_id FROM scratch_entries WHERE id = 'sc-aaaa00000020'"
+        ).fetchone()
+        conn.close()
+        assert row == ("active", "thread-2")
+
 
 class TestScratchGuardRoundTripWithSafeScratch:
     """Verify dev-guard hook and safe_scratch.py share exact DB/token contracts."""

@@ -408,10 +408,18 @@ def _upsert_session_on_conn(
             conn.execute(
                 """
                 SELECT 1 FROM scratch_entries
-                WHERE session_id = ? AND state = 'session_ended' AND expires_at >= ?
+                WHERE session_id = ?
+                    AND (
+                        (state = 'session_ended' AND expires_at >= ?)
+                        OR (
+                            ? IS NOT NULL
+                            AND state = 'active'
+                            AND (thread_id IS NULL OR thread_id != ?)
+                        )
+                    )
                 LIMIT 1
                 """,
-                (session_id, ts),
+                (session_id, ts, thread_id, thread_id),
             ).fetchone()
             is not None
         )
@@ -430,11 +438,21 @@ def _upsert_session_on_conn(
     conn.execute(
         """
         UPDATE scratch_entries
-        SET state = 'active'
+        SET state = 'active',
+            thread_id = COALESCE(?, thread_id)
         WHERE session_id = ? AND state = 'session_ended' AND expires_at >= ?
         """,
-        (session_id, ts),
+        (thread_id, session_id, ts),
     )
+    if thread_id is not None:
+        conn.execute(
+            """
+            UPDATE scratch_entries
+            SET thread_id = ?
+            WHERE session_id = ? AND state = 'active'
+            """,
+            (thread_id, session_id),
+        )
     return True
 
 
