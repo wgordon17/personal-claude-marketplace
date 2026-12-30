@@ -2920,9 +2920,15 @@ def _collect_docker_container_refs(
     ps_rows = _docker_json_lines([docker_bin, "ps", "-a", "--no-trunc", "--format", "{{json .}}"])
     c_ids = [str(r.get("ID", "")).strip() for r in ps_rows if str(r.get("ID", "")).strip()]
     inspected, vanished_ids = _docker_inspect_containers_tolerate_vanished(docker_bin, c_ids)
+    ref_images, ref_volumes = _docker_container_refs(inspected)
+    return inspected, ref_images, ref_volumes, vanished_ids
+
+
+def _docker_container_refs(containers: Sequence[dict[str, Any]]) -> tuple[set[str], set[str]]:
+    """Return the image and volume names referenced by already-inspected containers."""
     ref_images: set[str] = set()
     ref_volumes: set[str] = set()
-    for c in inspected:
+    for c in containers:
         img_id = c.get("Image")
         if isinstance(img_id, str) and img_id:
             ref_images.add(img_id)
@@ -2938,7 +2944,7 @@ def _collect_docker_container_refs(
                     vname = m.get("Name")
                     if isinstance(vname, str) and vname:
                         ref_volumes.add(vname)
-    return inspected, ref_images, ref_volumes, vanished_ids
+    return ref_images, ref_volumes
 
 
 def _docker_labels(obj: dict[str, Any], *, from_config: bool = True) -> dict[str, str]:
@@ -3427,6 +3433,14 @@ def _prove_docker_volumes(
                     )
                 )
                 continue
+            if not is_anon:
+                # A session label proves who created a named volume, not that it is disposable.
+                results.append(
+                    ProofCandidate(
+                        "docker", target_label, False, skip_reason="named volume retained"
+                    )
+                )
+                continue
             proof_str = f"unattached ended-session volume ({_DOCKER_SESSION_LABEL}={sid})"
         elif is_anon and target_session_ids is None:
             is_empty, empty_reason = empty_results.get(
@@ -3492,8 +3506,13 @@ def prove_docker(
     docker_bin: str = "docker",
     now_epoch: float | None = None,
     target_session_ids: set[str] | None = None,
+    assume_containers_removed: bool = False,
 ) -> list[ProofCandidate]:
-    """Enumerate and prove Docker cleanup candidates (fail-closed on missing prefixes/errors)."""
+    """Enumerate and prove Docker cleanup candidates (fail-closed on missing prefixes/errors).
+
+    With `assume_containers_removed`, references held only by eligible containers are ignored,
+    so a dry-run can preview callers that re-prove images/volumes after removing containers.
+    """
     if not policy.protected_docker_prefixes:
         raise PolicyError(
             "protected_docker_prefixes must be non-empty in policy.json before Docker cleanup"
@@ -3512,11 +3531,15 @@ def prove_docker(
                     skip_reason="container vanished during scan",
                 )
             )
-    results.extend(
-        _prove_docker_containers(
-            containers, policy, state_dir=state_dir, target_session_ids=target_session_ids
-        )
+    container_results = _prove_docker_containers(
+        containers, policy, state_dir=state_dir, target_session_ids=target_session_ids
     )
+    results.extend(container_results)
+    if assume_containers_removed:
+        removable_ids = {c.metadata["object_id"] for c in container_results if c.eligible}
+        ref_images, ref_volumes = _docker_container_refs(
+            [c for c in containers if str(c.get("Id", "")) not in removable_ids]
+        )
     image_results, inspected_images = _prove_docker_images(
         docker_bin,
         ref_images,
@@ -3722,16 +3745,16 @@ def apply_docker_delete(
         if prot:
             return ApplyResult("docker", target, "skipped", skip_reason=prot)
         sid = labels.get(_DOCKER_SESSION_LABEL)
-        is_anon = _DOCKER_ANON_VOL_LABEL in labels
         if target_session_ids is not None:
             if sid not in target_session_ids:
                 return ApplyResult(
                     "docker", target, "skipped", skip_reason="volume session mismatch"
                 )
-        elif sid:
-            if not _session_is_ended(sid, state_dir):
-                return ApplyResult("docker", target, "skipped", skip_reason="session active")
-        elif is_anon:
+        elif sid and not _session_is_ended(sid, state_dir):
+            return ApplyResult("docker", target, "skipped", skip_reason="session active")
+        if _DOCKER_ANON_VOL_LABEL not in labels:
+            return ApplyResult("docker", target, "skipped", skip_reason="named volume retained")
+        if not sid:
             resolved_helper = (
                 find_local_helper_image(docker_bin)
                 if helper_image is _UNSET_HELPER_IMAGE
@@ -3745,8 +3768,6 @@ def apply_docker_delete(
                     "skipped",
                     skip_reason=f"pre-apply volume emptiness check failed: {empty_reason}",
                 )
-        else:
-            return ApplyResult("docker", target, "skipped", skip_reason="named volume retained")
         del_cmd = [docker_bin, "volume", "rm", "--", object_id]
 
     append_audit_record(

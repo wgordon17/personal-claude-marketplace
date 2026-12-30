@@ -471,6 +471,8 @@ def _settle_docker(
             docker_bin=docker_bin,
             now_epoch=now_epoch,
             target_session_ids=session_ids,
+            # Apply re-proves images/volumes after removing containers; preview that outcome.
+            assume_containers_removed=not apply,
         )
     except (ProofError, PolicyError) as exc:
         return [

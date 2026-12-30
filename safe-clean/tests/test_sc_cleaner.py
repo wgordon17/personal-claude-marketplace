@@ -1994,6 +1994,13 @@ class TestAdversarialProtectionRegressions:
                 {"Name": "vol-anon-pg", "Labels": {"com.docker.volume.anonymous": ""}},
                 {
                     "Name": "vol-ended-session",
+                    "Labels": {
+                        "dev-guard.session": "sess-ended",
+                        "com.docker.volume.anonymous": "",
+                    },
+                },
+                {
+                    "Name": "vol-named-session",
                     "Labels": {"dev-guard.session": "sess-ended"},
                 },
             ],
@@ -2015,7 +2022,23 @@ class TestAdversarialProtectionRegressions:
         # Non-empty anonymous volume MUST be retained.
         assert not cands["volume:vol-anon-pg"].eligible
         assert "not empty" in (cands["volume:vol-anon-pg"].skip_reason or "")
-        # Provably empty anonymous volume and ended-session volume ARE eligible.
+        # A session label does not make a named volume disposable, at proof or apply time.
+        assert not cands["volume:vol-named-session"].eligible
+        assert cands["volume:vol-named-session"].skip_reason == "named volume retained"
+        res_named = apply_docker_delete(
+            {
+                "kind": "docker",
+                "target": "volume:vol-named-session",
+                "proof": "plan persisted before named volumes were retained",
+                "precondition": {"docker_type": "volume", "object_id": "vol-named-session"},
+            },
+            policy,
+            run_id="run-0000000000000019",
+            state_dir=state_dir,
+            docker_bin=str(fake_docker),
+        )
+        assert (res_named.status, res_named.skip_reason) == ("skipped", "named volume retained")
+        # Provably empty anonymous volume and ended-session anonymous volume ARE eligible.
         assert cands["volume:vol-anon-empty"].eligible
         assert "verified empty" in cands["volume:vol-anon-empty"].proof
         assert cands["volume:vol-ended-session"].eligible

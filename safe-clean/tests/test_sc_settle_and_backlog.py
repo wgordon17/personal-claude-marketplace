@@ -566,7 +566,10 @@ def test_on_settle_apply_reproves_image_and_volume_freed_by_own_stopped_containe
         "volumes": [
             {
                 "Name": "vol-own",
-                "Labels": {"dev-guard.session": "sess-own-stack"},
+                "Labels": {
+                    "dev-guard.session": "sess-own-stack",
+                    "com.docker.volume.anonymous": "",
+                },
             }
         ],
         "df": [],
@@ -590,6 +593,100 @@ def test_on_settle_apply_reproves_image_and_volume_freed_by_own_stopped_containe
     assert by_target["container:own-stopped"] == "removed"
     assert by_target["image:own:latest"] == "removed"
     assert by_target["volume:vol-own"] == "removed"
+
+
+def test_on_settle_docker_dry_run_matches_apply_and_retains_named_volume(tmp_path: Path) -> None:
+    cfg_dir = tmp_path / "cfg"
+    state_dir = tmp_path / "state"
+    _write_policy(cfg_dir)
+
+    conn = connect_registry(state_dir, create=True)
+    upsert_session(conn, "sess-named", thread_id="thread-named")
+    conn.close()
+
+    t3_db = tmp_path / "statev2-named.sqlite"
+    _create_full_t3_db(t3_db, threads=[], provider_threads=[])
+
+    session_labels = {"dev-guard.session": "sess-named"}
+
+    def _container(cid: str, *, running: bool, image: str, volumes: list[str]) -> dict[str, object]:
+        return {
+            "Id": cid,
+            "Name": f"/{cid}",
+            "State": {"Running": running, "Status": "running" if running else "exited"},
+            "Config": {"Image": image, "Labels": session_labels},
+            "Mounts": [{"Type": "volume", "Name": v} for v in volumes],
+        }
+
+    def _image(name: str) -> dict[str, object]:
+        return {
+            "Id": f"sha256:{name}",
+            "RepoTags": [f"{name}:latest"],
+            "Size": 5000,
+            "Created": "2026-12-29T00:00:00Z",
+            "Config": {"Labels": session_labels},
+        }
+
+    anon_labels = {**session_labels, "com.docker.volume.anonymous": ""}
+    docker_state = {
+        "containers": [
+            _container(
+                "app-stopped",
+                running=False,
+                image="sha256:img-freed",
+                volumes=["project-data", "anon-freed", "anon-shared"],
+            ),
+            _container(
+                "app-running", running=True, image="sha256:img-in-use", volumes=["anon-shared"]
+            ),
+        ],
+        "images": [_image("img-freed"), _image("img-in-use")],
+        "volumes": [
+            {"Name": "project-data", "Labels": session_labels},
+            {"Name": "unattached-data", "Labels": session_labels},
+            {"Name": "anon-freed", "Labels": anon_labels},
+            {"Name": "anon-shared", "Labels": anon_labels},
+        ],
+        "df": [],
+    }
+    sf = tmp_path / "docker-named.json"
+    sf.write_text(json.dumps(docker_state), encoding="utf-8")
+    fake_docker = _make_fake_docker(tmp_path, sf)
+
+    def _settle(*, apply: bool) -> dict[str, tuple[str, str | None]]:
+        _, payload = run_on_settle(
+            thread_id="thread-named",
+            apply=apply,
+            state_dir=state_dir,
+            scratch_root=tmp_path / "scratch",
+            config_dir=cfg_dir,
+            t3_db_path=t3_db,
+            open_paths_fn=set,
+            docker_bin=str(fake_docker),
+        )
+        return {a["target"]: (a["status"], a["skip_reason"]) for a in payload["actions"]}
+
+    preview = _settle(apply=False)
+    assert json.loads(sf.read_text(encoding="utf-8")) == docker_state  # dry-run mutates nothing
+    applied = _settle(apply=True)
+
+    # Named volumes survive even though they carry this thread's session label.
+    after = json.loads(sf.read_text(encoding="utf-8"))
+    assert [v["Name"] for v in after["volumes"]] == [
+        "project-data",
+        "unattached-data",
+        "anon-shared",
+    ]
+    for name in ("project-data", "unattached-data"):
+        assert applied[f"volume:{name}"] == ("skipped", "named volume retained")
+
+    # Objects freed by removing the stopped container are previewed; those still in use are not.
+    would_remove = {t for t, (status, _) in preview.items() if status == "would_remove"}
+    removed = {t for t, (status, _) in applied.items() if status == "removed"}
+    assert would_remove == removed
+    assert removed == {"container:app-stopped", "image:img-freed:latest", "volume:anon-freed"}
+    skipped = {t: reason for t, (status, reason) in preview.items() if status == "skipped"}
+    assert skipped == {t: reason for t, (status, reason) in applied.items() if status == "skipped"}
 
 
 def test_on_settle_missing_provider_threads_table_fails_closed(tmp_path: Path) -> None:
