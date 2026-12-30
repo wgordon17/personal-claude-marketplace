@@ -1089,6 +1089,13 @@ class TestFetchallerMcpConfigSecurity:
         with pytest.raises(AssertionError, match=f"must pin {re.escape(repr(orig_with_arg))}"):
             self.test_wafer_py_version_pinned(tmp_mcp)
 
+        # Appending a duplicate --with flag (e.g. an unpinned override) fails closed
+        dup_with_data = json.loads(orig_mcp)
+        dup_with_data["mcpServers"]["fetchaller"]["args"].extend(["--with", "wafer-py"])
+        tmp_mcp.write_text(json.dumps(dup_with_data), encoding="utf-8")
+        with pytest.raises(AssertionError, match="must pass exactly one '--with' flag"):
+            self.test_wafer_py_version_pinned(tmp_mcp)
+
     @pytest.mark.parametrize("mcp_path", [FETCHALLER_MCP_JSON, FETCHALLER_AGENT_MCP_JSON])
     def test_no_http_mode_flag(self, mcp_path: Path):
         """--http must never appear in args (stdio-only, per Security Flags)."""
@@ -1100,9 +1107,17 @@ class TestFetchallerMcpConfigSecurity:
     @pytest.mark.parametrize("mcp_path", [FETCHALLER_MCP_JSON, FETCHALLER_AGENT_MCP_JSON])
     def test_wafer_py_version_pinned(self, mcp_path: Path):
         """The wafer-py[browser] pin must stay present and exact -- guards
-        against it being accidentally dropped during a future SHA bump."""
+        against it being accidentally dropped or overridden via duplicate --with."""
         args = self._load_args(mcp_path)
+        with_flags = [a for a in args if a == "--with" or a.startswith("--with=") or a == "-w"]
+        assert with_flags == ["--with"], (
+            f"{mcp_path.relative_to(REPO_ROOT)} must pass exactly one '--with' flag, "
+            f"got: {with_flags!r}"
+        )
         with_index = args.index("--with")
+        assert with_index + 1 < len(args), (
+            f"{mcp_path.relative_to(REPO_ROOT)} '--with' flag is missing its package argument"
+        )
         assert args[with_index + 1] == "wafer-py[browser]==0.8.3", (
             f"{mcp_path.relative_to(REPO_ROOT)} must pin 'wafer-py[browser]==0.8.3' via --with, "
             f"got: {args[with_index + 1]!r}"
