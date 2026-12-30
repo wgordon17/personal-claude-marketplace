@@ -420,15 +420,21 @@ Scheduled personal tech radar: new features you could use, compromises, lifecycl
 | `skills/radar/references/evaluation-rubric.md` | radar |
 | `skills/radar/references/run-procedure.md` | radar |
 
-### safe-clean (v0.1.0)
+### safe-clean (v0.2.0)
 
-Fail-closed session-owned scratch CLI (safe-scratch), policy schema, dynamic launchers, and symlink-safe dir_fd deletion for coding agents
+Fail-closed session-owned scratch CLI (safe-scratch), proof-based cleaner (safe-clean) with 14-day Git backup refs, backlog cleanup, and on-settle interface…
 
 **Skills (1)**
 
 | Skill | Tools | Spawns |
 |---|---|---|
 | safe-clean | <small>Bash, Read</small> | — |
+
+**References (1)**
+
+| Reference | Used by |
+|---|---|
+| `references/settle-interface.md` | safe-clean |
 
 ## Agent Spawn Graph
 

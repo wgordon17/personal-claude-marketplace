@@ -4,10 +4,40 @@ from __future__ import annotations
 
 import os
 import stat
+from collections.abc import Callable
 from pathlib import Path
+from typing import NoReturn
 
 DB_USER_VERSION = 1
 POLICY_SCHEMA_VERSION = 1
+
+
+def make_reject_non_finite_json(
+    error_cls: type[Exception],
+    *,
+    context: str = "",
+) -> Callable[[str], NoReturn]:
+    """Return a `json.loads(..., parse_constant=...)` callback rejecting NaN/Infinity."""
+    suffix = f" in {context}" if context else ""
+
+    def _reject(token: str) -> NoReturn:
+        raise error_cls(f"Non-finite JSON constant {token!r} is not allowed{suffix}")
+
+    return _reject
+
+
+def require_human_tty(
+    human: bool,
+    stdin_isatty: Callable[[], bool],
+    action: str,
+    *,
+    error_cls: type[Exception],
+) -> None:
+    """Require both `--human` and an interactive TTY before destructive/policy actions."""
+    if not human:
+        raise error_cls(f"{action} requires --human in an interactive TTY")
+    if not stdin_isatty():
+        raise error_cls(f"{action} requires an interactive TTY (stdin is not a TTY)")
 
 
 def verify_private_fd(
@@ -108,6 +138,8 @@ __all__ = [
     "DB_USER_VERSION",
     "POLICY_SCHEMA_VERSION",
     "ensure_private_dir_nofollow",
+    "make_reject_non_finite_json",
+    "require_human_tty",
     "verify_private_fd",
     "verify_private_path",
 ]

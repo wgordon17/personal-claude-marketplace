@@ -1,0 +1,1648 @@
+"""Tests for safe-clean proof verifiers, TOCTOU re-verification, backup/restore, audit, and caps."""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import stat
+import subprocess
+import sys
+import time
+from datetime import UTC, datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+
+SCRIPTS_DIR = Path(__file__).resolve().parents[1] / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import safe_clean  # noqa: E402
+from safe_clean_lib.audit import (  # noqa: E402
+    AuditError,
+    CapExceededError,
+    acquire_cleaner_lock,
+    append_audit_record,
+    check_blast_radius,
+    effective_caps,
+    incomplete_pending_entries,
+    load_dry_run_plan,
+    read_audit_records,
+    save_dry_run_plan,
+)
+from safe_clean_lib.fs_safety import (  # noqa: E402
+    OpenFdError,
+    SafetyError,
+    create_scratch_dir,
+    safe_remove_tree_nofollow,
+)
+from safe_clean_lib.policy import Policy, PolicyError, default_policy_dict, load_policy  # noqa: E402
+from safe_clean_lib.proofs import (  # noqa: E402
+    ProofWalkError,
+    apply_branch_delete,
+    apply_docker_delete,
+    apply_legacy_cache_delete,
+    apply_scratch_cache_delete,
+    apply_stash_delete,
+    apply_worktree_delete,
+    discover_stashes,
+    expire_backup_refs,
+    prove_branch,
+    prove_docker,
+    prove_legacy_cache_entry,
+    prove_scratch_caches,
+    prove_worktree,
+    restore_backup_ref,
+    walk_size_and_max_mtime,
+)
+from safe_clean_lib.registry import (  # noqa: E402
+    connect_registry,
+    generate_entry_id,
+    mark_session_ended,
+    register_entry,
+    upsert_session,
+)
+
+
+def _git(repo: Path, *args: str, env: dict[str, str] | None = None) -> str:
+    merged_env = dict(os.environ)
+    merged_env.setdefault("GIT_AUTHOR_NAME", "Test User")
+    merged_env.setdefault("GIT_AUTHOR_EMAIL", "test@example.com")
+    merged_env.setdefault("GIT_COMMITTER_NAME", "Test User")
+    merged_env.setdefault("GIT_COMMITTER_EMAIL", "test@example.com")
+    # Disable commit signing in ephemeral test repos.
+    if env:
+        merged_env.update(env)
+    proc = subprocess.run(
+        ["git", "-C", str(repo), "-c", "commit.gpgsign=false", *args],
+        capture_output=True,
+        text=True,
+        env=merged_env,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise AssertionError(f"git {' '.join(args)} failed: {proc.stderr}\n{proc.stdout}")
+    return proc.stdout.strip()
+
+
+def _init_repo_with_origin(tmp_path: Path) -> tuple[Path, Path]:
+    """Create a bare origin repo and a local clone on branch `main`."""
+    origin = tmp_path / "origin.git"
+    origin.mkdir()
+    _git(origin, "init", "--bare", "-b", "main")
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    _git(repo, "remote", "add", "origin", str(origin))
+    (repo / ".gitignore").write_text(
+        ".pytest_cache/\n.SynologyWorkingDirectory/\nhack/\n.env\n*.key\n*_Conflict*\n",
+        encoding="utf-8",
+    )
+    (repo / "README.md").write_text("# test repo\n", encoding="utf-8")
+    _git(repo, "add", ".gitignore", "README.md")
+    _git(repo, "commit", "-m", "initial commit")
+    _git(repo, "push", "-u", "origin", "main")
+    return repo, origin
+
+
+def _write_policy(config_dir: Path, **overrides: object) -> Policy:
+    config_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(config_dir, 0o700)
+    data = default_policy_dict()
+    data["protected_docker_prefixes"] = ["keep-stack-", "protected-db"]
+    data.update(overrides)
+    policy_path = config_dir / "policy.json"
+    policy_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    os.chmod(policy_path, 0o600)
+    return load_policy(config_dir, require_docker_prefixes=True)
+
+
+def _set_tree_mtime(root: Path, epoch: float) -> None:
+    for dirpath, dirnames, filenames in os.walk(root):
+        for name in filenames:
+            p = Path(dirpath) / name
+            if not p.is_symlink():
+                os.utime(p, (epoch, epoch))
+        for name in dirnames:
+            p = Path(dirpath) / name
+            if not p.is_symlink():
+                os.utime(p, (epoch, epoch))
+    os.utime(root, (epoch, epoch))
+
+
+def _create_t3_db(
+    db_path: Path, rows: list[tuple[str, str | None, str | None, dict[str, object]]]
+) -> None:
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(
+        """
+        CREATE TABLE orchestration_v2_projection_threads (
+            thread_id TEXT PRIMARY KEY,
+            archived_at TEXT,
+            deleted_at TEXT,
+            payload_json TEXT NOT NULL
+        )
+        """
+    )
+    for tid, archived_at, deleted_at, payload in rows:
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?, ?)",
+            (tid, archived_at, deleted_at, json.dumps(payload)),
+        )
+    conn.commit()
+    conn.close()
+
+
+def _make_fake_docker(tmp_path: Path, state_file: Path, log_file: Path) -> Path:
+    """Create a real executable fake `docker` program backed by JSON state."""
+    script = tmp_path / "fake-docker"
+    script.write_text(
+        f"""#!{sys.executable}
+import json, sys
+from pathlib import Path
+
+state_path = Path({str(state_file)!r})
+log_path = Path({str(log_file)!r})
+args = sys.argv[1:]
+with log_path.open("a", encoding="utf-8") as lf:
+    lf.write(json.dumps(args) + "\\n")
+
+state = json.loads(state_path.read_text(encoding="utf-8"))
+
+if args[:2] == ["ps", "-a"]:
+    for c in state.get("containers", []):
+        print(json.dumps({{"ID": c["Id"], "Names": c.get("Name", "")}}))
+    sys.exit(0)
+
+if args[:1] == ["images"]:
+    for img in state.get("images", []):
+        print(json.dumps({{"ID": img["Id"]}}))
+    sys.exit(0)
+
+if args[:2] == ["volume", "ls"]:
+    for vol in state.get("volumes", []):
+        print(json.dumps({{"Name": vol["Name"]}}))
+    sys.exit(0)
+
+if args[:2] == ["system", "df"]:
+    for row in state.get("df", []):
+        print(json.dumps(row))
+    sys.exit(0)
+
+if args[:2] == ["inspect", "--type"]:
+    obj_type = args[2]
+    ids = [a for a in args[3:] if a != "--"]
+    key = {{"container": "containers", "image": "images", "volume": "volumes"}}[obj_type]
+    id_field = "Name" if obj_type == "volume" else "Id"
+    by_id = {{item[id_field]: item for item in state.get(key, [])}}
+    out = []
+    for oid in ids:
+        if oid not in by_id:
+            print(f"No such {{obj_type}}: {{oid}}", file=sys.stderr)
+            sys.exit(1)
+        out.append(by_id[oid])
+    print(json.dumps(out))
+    sys.exit(0)
+
+if args[:1] == ["rm"]:
+    ids = [a for a in args[1:] if a != "--" and not a.startswith("-")]
+    state["containers"] = [c for c in state.get("containers", []) if c["Id"] not in ids]
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+    sys.exit(0)
+
+if args[:1] == ["rmi"]:
+    ids = [a for a in args[1:] if a != "--" and not a.startswith("-")]
+    state["images"] = [i for i in state.get("images", []) if i["Id"] not in ids]
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+    sys.exit(0)
+
+if args[:2] == ["volume", "rm"]:
+    ids = [a for a in args[2:] if a != "--" and not a.startswith("-")]
+    state["volumes"] = [v for v in state.get("volumes", []) if v["Name"] not in ids]
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+    sys.exit(0)
+
+if args[:2] == ["builder", "prune"]:
+    state["df"] = [r for r in state.get("df", []) if r.get("Type") != "Build Cache"]
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+    sys.exit(0)
+
+print(f"unexpected fake docker args: {{args}}", file=sys.stderr)
+sys.exit(1)
+""",
+        encoding="utf-8",
+    )
+    os.chmod(script, 0o700)
+    return script
+
+
+# ---------------------------------------------------------------------------
+# Worktree proofs & TOCTOU tests
+# ---------------------------------------------------------------------------
+
+
+class TestWorktreeProofs:
+    def test_clean_pushed_worktree_passes_and_deletes(self, tmp_path: Path) -> None:
+        repo, _ = _init_repo_with_origin(tmp_path)
+        wt = tmp_path / "wt-clean"
+        _git(repo, "worktree", "add", "-b", "feat/clean", str(wt), "main")
+        (wt / "note.txt").write_text("hello\n", encoding="utf-8")
+        _git(wt, "add", "note.txt")
+        _git(wt, "commit", "-m", "add note")
+        _git(wt, "push", "-u", "origin", "feat/clean")
+        # Allowlisted ignored files should NOT block removal.
+        (wt / ".pytest_cache").mkdir()
+        (wt / ".pytest_cache" / "v").write_text("ok", encoding="utf-8")
+        (wt / ".SynologyWorkingDirectory").mkdir()
+        (wt / ".SynologyWorkingDirectory" / "tmp").write_text("ok", encoding="utf-8")
+
+        old_ts = time.time() - 72 * 3600
+        _set_tree_mtime(wt, old_ts)
+
+        policy = _write_policy(tmp_path / "cfg")
+        t3_db = tmp_path / "statev2.sqlite"
+        _create_t3_db(t3_db, [])
+
+        cand = prove_worktree(wt, policy, open_paths=set(), t3_db_path=t3_db, cwd=tmp_path)
+        assert cand.eligible, cand.skip_reason
+
+        state_dir = tmp_path / "state"
+        res = apply_worktree_delete(
+            cand.to_plan_item(),
+            policy,
+            run_id="run-0000000000000001",
+            state_dir=state_dir,
+            t3_db_path=t3_db,
+            open_paths_fn=set,
+            cwd=tmp_path,
+        )
+        assert res.status == "removed"
+        assert not wt.exists()
+        recs = read_audit_records(state_dir)
+        assert [r["status"] for r in recs] == ["pending", "deleted"]
+        assert incomplete_pending_entries(state_dir) == []
+
+    def test_dirty_untracked_unpushed_locked_cwd_main_nongit_all_blocked(
+        self, tmp_path: Path
+    ) -> None:
+        repo, _ = _init_repo_with_origin(tmp_path)
+        policy = _write_policy(tmp_path / "cfg")
+        t3_db = tmp_path / "statev2.sqlite"
+        _create_t3_db(t3_db, [])
+        old_ts = time.time() - 72 * 3600
+
+        # Non-git directory
+        nongit = tmp_path / "plain-dir"
+        nongit.mkdir()
+        assert not prove_worktree(
+            nongit, policy, open_paths=set(), t3_db_path=t3_db, cwd=tmp_path
+        ).eligible
+
+        # Main worktree
+        main_c = prove_worktree(repo, policy, open_paths=set(), t3_db_path=t3_db, cwd=tmp_path)
+        assert not main_c.eligible
+        assert "main worktree" in (main_c.skip_reason or "")
+
+        # Worktree with various blockers
+        wt = tmp_path / "wt-check"
+        _git(repo, "worktree", "add", "-b", "feat/check", str(wt), "main")
+        _git(wt, "push", "-u", "origin", "feat/check")
+        _set_tree_mtime(wt, old_ts)
+
+        # CWD inside worktree
+        cwd_c = prove_worktree(wt, policy, open_paths=set(), t3_db_path=t3_db, cwd=wt)
+        assert not cwd_c.eligible
+        assert "working directory" in (cwd_c.skip_reason or "")
+
+        # Open FD
+        fd_c = prove_worktree(
+            wt, policy, open_paths={str(wt.resolve() / "README.md")}, t3_db_path=t3_db, cwd=tmp_path
+        )
+        assert not fd_c.eligible
+        assert "open file descriptors" in (fd_c.skip_reason or "")
+
+        # Dirty tracked file
+        (wt / "README.md").write_text("modified\n", encoding="utf-8")
+        _set_tree_mtime(wt, old_ts)
+        dirty_c = prove_worktree(wt, policy, open_paths=set(), t3_db_path=t3_db, cwd=tmp_path)
+        assert not dirty_c.eligible
+        assert "uncommitted" in (dirty_c.skip_reason or "")
+        _git(wt, "checkout", "--", "README.md")
+
+        # Untracked file
+        (wt / "untracked.txt").write_text("x\n", encoding="utf-8")
+        _set_tree_mtime(wt, old_ts)
+        untr_c = prove_worktree(wt, policy, open_paths=set(), t3_db_path=t3_db, cwd=tmp_path)
+        assert not untr_c.eligible
+        assert "untracked" in (untr_c.skip_reason or "")
+        (wt / "untracked.txt").unlink()
+
+        # Unpushed commit
+        (wt / "local.txt").write_text("local\n", encoding="utf-8")
+        _git(wt, "add", "local.txt")
+        _git(wt, "commit", "-m", "unpushed")
+        _set_tree_mtime(wt, old_ts)
+        unp_c = prove_worktree(wt, policy, open_paths=set(), t3_db_path=t3_db, cwd=tmp_path)
+        assert not unp_c.eligible
+        assert "unpushed" in (unp_c.skip_reason or "")
+        _git(wt, "push", "-u", "origin", "feat/check")
+
+        # Locked worktree
+        _git(repo, "worktree", "lock", str(wt))
+        _set_tree_mtime(wt, old_ts)
+        lock_c = prove_worktree(wt, policy, open_paths=set(), t3_db_path=t3_db, cwd=tmp_path)
+        assert not lock_c.eligible
+        assert "locked" in (lock_c.skip_reason or "")
+        _git(repo, "worktree", "unlock", str(wt))
+
+        # Detached HEAD unpushed
+        wt_det = tmp_path / "wt-detached"
+        _git(repo, "worktree", "add", "--detach", str(wt_det), "main")
+        (wt_det / "det.txt").write_text("det\n", encoding="utf-8")
+        _git(wt_det, "add", "det.txt")
+        _git(wt_det, "commit", "-m", "detached unpushed")
+        _set_tree_mtime(wt_det, old_ts)
+        det_c = prove_worktree(wt_det, policy, open_paths=set(), t3_db_path=t3_db, cwd=tmp_path)
+        assert not det_c.eligible
+        assert "detached HEAD" in (det_c.skip_reason or "")
+
+    @pytest.mark.parametrize(
+        "rel_path",
+        ["hack/PROJECT.md", ".env", "secret.key", "doc_Conflict.txt"],
+    )
+    def test_unrecognized_ignored_files_block_worktree(self, tmp_path: Path, rel_path: str) -> None:
+        repo, _ = _init_repo_with_origin(tmp_path)
+        wt = tmp_path / "wt-ign"
+        _git(repo, "worktree", "add", "-b", "feat/ign", str(wt), "main")
+        _git(wt, "push", "-u", "origin", "feat/ign")
+        target = wt / rel_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("keep me\n", encoding="utf-8")
+        _set_tree_mtime(wt, time.time() - 72 * 3600)
+
+        policy = _write_policy(tmp_path / "cfg")
+        t3_db = tmp_path / "statev2.sqlite"
+        _create_t3_db(t3_db, [])
+
+        cand = prove_worktree(wt, policy, open_paths=set(), t3_db_path=t3_db, cwd=tmp_path)
+        assert not cand.eligible
+        assert "unrecognized ignored file" in (cand.skip_reason or "")
+
+    def test_t3_db_canonical_realpath_and_corrupt_fail_closed(self, tmp_path: Path) -> None:
+        repo, _ = _init_repo_with_origin(tmp_path)
+        real_parent = tmp_path / "real-root"
+        real_parent.mkdir()
+        link_parent = tmp_path / "link-root"
+        link_parent.symlink_to(real_parent)
+
+        wt = real_parent / "wt-t3"
+        _git(repo, "worktree", "add", "-b", "feat/t3", str(wt), "main")
+        _git(wt, "push", "-u", "origin", "feat/t3")
+        _set_tree_mtime(wt, time.time() - 72 * 3600)
+
+        policy = _write_policy(tmp_path / "cfg")
+        t3_db = tmp_path / "statev2.sqlite"
+
+        # Active thread recorded via symlinked path must block canonical worktree!
+        _create_t3_db(
+            t3_db,
+            [
+                (
+                    "thread-active",
+                    None,
+                    None,
+                    {"worktreePath": str(link_parent / "wt-t3"), "settledAt": None},
+                )
+            ],
+        )
+        c_active = prove_worktree(wt, policy, open_paths=set(), t3_db_path=t3_db, cwd=tmp_path)
+        assert not c_active.eligible
+        assert "thread-active" in (c_active.skip_reason or "")
+
+        # Settled thread allows removal.
+        t3_db.unlink()
+        _create_t3_db(
+            t3_db,
+            [
+                (
+                    "thread-settled",
+                    None,
+                    None,
+                    {
+                        "worktreePath": str(link_parent / "wt-t3"),
+                        "settledAt": "2026-12-28T00:00:00Z",
+                    },
+                )
+            ],
+        )
+        c_settled = prove_worktree(wt, policy, open_paths=set(), t3_db_path=t3_db, cwd=tmp_path)
+        assert c_settled.eligible
+
+        # Unsettled-after-settled (unsettledAt non-null) blocks again!
+        t3_db.unlink()
+        _create_t3_db(
+            t3_db,
+            [
+                (
+                    "thread-reopened",
+                    None,
+                    None,
+                    {
+                        "worktreePath": str(link_parent / "wt-t3"),
+                        "settledAt": "2026-12-28T00:00:00Z",
+                        "unsettledAt": "2026-12-29T00:00:00Z",
+                    },
+                )
+            ],
+        )
+        c_reopened = prove_worktree(wt, policy, open_paths=set(), t3_db_path=t3_db, cwd=tmp_path)
+        assert not c_reopened.eligible
+        assert "thread-reopened" in (c_reopened.skip_reason or "")
+
+        # Corrupt T3 DB fails closed.
+        t3_db.write_text("not a sqlite database", encoding="utf-8")
+        c_corrupt = prove_worktree(wt, policy, open_paths=set(), t3_db_path=t3_db, cwd=tmp_path)
+        assert not c_corrupt.eligible
+        assert "fail-closed" in (c_corrupt.skip_reason or "")
+
+    def test_worktree_future_mtime_and_toctou_and_synology_flag(self, tmp_path: Path) -> None:
+        sync_root = tmp_path / "sync-drive"
+        sync_root.mkdir()
+        repo, _ = _init_repo_with_origin(tmp_path)
+        wt = sync_root / "wt-toctou"
+        _git(repo, "worktree", "add", "-b", "feat/toctou", str(wt), "main")
+        _git(wt, "push", "-u", "origin", "feat/toctou")
+
+        policy = _write_policy(tmp_path / "cfg", synology_sync_roots=[str(sync_root)])
+        t3_db = tmp_path / "statev2.sqlite"
+        _create_t3_db(t3_db, [])
+
+        # Future mtime fails closed.
+        _set_tree_mtime(wt, time.time() + 3600)
+        c_fut = prove_worktree(wt, policy, open_paths=set(), t3_db_path=t3_db, cwd=tmp_path)
+        assert not c_fut.eligible
+        assert "future mtime" in (c_fut.skip_reason or "")
+
+        # Make old enough -> passes with synology_synced warning.
+        old_ts = time.time() - 72 * 3600
+        _set_tree_mtime(wt, old_ts)
+        cand = prove_worktree(wt, policy, open_paths=set(), t3_db_path=t3_db, cwd=tmp_path)
+        assert cand.eligible
+        assert cand.metadata["synology_synced"] is True
+        assert any("synology_synced" in w for w in cand.warnings)
+
+        # TOCTOU: add ignored file AFTER dry-run and BEFORE apply!
+        (wt / "hack").mkdir()
+        (wt / "hack" / "secret.md").write_text("do not lose\n", encoding="utf-8")
+        _set_tree_mtime(wt, old_ts)
+
+        res = apply_worktree_delete(
+            cand.to_plan_item(),
+            policy,
+            run_id="run-0000000000000002",
+            state_dir=tmp_path / "state",
+            t3_db_path=t3_db,
+            open_paths_fn=set,
+            cwd=tmp_path,
+        )
+        assert res.status == "skipped"
+        assert "unrecognized ignored file" in (res.skip_reason or "")
+        assert (wt / "hack" / "secret.md").exists()
+
+
+# ---------------------------------------------------------------------------
+# Branch, Stash, Backup Ref, Restore (incl. interrupted), and Expiry tests
+# ---------------------------------------------------------------------------
+
+
+class TestBranchAndStashProofs:
+    def test_merged_and_squash_merged_branches_and_restore_roundtrip(self, tmp_path: Path) -> None:
+        repo, _ = _init_repo_with_origin(tmp_path)
+        policy = _write_policy(tmp_path / "cfg")
+        state_dir = tmp_path / "state"
+
+        # 1. Regular merged branch
+        _git(repo, "switch", "-c", "feat/merged")
+        (repo / "m.txt").write_text("merged\n", encoding="utf-8")
+        _git(repo, "add", "m.txt")
+        _git(repo, "commit", "-m", "feat merged")
+        merged_oid = _git(repo, "rev-parse", "HEAD")
+        _git(repo, "switch", "main")
+        _git(repo, "merge", "--no-ff", "feat/merged", "-m", "merge feat/merged")
+        _git(repo, "push", "origin", "main")
+
+        # 2. Squash-merged branch
+        _git(repo, "switch", "-c", "feat/squashed")
+        (repo / "sq.txt").write_text("squashed content\n", encoding="utf-8")
+        _git(repo, "add", "sq.txt")
+        _git(repo, "commit", "-m", "squash part 1")
+        sq_oid = _git(repo, "rev-parse", "HEAD")
+        _git(repo, "switch", "main")
+        _git(repo, "merge", "--squash", "feat/squashed")
+        _git(repo, "commit", "-m", "squash merge feat/squashed")
+        _git(repo, "push", "origin", "main")
+
+        # 3. Unmerged branch
+        _git(repo, "switch", "-c", "feat/unmerged")
+        (repo / "u.txt").write_text("unmerged\n", encoding="utf-8")
+        _git(repo, "add", "u.txt")
+        _git(repo, "commit", "-m", "unmerged work")
+        _git(repo, "switch", "main")
+
+        # 4. Brand-new 0-commit branch at origin/main (must fail age guard!)
+        _git(repo, "branch", "feat/brand-new", "origin/main")
+
+        # 5. Protected branch
+        _git(repo, "branch", "release/1.0", "origin/main")
+
+        c_merged = prove_branch(repo, "feat/merged", policy)
+        c_sq = prove_branch(repo, "feat/squashed", policy)
+        c_unm = prove_branch(repo, "feat/unmerged", policy)
+        c_new = prove_branch(repo, "feat/brand-new", policy)
+        c_prot = prove_branch(repo, "release/1.0", policy)
+
+        assert c_merged.eligible
+        assert c_sq.eligible
+        assert not c_unm.eligible
+        assert not c_new.eligible
+        assert "0-commit" in (c_new.skip_reason or "")
+        assert not c_prot.eligible
+        assert "protected_branch_patterns" in (c_prot.skip_reason or "")
+
+        # Delete squash-merged branch -> backup ref created -> restore recovers exact OID.
+        res = apply_branch_delete(
+            c_sq.to_plan_item(),
+            policy,
+            run_id="run-0000000000000003",
+            state_dir=state_dir,
+        )
+        assert res.status == "removed"
+        assert res.backup_ref is not None
+        assert res.backup_ref.startswith("refs/safe-clean/")
+        # Branch is gone from refs/heads/
+        gone = subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "--verify", "refs/heads/feat/squashed"],
+            capture_output=True,
+            text=True,
+        )
+        assert gone.returncode != 0
+
+        # Restore round-trip recovers exact commit!
+        restored = restore_backup_ref(repo, res.backup_ref)
+        assert restored["status"] == "restored"
+        assert restored["oid"] == sq_oid
+        assert _git(repo, "rev-parse", "refs/heads/feat/squashed") == sq_oid
+
+        # Refuses to overwrite if branch already exists at a different OID.
+        _git(repo, "update-ref", "refs/heads/feat/squashed", merged_oid)
+        with pytest.raises(Exception, match="Refusing to overwrite"):
+            restore_backup_ref(repo, res.backup_ref)
+
+    def test_branch_concurrent_move_fails_cas_and_interrupted_restore(self, tmp_path: Path) -> None:
+        repo, _ = _init_repo_with_origin(tmp_path)
+        policy = _write_policy(tmp_path / "cfg")
+        state_dir = tmp_path / "state"
+
+        _git(repo, "switch", "-c", "feat/race")
+        (repo / "r.txt").write_text("v1\n", encoding="utf-8")
+        _git(repo, "add", "r.txt")
+        _git(repo, "commit", "-m", "v1")
+        _git(repo, "switch", "main")
+        _git(repo, "merge", "--no-ff", "feat/race", "-m", "merge race")
+        _git(repo, "push", "origin", "main")
+
+        cand = prove_branch(repo, "feat/race", policy)
+        assert cand.eligible
+
+        # Concurrent commit added to feat/race after dry-run!
+        _git(repo, "switch", "feat/race")
+        (repo / "r2.txt").write_text("v2\n", encoding="utf-8")
+        _git(repo, "add", "r2.txt")
+        _git(repo, "commit", "-m", "concurrent commit")
+        moved_oid = _git(repo, "rev-parse", "HEAD")
+        _git(repo, "switch", "main")
+
+        res = apply_branch_delete(
+            cand.to_plan_item(), policy, run_id="run-0000000000000004", state_dir=state_dir
+        )
+        assert res.status == "skipped"
+        assert _git(repo, "rev-parse", "refs/heads/feat/race") == moved_oid
+
+        # Simulate crash after backup ref + pending audit, before branch delete.
+        backup_ref = "refs/safe-clean/2026-12-29/branch/feat/race"
+        _git(repo, "update-ref", backup_ref, moved_oid)
+        append_audit_record(
+            state_dir,
+            run_id="run-interrupted00001",
+            kind="branch",
+            target="feat/race",
+            status="pending",
+            backup_ref=backup_ref,
+        )
+        assert len(incomplete_pending_entries(state_dir)) == 1
+        # Restore while branch still exists at same OID reports already_present safely.
+        assert restore_backup_ref(repo, backup_ref)["status"] == "already_present"
+        # Delete branch as if interrupted after delete, then restore recovers exact OID.
+        _git(repo, "update-ref", "-d", "refs/heads/feat/race", moved_oid)
+        assert restore_backup_ref(repo, backup_ref)["status"] == "restored"
+        assert _git(repo, "rev-parse", "refs/heads/feat/race") == moved_oid
+
+    def test_stash_proof_and_restore_and_expire_refs(self, tmp_path: Path) -> None:
+        repo, _ = _init_repo_with_origin(tmp_path)
+        policy = _write_policy(tmp_path / "cfg")
+        state_dir = tmp_path / "state"
+
+        # Non-empty stash -> skipped with diff stat
+        (repo / "README.md").write_text("# changed\n", encoding="utf-8")
+        _git(repo, "stash", "push", "-m", "real changes")
+        stashes = discover_stashes(repo)
+        assert len(stashes) == 1
+        assert not stashes[0].eligible
+        assert "unique changes" in (stashes[0].skip_reason or "")
+
+        # Create a 0-unique-line stash commit via git stash store on HEAD tree
+        head_oid = _git(repo, "rev-parse", "HEAD")
+        head_tree = _git(repo, "rev-parse", "HEAD^{tree}")
+        idx_commit = _git(repo, "commit-tree", head_tree, "-p", head_oid, "-m", "index")
+        empty_stash_oid = _git(
+            repo, "commit-tree", head_tree, "-p", head_oid, "-p", idx_commit, "-m", "empty stash"
+        )
+        _git(repo, "stash", "store", "-m", "empty stash", empty_stash_oid)
+
+        stashes2 = discover_stashes(repo)
+        assert len(stashes2) == 2
+        assert stashes2[0].eligible
+        assert not stashes2[1].eligible
+
+        res = apply_stash_delete(
+            stashes2[0].to_plan_item(), policy, run_id="run-0000000000000005", state_dir=state_dir
+        )
+        assert res.status == "removed"
+        assert res.backup_ref is not None
+        assert len(discover_stashes(repo)) == 1
+
+        # Restore stash round-trip!
+        restored = restore_backup_ref(repo, res.backup_ref)
+        assert restored["status"] == "restored"
+        assert restored["oid"] == empty_stash_oid
+        assert len(discover_stashes(repo)) == 2
+
+        # Expire refs: >14d removed, <=14d kept, future skipped
+        now_dt = datetime(2026, 12, 29, 12, 0, tzinfo=UTC)
+        old_ref = "refs/safe-clean/2026-12-01/branch/old-br"
+        fresh_ref = "refs/safe-clean/2026-12-20/branch/fresh-br"
+        future_ref = "refs/safe-clean/2027-01-15/branch/future-br"
+        for ref in (old_ref, fresh_ref, future_ref):
+            _git(repo, "update-ref", ref, head_oid)
+
+        dry_rows = expire_backup_refs(repo, policy, dry_run=True, now=now_dt)
+        by_ref = {r["ref"]: r["status"] for r in dry_rows}
+        assert by_ref[old_ref] == "would_remove"
+        assert by_ref[fresh_ref] == "kept"
+        assert by_ref[future_ref] == "skipped"
+
+        apply_rows = expire_backup_refs(repo, policy, dry_run=False, now=now_dt)
+        by_ref_apply = {r["ref"]: r["status"] for r in apply_rows}
+        assert by_ref_apply[old_ref] == "removed"
+        assert by_ref_apply[fresh_ref] == "kept"
+        assert by_ref_apply[future_ref] == "skipped"
+
+
+# ---------------------------------------------------------------------------
+# Docker proofs & apply (real executable fake docker)
+# ---------------------------------------------------------------------------
+
+
+class TestDockerProofs:
+    def test_missing_or_empty_policy_fails_closed(self, tmp_path: Path) -> None:
+        with pytest.raises(PolicyError):
+            load_policy(tmp_path / "missing-cfg", require_docker_prefixes=True)
+
+        cfg = tmp_path / "empty-prefix-cfg"
+        cfg.mkdir(mode=0o700)
+        p = cfg / "policy.json"
+        p.write_text(json.dumps(default_policy_dict()), encoding="utf-8")
+        os.chmod(p, 0o600)
+        with pytest.raises(PolicyError, match="protected_docker_prefixes"):
+            load_policy(cfg, require_docker_prefixes=True)
+
+    def test_docker_protections_and_toctou_with_fake_docker(self, tmp_path: Path) -> None:
+        policy = _write_policy(tmp_path / "cfg")
+        state_dir = tmp_path / "state"
+        conn = connect_registry(state_dir, create=True)
+        upsert_session(conn, "sess-live")
+        upsert_session(conn, "sess-ended")
+        mark_session_ended(conn, "sess-ended")
+        conn.close()
+
+        old_iso = (datetime.now(UTC) - timedelta(hours=200)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        docker_state = {
+            "containers": [
+                {
+                    "Id": "c-running",
+                    "Name": "/app-running",
+                    "Image": "sha256:img-used-running",
+                    "State": {"Running": True},
+                    "Config": {"Image": "app:1", "Labels": {"dev-guard.session": "sess-ended"}},
+                    "Mounts": [{"Type": "volume", "Name": "vol-attached"}],
+                },
+                {
+                    "Id": "c-stopped-live",
+                    "Name": "/live-work",
+                    "Image": "sha256:img-used-stopped",
+                    "State": {"Running": False},
+                    "Config": {"Image": "dev:1", "Labels": {"dev-guard.session": "sess-live"}},
+                    "Mounts": [],
+                },
+                {
+                    "Id": "c-stopped-ended",
+                    "Name": "/ended-work",
+                    "Image": "sha256:img-used-stopped",
+                    "State": {"Running": False},
+                    "Config": {"Image": "dev:1", "Labels": {"dev-guard.session": "sess-ended"}},
+                    "Mounts": [],
+                },
+                {
+                    "Id": "c-protected",
+                    "Name": "/keep-stack-web",
+                    "Image": "sha256:img-used-stopped",
+                    "State": {"Running": False},
+                    "Config": {"Image": "web:1", "Labels": {"dev-guard.session": "sess-ended"}},
+                    "Mounts": [],
+                },
+            ],
+            "images": [
+                {
+                    "Id": "sha256:img-used-running",
+                    "RepoTags": [],
+                    "Created": old_iso,
+                    "Size": 1000,
+                    "Config": {"Labels": {}},
+                },
+                {
+                    "Id": "sha256:img-used-stopped",
+                    "RepoTags": [],
+                    "Created": old_iso,
+                    "Size": 1000,
+                    "Config": {"Labels": {}},
+                },
+                {
+                    "Id": "sha256:img-tagged-unused",
+                    "RepoTags": ["myrepo/app:v2"],
+                    "Created": old_iso,
+                    "Size": 2000,
+                    "Config": {"Labels": {}},
+                },
+                {
+                    "Id": "sha256:img-old-dang-001",
+                    "RepoTags": ["<none>:<none>"],
+                    "Created": old_iso,
+                    "Size": 3000,
+                    "Config": {"Labels": {}},
+                },
+                {
+                    "Id": "sha256:img-dangling-keep",
+                    "RepoTags": ["<none>:<none>"],
+                    "Created": old_iso,
+                    "Size": 4000,
+                    "Config": {"Labels": {"keep": "true"}},
+                },
+            ],
+            "volumes": [
+                {"Name": "vol-attached", "Labels": {"com.docker.volume.anonymous": ""}},
+                {"Name": "vol-named-data", "Labels": {}},
+                {"Name": "protected-db-data", "Labels": {"com.docker.volume.anonymous": ""}},
+                {"Name": "vol-anon-free", "Labels": {"com.docker.volume.anonymous": ""}},
+            ],
+            "df": [{"Type": "Build Cache", "Reclaimable": "1.5GB"}],
+        }
+        state_file = tmp_path / "docker-state.json"
+        log_file = tmp_path / "docker-log.jsonl"
+        state_file.write_text(json.dumps(docker_state), encoding="utf-8")
+        fake_docker = _make_fake_docker(tmp_path, state_file, log_file)
+
+        cands = prove_docker(policy, state_dir=state_dir, docker_bin=str(fake_docker))
+        by_target = {c.target: c for c in cands}
+
+        # Must be blocked / retained:
+        assert not by_target["container:app-running"].eligible
+        assert not by_target["container:live-work"].eligible
+        assert not by_target["container:keep-stack-web"].eligible
+        assert not by_target["image:sha256:img-used-run"].eligible
+        assert not by_target["image:sha256:img-used-sto"].eligible
+        assert not by_target["image:myrepo/app:v2"].eligible
+        assert "manual review" in (by_target["image:myrepo/app:v2"].skip_reason or "")
+        assert not by_target["image:sha256:img-dangling"].eligible
+        assert not by_target["volume:vol-attached"].eligible
+        assert not by_target["volume:vol-named-data"].eligible
+        assert not by_target["volume:protected-db-data"].eligible
+
+        # Must be eligible:
+        assert by_target["container:ended-work"].eligible
+        assert by_target["image:sha256:img-old-dang"].eligible
+        assert by_target["volume:vol-anon-free"].eligible
+        assert by_target["build-cache:until=168h"].eligible
+
+        # Apply container delete -> verify `docker rm` called WITHOUT `-v`!
+        res_c = apply_docker_delete(
+            by_target["container:ended-work"].to_plan_item(),
+            policy,
+            run_id="run-0000000000000006",
+            state_dir=state_dir,
+            docker_bin=str(fake_docker),
+        )
+        assert res_c.status == "removed"
+        invocations = [
+            json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()
+        ]
+        rm_calls = [inv for inv in invocations if inv and inv[0] == "rm"]
+        assert rm_calls == [["rm", "--", "c-stopped-ended"]]
+
+        # TOCTOU: attach vol-anon-free to a running container before apply -> must skip!
+        cur_state = json.loads(state_file.read_text(encoding="utf-8"))
+        cur_state["containers"][0]["Mounts"].append({"Type": "volume", "Name": "vol-anon-free"})
+        state_file.write_text(json.dumps(cur_state), encoding="utf-8")
+
+        res_v = apply_docker_delete(
+            by_target["volume:vol-anon-free"].to_plan_item(),
+            policy,
+            run_id="run-0000000000000006",
+            state_dir=state_dir,
+            docker_bin=str(fake_docker),
+        )
+        assert res_v.status == "skipped"
+        assert "attached" in (res_v.skip_reason or "")
+
+
+# ---------------------------------------------------------------------------
+# Audit, Plan TTL, TTY Gate, and Blast-Radius Caps
+# ---------------------------------------------------------------------------
+
+
+class TestAuditCapsAndGates:
+    def test_caps_tighten_only_and_block_before_delete(self, tmp_path: Path) -> None:
+        policy = _write_policy(tmp_path / "cfg", max_items_per_run=5, max_gb_per_run=2.0)
+
+        # CLI flags can tighten, never raise, policy caps.
+        assert effective_caps(policy, max_items=100, max_gb=50.0) == (5, 2.0)
+        assert effective_caps(policy, max_items=2, max_gb=0.5) == (2, 0.5)
+
+        with pytest.raises(CapExceededError, match="exceeding cap of 5"):
+            check_blast_radius(6, 100, policy)
+        with pytest.raises(CapExceededError, match="exceeding cap of 2.00 GB"):
+            check_blast_radius(1, int(2.5e9), policy)
+        # --allow-large overrides
+        check_blast_radius(100, int(10e9), policy, allow_large=True)
+
+    def test_plan_ttl_expiry_and_tty_gates(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        cfg_dir = tmp_path / "cfg"
+        state_dir = tmp_path / "state"
+        _write_policy(cfg_dir)
+
+        conn = connect_registry(state_dir, create=True)
+        t0 = datetime(2026, 12, 29, 10, 0, tzinfo=UTC)
+        plan = save_dry_run_plan(conn, mode="standard", items=[], now=t0)
+        # Valid within 5 min
+        loaded = load_dry_run_plan(
+            conn, plan.plan_id, expected_mode="standard", now=t0 + timedelta(seconds=60)
+        )
+        assert loaded.plan_id == plan.plan_id
+        # Expired after 5 min
+        with pytest.raises(AuditError, match="expired"):
+            load_dry_run_plan(
+                conn, plan.plan_id, expected_mode="standard", now=t0 + timedelta(seconds=301)
+            )
+        conn.close()
+
+        # `--apply` without `--human` or without TTY is refused.
+        rc1 = safe_clean.main(
+            ["run", "--apply", "--plan", plan.plan_id],
+            config_dir=cfg_dir,
+            state_dir=state_dir,
+            stdin_isatty=lambda: True,
+        )
+        assert rc1 == 1
+        assert "--human" in capsys.readouterr().err
+
+        rc2 = safe_clean.main(
+            ["run", "--apply", "--plan", plan.plan_id, "--human"],
+            config_dir=cfg_dir,
+            state_dir=state_dir,
+            stdin_isatty=lambda: False,
+        )
+        assert rc2 == 1
+        assert "interactive TTY" in capsys.readouterr().err
+
+        # `expire-refs --apply` without TTY refused.
+        repo, _ = _init_repo_with_origin(tmp_path)
+        rc3 = safe_clean.main(
+            ["expire-refs", "--repo", str(repo), "--apply", "--human"],
+            config_dir=cfg_dir,
+            stdin_isatty=lambda: False,
+        )
+        assert rc3 == 1
+        assert "interactive TTY" in capsys.readouterr().err
+
+    def test_audit_log_permissions_0600(self, tmp_path: Path) -> None:
+        state_dir = tmp_path / "state"
+        append_audit_record(
+            state_dir,
+            run_id="run-0000000000000007",
+            kind="branch",
+            target="feat/x",
+            status="pending",
+        )
+        log_path = state_dir / "audit.jsonl"
+        assert stat.S_IMODE(log_path.stat().st_mode) == 0o600
+        assert stat.S_IMODE(state_dir.stat().st_mode) == 0o700
+
+
+class TestAdversarialProtectionRegressions:
+    def test_local_upstream_tracking_branch_not_considered_pushed(self, tmp_path: Path) -> None:
+        repo, _ = _init_repo_with_origin(tmp_path)
+        wt = tmp_path / "wt-local-track"
+        _git(repo, "worktree", "add", "-b", "feat/local-track", str(wt), "main")
+        (wt / "unpushed.txt").write_text("local only\n", encoding="utf-8")
+        _git(wt, "add", "unpushed.txt")
+        _git(wt, "commit", "-m", "local commit")
+        # Point upstream at local `feat/local-track` (remote = .) so @{upstream}..HEAD == 0.
+        _git(wt, "config", "branch.feat/local-track.remote", ".")
+        _git(wt, "config", "branch.feat/local-track.merge", "refs/heads/feat/local-track")
+        _set_tree_mtime(wt, time.time() - 72 * 3600)
+
+        policy = _write_policy(tmp_path / "cfg")
+        t3_db = tmp_path / "statev2.sqlite"
+        _create_t3_db(t3_db, [])
+
+        cand = prove_worktree(wt, policy, open_paths=set(), t3_db_path=t3_db, cwd=tmp_path)
+        assert not cand.eligible
+        assert "unpushed" in (cand.skip_reason or "")
+
+    def test_submodule_dirty_ignore_all_and_unpushed_commits_block_worktree(
+        self, tmp_path: Path
+    ) -> None:
+        # Local bare origin for submodule + superproject.
+        sub_origin = tmp_path / "sub-origin.git"
+        sub_origin.mkdir()
+        _git(sub_origin, "init", "--bare", "-b", "main")
+        sub_src = tmp_path / "sub-src"
+        sub_src.mkdir()
+        _git(sub_src, "init", "-b", "main")
+        (sub_src / "lib.txt").write_text("v1\n", encoding="utf-8")
+        _git(sub_src, "add", "lib.txt")
+        _git(sub_src, "commit", "-m", "sub init")
+        _git(sub_src, "remote", "add", "origin", str(sub_origin))
+        _git(sub_src, "push", "-u", "origin", "main")
+
+        repo, _ = _init_repo_with_origin(tmp_path)
+        _git(
+            repo,
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            str(sub_origin),
+            "deps/sub",
+        )
+        # Set ignore = all in .gitmodules so plain `git status` hides submodule dirt.
+        _git(repo, "config", "-f", ".gitmodules", "submodule.deps/sub.ignore", "all")
+        _git(repo, "add", ".gitmodules", "deps/sub")
+        _git(repo, "commit", "-m", "add submodule")
+        _git(repo, "push", "origin", "main")
+
+        wt = tmp_path / "wt-sub"
+        _git(repo, "worktree", "add", "-b", "feat/sub", str(wt), "main")
+        _git(wt, "-c", "protocol.file.allow=always", "submodule", "update", "--init")
+        _git(wt, "push", "-u", "origin", "feat/sub")
+        _set_tree_mtime(wt, time.time() - 72 * 3600)
+
+        policy = _write_policy(tmp_path / "cfg")
+        t3_db = tmp_path / "statev2.sqlite"
+        _create_t3_db(t3_db, [])
+
+        # Dirty untracked file inside submodule with ignore=all must STILL block (even when old).
+        (wt / "deps" / "sub" / "wip.txt").write_text("unsaved\n", encoding="utf-8")
+        _set_tree_mtime(wt, time.time() - 72 * 3600)
+        cand_dirty = prove_worktree(wt, policy, open_paths=set(), t3_db_path=t3_db, cwd=tmp_path)
+        assert not cand_dirty.eligible
+        assert "uncommitted" in (cand_dirty.skip_reason or "")
+
+        # Commit inside submodule (not pushed to sub_origin), then record in superproject and push.
+        _git(wt / "deps" / "sub", "add", "wip.txt")
+        _git(wt / "deps" / "sub", "commit", "-m", "unpushed sub commit")
+        _git(wt, "add", "-f", "deps/sub")
+        _git(wt, "commit", "-m", "bump sub pointer")
+        _git(wt, "push", "origin", "feat/sub")
+        _set_tree_mtime(wt, time.time() - 72 * 3600)
+
+        cand_unpushed = prove_worktree(wt, policy, open_paths=set(), t3_db_path=t3_db, cwd=tmp_path)
+        assert not cand_unpushed.eligible
+        assert "submodule" in (cand_unpushed.skip_reason or "")
+        assert "unpushed" in (cand_unpushed.skip_reason or "")
+
+    def test_t3_db_empty_sentinels_missing_table_and_missing_file_fail_closed(
+        self, tmp_path: Path
+    ) -> None:
+        repo, _ = _init_repo_with_origin(tmp_path)
+        wt = tmp_path / "wt-t3-edge"
+        _git(repo, "worktree", "add", "-b", "feat/t3-edge", str(wt), "main")
+        _git(wt, "push", "-u", "origin", "feat/t3-edge")
+        _set_tree_mtime(wt, time.time() - 72 * 3600)
+        policy = _write_policy(tmp_path / "cfg")
+
+        # Empty-string archived_at / settledAt must NOT treat thread as archived/settled.
+        t3_db = tmp_path / "t3-empty.sqlite"
+        _create_t3_db(
+            t3_db,
+            [
+                (
+                    "thread-empty-sentinels",
+                    "",
+                    "",
+                    {"worktreePath": str(wt), "settledAt": ""},
+                )
+            ],
+        )
+        c1 = prove_worktree(wt, policy, open_paths=set(), t3_db_path=t3_db, cwd=tmp_path)
+        assert not c1.eligible
+        assert "thread-empty-sentinels" in (c1.skip_reason or "")
+
+        # Settled thread with running session status must STILL block.
+        t3_db_woken = tmp_path / "t3-woken.sqlite"
+        _create_t3_db(
+            t3_db_woken,
+            [
+                (
+                    "thread-woken",
+                    None,
+                    None,
+                    {
+                        "worktreePath": str(wt),
+                        "settledAt": "2026-12-28T00:00:00Z",
+                        "session": {"status": "running"},
+                    },
+                )
+            ],
+        )
+        c2 = prove_worktree(wt, policy, open_paths=set(), t3_db_path=t3_db_woken, cwd=tmp_path)
+        assert not c2.eligible
+        assert "thread-woken" in (c2.skip_reason or "")
+
+        # New DB shape (missing expected table) fails closed.
+        t3_new_shape = tmp_path / "t3-v3.sqlite"
+        conn = sqlite3.connect(t3_new_shape)
+        conn.execute("CREATE TABLE threads_v3 (id TEXT PRIMARY KEY)")
+        conn.commit()
+        conn.close()
+        c3 = prove_worktree(wt, policy, open_paths=set(), t3_db_path=t3_new_shape, cwd=tmp_path)
+        assert not c3.eligible
+        assert "fail-closed" in (c3.skip_reason or "")
+
+        # Missing DB under existing parent dir fails closed.
+        missing_db = tmp_path / "does-not-exist.sqlite"
+        c4 = prove_worktree(wt, policy, open_paths=set(), t3_db_path=missing_db, cwd=tmp_path)
+        assert not c4.eligible
+        assert "fail-closed" in (c4.skip_reason or "")
+
+    def test_zero_commit_branch_on_old_origin_main_and_squash_plus_extra_commit(
+        self, tmp_path: Path
+    ) -> None:
+        repo, _ = _init_repo_with_origin(tmp_path)
+        # Backdate origin/main commit by 72h so `%ct` is old, then cut a brand-new 0-commit branch.
+        old_date = "2026-12-20T00:00:00Z"
+        (repo / "old.txt").write_text("old\n", encoding="utf-8")
+        _git(repo, "add", "old.txt")
+        _git(
+            repo,
+            "commit",
+            "-m",
+            "old main commit",
+            env={"GIT_AUTHOR_DATE": old_date, "GIT_COMMITTER_DATE": old_date},
+        )
+        _git(repo, "push", "origin", "main")
+        _git(repo, "branch", "feat/brand-new-on-old", "origin/main")
+        # Pack refs so the loose-ref mtime fallback cannot mask a broken reflog timestamp check.
+        _git(repo, "pack-refs", "--all")
+
+        policy = _write_policy(tmp_path / "cfg")
+        c_new = prove_branch(repo, "feat/brand-new-on-old", policy)
+        assert not c_new.eligible
+        assert "0-commit/empty branch newer" in (c_new.skip_reason or "")
+        # Positive twin: once branch_idle_hours elapses, it becomes eligible.
+        c_aged = prove_branch(
+            repo, "feat/brand-new-on-old", policy, now_epoch=time.time() + 72 * 3600
+        )
+        assert c_aged.eligible
+
+        # Squash-merged branch that THEN received an additional commit must stay.
+        _git(repo, "checkout", "-b", "feat/squash-more", "origin/main")
+        (repo / "sq.txt").write_text("part 1\n", encoding="utf-8")
+        _git(repo, "add", "sq.txt")
+        _git(repo, "commit", "-m", "part 1")
+        _git(repo, "checkout", "main")
+        _git(repo, "merge", "--squash", "feat/squash-more")
+        _git(repo, "commit", "-m", "squash part 1")
+        _git(repo, "push", "origin", "main")
+        _git(repo, "checkout", "feat/squash-more")
+        (repo / "sq2.txt").write_text("part 2\n", encoding="utf-8")
+        _git(repo, "add", "sq2.txt")
+        _git(repo, "commit", "-m", "part 2 after squash")
+        _git(repo, "checkout", "main")
+
+        c_more = prove_branch(repo, "feat/squash-more", policy)
+        assert not c_more.eligible
+        assert "unmerged changes" in (c_more.skip_reason or "")
+
+    def test_branch_collision_backup_restores_original_name_and_14d_tz_boundary(
+        self, tmp_path: Path
+    ) -> None:
+        repo, _ = _init_repo_with_origin(tmp_path)
+        policy = _write_policy(tmp_path / "cfg")
+        state_dir = tmp_path / "state"
+        t_day = datetime(2026, 12, 15, 23, 59, 0, tzinfo=UTC)
+
+        # Delete `feat/reuse` twice on the same UTC day at two different merged commits.
+        _git(repo, "checkout", "-b", "feat/reuse", "main")
+        (repo / "r1.txt").write_text("1\n", encoding="utf-8")
+        _git(repo, "add", "r1.txt")
+        _git(repo, "commit", "-m", "r1")
+        _git(repo, "checkout", "main")
+        _git(repo, "merge", "--no-ff", "feat/reuse", "-m", "merge r1")
+        _git(repo, "push", "origin", "main")
+        c1 = prove_branch(repo, "feat/reuse", policy)
+        res1 = apply_branch_delete(
+            c1.to_plan_item(), policy, run_id="run-0000000000000010", state_dir=state_dir, now=t_day
+        )
+        assert res1.status == "removed"
+
+        _git(repo, "checkout", "-b", "feat/reuse", "main")
+        (repo / "r2.txt").write_text("2\n", encoding="utf-8")
+        _git(repo, "add", "r2.txt")
+        _git(repo, "commit", "-m", "r2")
+        oid2 = _git(repo, "rev-parse", "feat/reuse")
+        _git(repo, "checkout", "main")
+        _git(repo, "merge", "--no-ff", "feat/reuse", "-m", "merge r2")
+        _git(repo, "push", "origin", "main")
+        c2 = prove_branch(repo, "feat/reuse", policy)
+        res2 = apply_branch_delete(
+            c2.to_plan_item(), policy, run_id="run-0000000000000011", state_dir=state_dir, now=t_day
+        )
+        assert res2.status == "removed"
+        assert res2.backup_ref is not None and "/branch-dup/" in res2.backup_ref
+
+        restored = restore_backup_ref(repo, res2.backup_ref)
+        assert restored["target"] == "refs/heads/feat/reuse"
+        assert restored["oid"] == oid2
+
+        # Exact 14-day boundary: day 14 kept, day 15 removed; non-UTC TZ stays day 14.
+        day14_utc = datetime(2026, 12, 29, 23, 59, 0, tzinfo=UTC)
+        kept = expire_backup_refs(repo, policy, dry_run=True, now=day14_utc)
+        assert all(r["status"] == "kept" for r in kept)
+
+        # 2026-12-30T01:00+05:00 == 2026-12-29T20:00Z (still UTC day 14 -> MUST keep).
+        tz_plus5 = timezone(timedelta(hours=5))
+        day14_non_utc = datetime(2026, 12, 30, 1, 0, 0, tzinfo=tz_plus5)
+        kept_tz = expire_backup_refs(repo, policy, dry_run=True, now=day14_non_utc)
+        assert all(r["status"] == "kept" for r in kept_tz)
+
+        day15_utc = datetime(2026, 12, 30, 0, 1, 0, tzinfo=UTC)
+        removed = expire_backup_refs(repo, policy, dry_run=False, now=day15_utc)
+        assert all(r["status"] == "removed" for r in removed)
+
+    def test_stash_staged_index_and_untracked_blocked_and_sort_order(self, tmp_path: Path) -> None:
+        repo, _ = _init_repo_with_origin(tmp_path)
+
+        # Stash with staged change reverted in working tree (parents[1] != parents[0]).
+        (repo / "README.md").write_text("staged only\n", encoding="utf-8")
+        _git(repo, "add", "README.md")
+        (repo / "README.md").write_text("hello\n", encoding="utf-8")
+        _git(repo, "stash", "push", "-m", "staged-reverted")
+
+        # Stash with untracked file (`-u`, 3rd parent).
+        (repo / "untracked-note.txt").write_text("keep me\n", encoding="utf-8")
+        _git(repo, "stash", "push", "-u", "-m", "with-untracked")
+
+        stashes = discover_stashes(repo)
+        assert len(stashes) == 2
+        assert all(not s.eligible for s in stashes)
+        reasons = {s.skip_reason for s in stashes}
+        assert any("staged index" in (r or "") for r in reasons)
+        assert any("untracked" in (r or "") for r in reasons)
+
+        # Verify `_apply_sort_key` orders stashes highest-index-first to avoid index shifting.
+        items = [
+            {"kind": "stash", "precondition": {"stash_index": 0}},
+            {"kind": "stash", "precondition": {"stash_index": 2}},
+            {"kind": "stash", "precondition": {"stash_index": 1}},
+        ]
+        ordered = sorted(items, key=safe_clean._apply_sort_key)
+        assert [i["precondition"]["stash_index"] for i in ordered] == [2, 1, 0]
+
+    def test_plan_single_use_scope_binding_and_cleaner_lock(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        cfg_dir = tmp_path / "cfg"
+        state_dir = tmp_path / "state"
+        _write_policy(cfg_dir)
+        repo, _ = _init_repo_with_origin(tmp_path)
+
+        # Dry-run for `--kind branch`.
+        rc_dry = safe_clean.main(
+            ["run", "--kind", "branch", "--repo", str(repo), "--dry-run", "--json"],
+            config_dir=cfg_dir,
+            state_dir=state_dir,
+            open_paths_fn=set,
+        )
+        assert rc_dry == 0
+        plan_id = json.loads(capsys.readouterr().out)["plan_id"]
+
+        # Scope substitution (`--kind docker` on a `branch` plan) must fail closed.
+        rc_mismatch = safe_clean.main(
+            ["run", "--kind", "docker", "--apply", "--plan", plan_id, "--human"],
+            config_dir=cfg_dir,
+            state_dir=state_dir,
+            stdin_isatty=lambda: True,
+            open_paths_fn=set,
+        )
+        assert rc_mismatch == 1
+        assert "scope mismatch" in capsys.readouterr().err
+
+        # `--mode backlog --kind cache` must be rejected.
+        rc_backlog_kind = safe_clean.main(
+            ["run", "--mode", "backlog", "--kind", "cache", "--dry-run"],
+            config_dir=cfg_dir,
+            state_dir=state_dir,
+            open_paths_fn=set,
+        )
+        assert rc_backlog_kind == 1
+        assert "cannot combine" in capsys.readouterr().err
+
+        # Concurrent cleaner lock must block a second apply.
+        with acquire_cleaner_lock(state_dir):
+            rc_locked = safe_clean.main(
+                ["run", "--apply", "--plan", plan_id, "--human"],
+                config_dir=cfg_dir,
+                state_dir=state_dir,
+                stdin_isatty=lambda: True,
+                open_paths_fn=set,
+            )
+            assert rc_locked == 1
+            assert "already running" in capsys.readouterr().err
+
+        # First valid apply succeeds and atomically consumes plan_id.
+        rc_apply = safe_clean.main(
+            ["run", "--apply", "--plan", plan_id, "--human"],
+            config_dir=cfg_dir,
+            state_dir=state_dir,
+            stdin_isatty=lambda: True,
+            open_paths_fn=set,
+        )
+        assert rc_apply == 0
+        capsys.readouterr()
+
+        # Replaying the same plan_id must fail closed.
+        rc_replay = safe_clean.main(
+            ["run", "--apply", "--plan", plan_id, "--human"],
+            config_dir=cfg_dir,
+            state_dir=state_dir,
+            stdin_isatty=lambda: True,
+            open_paths_fn=set,
+        )
+        assert rc_replay == 1
+        assert "not found" in capsys.readouterr().err
+
+    def test_safe_remove_tree_nofollow_staging_rollback_and_scratch_recheck(
+        self, tmp_path: Path
+    ) -> None:
+        parent = tmp_path / "cache"
+        parent.mkdir()
+        target = parent / "old-dir"
+        target.mkdir()
+        (target / "f.txt").write_text("important\n", encoding="utf-8")
+
+        # Invalid entry names & symlink targets refused.
+        with pytest.raises(SafetyError):
+            safe_remove_tree_nofollow(parent, "../escape", open_paths_fn=set)
+        link = parent / "sym"
+        link.symlink_to(target)
+        with pytest.raises(SafetyError):
+            safe_remove_tree_nofollow(parent, "sym", open_paths_fn=set)
+
+        # Process opens a file AFTER pre-rename check (during staging) -> rolls back intact!
+        calls = 0
+
+        def appearing_open_fd() -> set[str]:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return set()
+            # Report the staged directory as open on the post-rename check.
+            return {str(p.resolve()) for p in parent.iterdir()}
+
+        with pytest.raises(OpenFdError):
+            safe_remove_tree_nofollow(parent, "old-dir", open_paths_fn=appearing_open_fd)
+        assert target.exists()
+        assert (target / "f.txt").read_text(encoding="utf-8") == "important\n"
+
+        # Legacy cache mtime TOCTOU: bumping mtime after dry-run causes apply to skip.
+        policy = _write_policy(tmp_path / "cfg")
+        _set_tree_mtime(target, time.time() - 72 * 3600)
+        cand = prove_legacy_cache_entry(parent, "old-dir", policy, open_paths=set())
+        assert cand.eligible
+        (target / "new.txt").write_text("fresh\n", encoding="utf-8")
+        res_skip = apply_legacy_cache_delete(
+            cand.to_plan_item(),
+            policy,
+            run_id="run-0000000000000012",
+            state_dir=tmp_path / "state",
+            open_paths_fn=set,
+        )
+        assert res_skip.status == "skipped"
+        assert target.exists()
+
+        # Scratch cache re-check: re-activated entry between dry-run and apply is skipped.
+        state_dir = tmp_path / "state2"
+        scratch_root = tmp_path / "agent-scratch"
+        conn = connect_registry(state_dir, create=True)
+        eid = generate_entry_id()
+        sdir = create_scratch_dir(scratch_root, "sess-recheck", eid)
+        (sdir / "x.txt").write_text("data\n", encoding="utf-8")
+        t0 = datetime(2026, 12, 29, 10, 0, tzinfo=UTC)
+        register_entry(
+            conn,
+            entry_id=eid,
+            session_id="sess-recheck",
+            thread_id=None,
+            label="work",
+            canonical_path=sdir,
+            ttl_hours=1.0,
+            now=t0,
+        )
+        conn.close()
+
+        t_expired = t0 + timedelta(hours=2)
+        sc_cands = prove_scratch_caches(
+            policy,
+            state_dir=state_dir,
+            scratch_root=scratch_root,
+            open_paths=set(),
+            now=t_expired,
+        )
+        assert len(sc_cands) == 1 and sc_cands[0].eligible
+
+        # Extend expires_at in scratch.db before apply -> apply must skip!
+        conn = connect_registry(state_dir, create=False)
+        conn.execute(
+            "UPDATE scratch_entries SET expires_at = ? WHERE id = ?",
+            ("2026-12-30T10:00:00.000000Z", eid),
+        )
+        conn.commit()
+        conn.close()
+        sc_res = apply_scratch_cache_delete(
+            sc_cands[0].to_plan_item(),
+            run_id="run-0000000000000013",
+            policy=policy,
+            state_dir=state_dir,
+            open_paths_fn=set,
+            now=t_expired,
+        )
+        assert sc_res.status == "skipped"
+        assert sdir.exists()
+
+        # walk_size_and_max_mtime enforces max_entries and symlink refusal.
+        with pytest.raises(ProofWalkError):
+            walk_size_and_max_mtime(target, max_entries=1)
+        with pytest.raises(ProofWalkError):
+            walk_size_and_max_mtime(link)
+
+    def test_docker_image_apply_rechecks_dangling_and_session_resumed(self, tmp_path: Path) -> None:
+        cfg_dir = tmp_path / "cfg"
+        state_dir = tmp_path / "state"
+        policy = _write_policy(cfg_dir, protected_docker_prefixes=["keep-stack-"])
+
+        conn = connect_registry(state_dir, create=True)
+        upsert_session(conn, "sess-resumed", thread_id="t1")
+        mark_session_ended(conn, "sess-resumed")
+        conn.close()
+
+        old_iso = (datetime.now(UTC) - timedelta(hours=200)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        docker_state = {
+            "containers": [],
+            "images": [
+                {
+                    "Id": "sha256:dangling1",
+                    "RepoTags": ["<none>:<none>"],
+                    "Size": 1000,
+                    "Created": old_iso,
+                    "Config": {"Labels": {}},
+                },
+                {
+                    "Id": "sha256:sessimg1",
+                    "RepoTags": ["<none>:<none>"],
+                    "Size": 2000,
+                    "Created": old_iso,
+                    "Config": {"Labels": {"dev-guard.session": "sess-resumed"}},
+                },
+            ],
+            "volumes": [],
+            "df": [],
+        }
+        state_file = tmp_path / "docker-state.json"
+        log_file = tmp_path / "docker-calls.jsonl"
+        state_file.write_text(json.dumps(docker_state), encoding="utf-8")
+        fake_docker = _make_fake_docker(tmp_path, state_file, log_file)
+
+        cands = {
+            c.target: c
+            for c in prove_docker(policy, state_dir=state_dir, docker_bin=str(fake_docker))
+        }
+        assert cands["image:sha256:dangling1"].eligible
+        assert cands["image:sha256:sessimg1"].eligible
+
+        # TOCTOU 1: dangling1 gets tagged after dry-run -> apply must skip!
+        docker_state["images"][0]["RepoTags"] = ["myapp:latest"]
+        state_file.write_text(json.dumps(docker_state), encoding="utf-8")
+        r1 = apply_docker_delete(
+            cands["image:sha256:dangling1"].to_plan_item(),
+            policy,
+            run_id="run-0000000000000014",
+            state_dir=state_dir,
+            docker_bin=str(fake_docker),
+        )
+        assert r1.status == "skipped"
+        assert "tagged" in (r1.skip_reason or "")
+
+        # TOCTOU 2: sess-resumed is resumed (ended_at cleared to NULL) -> apply must skip!
+        conn = connect_registry(state_dir, create=False)
+        conn.execute("UPDATE sessions SET ended_at = NULL WHERE session_id = 'sess-resumed'")
+        conn.commit()
+        conn.close()
+        r2 = apply_docker_delete(
+            cands["image:sha256:sessimg1"].to_plan_item(),
+            policy,
+            run_id="run-0000000000000015",
+            state_dir=state_dir,
+            docker_bin=str(fake_docker),
+        )
+        assert r2.status == "skipped"
+        assert "no longer ended" in (r2.skip_reason or "")
+
+        # TOCTOU 3: container started after dry-run + volume session resumed -> both skip!
+        docker_state["containers"] = [
+            {
+                "Id": "cid-start",
+                "Name": "/sess-start",
+                "State": {"Running": True},
+                "Config": {
+                    "Image": "alpine",
+                    "Labels": {"dev-guard.session": "sess-resumed"},
+                },
+                "Mounts": [],
+            }
+        ]
+        docker_state["volumes"] = [
+            {
+                "Name": "vol-sess-resumed",
+                "Labels": {"dev-guard.session": "sess-resumed"},
+            }
+        ]
+        state_file.write_text(json.dumps(docker_state), encoding="utf-8")
+        r3 = apply_docker_delete(
+            {
+                "kind": "docker",
+                "target": "container:sess-start",
+                "proof": "stopped",
+                "precondition": {"docker_type": "container", "object_id": "cid-start"},
+            },
+            policy,
+            run_id="run-0000000000000016",
+            state_dir=state_dir,
+            docker_bin=str(fake_docker),
+        )
+        assert r3.status == "skipped"
+        assert "not stopped since dry-run" in (r3.skip_reason or "")
+
+        r4 = apply_docker_delete(
+            {
+                "kind": "docker",
+                "target": "volume:vol-sess-resumed",
+                "proof": "ended",
+                "precondition": {"docker_type": "volume", "object_id": "vol-sess-resumed"},
+            },
+            policy,
+            run_id="run-0000000000000017",
+            state_dir=state_dir,
+            docker_bin=str(fake_docker),
+        )
+        assert r4.status == "skipped"
+        assert "session active" in (r4.skip_reason or "")
+
+    def test_layer2_adversarial_regressions(self, tmp_path: Path) -> None:
+        # 1. Directory-only glob (`target/`) must NOT match an ignored regular file `target`.
+        repo, _ = _init_repo_with_origin(tmp_path)
+        (repo / ".gitignore").write_text("target\n", encoding="utf-8")
+        _git(repo, "add", ".gitignore")
+        _git(repo, "commit", "-m", "ignore target")
+        _git(repo, "push", "origin", "main")
+        wt = tmp_path / "wt-regfile"
+        _git(repo, "worktree", "add", "-b", "feat/regfile", str(wt), "main")
+        _git(wt, "push", "-u", "origin", "feat/regfile")
+        (wt / "target").write_text("SECRET_API_KEY=12345\n", encoding="utf-8")
+        _set_tree_mtime(wt, time.time() - 72 * 3600)
+        policy = _write_policy(tmp_path / "cfg")
+        t3_db = tmp_path / "t3-l2.sqlite"
+        _create_t3_db(t3_db, [])
+        c_file = prove_worktree(wt, policy, open_paths=set(), t3_db_path=t3_db, cwd=tmp_path)
+        assert not c_file.eligible
+        assert "unrecognized ignored file" in (c_file.skip_reason or "")
+
+        # 2. Brand-new 0-commit branch cut before origin/main advanced by 1 commit stays protected.
+        _git(repo, "branch", "feat/cut-before-advance", "origin/main")
+        (repo / "next.txt").write_text("advance\n", encoding="utf-8")
+        _git(repo, "add", "next.txt")
+        _git(repo, "commit", "-m", "advance main")
+        _git(repo, "push", "origin", "main")
+        c_br = prove_branch(repo, "feat/cut-before-advance", policy)
+        assert not c_br.eligible
+        assert "0-commit/empty branch newer" in (c_br.skip_reason or "")
+
+        # 3. Numeric unsettledAt and unknown session.status fail closed in T3 DB.
+        (wt / "target").unlink()
+        _set_tree_mtime(wt, time.time() - 72 * 3600)
+        t3_num = tmp_path / "t3-num.sqlite"
+        _create_t3_db(
+            t3_num,
+            [
+                (
+                    "thread-num-unsettled",
+                    None,
+                    None,
+                    {
+                        "worktreePath": str(wt),
+                        "settledAt": "2026-12-28T00:00:00Z",
+                        "unsettledAt": 1798561343000,
+                    },
+                )
+            ],
+        )
+        assert not prove_worktree(
+            wt, policy, open_paths=set(), t3_db_path=t3_num, cwd=tmp_path
+        ).eligible
+
+        t3_unk = tmp_path / "t3-unk.sqlite"
+        _create_t3_db(
+            t3_unk,
+            [
+                (
+                    "thread-unk-status",
+                    None,
+                    None,
+                    {
+                        "worktreePath": str(wt),
+                        "settledAt": "2026-12-28T00:00:00Z",
+                        "session": {"status": "streaming"},
+                    },
+                )
+            ],
+        )
+        assert not prove_worktree(
+            wt, policy, open_paths=set(), t3_db_path=t3_unk, cwd=tmp_path
+        ).eligible
+
+        # 4. Restarting or malformed-State Docker containers fail closed.
+        state_dir = tmp_path / "state-l2"
+        conn = connect_registry(state_dir, create=True)
+        upsert_session(conn, "sess-l2", thread_id="t-l2")
+        mark_session_ended(conn, "sess-l2")
+        conn.close()
+        docker_state = {
+            "containers": [
+                {
+                    "Id": "cid-restart",
+                    "Name": "/restarting-c",
+                    "State": {"Running": False, "Restarting": True, "Status": "restarting"},
+                    "Config": {"Image": "alpine", "Labels": {"dev-guard.session": "sess-l2"}},
+                    "Mounts": [],
+                },
+                {
+                    "Id": "cid-nostate",
+                    "Name": "/malformed-c",
+                    "Config": {"Image": "alpine", "Labels": {"dev-guard.session": "sess-l2"}},
+                    "Mounts": [],
+                },
+            ],
+            "images": [],
+            "volumes": [],
+            "df": [],
+        }
+        sf = tmp_path / "docker-l2.json"
+        lf = tmp_path / "docker-l2.jsonl"
+        sf.write_text(json.dumps(docker_state), encoding="utf-8")
+        fake_docker = _make_fake_docker(tmp_path, sf, lf)
+        dc = prove_docker(policy, state_dir=state_dir, docker_bin=str(fake_docker))
+        assert len(dc) == 2
+        assert all(not c.eligible for c in dc)
