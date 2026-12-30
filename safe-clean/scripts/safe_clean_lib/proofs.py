@@ -326,18 +326,9 @@ def walk_size_and_max_mtime(
         os.close(root_fd)
 
 
-def _match_path_segments(
-    parts: Sequence[str], pat_parts: Sequence[str], *, case_insensitive: bool = False
-) -> bool:
+def _match_path_segments(parts: Sequence[str], pat_parts: Sequence[str]) -> bool:
     """Match path segments element-wise so `*` never spans `/` boundaries."""
-    if len(parts) != len(pat_parts):
-        return False
-    if case_insensitive:
-        return all(
-            fnmatch.fnmatchcase(seg.casefold(), pat_seg.casefold())
-            for seg, pat_seg in zip(parts, pat_parts, strict=True)
-        )
-    return all(
+    return len(parts) == len(pat_parts) and all(
         fnmatch.fnmatchcase(seg, pat_seg) for seg, pat_seg in zip(parts, pat_parts, strict=True)
     )
 
@@ -345,6 +336,9 @@ def _match_path_segments(
 def _matches_disposable_glob(
     rel_path: str, globs: Sequence[str], *, case_insensitive: bool = False
 ) -> bool:
+    if case_insensitive:
+        rel_path = rel_path.casefold()
+        globs = [g.casefold() for g in globs]
     is_dir = rel_path.endswith("/")
     rel = rel_path.rstrip("/")
     if not rel:
@@ -358,34 +352,19 @@ def _matches_disposable_glob(
             if "/" in dir_pat:
                 pat_parts = dir_pat.split("/")
                 pat_len = len(pat_parts)
-                if (
-                    is_dir
-                    and _match_path_segments(parts, pat_parts, case_insensitive=case_insensitive)
-                ) or (
-                    len(parts) > pat_len
-                    and _match_path_segments(
-                        parts[:pat_len], pat_parts, case_insensitive=case_insensitive
-                    )
+                if (is_dir and _match_path_segments(parts, pat_parts)) or (
+                    len(parts) > pat_len and _match_path_segments(parts[:pat_len], pat_parts)
                 ):
                     return True
             else:
-                if case_insensitive:
-                    dir_pat_cf = dir_pat.casefold()
-                    if any(fnmatch.fnmatchcase(part.casefold(), dir_pat_cf) for part in dir_parts):
-                        return True
-                elif any(fnmatch.fnmatchcase(part, dir_pat) for part in dir_parts):
+                if any(fnmatch.fnmatchcase(part, dir_pat) for part in dir_parts):
                     return True
         elif not is_dir:
             if "/" in pattern:
-                if _match_path_segments(
-                    parts, pattern.split("/"), case_insensitive=case_insensitive
-                ):
+                if _match_path_segments(parts, pattern.split("/")):
                     return True
             else:
-                if case_insensitive:
-                    if fnmatch.fnmatchcase(leaf.casefold(), pattern.casefold()):
-                        return True
-                elif fnmatch.fnmatchcase(leaf, pattern):
+                if fnmatch.fnmatchcase(leaf, pattern):
                     return True
     return False
 
@@ -2432,18 +2411,6 @@ def apply_scratch_cache_delete(
                 )
                 return ApplyResult("cache", target, "removed", proof=proof, bytes_freed=freed)
             reason = str(matched[0].get("reason")) if matched else "orphan vanished"
-            if matched and matched[0]["status"] == "skipped":
-                append_audit_record(
-                    state_dir,
-                    run_id=run_id,
-                    kind="cache",
-                    target=target,
-                    status="failed",
-                    proof=proof,
-                    error=reason,
-                    now=now,
-                )
-                return ApplyResult("cache", target, "skipped", proof=proof, skip_reason=reason)
             append_audit_record(
                 state_dir,
                 run_id=run_id,
@@ -2454,6 +2421,8 @@ def apply_scratch_cache_delete(
                 error=reason,
                 now=now,
             )
+            if matched and matched[0]["status"] == "skipped":
+                return ApplyResult("cache", target, "skipped", proof=proof, skip_reason=reason)
             return ApplyResult("cache", target, "failed", proof=proof, error=reason)
         except (SafetyError, RegistryError, OSError) as exc:
             append_audit_record(
