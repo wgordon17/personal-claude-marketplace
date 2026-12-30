@@ -417,7 +417,6 @@ def _cmd_run(
                         cwd=cwd,
                         now=now,
                         now_epoch=now_epoch,
-                        prune=False,
                     )
                     results.append(wt_res)
                 elif ikind == "branch":

@@ -1163,11 +1163,6 @@ def discover_worktrees(
     return results
 
 
-def prune_worktrees(main_repo: Path | str) -> None:
-    """Run `git worktree prune` once per affected main repository."""
-    _run_cmd(["git", "-C", str(main_repo), "worktree", "prune"])
-
-
 def apply_worktree_delete(
     plan_item: dict[str, Any],
     policy: Policy,
@@ -1181,7 +1176,6 @@ def apply_worktree_delete(
     cwd: Path | None = None,
     now: datetime | None = None,
     now_epoch: float | None = None,
-    prune: bool = True,
 ) -> ApplyResult:
     """Re-verify worktree proof right before `git worktree remove` (never `--force`)."""
     pre = plan_item.get("precondition", {})
@@ -2469,17 +2463,7 @@ def prove_scratch_caches(
             for item in orphan_rows:
                 name = str(item["name"])
                 orphan_target = str(resolved_root / DELETING_DIR_NAME / name)
-                orphan_entry_id = name.rsplit("-", 1)[0] if STAGED_NAME_RE.fullmatch(name) else ""
-                orphan_session_id: str | None = None
-                if orphan_conn is not None and orphan_entry_id:
-                    orphan_row = get_entry(orphan_conn, orphan_entry_id)
-                    if orphan_row is not None:
-                        orphan_session_id = orphan_row.session_id
-                if (
-                    name in protected
-                    or (orphan_entry_id and orphan_entry_id in protected)
-                    or (orphan_session_id is not None and orphan_session_id in protected)
-                ):
+                if _is_orphan_protected(name, protected, orphan_conn):
                     results.append(
                         ProofCandidate(
                             "cache",
@@ -2527,6 +2511,28 @@ def prove_scratch_caches(
     return results
 
 
+def _is_orphan_protected(
+    name: str,
+    protected: set[str],
+    conn: sqlite3.Connection | None,
+) -> bool:
+    """Return True if an orphan `.deleting/` name, entry ID, or session ID is protected."""
+    if not protected:
+        return False
+    if name in protected:
+        return True
+    if not STAGED_NAME_RE.fullmatch(name):
+        return False
+    entry_id = name.rsplit("-", 1)[0]
+    if entry_id in protected:
+        return True
+    if conn is not None:
+        row = get_entry(conn, entry_id)
+        if row is not None and row.session_id in protected:
+            return True
+    return False
+
+
 def apply_scratch_cache_delete(
     plan_item: dict[str, Any],
     *,
@@ -2546,38 +2552,28 @@ def apply_scratch_cache_delete(
         orphan_name = str(pre["orphan_name"])
         resolved_state = default_state_dir() if state_dir is None else Path(state_dir)
         active_entry_ids: set[str] = set()
+        protected = set(policy.protected_cache_names) if policy is not None else set()
+        is_protected = _is_orphan_protected(orphan_name, protected, None)
         db_path = resolved_state / DB_FILENAME
-        orphan_entry_id = (
-            orphan_name.rsplit("-", 1)[0] if STAGED_NAME_RE.fullmatch(orphan_name) else ""
-        )
-        orphan_session_id: str | None = None
         if db_path.exists() or db_path.is_symlink():
             try:
                 conn = connect_registry(resolved_state, create=False)
                 try:
                     active_entry_ids = list_active_entry_ids(conn)
-                    if orphan_entry_id:
-                        orphan_row = get_entry(conn, orphan_entry_id)
-                        if orphan_row is not None:
-                            orphan_session_id = orphan_row.session_id
+                    if not is_protected and protected:
+                        is_protected = _is_orphan_protected(orphan_name, protected, conn)
                 finally:
                     conn.close()
             except (RegistryError, sqlite3.Error, OSError) as exc:
                 return ApplyResult("cache", target, "skipped", proof=proof, skip_reason=str(exc))
-        if policy is not None:
-            protected = set(policy.protected_cache_names)
-            if (
-                orphan_name in protected
-                or (orphan_entry_id and orphan_entry_id in protected)
-                or (orphan_session_id is not None and orphan_session_id in protected)
-            ):
-                return ApplyResult(
-                    "cache",
-                    target,
-                    "skipped",
-                    proof=proof,
-                    skip_reason="matches protected_cache_names",
-                )
+        if is_protected:
+            return ApplyResult(
+                "cache",
+                target,
+                "skipped",
+                proof=proof,
+                skip_reason="matches protected_cache_names",
+            )
         try:
             preview = sweep_orphaned_deleting(
                 scratch_root,
