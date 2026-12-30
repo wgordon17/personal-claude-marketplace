@@ -11,8 +11,9 @@ import secrets
 import sqlite3
 import stat
 import subprocess
+import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path, PurePosixPath
@@ -1570,14 +1571,17 @@ def _delete_git_ref_with_backup(
     backup_name: str,
     expected_oid: str,
     proof: str,
-    delete_argv: Sequence[str],
+    delete_cmd: Sequence[str] | Callable[[], str | None],
     delete_err_default: str,
     policy: Policy,
     run_id: str,
     state_dir: Path | None,
     now: datetime | None,
 ) -> ApplyResult:
-    """Shared two-phase audited backup-ref creation + verification + deletion."""
+    """Shared two-phase audited backup-ref creation + verification + deletion.
+
+    `delete_cmd` is an argv, or a callable returning an error message (None on success).
+    """
     now_dt = utc_now(now)
     expires_dt = now_dt + timedelta(days=policy.backup_ref_ttl_days)
     expires_iso = format_iso(expires_dt)
@@ -1620,9 +1624,12 @@ def _delete_git_ref_with_backup(
         )
         return ApplyResult(kind, target, "failed", proof=proof, error=err)
 
-    del_proc = _run_cmd(delete_argv)
-    if del_proc.returncode != 0:
-        err = del_proc.stderr.strip() or delete_err_default
+    if callable(delete_cmd):
+        err = delete_cmd()
+    else:
+        del_proc = _run_cmd(delete_cmd)
+        err = (del_proc.stderr.strip() or delete_err_default) if del_proc.returncode != 0 else None
+    if err is not None:
         append_audit_record(
             state_dir,
             run_id=run_id,
@@ -1696,7 +1703,7 @@ def apply_branch_delete(
         backup_name=branch_name,
         expected_oid=expected_oid,
         proof=recheck.proof,
-        delete_argv=[
+        delete_cmd=[
             "git",
             "-C",
             str(repo_real),
@@ -1957,6 +1964,124 @@ def discover_stashes(repo_path: Path) -> list[ProofCandidate]:
     return results
 
 
+def _delete_sole_stash(
+    repo_real: Path, log_path: Path, expected_oid: str, expected_log: bytes
+) -> str | None:
+    """Delete refs/stash and its reflog only if both are unchanged; return an error or None.
+
+    A prepared ref transaction holds git's own `refs/stash.lock` while the reflog is compared, since
+    a matching tip alone does not prove that no other stash was pushed beneath it.
+    """
+    argv = ["git", "-C", str(repo_real), "update-ref", "--no-deref", "--stdin"]
+    try:
+        with subprocess.Popen(
+            argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+        ) as proc:
+            assert proc.stdin is not None and proc.stdout is not None
+            timer = threading.Timer(15.0, proc.terminate)  # SIGTERM lets git remove its locks.
+            timer.start()
+            try:
+                proc.stdin.write(f"start\ndelete refs/stash {expected_oid}\nprepare\n")
+                proc.stdin.flush()
+                prepared = any(line == "prepare: ok\n" for line in proc.stdout)
+                unchanged = prepared and log_path.read_bytes() == expected_log
+                _, stderr = proc.communicate("commit\n" if unchanged else "abort\n")
+            finally:
+                timer.cancel()
+    except OSError as exc:
+        return f"cannot safely drop stash: {exc}"
+    if not unchanged or proc.returncode != 0:
+        return stderr.strip() or "stash moved concurrently"
+    return None
+
+
+def _drop_stash_by_oid(repo_real: Path, expected_oid: str) -> str | None:
+    """Drop the stash entry whose OID is `expected_oid`; return an error message or None.
+
+    `git stash drop` only accepts a mutable index, which it resolves before locking. Instead, hold
+    git's own `refs/stash.lock` (which every stash writer must take) while matching by OID and
+    rewriting the reflog. Fails closed when there is no files-backend reflog (e.g. reftable) or
+    when the same commit OID appears more than once in the stash reflog.
+    """
+    git = ["git", "-C", str(repo_real)]
+    paths_proc = _run_cmd(
+        [*git, "rev-parse", "--path-format=absolute"]
+        + ["--git-path", "refs/stash", "--git-path", "logs/refs/stash"]
+    )
+    paths = paths_proc.stdout.splitlines()
+    if paths_proc.returncode != 0 or len(paths) != 2:
+        return paths_proc.stderr.strip() or "cannot locate stash reflog"
+    ref_path, log_path = Path(paths[0]), Path(paths[1])
+    held: list[Path] = []
+
+    def _lock(path: Path, mode: int) -> int:
+        lock_path = path.with_name(f"{path.name}.lock")
+        fd = os.open(lock_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
+        held.append(lock_path)
+        os.fchmod(fd, mode)
+        return fd
+
+    def _write(fd: int, data: bytes) -> None:
+        with os.fdopen(fd, "wb", closefd=False) as fh:
+            fh.write(data)
+        os.fsync(fd)
+
+    fds: list[int] = []
+    try:
+        mode = stat.S_IMODE(log_path.stat().st_mode)
+        fds.append(_lock(ref_path, mode))
+        fds.append(_lock(log_path, mode))
+
+        # Exit 1 means a regular ref; dropping through a symbolic one could hit another branch.
+        if _run_cmd([*git, "symbolic-ref", "-q", "refs/stash"]).returncode != 1:
+            return "refs/stash is a symbolic ref or unreadable"
+
+        # Reflog lines are "<old-oid> <new-oid> <ident/message>", oldest first.
+        log = log_path.read_bytes()
+        entries = [ln.split(b" ", 2) for ln in log.splitlines(keepends=True)]
+        top_proc = _run_cmd([*git, "rev-parse", "--verify", "refs/stash"])
+        top = top_proc.stdout.strip().encode()
+        if (
+            top_proc.returncode != 0
+            or any(len(entry) != 3 for entry in entries)
+            or not entries
+            or entries[-1][1] != top
+        ):
+            return "stash reflog is inconsistent with refs/stash"
+        want = expected_oid.encode()
+        matches = [i for i in range(len(entries)) if entries[i][1] == want]
+        if not matches:
+            return "verified stash vanished before drop"
+        if len(matches) > 1:
+            return "ambiguous stash OID appears multiple times in reflog"
+        pos = matches[0]
+
+        removed = entries.pop(pos)
+        if entries:
+            if pos < len(entries):
+                entries[pos][0] = removed[0]  # Keep the old-OID chain contiguous.
+            _write(fds[1], b"".join(b" ".join(entry) for entry in entries))
+            new_top = entries[-1][1]
+            if new_top != top:
+                _write(fds[0], new_top + b"\n")
+            os.replace(held[1], log_path)
+            held.pop()
+            if new_top != top:
+                os.replace(held[0], ref_path)
+                held.pop()
+            return None
+    except OSError as exc:
+        return f"cannot safely drop stash: {exc}"
+    finally:
+        for fd in fds:
+            os.close(fd)
+        for lock_path in reversed(held):
+            lock_path.unlink(missing_ok=True)
+
+    # Sole entry: git must delete the ref itself (it may be packed), so release our locks first.
+    return _delete_sole_stash(repo_real, log_path, expected_oid, log)
+
+
 def apply_stash_delete(
     plan_item: dict[str, Any],
     policy: Policy,
@@ -2004,7 +2129,7 @@ def apply_stash_delete(
         backup_name=f"{idx_num}-{expected_oid[:8]}",
         expected_oid=expected_oid,
         proof=recheck.proof,
-        delete_argv=["git", "-C", str(repo_real), "stash", "drop", stash_ref],
+        delete_cmd=lambda: _drop_stash_by_oid(repo_real, expected_oid),
         delete_err_default="git stash drop failed",
         policy=policy,
         run_id=run_id,

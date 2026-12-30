@@ -1512,6 +1512,164 @@ class TestAdversarialProtectionRegressions:
         ordered = sorted(items, key=safe_clean._apply_sort_key)
         assert [i["precondition"]["stash_index"] for i in ordered] == [2, 1, 0]
 
+    @staticmethod
+    def _store_empty_stash(repo: Path, message: str) -> str:
+        """Store an eligible stash (tree identical to HEAD) and return its OID."""
+        tree = _git(repo, "rev-parse", "HEAD^{tree}")
+        idx_commit = _git(repo, "commit-tree", tree, "-p", "HEAD", "-m", "index")
+        oid = _git(repo, "commit-tree", tree, "-p", "HEAD", "-p", idx_commit, "-m", message)
+        _git(repo, "stash", "store", "-m", message, oid)
+        return oid
+
+    @pytest.mark.parametrize("with_older_stash", [False, True])
+    def test_stash_created_between_backup_and_drop_is_never_dropped(
+        self, tmp_path: Path, with_older_stash: bool
+    ) -> None:
+        repo, _ = _init_repo_with_origin(tmp_path)
+        policy = _write_policy(tmp_path / "cfg")
+        survivors: list[str] = []
+        if with_older_stash:
+            (repo / "README.md").write_text("older work\n", encoding="utf-8")
+            _git(repo, "stash", "push", "-m", "older")
+            survivors.append(_git(repo, "rev-parse", "stash@{0}"))
+        eligible_oid = self._store_empty_stash(repo, "eligible")
+        candidate = discover_stashes(repo)[0]
+        assert candidate.eligible
+
+        # A real concurrent `git stash store`, fired the moment the backup ref is committed.
+        (repo / "README.md").write_text("concurrent work\n", encoding="utf-8")
+        new_oid = _git(repo, "stash", "create", "concurrent")
+        _git(repo, "checkout", "--", "README.md")
+        hook = repo / ".git" / "hooks" / "reference-transaction"
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text(
+            "#!/bin/sh\n"
+            '[ "$1" = committed ] || exit 0\n'
+            "grep -q ' refs/safe-clean/.*/stash/' || exit 0\n"
+            f"git stash store -m concurrent {new_oid}\n",
+            encoding="utf-8",
+        )
+        hook.chmod(0o755)
+        _git(repo, "config", "core.hooksPath", str(hook.parent))
+
+        res = apply_stash_delete(
+            candidate.to_plan_item(),
+            policy,
+            run_id="run-0000000000000040",
+            state_dir=tmp_path / "state",
+        )
+
+        remaining = _git(repo, "stash", "list", "--format=%H").splitlines()
+        assert remaining == [new_oid, *survivors]
+        assert _git(repo, "rev-parse", "refs/stash") == new_oid
+        assert res.status == "removed"
+        assert res.backup_ref is not None
+        assert _git(repo, "rev-parse", res.backup_ref) == eligible_oid
+        # The rewritten reflog must stay usable by git itself.
+        _git(repo, "stash", "drop", "stash@{0}")
+        assert _git(repo, "stash", "list", "--format=%H").splitlines() == survivors
+
+    def test_stash_drop_sole_entry_and_locked_ref(self, tmp_path: Path) -> None:
+        repo, _ = _init_repo_with_origin(tmp_path)
+        policy = _write_policy(tmp_path / "cfg")
+        oid = self._store_empty_stash(repo, "only")
+        _git(repo, "pack-refs", "--all")
+        item = discover_stashes(repo)[0].to_plan_item()
+
+        # Another git process holds the stash ref lock: nothing is dropped, lock is left alone.
+        lock = repo / ".git" / "refs" / "stash.lock"
+        lock.touch()
+        blocked = apply_stash_delete(
+            item, policy, run_id="run-0000000000000041", state_dir=tmp_path / "state"
+        )
+        assert blocked.status == "failed"
+        assert lock.exists()
+        assert _git(repo, "stash", "list", "--format=%H") == oid
+
+        lock.unlink()
+        res = apply_stash_delete(
+            item, policy, run_id="run-0000000000000042", state_dir=tmp_path / "state"
+        )
+        assert res.status == "removed"
+        assert _git(repo, "stash", "list") == ""
+        assert _git(repo, "for-each-ref", "refs/stash") == ""
+
+    def test_sole_stash_drop_keeps_stash_pushed_after_lock_release(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        repo, _ = _init_repo_with_origin(tmp_path)
+        policy = _write_policy(tmp_path / "cfg")
+        eligible_oid = self._store_empty_stash(repo, "eligible")
+        item = discover_stashes(repo)[0].to_plan_item()
+        lock = repo / ".git" / "refs" / "stash.lock"
+        real_unlink = Path.unlink
+        new_oids: list[str] = []
+
+        # As soon as the cleaner releases the stash lock, push new work and restore the old tip.
+        def _racing_unlink(path: Path, missing_ok: bool = False) -> None:
+            real_unlink(path, missing_ok=missing_ok)
+            if path == lock and not new_oids:
+                (repo / "README.md").write_text("concurrent work\n", encoding="utf-8")
+                _git(repo, "stash", "push", "-m", "concurrent")
+                new_oids.append(_git(repo, "rev-parse", "refs/stash"))
+                _git(repo, "stash", "store", "-m", "eligible again", eligible_oid)
+
+        monkeypatch.setattr(Path, "unlink", _racing_unlink)
+        res = apply_stash_delete(
+            item, policy, run_id="run-0000000000000043", state_dir=tmp_path / "state"
+        )
+
+        assert new_oids
+        assert new_oids[0] in _git(repo, "stash", "list", "--format=%H").splitlines()
+        assert res.status == "failed"
+        assert not lock.exists()
+
+    @pytest.mark.parametrize("with_older_stash", [False, True])
+    def test_stash_drop_refuses_symbolic_stash_ref(
+        self, tmp_path: Path, with_older_stash: bool
+    ) -> None:
+        repo, _ = _init_repo_with_origin(tmp_path)
+        policy = _write_policy(tmp_path / "cfg")
+        if with_older_stash:
+            self._store_empty_stash(repo, "older")
+        oid = self._store_empty_stash(repo, "eligible")
+        item = discover_stashes(repo)[0].to_plan_item()
+        _git(repo, "update-ref", "refs/heads/keep", oid)
+        ref_path = repo / ".git" / "refs" / "stash"
+        ref_path.write_text("ref: refs/heads/keep\n", encoding="utf-8")
+        before = _git(repo, "stash", "list", "--format=%H")
+
+        res = apply_stash_delete(
+            item, policy, run_id="run-0000000000000044", state_dir=tmp_path / "state"
+        )
+
+        assert _git(repo, "for-each-ref", "--format=%(objectname)", "refs/heads/keep") == oid
+        assert res.status == "failed"
+        assert "symbolic" in (res.error or "")
+        assert ref_path.read_text(encoding="utf-8") == "ref: refs/heads/keep\n"
+        assert _git(repo, "stash", "list", "--format=%H") == before
+
+    def test_stash_drop_refuses_duplicate_oid_in_reflog(self, tmp_path: Path) -> None:
+        repo, _ = _init_repo_with_origin(tmp_path)
+        policy = _write_policy(tmp_path / "cfg")
+        dup_oid = self._store_empty_stash(repo, "first copy")
+        (repo / "README.md").write_text("middle work\n", encoding="utf-8")
+        _git(repo, "stash", "push", "-m", "middle")
+        middle_oid = _git(repo, "rev-parse", "stash@{0}")
+        _git(repo, "stash", "store", "-m", "second copy", dup_oid)
+        item = discover_stashes(repo)[0].to_plan_item()
+        before = _git(repo, "stash", "list", "--format=%H").splitlines()
+        assert before == [dup_oid, middle_oid, dup_oid]
+
+        res = apply_stash_delete(
+            item, policy, run_id="run-0000000000000045", state_dir=tmp_path / "state"
+        )
+
+        assert res.status == "failed"
+        assert "ambiguous" in (res.error or "")
+        assert _git(repo, "stash", "list", "--format=%H").splitlines() == before
+        assert not (repo / ".git" / "refs" / "stash.lock").exists()
+
     def test_plan_single_use_scope_binding_and_cleaner_lock(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
