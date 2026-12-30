@@ -52,6 +52,7 @@ DEFAULT_PROTECTED_CACHE_NAMES: tuple[str, ...] = (
 )
 
 DEFAULT_DISPOSABLE_IGNORED_GLOBS: tuple[str, ...] = (
+    ".cache/",
     ".pytest_cache/",
     "__pycache__/",
     ".ruff_cache/",

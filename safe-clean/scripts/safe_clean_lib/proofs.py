@@ -7,6 +7,7 @@ import fnmatch
 import json
 import os
 import re
+import secrets
 import sqlite3
 import stat
 import subprocess
@@ -57,6 +58,14 @@ _ZERO_OID = "0" * 40
 _MAX_WALK_OPEN_FDS = 32
 _DOCKER_SESSION_LABEL = "dev-guard.session"
 _DOCKER_ANON_VOL_LABEL = "com.docker.volume.anonymous"
+_DOCKER_HELPER_LABEL_KEY = "safe-clean.helper"
+_DOCKER_HELPER_LABEL_VAL = "volume-empty-check"
+_DOCKER_HELPER_IMAGE_REPOS: tuple[str, ...] = ("busybox", "alpine")
+_DOCKER_VOLUME_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+_DOCKER_NO_SUCH_CONTAINER_RE = re.compile(
+    r"^(?:Error(?:\s+response\s+from\s+daemon)?:\s*)?No such (?:container|object):\s*(\S+)\s*$",
+    re.IGNORECASE,
+)
 _INACTIVE_T3_SESSION_STATUSES = frozenset(
     {
         "",
@@ -309,6 +318,129 @@ def _matches_disposable_glob(rel_path: str, globs: Sequence[str]) -> bool:
     return False
 
 
+def _has_nested_disposable_glob(dir_rel: str, globs: Sequence[str]) -> bool:
+    """Return True if any multi-segment glob targets entries inside `dir_rel`."""
+    rel = dir_rel.rstrip("/")
+    if not rel:
+        return False
+    rel_parts = rel.split("/")
+    depth = len(rel_parts)
+    for pattern in globs:
+        pat_body = pattern.rstrip("/")
+        if "/" not in pat_body:
+            continue
+        pat_parts = pat_body.split("/")
+        if len(pat_parts) <= depth:
+            continue
+        if all(
+            fnmatch.fnmatchcase(seg, pat_seg)
+            for seg, pat_seg in zip(rel_parts, pat_parts[:depth], strict=True)
+        ):
+            return True
+    return False
+
+
+def _verify_ignored_dir_allowlisted(
+    root_real: Path,
+    dir_rel: str,
+    globs: Sequence[str],
+    *,
+    max_entries: int = 100_000,
+    timeout_seconds: float = 5.0,
+) -> tuple[bool, str | None]:
+    """Safely inspect a collapsed ignored directory when globs target sub-paths inside it."""
+    rel = dir_rel.rstrip("/")
+    if not rel:
+        return False, f"unrecognized ignored file: {dir_rel}"
+    parts = rel.split("/")
+    if any(not p or p in (".", "..") for p in parts):
+        return False, f"unrecognized ignored file: {dir_rel}"
+
+    deadline = time.monotonic() + timeout_seconds
+    try:
+        root_fd = _open_walk_dir_nofollow(root_real)
+    except ProofWalkError as exc:
+        return False, f"cannot inspect ignored directory {dir_rel}: {exc}"
+
+    try:
+        root_dev = os.fstat(root_fd).st_dev
+        try:
+            cur_fd = _open_walk_rel_dir_nofollow(root_fd, parts, expected_dev=root_dev)
+        except ProofWalkError as exc:
+            return False, f"cannot inspect ignored directory {dir_rel}: {exc}"
+    finally:
+        os.close(root_fd)
+
+    stack: list[tuple[int, str]] = [(cur_fd, rel)]
+    count = 0
+    try:
+        while stack:
+            if time.monotonic() > deadline:
+                return False, f"ignored directory scan timed out: {dir_rel}"
+            fd, cur_rel = stack.pop()
+            try:
+                names = sorted(os.listdir(fd))
+                for name in names:
+                    count += 1
+                    if count > max_entries:
+                        return False, f"ignored directory exceeds entry limit: {dir_rel}"
+                    if count % 256 == 0 and time.monotonic() > deadline:
+                        return False, f"ignored directory scan timed out: {dir_rel}"
+                    child_rel = f"{cur_rel}/{name}"
+                    try:
+                        st = os.lstat(name, dir_fd=fd)
+                    except OSError as exc:
+                        return False, f"cannot stat ignored entry {child_rel}: {exc}"
+                    if stat.S_ISLNK(st.st_mode):
+                        return False, f"unrecognized ignored symlink: {child_rel}"
+                    if stat.S_ISDIR(st.st_mode):
+                        child_dir_rel = f"{child_rel}/"
+                        if _matches_disposable_glob(child_dir_rel, globs):
+                            continue
+                        if _has_nested_disposable_glob(child_rel, globs):
+                            if len(stack) >= _MAX_WALK_OPEN_FDS:
+                                msg = (
+                                    f"ignored directory nesting exceeds depth limit: "
+                                    f"{child_dir_rel}"
+                                )
+                                return False, msg
+                            try:
+                                child_fd = _open_walk_rel_dir_nofollow(
+                                    fd, (name,), expected_dev=root_dev
+                                )
+                            except ProofWalkError as exc:
+                                return (
+                                    False,
+                                    f"cannot inspect ignored directory {child_dir_rel}: {exc}",
+                                )
+                            stack.append((child_fd, child_rel))
+                            continue
+                        return False, f"unrecognized ignored file: {child_dir_rel}"
+                    if not _matches_disposable_glob(child_rel, globs):
+                        return False, f"unrecognized ignored file: {child_rel}"
+            finally:
+                os.close(fd)
+    finally:
+        for rem_fd, _ in stack:
+            with contextlib.suppress(OSError):
+                os.close(rem_fd)
+
+    return True, None
+
+
+def _is_ignored_path_allowlisted(
+    root_real: Path,
+    ignored_path: str,
+    disposable_globs: Sequence[str],
+) -> tuple[bool, str | None]:
+    """Check whether an ignored path (or every entry in a collapsed dir) is disposable."""
+    if _matches_disposable_glob(ignored_path, disposable_globs):
+        return True, None
+    if ignored_path.endswith("/") and _has_nested_disposable_glob(ignored_path, disposable_globs):
+        return _verify_ignored_dir_allowlisted(root_real, ignored_path, disposable_globs)
+    return False, f"unrecognized ignored file: {ignored_path}"
+
+
 def _parse_worktree_porcelain(stdout: str) -> list[dict[str, Any]]:
     entries: list[dict[str, Any]] = []
     current: dict[str, Any] | None = None
@@ -406,8 +538,9 @@ def _check_submodules_clean_and_pushed(
             if not rec:
                 continue
             if rec.startswith("! "):
-                if not _matches_disposable_glob(rec[2:], disposable_globs):
-                    return False, f"submodule {sub_rel} has unrecognized ignored file: {rec[2:]}"
+                ok, reason = _is_ignored_path_allowlisted(sub_path, rec[2:], disposable_globs)
+                if not ok:
+                    return False, f"submodule {sub_rel} has {reason}"
             else:
                 return False, f"submodule {sub_rel} has uncommitted or untracked changes"
 
@@ -460,8 +593,9 @@ def _check_git_status_clean_and_allowlisted(
             return False, f"untracked file present: {rec[2:]}"
         if rec.startswith("! "):
             ignored_path = rec[2:]
-            if not _matches_disposable_glob(ignored_path, disposable_globs):
-                return False, f"unrecognized ignored file: {ignored_path}"
+            ok, reason = _is_ignored_path_allowlisted(wt_real, ignored_path, disposable_globs)
+            if not ok:
+                return False, reason
         else:
             return False, f"unexpected git status entry: {rec[:40]}"
 
@@ -2444,6 +2578,30 @@ def _docker_json_lines(argv: Sequence[str], *, timeout: float = 15.0) -> list[di
     return rows
 
 
+def _parse_missing_container_errors(stderr: str) -> list[str] | None:
+    """Return missing container IDs ONLY if every non-empty stderr line is 'No such container'."""
+    lines = [line.strip() for line in stderr.splitlines() if line.strip()]
+    if not lines:
+        return None
+    missing: list[str] = []
+    for line in lines:
+        match = _DOCKER_NO_SUCH_CONTAINER_RE.match(line)
+        if not match:
+            return None
+        missing.append(match.group(1))
+    return missing
+
+
+def _parse_docker_inspect_json(stdout: str) -> list[dict[str, Any]]:
+    try:
+        parsed = json.loads(stdout)
+    except json.JSONDecodeError as exc:
+        raise ProofError(f"Malformed JSON from docker inspect: {exc}") from exc
+    if not isinstance(parsed, list):
+        raise ProofError("docker inspect did not return a JSON array")
+    return [x for x in parsed if isinstance(x, dict)]
+
+
 def _docker_inspect(docker_bin: str, obj_type: str, ids: Sequence[str]) -> list[dict[str, Any]]:
     if not ids:
         return []
@@ -2457,22 +2615,63 @@ def _docker_inspect(docker_bin: str, obj_type: str, ids: Sequence[str]) -> list[
         raise ProofError(
             f"docker inspect --type {obj_type} failed: {proc.stderr.strip() or proc.returncode}"
         )
-    try:
-        parsed = json.loads(proc.stdout)
-    except json.JSONDecodeError as exc:
-        raise ProofError(f"Malformed JSON from docker inspect: {exc}") from exc
-    if not isinstance(parsed, list):
-        raise ProofError("docker inspect did not return a JSON array")
-    return [x for x in parsed if isinstance(x, dict)]
+    return _parse_docker_inspect_json(proc.stdout)
+
+
+def _docker_inspect_containers_tolerate_vanished(
+    docker_bin: str,
+    ids: Sequence[str],
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Inspect containers, skipping vanished ones while failing closed on real errors."""
+    if not ids:
+        return [], []
+    for oid in ids:
+        if not oid or oid.startswith("-"):
+            raise ProofError(f"Invalid Docker object ID: {oid!r}")
+
+    proc = _run_cmd([docker_bin, "inspect", "--type", "container", "--", *ids], timeout=15.0)
+    if proc.returncode == 0:
+        return _parse_docker_inspect_json(proc.stdout), []
+
+    missing_from_stderr = _parse_missing_container_errors(proc.stderr)
+    if missing_from_stderr is None:
+        raise ProofError(
+            f"docker inspect --type container failed: {proc.stderr.strip() or proc.returncode}"
+        )
+
+    if proc.stdout.strip():
+        inspected = _parse_docker_inspect_json(proc.stdout)
+        found_ids = {str(obj.get("Id", "")) for obj in inspected}
+        vanished = [cid for cid in ids if cid not in found_ids]
+        if not vanished:
+            vanished = missing_from_stderr
+        return inspected, vanished
+
+    if len(ids) == 1:
+        return [], [ids[0]]
+
+    # Fallback when a Docker CLI omits partial JSON on stdout: inspect surviving IDs individually.
+    inspected_all: list[dict[str, Any]] = []
+    vanished_all: list[str] = []
+    for cid in ids:
+        single = _run_cmd([docker_bin, "inspect", "--type", "container", "--", cid], timeout=15.0)
+        if single.returncode == 0:
+            inspected_all.extend(_parse_docker_inspect_json(single.stdout))
+        elif _parse_missing_container_errors(single.stderr) is not None:
+            vanished_all.append(cid)
+        else:
+            detail = single.stderr.strip() or single.returncode
+            raise ProofError(f"docker inspect --type container failed: {detail}")
+    return inspected_all, vanished_all
 
 
 def _collect_docker_container_refs(
     docker_bin: str,
-) -> tuple[list[dict[str, Any]], set[str], set[str]]:
+) -> tuple[list[dict[str, Any]], set[str], set[str], list[str]]:
     """Inspect ALL containers (running and stopped) to gather referenced images and volumes."""
     ps_rows = _docker_json_lines([docker_bin, "ps", "-a", "--no-trunc", "--format", "{{json .}}"])
     c_ids = [str(r.get("ID", "")).strip() for r in ps_rows if str(r.get("ID", "")).strip()]
-    inspected = _docker_inspect(docker_bin, "container", c_ids)
+    inspected, vanished_ids = _docker_inspect_containers_tolerate_vanished(docker_bin, c_ids)
     ref_images: set[str] = set()
     ref_volumes: set[str] = set()
     for c in inspected:
@@ -2491,7 +2690,7 @@ def _collect_docker_container_refs(
                     vname = m.get("Name")
                     if isinstance(vname, str) and vname:
                         ref_volumes.add(vname)
-    return inspected, ref_images, ref_volumes
+    return inspected, ref_images, ref_volumes, vanished_ids
 
 
 def _docker_labels(obj: dict[str, Any], *, from_config: bool = True) -> dict[str, str]:
@@ -2572,7 +2771,7 @@ def _prove_docker_images(
     state_dir: Path | None,
     now_ts: float,
     target_session_ids: set[str] | None,
-) -> list[ProofCandidate]:
+) -> tuple[list[ProofCandidate], list[dict[str, Any]]]:
     img_rows = _docker_json_lines([docker_bin, "images", "--no-trunc", "--format", "{{json .}}"])
     seen_img_ids: set[str] = set()
     unique_img_ids: list[str] = []
@@ -2582,8 +2781,9 @@ def _prove_docker_images(
             seen_img_ids.add(iid)
             unique_img_ids.append(iid)
 
+    inspected_images = _docker_inspect(docker_bin, "image", unique_img_ids)
     results: list[ProofCandidate] = []
-    for img in _docker_inspect(docker_bin, "image", unique_img_ids):
+    for img in inspected_images:
         iid = str(img.get("Id", ""))
         raw_repo_tags = img.get("RepoTags")
         repo_tags_str = (
@@ -2682,7 +2882,142 @@ def _prove_docker_images(
                 metadata={"docker_type": "image", "object_id": iid},
             )
         )
-    return results
+    return results, inspected_images
+
+
+def _normalize_docker_repo(repo_or_tag: str) -> str:
+    """Normalize a Docker repository/tag string to its bare repository name."""
+    s = repo_or_tag.strip()
+    if "@" in s:
+        s = s.split("@", 1)[0]
+    last_colon = s.rfind(":")
+    last_slash = s.rfind("/")
+    if last_colon > last_slash:
+        s = s[:last_colon]
+    for prefix in ("docker.io/library/", "registry-1.docker.io/library/", "library/"):
+        if s.startswith(prefix):
+            s = s[len(prefix) :]
+            break
+    return s.lower()
+
+
+def _pick_helper_image_from_inspected(images: Sequence[dict[str, Any]]) -> str | None:
+    """Select an already-local busybox/alpine image ID for read-only volume emptiness probes."""
+    by_repo: dict[str, str] = {}
+    for img in images:
+        iid = str(img.get("Id", "")).strip()
+        if not iid or iid.startswith("-"):
+            continue
+        raw_tags = img.get("RepoTags")
+        if not isinstance(raw_tags, list):
+            continue
+        for tag in raw_tags:
+            if not isinstance(tag, str) or not tag or tag == "<none>:<none>":
+                continue
+            repo = _normalize_docker_repo(tag)
+            if repo in _DOCKER_HELPER_IMAGE_REPOS and repo not in by_repo:
+                by_repo[repo] = iid
+    for preferred in _DOCKER_HELPER_IMAGE_REPOS:
+        if preferred in by_repo:
+            return by_repo[preferred]
+    return None
+
+
+def _find_local_helper_image(docker_bin: str) -> str | None:
+    """Find an already-local busybox/alpine image without ever pulling from a registry."""
+    try:
+        img_rows = _docker_json_lines(
+            [docker_bin, "images", "--no-trunc", "--format", "{{json .}}"]
+        )
+    except ProofError:
+        return None
+    by_repo: dict[str, str] = {}
+    missing_repo_ids: list[str] = []
+    seen_ids: set[str] = set()
+    for row in img_rows:
+        iid = str(row.get("ID", "")).strip()
+        if not iid or iid.startswith("-"):
+            continue
+        repo_raw = row.get("Repository")
+        tag_raw = row.get("Tag")
+        if isinstance(repo_raw, str) and repo_raw and repo_raw != "<none>":
+            if tag_raw == "<none>":
+                continue
+            repo = _normalize_docker_repo(repo_raw)
+            if repo in _DOCKER_HELPER_IMAGE_REPOS and repo not in by_repo:
+                by_repo[repo] = iid
+        elif iid not in seen_ids:
+            seen_ids.add(iid)
+            missing_repo_ids.append(iid)
+    for preferred in _DOCKER_HELPER_IMAGE_REPOS:
+        if preferred in by_repo:
+            return by_repo[preferred]
+    if not missing_repo_ids:
+        return None
+    try:
+        inspected = _docker_inspect(docker_bin, "image", missing_repo_ids)
+    except ProofError:
+        return None
+    return _pick_helper_image_from_inspected(inspected)
+
+
+def _is_docker_volume_empty(
+    docker_bin: str,
+    vname: str,
+    helper_image: str | None,
+) -> tuple[bool, str | None]:
+    """Prove a Docker volume is empty via a labelled, read-only, networkless helper container."""
+    if not helper_image:
+        return (
+            False,
+            "cannot verify anonymous volume is empty (no local busybox/alpine helper image)",
+        )
+    if not _DOCKER_VOLUME_NAME_RE.fullmatch(vname):
+        return False, f"cannot safely mount volume {vname!r} for emptiness check"
+
+    helper_name = f"safe-clean-volcheck-{secrets.token_hex(8)}"
+    cmd = [
+        docker_bin,
+        "run",
+        "--rm",
+        "--pull=never",
+        "--name",
+        helper_name,
+        "--network=none",
+        "--read-only",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges",
+        "--label",
+        f"{_DOCKER_HELPER_LABEL_KEY}={_DOCKER_HELPER_LABEL_VAL}",
+        "--mount",
+        f"type=volume,source={vname},target=/mnt/vol,readonly",
+        "--entrypoint",
+        "/bin/sh",
+        helper_image,
+        "-c",
+        "ls -A /mnt/vol",
+    ]
+    needs_cleanup = False
+    try:
+        proc = _run_cmd(cmd, timeout=15.0)
+        if proc.returncode != 0:
+            needs_cleanup = True
+            err = proc.stderr.strip() or f"exit {proc.returncode}"
+            return False, f"cannot verify anonymous volume is empty: {err}"
+    except ProofError as exc:
+        needs_cleanup = True
+        return False, f"cannot verify anonymous volume is empty: {exc}"
+    finally:
+        if needs_cleanup:
+            with contextlib.suppress(ProofError, OSError):
+                _run_cmd([docker_bin, "rm", "-f", "--", helper_name], timeout=10.0)
+
+    if proc.stderr.strip():
+        snippet = proc.stderr.strip()[:120]
+        return False, f"cannot verify anonymous volume is empty: unexpected stderr ({snippet})"
+    if proc.stdout != "":
+        return False, "anonymous volume is not empty"
+    return True, None
 
 
 def _prove_docker_volumes(
@@ -2692,6 +3027,7 @@ def _prove_docker_volumes(
     *,
     state_dir: Path | None,
     target_session_ids: set[str] | None,
+    helper_image: str | None = None,
 ) -> list[ProofCandidate]:
     vol_rows = _docker_json_lines([docker_bin, "volume", "ls", "--format", "{{json .}}"])
     vol_names = [str(r.get("Name", "")).strip() for r in vol_rows if str(r.get("Name", "")).strip()]
@@ -2729,7 +3065,18 @@ def _prove_docker_volumes(
                 continue
             proof_str = f"unattached ended-session volume ({_DOCKER_SESSION_LABEL}={sid})"
         elif is_anon and target_session_ids is None:
-            proof_str = "unattached anonymous volume"
+            is_empty, empty_reason = _is_docker_volume_empty(docker_bin, vname, helper_image)
+            if not is_empty:
+                results.append(
+                    ProofCandidate(
+                        "docker",
+                        target_label,
+                        False,
+                        skip_reason=empty_reason or "anonymous volume is not provably empty",
+                    )
+                )
+                continue
+            proof_str = "unattached anonymous volume verified empty (read-only probe)"
         else:
             results.append(
                 ProofCandidate("docker", target_label, False, skip_reason="named volume retained")
@@ -2787,23 +3134,33 @@ def prove_docker(
         )
 
     now_ts = time.time() if now_epoch is None else now_epoch
-    containers, ref_images, ref_volumes = _collect_docker_container_refs(docker_bin)
+    containers, ref_images, ref_volumes, vanished_cids = _collect_docker_container_refs(docker_bin)
     results: list[ProofCandidate] = []
+    if target_session_ids is None:
+        for vcid in vanished_cids:
+            results.append(
+                ProofCandidate(
+                    "docker",
+                    f"container:{vcid[:12]}",
+                    False,
+                    skip_reason="container vanished during scan",
+                )
+            )
     results.extend(
         _prove_docker_containers(
             containers, policy, state_dir=state_dir, target_session_ids=target_session_ids
         )
     )
-    results.extend(
-        _prove_docker_images(
-            docker_bin,
-            ref_images,
-            policy,
-            state_dir=state_dir,
-            now_ts=now_ts,
-            target_session_ids=target_session_ids,
-        )
+    image_results, inspected_images = _prove_docker_images(
+        docker_bin,
+        ref_images,
+        policy,
+        state_dir=state_dir,
+        now_ts=now_ts,
+        target_session_ids=target_session_ids,
     )
+    results.extend(image_results)
+    helper_image = _pick_helper_image_from_inspected(inspected_images)
     results.extend(
         _prove_docker_volumes(
             docker_bin,
@@ -2811,6 +3168,7 @@ def prove_docker(
             policy,
             state_dir=state_dir,
             target_session_ids=target_session_ids,
+            helper_image=helper_image,
         )
     )
     if target_session_ids is None:
@@ -2901,7 +3259,7 @@ def apply_docker_delete(
     # Re-verify container references (for images/volumes) and object state right before deleting.
     try:
         if docker_type in ("image", "volume"):
-            _, ref_images, ref_volumes = _collect_docker_container_refs(docker_bin)
+            _, ref_images, ref_volumes, _ = _collect_docker_container_refs(docker_bin)
         else:
             ref_images, ref_volumes = set(), set()
         inspected = _docker_inspect(docker_bin, docker_type, [object_id])
@@ -3006,7 +3364,17 @@ def apply_docker_delete(
         elif sid:
             if not _session_is_ended(sid, state_dir):
                 return ApplyResult("docker", target, "skipped", skip_reason="session active")
-        elif not is_anon:
+        elif is_anon:
+            helper_image = _find_local_helper_image(docker_bin)
+            is_empty, empty_reason = _is_docker_volume_empty(docker_bin, object_id, helper_image)
+            if not is_empty:
+                return ApplyResult(
+                    "docker",
+                    target,
+                    "skipped",
+                    skip_reason=f"pre-apply volume emptiness check failed: {empty_reason}",
+                )
+        else:
             return ApplyResult("docker", target, "skipped", skip_reason="named volume retained")
         del_cmd = [docker_bin, "volume", "rm", "--", object_id]
 
