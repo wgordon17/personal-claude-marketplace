@@ -46,22 +46,36 @@ BLOCK_RULE = "kill-target-unclear"
 SESSION_MARKER = b"CLAUDE_CODE_SESSION_ID="
 # The second lookbehind is for a written-out newline, as in printf 'x\nkill 5'.
 KILL_WORD_RE = re.compile(r"(?:(?<!\w)|(?<=\\n))(?:g?p|g)?kill(?:all)?(?!\w)")
+_STRIP_QUOTES = str.maketrans("", "", "\"'\\")
+_ESCAPED_WS = {"n": "\n", "r": "\r", "t": "\t"}
+
+
+def _kill_probe(text: str) -> str:
+    return (
+        text.replace("\\\n", "")
+        .replace("\\n", "\n")
+        .replace("\\r", "\r")
+        .replace("\\t", "\t")
+        .translate(_STRIP_QUOTES)
+    )
 
 
 def has_kill_word(text: str) -> bool:
     """True if `text` contains a kill word, including quoted or backslash-escaped forms."""
-    if KILL_WORD_RE.search(text):
+    if "kill" in text and KILL_WORD_RE.search(text):
         return True
     if '"' not in text and "'" not in text and "\\" not in text:
         return False
-    probe = text.replace("\\n", "\n").replace('"', "").replace("'", "").replace("\\", "")
-    return KILL_WORD_RE.search(probe) is not None
+    probe = _kill_probe(text)
+    return "kill" in probe and KILL_WORD_RE.search(probe) is not None
 
 
 def _kill_word_positions(text: str) -> list[int]:
     """Start offsets of kill words in `text`, including quoted or backslash-escaped forms."""
-    positions = [m.start() for m in KILL_WORD_RE.finditer(text)]
+    positions = [m.start() for m in KILL_WORD_RE.finditer(text)] if "kill" in text else []
     if '"' not in text and "'" not in text and "\\" not in text:
+        return positions
+    if "kill" not in _kill_probe(text):
         return positions
     chars: list[str] = []
     offsets: list[int] = []
@@ -69,11 +83,16 @@ def _kill_word_positions(text: str) -> list[int]:
     n = len(text)
     while i < n:
         c = text[i]
-        if c == "\\" and i + 1 < n and text[i + 1] == "n":
-            chars.append("\n")
-            offsets.append(i)
-            i += 2
-            continue
+        if c == "\\" and i + 1 < n:
+            nxt = text[i + 1]
+            if nxt == "\n":
+                i += 2
+                continue
+            if nxt in _ESCAPED_WS:
+                chars.append(_ESCAPED_WS[nxt])
+                offsets.append(i)
+                i += 2
+                continue
         if c not in ("'", '"', "\\"):
             chars.append(c)
             offsets.append(i)
@@ -1403,41 +1422,55 @@ def _drop_options(args: list[str], value_options: frozenset[str]) -> list[str]:
     return args[i:]
 
 
+_ENV_SPLIT_OPTIONS = _WRAPPERS["env"] | {"-S"}
+_SU_VALUE_OPTIONS = frozenset({"-s", "-g", "-G", "--shell", "--group", "--supp-group"})
+_SU_COMMAND_LONG = ("--command", "--session-command")
+_FLOCK_COMMAND_LONG = ("--command",)
+_SHORT_COMMAND_RE = re.compile(r"-[a-zA-Z]*c(.*)$", re.DOTALL)
+
+
 def _env_split_string(args: list[str]) -> str | None:
     """If `env` uses `-S` / `--split-string` after any leading env flags, return its text."""
     i = 0
     while i < len(args):
         arg = args[i]
-        if arg == "--":
+        if arg == "--" or not arg.startswith("-"):
             return None
         if arg == "-":
             i += 1
             continue
-        if not arg.startswith("-"):
-            return None
         if arg == "--split-string":
             return " ".join(args[i + 1 :]).strip()
         if arg.startswith("--split-string="):
             return " ".join([arg.split("=", 1)[1], *args[i + 1 :]]).strip()
-        if not arg.startswith("--"):
-            for k, ch in enumerate(arg[1:], start=2):
-                if ch == "S":
-                    return " ".join([arg[k:], *args[i + 1 :]]).strip()
-                if f"-{ch}" in _WRAPPERS["env"]:
-                    if not arg[k:]:
-                        i += 1
-                    break
-            i += 1
-            continue
-        found = _value_option(arg, _WRAPPERS["env"])
-        if found is not None and found[1] is None:
-            i += 1
+        found = _value_option(arg, _ENV_SPLIT_OPTIONS)
+        if found is not None:
+            if found[0] == "-S":
+                return " ".join([found[1] or "", *args[i + 1 :]]).strip()
+            if found[1] is None:
+                i += 1
         i += 1
     return None
 
 
+def _parse_command_flag(
+    arg: str, rest: list[str], long_flags: tuple[str, ...]
+) -> tuple[str | None, int] | None:
+    """Parse `-c`/`-<flags>c...` or a `long_flags` option into `(text, extra_consumed)`."""
+    for flag in long_flags:
+        if arg == flag:
+            return (rest[0], 1) if rest else (None, 0)
+        if arg.startswith(flag + "="):
+            return arg.split("=", 1)[1], 0
+    if not arg.startswith("--") and (m := _SHORT_COMMAND_RE.match(arg)):
+        if m[1]:
+            return m[1], 0
+        return (rest[0], 1) if rest else (None, 0)
+    return None
+
+
 def _su_commands(args: list[str]) -> list[str]:
-    """Return all `-c` / `--command` script texts passed to `su`."""
+    """Return all `-c` / `--command` / `--session-command` script texts passed to `su`."""
     texts: list[str] = []
     i = 0
     while i < len(args):
@@ -1445,54 +1478,47 @@ def _su_commands(args: list[str]) -> list[str]:
         i += 1
         if arg == "--":
             break
-        if arg == "--command":
-            if i < len(args):
-                texts.append(args[i])
+        found = _value_option(arg, _SU_VALUE_OPTIONS)
+        if found is not None:
+            if found[1] is None:
                 i += 1
-        elif arg.startswith("--command="):
-            texts.append(arg.split("=", 1)[1])
-        elif m := re.match(r"-[a-z]*c(.*)$", arg):
-            if m[1]:
-                texts.append(m[1])
-            elif i < len(args):
-                texts.append(args[i])
-                i += 1
+            continue
+        parsed = _parse_command_flag(arg, args[i:], _SU_COMMAND_LONG)
+        if parsed is not None:
+            text, consumed = parsed
+            if text is not None:
+                texts.append(text)
+            i += consumed
     return texts
-
-
-def _extract_command_flag(arg: str, rest: list[str]) -> list[str] | None:
-    """If `arg` is `-c`, `-<flags>c...`, `--command`, or `--command=...`, return `sh -c <text>`."""
-    if arg == "--command":
-        return ["sh", "-c", *rest[:1]] if rest else []
-    if arg.startswith("--command="):
-        return ["sh", "-c", arg.split("=", 1)[1]]
-    if not arg.startswith("--") and (m := re.match(r"-[a-zA-Z]*c(.*)$", arg)):
-        if m[1]:
-            return ["sh", "-c", m[1]]
-        return ["sh", "-c", *rest[:1]] if rest else []
-    return None
 
 
 def _unwrap_flock(args: list[str]) -> list[str]:
     """Unwrap `flock` options and lockfile, handling `-c`/`--command` before or after lockfile."""
     i = 0
-    while i < len(args) and args[i].startswith("-") and len(args[i]) > 1:
+    dropped_lockfile = False
+    while i < len(args):
         arg = args[i]
+        if not arg.startswith("-") or len(arg) == 1:
+            if not dropped_lockfile:
+                dropped_lockfile = True
+                i += 1
+                continue
+            break
         i += 1
         if arg == "--":
+            if not dropped_lockfile:
+                i += 1  # drop lockfile after `--`
             break
         found = _value_option(arg, _WRAPPERS["flock"])
         if found is not None:
             if found[1] is None:
                 i += 1
             continue
-        if (shell_cmd := _extract_command_flag(arg, args[i:])) is not None:
-            return shell_cmd
-    # Drop the lockfile / directory positional argument.
-    rest = args[i + 1 :]
-    if rest and (shell_cmd := _extract_command_flag(rest[0], rest[1:])) is not None:
-        return shell_cmd
-    return rest
+        parsed = _parse_command_flag(arg, args[i:], _FLOCK_COMMAND_LONG)
+        if parsed is not None:
+            text, _ = parsed
+            return ["sh", "-c", text] if text is not None else []
+    return args[i:]
 
 
 def _unwrap(name: str, args: list[str]) -> list[str]:
@@ -1938,9 +1964,44 @@ _SHARED_JVM_RE = re.compile(r"GradleDaemon|KotlinCompileDaemon|org\.mvndaemon")
 
 
 _CLAUDE_SCRIPT_RE = re.compile(
-    r"(?:^|/)(?:claude(?:\.[cm]?js)?|@anthropic-ai/claude[^/]*/[^/]+|claude(?:-code)?/cli\.[cm]?js|claude/versions/[^/]+)$",
+    r"(?:^|/)(?:claude(?:\.[cm]?js)?|@anthropic-ai/claude[^/]*/.+|claude(?:-code)?/cli\.[cm]?js|claude/versions/[^/]+)$",
     re.IGNORECASE,
 )
+_INTERPRETER_VALUE_FLAGS = frozenset(
+    {
+        "-r",
+        "--require",
+        "--import",
+        "--loader",
+        "--experimental-loader",
+        "-C",
+        "--conditions",
+        "--max-old-space-size",
+        "--env-file",
+        "--preload",
+        "--cwd",
+        "--config",
+    }
+)
+
+
+def _interpreter_script(argv: tuple[str, ...]) -> str:
+    """Return the script path argument of a node/bun invocation, skipping runtime flags."""
+    i = 1
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--":
+            return argv[i + 1] if i + 1 < len(argv) else ""
+        if arg in ("-e", "--eval", "-p", "--print"):
+            return ""
+        if arg in _INTERPRETER_VALUE_FLAGS:
+            i += 2
+            continue
+        if arg.startswith("-"):
+            i += 1
+            continue
+        return arg
+    return ""
 
 
 class Session:
@@ -1982,7 +2043,7 @@ class Session:
         info = self.read_info(pid) if name in ("node", "bun") else None
         if info is None:
             return False
-        script = next((a for a in info.argv[1:] if not a.startswith("-")), "")
+        script = _interpreter_script(info.argv)
         return bool(script and _CLAUDE_SCRIPT_RE.search(script))
 
     def _is_shared(self, pid: int) -> bool:

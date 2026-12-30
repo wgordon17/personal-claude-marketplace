@@ -6,6 +6,7 @@ Processes that the ownership tests need are started here, sleep, and are stopped
 
 import contextlib
 import importlib
+import importlib.util
 import io
 import json
 import os
@@ -306,6 +307,21 @@ class TestOwnershipRules:
             ("claude", ("claude",)),
             ("node", ("node", "/opt/lib/Claude-Code/cli.js")),
             ("bun", ("bun", "/opt/claude/cli.js")),
+            ("node", ("node", "/opt/bin/claude.mjs")),
+            ("node", ("node", "/opt/homebrew/lib/node_modules/@anthropic-ai/claude-code/cli.js")),
+            (
+                "node",
+                (
+                    "node",
+                    "-r",
+                    "./preload.js",
+                    "/opt/lib/node_modules/@anthropic-ai/claude-code/dist/cli.js",
+                ),
+            ),
+            (
+                "bun",
+                ("bun", "--preload", "./init.ts", "/Users/u/.local/share/claude/versions/2.1.0"),
+            ),
             ("/home/u/.local/share/claude/versions/2.1.0", ("x",)),
             ("/opt/homebrew/bin/claude", ("claude",)),
         ],
@@ -1327,6 +1343,8 @@ class TestReadingCommands:
             "pkill --inverse -P $$",
             "pkill -vP $$",
             "pkill -P$$ -v",
+            "pkill -v -P $$ -P 1",
+            "pkill -P 1 -v -P $$",
         ],
     )
     def test_pkill_own_parent_with_inverse_is_unclear(self, kg, verdict, command):
@@ -1339,9 +1357,12 @@ class TestReadingCommands:
         (call,) = kg.find_kills(command)
         assert call.searches == [("-P", "1")]
 
-    def test_pkill_own_parent_with_filter_flags_is_filtered(self, kg):
-        (call,) = kg.find_kills("pkill -P $$ -u root")
+    @pytest.mark.parametrize("command", ["pkill -P $$ -u root", "pkill -u root -P $$"])
+    def test_pkill_own_parent_with_filter_flags_is_filtered(self, kg, verdict, command):
+        (call,) = kg.find_kills(command)
         assert call.filtered
+        assert not call.unclear
+        assert verdict(command)[0] == "ask"
 
     @pytest.mark.parametrize(
         "command",
@@ -1361,31 +1382,54 @@ class TestReadingCommands:
             'env -i -S "kill 12345"',
             'env -v -S "kill 12345"',
             'env -u FOO -S "kill 12345"',
+            'env -a foo -S "kill 12345"',
+            'env --argv0 foo -S "kill 12345"',
+            'env --unset FOO -S "kill 12345"',
             'env -iS "kill 12345"',
             'env --unset=FOO --split-string="kill 12345"',
+            'env --split-string "kill 12345"',
             'env - -S "kill 12345"',
             'su --command="kill 12345"',
+            'su --session-command="kill 12345"',
+            'su --session-command "kill 12345"',
             'su -c"kill 12345"',
             'su -lc"kill 12345"',
+            'su -Pc "kill 12345"',
+            'su -s "-c" -c "kill 12345"',
             'su - root -c"kill 12345"',
+            'su -c"echo ok\nkill 12345"',
             'flock -c "kill 12345" lockfile',
             'flock -n -c "kill 12345" lockfile',
             'flock -nc "kill 12345" lockfile',
+            'flock --timeout=5 -c "kill 12345" lockfile',
             'flock --command="kill 12345" lockfile',
             'flock lockfile --command="kill 12345"',
+            'flock lockfile --command "kill 12345"',
+            'flock lockfile -n -c "kill 12345"',
+            'flock lockfile -w 5 -c "kill 12345"',
+            'flock lockfile -c"echo ok\nkill 12345"',
             'flock -c"kill 12345" lockfile',
+            "flock -- lockfile kill 12345",
         ],
     )
     def test_wrapper_split_and_command_flag_forms(self, kg, command):
         (call,) = kg.find_kills(command)
         assert call.pids == [12345], command
 
+    def test_su_multiple_command_flags_all_checked(self, kg):
+        calls = kg.find_kills('su -c "kill 12345" -c "kill 67890"')
+        assert [pid for c in calls for pid in c.pids] == [12345, 67890]
+
     @pytest.mark.parametrize(
         "command",
         [
             'env -i echo -S "kill 12345"',
+            'env -- -S "kill 12345"',
+            'env -uS "kill 12345"',
+            'su bob -- -c "kill 12345"',
             'su - root -c"echo hi"',
             'flock -c "echo hi" lockfile',
+            "flock -n -c",
         ],
     )
     def test_wrapper_non_kill_forms_stay_silent(self, kg, command):
@@ -1395,6 +1439,8 @@ class TestReadingCommands:
         ("command", "expected"),
         [
             (f"k\\ill -9 {GONE}", "ask"),
+            (f"k\\\nill -9 {GONE}", "ask"),
+            ("pk\\\nill -u nobody", "ask"),
             (f'"k"ill -9 {GONE}', "ask"),
             (f"'k'ill -9 {GONE}", "ask"),
             (f'ki""ll -9 {GONE}', "ask"),
@@ -1402,6 +1448,8 @@ class TestReadingCommands:
             ("pk''ill -u nobody", "ask"),
             (f"echo 'k\\ill {GONE}' | sh", "block"),
             (f"printf 'x\\nk\"i\"ll {GONE}' | sh", "block"),
+            (f"printf ';\\tkill {GONE}' | sh", "block"),
+            (f"printf ';\\rkill {GONE}' | sh", "block"),
         ],
     )
     def test_quoted_or_escaped_kill_names_are_checked(self, verdict, command, expected):
@@ -1419,20 +1467,6 @@ class TestReadingCommands:
     )
     def test_ordinary_commands_and_quoted_non_kills_stay_silent(self, verdict, command):
         assert verdict(command) == SILENT
-
-    def test_hooks_json_matches_monitor_with_on_failure_block(self):
-        import re
-
-        data = json.loads((HOOKS / "hooks.json").read_text())
-        matched = [
-            h
-            for entry in data["hooks"]["PreToolUse"]
-            if entry.get("matcher") and re.fullmatch(entry["matcher"], "Monitor")
-            for h in entry["hooks"]
-            if "tool-selection-guard.py" in h.get("command", "")
-        ]
-        assert len(matched) == 1
-        assert matched[0].get("onFailure") == "block"
 
     def test_monitor_tool_runs_kill_guard(self, verdict):
         assert verdict(f"kill {GONE}", tool_name="Monitor")[0] == "ask"
@@ -1967,6 +2001,23 @@ class TestRulesAndTrust:
         assert f'_KILL_ASK_RULE = "{kg.ASK_RULE}"' in SCRIPT.read_text()
         assert (kg.ASK_RULE, kg.BLOCK_RULE) == (ASK_RULE, BLOCK_RULE)
         assert f're.compile(r"{kg.KILL_WORD_RE.pattern}")' in SCRIPT.read_text()
+        spec = importlib.util.spec_from_file_location("tsg_parity_probe", SCRIPT)
+        assert spec and spec.loader
+        hook_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(hook_mod)
+        for sample in (
+            "ls -la",
+            "kill 1",
+            "k\\ill 1",
+            "k\\\nill 1",
+            '"k"ill 1',
+            "pk''ill foo",
+            "printf ';\\tkill 1'",
+            "printf ';\\rkill 1'",
+            "printf 'x\\nkill 1'",
+            "echo \"ski'll's\"",
+        ):
+            assert hook_mod._has_kill_word(sample) == kg.has_kill_word(sample), sample
 
     def test_bypass_prefix(self, verdict):
         assert verdict("GUARD_BYPASS=1 kill $p")[0] == "silent"

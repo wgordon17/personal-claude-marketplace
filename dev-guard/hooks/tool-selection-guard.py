@@ -4214,10 +4214,11 @@ def _list_trust() -> list[dict[str, str]]:
 
 # ── Kill command guard ──
 
-# These are the same as KILL_WORD_RE and ASK_RULE in kill_guard.py, which is only imported
-# when a command contains a kill word.
+# These mirror KILL_WORD_RE, ASK_RULE, and has_kill_word in kill_guard.py, which is only
+# imported when a command contains a kill word.
 _KILL_ASK_RULE = "kill-non-claude-process"
 _KILL_WORD_RE = re.compile(r"(?:(?<!\w)|(?<=\\n))(?:g?p|g)?kill(?:all)?(?!\w)")
+_KILL_STRIP_QUOTES = str.maketrans("", "", "\"'\\")
 
 
 # A kill that does nothing else, apart from hiding its output.
@@ -4228,12 +4229,18 @@ _PLAIN_KILL_RE = re.compile(
 
 def _has_kill_word(command: str) -> bool:
     """True if `command` mentions a kill word, including quoted or backslash-escaped forms."""
-    if _KILL_WORD_RE.search(command):
+    if "kill" in command and _KILL_WORD_RE.search(command):
         return True
     if '"' not in command and "'" not in command and "\\" not in command:
         return False
-    probe = command.replace("\\n", "\n").replace('"', "").replace("'", "").replace("\\", "")
-    return _KILL_WORD_RE.search(probe) is not None
+    probe = (
+        command.replace("\\\n", "")
+        .replace("\\n", "\n")
+        .replace("\\r", "\r")
+        .replace("\\t", "\t")
+        .translate(_KILL_STRIP_QUOTES)
+    )
+    return "kill" in probe and _KILL_WORD_RE.search(probe) is not None
 
 
 def _check_kills(command: str) -> set[str]:

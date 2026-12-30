@@ -11,6 +11,7 @@ import importlib
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -644,9 +645,7 @@ class TestDestructiveGuardHook:
         decision, _ = _parse_stdout_decision(res.stdout)
         assert decision not in ("ask", "deny", "allow")
 
-    def test_hooks_json_sets_on_failure_block_for_bash(self):
-        import re
-
+    def test_hooks_json_sets_on_failure_block_for_bash_and_monitor(self):
         data = json.loads(HOOKS_JSON.read_text())
         for tool in ("Bash", "Monitor"):
             guard_hooks = [
