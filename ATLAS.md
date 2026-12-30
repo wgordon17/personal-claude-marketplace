@@ -420,7 +420,7 @@ Scheduled personal tech radar: new features you could use, compromises, lifecycl
 | `skills/radar/references/evaluation-rubric.md` | radar |
 | `skills/radar/references/run-procedure.md` | radar |
 
-### safe-clean (v0.2.0)
+### safe-clean (v0.2.1)
 
 Fail-closed session-owned scratch CLI (safe-scratch), proof-based cleaner (safe-clean) with 14-day Git backup refs, backlog cleanup, and on-settle interface…
 
