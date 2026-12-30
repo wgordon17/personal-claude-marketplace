@@ -2296,16 +2296,16 @@ class TestAdversarialProtectionRegressions:
             encoding="utf-8",
         )
         cli_docker = _make_fake_docker(tmp_path, cli_dkr_file, cli_dkr_log)
-        cli_bin = tmp_path / "cli-bin"
-        cli_bin.mkdir()
-        (cli_bin / "docker").symlink_to(cli_docker)
-        monkeypatch.setenv("PATH", f"{cli_bin}{os.pathsep}{os.environ.get('PATH', '')}")
-        monkeypatch.setenv("SAFE_CLEAN_CONFIG_DIR", str(cli_cfg))
-        monkeypatch.setenv("SAFE_CLEAN_STATE_DIR", str(cli_state))
-        monkeypatch.setattr(safe_clean_cli, "require_human_tty", lambda *a, **kw: None)
+        monkeypatch.setenv("HOME", str(tmp_path / "empty-home"))
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            rc = safe_clean_cli.main(["run", "--kind", "docker", "--dry-run", "--json"])
+            rc = safe_clean_cli.main(
+                ["run", "--kind", "docker", "--dry-run", "--json"],
+                config_dir=cli_cfg,
+                state_dir=cli_state,
+                stdin_isatty=lambda: True,
+                docker_bin=str(cli_docker),
+            )
         assert rc == 0
         plan_id = json.loads(buf.getvalue())["plan_id"]
         cli_dkr_log.write_text("", encoding="utf-8")
@@ -2321,7 +2321,11 @@ class TestAdversarialProtectionRegressions:
                     plan_id,
                     "--human",
                     "--json",
-                ]
+                ],
+                config_dir=cli_cfg,
+                state_dir=cli_state,
+                stdin_isatty=lambda: True,
+                docker_bin=str(cli_docker),
             )
         assert rc2 == 0
         apply_payload = json.loads(buf2.getvalue())
@@ -2332,6 +2336,17 @@ class TestAdversarialProtectionRegressions:
             if json.loads(line)[:1] == ["images"]
         ]
         assert len(images_calls) == 1
+
+        # 11. Uninitialized policy dir / missing policy.json fails closed with init-policy guidance.
+        from safe_clean_lib.policy import PolicyError, load_policy
+
+        missing_cfg = tmp_path / "never-initialized-cfg"
+        with pytest.raises(PolicyError, match="safe-clean init-policy --human"):
+            load_policy(missing_cfg)
+        empty_cfg = tmp_path / "empty-cfg-dir"
+        empty_cfg.mkdir(mode=0o700)
+        with pytest.raises(PolicyError, match="safe-clean init-policy --human"):
+            load_policy(empty_cfg)
 
     def test_layer2_adversarial_regressions(self, tmp_path: Path) -> None:
         # 1. Directory-only glob (`target/`) must NOT match an ignored regular file `target`.
