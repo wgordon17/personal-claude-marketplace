@@ -1433,7 +1433,7 @@ def _value_option(option: str, value_options: frozenset[str]) -> tuple[str, str 
     if option.startswith("--"):
         if (
             "=" not in option
-            and len(option) >= 4
+            and len(option) >= 3
             and any(vo.startswith(option) for vo in value_options if vo.startswith("--"))
         ):
             return option, None
@@ -1462,10 +1462,8 @@ _SU_VALUE_AND_CMD = frozenset({"-c", "-s", "-g", "-G", "--shell", "--group", "--
 _FLOCK_VALUE_AND_CMD = _WRAPPERS["flock"] | _ONLY_C
 # (canonical_flag, min_unambiguous_prefix_len) for GNU/util-linux getopt_long
 _ENV_SPLIT_LONG = (("--split-string", 3),)
-_ENV_VALUE_LONG = (("--unset", 3), ("--chdir", 3), ("--argv0", 3))
 _SU_COMMAND_LONG = (("--command", 3), ("--session-command", 4))
 _FLOCK_COMMAND_LONG = (("--command", 5),)
-_FLOCK_VALUE_LONG = (("--timeout", 3), ("--wait", 3), ("--conflict-exit-code", 5))
 
 
 def _extract_long_flag(
@@ -1497,10 +1495,6 @@ def _env_split_string(args: list[str]) -> str | None:
         if parsed is not None:
             val, consumed = parsed
             return " ".join([val or "", *args[i + 1 + consumed :]]).strip()
-        long_val = _extract_long_flag(arg, args[i + 1 :], _ENV_VALUE_LONG)
-        if long_val is not None:
-            i += 1 + long_val[1]
-            continue
         found = _value_option(arg, _ENV_SPLIT_OPTIONS)
         if found is not None:
             if found[0] == "-S":
@@ -1575,10 +1569,6 @@ def _unwrap_flock(args: list[str]) -> tuple[list[str] | None, list[str]]:
             if text is not None:
                 cmd_texts.append(text)
             i += consumed
-            continue
-        long_val = _extract_long_flag(arg, args[i:], _FLOCK_VALUE_LONG)
-        if long_val is not None:
-            i += long_val[1]
             continue
         found = _value_option(arg, _FLOCK_VALUE_AND_CMD)
         if found is not None:
