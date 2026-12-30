@@ -47,6 +47,8 @@ def verdict(tmp_path):
         session_id: str | None = SESSION,
         rules: list | None = None,
         retries: int = 3,
+        tool_name: str = "Bash",
+        tool_input: dict | None = None,
     ):
         config = tmp_path / "dev-guard.json"
         config.write_text(json.dumps({"command_rules": rules or []}))
@@ -58,8 +60,8 @@ def verdict(tmp_path):
             "RTK_DISABLED": "1",
         }
         payload = {
-            "tool_name": "Bash",
-            "tool_input": {"command": command},
+            "tool_name": tool_name,
+            "tool_input": tool_input if tool_input is not None else {"command": command},
             "permission_mode": "auto",
         }
         if session_id is not None:
@@ -73,7 +75,14 @@ def verdict(tmp_path):
             cwd=tmp_path,
         )
         if CANT_LIST in result.stdout and retries:  # a stalled machine, not a verdict
-            return run(command, session_id=session_id, rules=rules, retries=retries - 1)
+            return run(
+                command,
+                session_id=session_id,
+                rules=rules,
+                retries=retries - 1,
+                tool_name=tool_name,
+                tool_input=tool_input,
+            )
         assert CANT_LIST not in result.stdout
         if result.returncode == 2:
             return "block", result.stderr
@@ -319,6 +328,44 @@ class TestOwnershipRules:
         rows = {self.CLAUDE: (self.T3, 400, "node")}
         s = self.session(kg, rows, infos={self.CLAUDE: ("/opt/x", ("node", "/x/server.js"))})
         assert s.claude_pid is None
+
+    @pytest.mark.parametrize(
+        ("name", "argv"),
+        [
+            ("node", ("node", "/Users/u/personal-claude-marketplace/server.js")),
+            ("node", ("node", "/Users/u/personal-claude-marketplace/cli.js")),
+            ("node", ("node", "/Users/u/app/index.js", "--agent", "claude")),
+            ("bun", ("bun", "/Users/u/t3/harness.js", "claude")),
+        ],
+    )
+    def test_unrelated_node_or_bun_mentioning_claude_is_not_claude(self, kg, name, argv):
+        rows = {self.CLAUDE: (self.T3, 400, name), 601: (self.CLAUDE, 601, "worker")}
+        s = self.session(kg, rows, markers=(), infos={self.CLAUDE: (f"/opt/bin/{name}", argv)})
+        assert s.claude_pid is None
+        assert not s.owns(601)
+
+    def test_list_processes_returns_empty_on_nonzero_ps(self, kg, monkeypatch):
+        monkeypatch.setattr(
+            kg.subprocess,
+            "run",
+            lambda *a, **k: subprocess.CompletedProcess(
+                a[0], returncode=1, stdout="100 1 100 init\n", stderr="ps failed"
+            ),
+        )
+        assert kg.list_processes() == {}
+
+    def test_list_processes_skips_non_numeric_lines(self, kg, monkeypatch):
+        monkeypatch.setattr(
+            kg.subprocess,
+            "run",
+            lambda *a, **k: subprocess.CompletedProcess(
+                a[0],
+                returncode=0,
+                stdout="PID PPID PGID COMM\n100 1 100 init\nbad x y foo\n",
+                stderr="",
+            ),
+        )
+        assert kg.list_processes() == {100: kg.Process(1, 100, "init")}
 
     def test_describes_targets(self, kg):
         s = self.session(kg, {})
@@ -1271,6 +1318,138 @@ class TestReadingCommands:
             "for n in x{,y}; do pkill ${n}z; done",
         ):
             assert len({s[-1] for c in kg.find_kills(command) for s in c.searches}) == 2
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "pkill -v -P $$",
+            "pkill -P $$ -v",
+            "pkill --inverse -P $$",
+            "pkill -vP $$",
+            "pkill -P$$ -v",
+        ],
+    )
+    def test_pkill_own_parent_with_inverse_is_unclear(self, kg, verdict, command):
+        (call,) = kg.find_kills(command)
+        assert call.unclear
+        assert verdict(command)[0] == "block"
+
+    @pytest.mark.parametrize("command", ["pkill -P $$ -P 1", "pkill -P 1 -P $$"])
+    def test_pkill_own_parent_with_other_parent_keeps_other_parent(self, kg, command):
+        (call,) = kg.find_kills(command)
+        assert call.searches == [("-P", "1")]
+
+    def test_pkill_own_parent_with_filter_flags_is_filtered(self, kg):
+        (call,) = kg.find_kills("pkill -P $$ -u root")
+        assert call.filtered
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "pkill -P $$",
+            "pkill -9 -P $$",
+            "pkill -P $$ -f vite",
+            "pkill -0 -v -P $$",
+        ],
+    )
+    def test_pkill_own_parent_normal_forms_stay_silent(self, verdict, command):
+        assert verdict(command) == SILENT
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            'env -i -S "kill 12345"',
+            'env -v -S "kill 12345"',
+            'env -u FOO -S "kill 12345"',
+            'env -iS "kill 12345"',
+            'env --unset=FOO --split-string="kill 12345"',
+            'env - -S "kill 12345"',
+            'su --command="kill 12345"',
+            'su -c"kill 12345"',
+            'su -lc"kill 12345"',
+            'su - root -c"kill 12345"',
+            'flock -c "kill 12345" lockfile',
+            'flock -n -c "kill 12345" lockfile',
+            'flock -nc "kill 12345" lockfile',
+            'flock --command="kill 12345" lockfile',
+            'flock lockfile --command="kill 12345"',
+            'flock -c"kill 12345" lockfile',
+        ],
+    )
+    def test_wrapper_split_and_command_flag_forms(self, kg, command):
+        (call,) = kg.find_kills(command)
+        assert call.pids == [12345], command
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            'env -i echo -S "kill 12345"',
+            'su - root -c"echo hi"',
+            'flock -c "echo hi" lockfile',
+        ],
+    )
+    def test_wrapper_non_kill_forms_stay_silent(self, kg, command):
+        assert kg.find_kills(command) == []
+
+    @pytest.mark.parametrize(
+        ("command", "expected"),
+        [
+            (f"k\\ill -9 {GONE}", "ask"),
+            (f'"k"ill -9 {GONE}', "ask"),
+            (f"'k'ill -9 {GONE}", "ask"),
+            (f'ki""ll -9 {GONE}', "ask"),
+            (f"\\kill -9 {GONE}", "ask"),
+            ("pk''ill -u nobody", "ask"),
+            (f"echo 'k\\ill {GONE}' | sh", "block"),
+            (f"printf 'x\\nk\"i\"ll {GONE}' | sh", "block"),
+        ],
+    )
+    def test_quoted_or_escaped_kill_names_are_checked(self, verdict, command, expected):
+        assert verdict(command)[0] == expected, command
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "echo \"ski'll's\"",
+            "git commit -m \"fix 'k'ill bug\"",
+            "sleep 5 & kill $!",
+            "kill %1",
+            "pkill -P $$",
+        ],
+    )
+    def test_ordinary_commands_and_quoted_non_kills_stay_silent(self, verdict, command):
+        assert verdict(command) == SILENT
+
+    def test_hooks_json_matches_monitor_with_on_failure_block(self):
+        import re
+
+        data = json.loads((HOOKS / "hooks.json").read_text())
+        matched = [
+            h
+            for entry in data["hooks"]["PreToolUse"]
+            if entry.get("matcher") and re.fullmatch(entry["matcher"], "Monitor")
+            for h in entry["hooks"]
+            if "tool-selection-guard.py" in h.get("command", "")
+        ]
+        assert len(matched) == 1
+        assert matched[0].get("onFailure") == "block"
+
+    def test_monitor_tool_runs_kill_guard(self, verdict):
+        assert verdict(f"kill {GONE}", tool_name="Monitor")[0] == "ask"
+        assert verdict("kill $p", tool_name="Monitor")[0] == "block"
+        assert verdict("pkill -P $$", tool_name="Monitor") == SILENT
+        assert (
+            verdict(
+                "",
+                tool_name="Monitor",
+                tool_input={
+                    "ws": {"url": "wss://events.example.com/stream"},
+                    "description": "ws watch",
+                    "timeout_ms": 60000,
+                },
+            )
+            == SILENT
+        )
 
 
 class TestKnownTargetsAsk:

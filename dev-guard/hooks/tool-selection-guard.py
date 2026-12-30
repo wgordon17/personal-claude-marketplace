@@ -4226,13 +4226,23 @@ _PLAIN_KILL_RE = re.compile(
 )
 
 
+def _has_kill_word(command: str) -> bool:
+    """True if `command` mentions a kill word, including quoted or backslash-escaped forms."""
+    if _KILL_WORD_RE.search(command):
+        return True
+    if '"' not in command and "'" not in command and "\\" not in command:
+        return False
+    probe = command.replace("\\n", "\n").replace('"', "").replace("'", "").replace("\\", "")
+    return _KILL_WORD_RE.search(probe) is not None
+
+
 def _check_kills(command: str) -> set[str]:
     """Check every kill/pkill/killall in the whole command (see kill_guard.py).
 
     Blocks when the target can't be told from the command, records an "ask" when a target
     isn't known to be this session's. Returns the text of the kill commands asked about.
     """
-    if not _KILL_WORD_RE.search(command):
+    if not _has_kill_word(command):
         return set()
     # A command rule that already spoke for a kill command takes the place of this check.
     matched = {d.rule_name for d in _pending_decisions}

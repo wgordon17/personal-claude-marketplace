@@ -426,7 +426,7 @@ The session ID doesn't count for `claude` and T3 processes, for helpers that sev
 
 ## Destructive Command Guard
 
-Deterministic, fail-closed PreToolUse guard (`hooks/destructive_guard.py`, wired into `tool-selection-guard.py`) that blocks unprotected bulk-wipe CLIs across `Bash` and `Monitor` shell commands, including under `GUARD_BYPASS=1` and `bypassPermissions` subagents. The `Bash` matcher in `hooks/hooks.json` sets `"onFailure": "block"` so hook crashes or timeouts fail closed, and unexpected parser/guard exceptions also exit `2`.
+Deterministic, fail-closed PreToolUse guard (`hooks/destructive_guard.py`, wired into `tool-selection-guard.py`) that blocks unprotected bulk-wipe CLIs across `Bash` and `Monitor` shell commands, including under `GUARD_BYPASS=1` and `bypassPermissions` subagents. The `Bash|Monitor` matcher in `hooks/hooks.json` sets `"onFailure": "block"` so hook crashes or timeouts fail closed on both `Bash` and `Monitor` calls (`tool_input.command` for shell watches; WebSocket `Monitor` calls without `command` pass through), and unexpected parser/guard exceptions also exit `2`.
 
 **Hard-blocked rules (`exit 2`, non-trustable, enforced even under `GUARD_BYPASS=1`):**
 

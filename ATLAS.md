@@ -49,7 +49,7 @@ roadmap (several plans) ──► swarm ──► pr-review ──► fix ──
 | vscode-html-css-npx | 1.1.2 | HTML/CSS language servers (requires vscode-langservers-extracted on PATH) |
 | rust-analyzer-rustup | 1.1.0 | Rust language server (requires rust-analyzer via rustup) |
 
-### dev-guard (v1.77.0)
+### dev-guard (v1.77.1)
 
 Development environment policy enforcement: tool selection guard, commit validation, URL fetch guard, trust management, oc/kubectl introspection, subagent…
 
@@ -69,7 +69,7 @@ Development environment policy enforcement: tool selection guard, commit validat
 | `hooks/inject-reference.sh` | SessionStart |
 | `hooks/stop-hook.py` | Stop |
 | `hooks/subagent-stop-hook.py` | SubagentStop |
-| `hooks/tool-selection-guard.py` | PostToolUse (`Bash`, `Read`, `WebFetch`)<br>PreToolUse (`Bash`, `Edit`, `EnterPlanMode`, `NotebookEdit`, `Read`, `WebFetch`, `WebSearch`, `Write`, `mcp__.*`)<br>SessionEnd<br>SessionStart |
+| `hooks/tool-selection-guard.py` | PostToolUse (`Bash`, `Read`, `WebFetch`)<br>PreToolUse (`Bash\|Monitor`, `Edit`, `EnterPlanMode`, `NotebookEdit`, `Read`, `WebFetch`, `WebSearch`, `Write`, `mcp__.*`)<br>SessionEnd<br>SessionStart |
 | `hooks/validate-commit-message.sh` | PostToolUse (`Bash`) |
 
 **References (4)**
