@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "safe-clean",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Fail-closed session-owned scratch CLI (safe-scratch), proof-based cleaner (safe-clean) with 14-day Git backup refs, backlog cleanup, and on-settle interface for coding agents",
   "author": {
     "name": "wgordon17"

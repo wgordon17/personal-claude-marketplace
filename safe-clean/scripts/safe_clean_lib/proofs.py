@@ -86,6 +86,16 @@ _INACTIVE_T3_SESSION_STATUSES = frozenset(
     }
 )
 _STOPPED_DOCKER_STATUSES = frozenset({"exited", "dead", "created"})
+# Ignored entries that block worktree removal even inside a disposable directory.
+_PROTECTED_IGNORED_GLOBS: tuple[str, ...] = (
+    "hack/",
+    ".env*",
+    ".env*/",
+    "*.key",
+    "*.key/",
+    "*_Conflict*",
+    "*_Conflict*/",
+)
 
 
 def _is_nonempty_str(val: object) -> bool:
@@ -173,8 +183,23 @@ def _run_cmd(
     argv: Sequence[str],
     *,
     timeout: float = 15.0,
+    preserve_newlines: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     try:
+        if preserve_newlines:
+            raw = subprocess.run(
+                list(argv),
+                capture_output=True,
+                text=False,
+                timeout=timeout,
+                check=False,
+            )
+            return subprocess.CompletedProcess(
+                args=raw.args,
+                returncode=raw.returncode,
+                stdout=os.fsdecode(raw.stdout),
+                stderr=os.fsdecode(raw.stderr),
+            )
         return subprocess.run(
             list(argv),
             capture_output=True,
@@ -207,8 +232,12 @@ def walk_size_and_max_mtime(
     *,
     max_entries: int = 100_000,
     timeout_seconds: float = 5.0,
+    reject_special: bool = False,
 ) -> tuple[int, float]:
-    """Bounded O_NOFOLLOW walk computing total regular-file bytes and recursive max mtime."""
+    """Bounded O_NOFOLLOW walk computing total regular-file bytes and recursive max mtime.
+
+    With `reject_special`, any FIFO, socket or device node raises `ProofWalkError`.
+    """
     deadline = time.monotonic() + timeout_seconds
     root_fd = _open_walk_dir_nofollow(root_path)
     try:
@@ -278,6 +307,8 @@ def walk_size_and_max_mtime(
                     stack.append([[*rel_parts, name], child_fd, child_names])
                 elif stat.S_ISREG(st.st_mode):
                     total_bytes += st.st_size
+                elif reject_special and not stat.S_ISLNK(st.st_mode):
+                    raise ProofWalkError(f"special file: {'/'.join([*rel_parts, name])}")
         finally:
             for frame in stack:
                 fd = frame[1]
@@ -363,15 +394,19 @@ def _classify_ignored_child(
         return None, f"unrecognized ignored symlink: {child_rel}"
     if stat.S_ISDIR(st.st_mode):
         child_dir_rel = f"{child_rel}/"
-        if _matches_disposable_glob(child_dir_rel, globs):
-            return None, None
-        if not _has_nested_disposable_glob(child_rel, globs):
+        if _matches_disposable_glob(child_dir_rel, _PROTECTED_IGNORED_GLOBS):
+            return None, f"unrecognized ignored file: {child_dir_rel} (protected)"
+        if not _matches_disposable_glob(child_dir_rel, globs) and not _has_nested_disposable_glob(
+            child_rel, globs
+        ):
             return None, f"unrecognized ignored file: {child_dir_rel}"
         if len(child_parts) - 1 >= _MAX_WALK_OPEN_FDS:
             return None, f"ignored directory nesting exceeds depth limit: {child_dir_rel}"
         return child_parts, None
     if not stat.S_ISREG(st.st_mode):
         return None, f"unrecognized ignored non-regular file: {child_rel}"
+    if _matches_disposable_glob(child_rel, _PROTECTED_IGNORED_GLOBS):
+        return None, f"unrecognized ignored file: {child_rel} (protected)"
     if not _matches_disposable_glob(child_rel, globs):
         return None, f"unrecognized ignored file: {child_rel}"
     return None, None
@@ -385,7 +420,7 @@ def _verify_ignored_dir_allowlisted(
     max_entries: int = 100_000,
     timeout_seconds: float = 5.0,
 ) -> tuple[bool, str | None]:
-    """Safely inspect a collapsed ignored directory when globs target sub-paths inside it."""
+    """Safely verify every descendant of a collapsed ignored directory is disposable."""
     rel = dir_rel.rstrip("/")
     if not rel:
         return False, f"unrecognized ignored file: {dir_rel}"
@@ -439,16 +474,49 @@ def _verify_ignored_dir_allowlisted(
     return True, None
 
 
+def _verify_ignored_file_allowlisted(
+    root_real: Path,
+    file_rel: str,
+    globs: Sequence[str],
+) -> tuple[bool, str | None]:
+    """Safely verify an individually listed ignored path is a disposable regular file."""
+    *parent, name = file_rel.split("/")
+    parent_parts = tuple(parent)
+    try:
+        root_fd = _open_walk_dir_nofollow(root_real)
+        try:
+            parent_fd = _open_walk_rel_dir_nofollow(
+                root_fd, parent_parts, expected_dev=os.fstat(root_fd).st_dev
+            )
+            try:
+                child_parts, err = _classify_ignored_child(parent_fd, parent_parts, name, globs)
+            finally:
+                if parent_fd != root_fd:  # Same descriptor when the file is at the root.
+                    os.close(parent_fd)
+        finally:
+            os.close(root_fd)
+    except (ProofWalkError, OSError) as exc:
+        return False, f"cannot inspect ignored file {file_rel}: {exc}"
+    if child_parts is not None:
+        return False, f"ignored file became a directory: {file_rel}"
+    return err is None, err
+
+
 def _is_ignored_path_allowlisted(
     root_real: Path,
     ignored_path: str,
     disposable_globs: Sequence[str],
 ) -> tuple[bool, str | None]:
     """Check whether an ignored path (or every entry in a collapsed dir) is disposable."""
-    if _matches_disposable_glob(ignored_path, disposable_globs):
-        return True, None
-    if ignored_path.endswith("/") and _has_nested_disposable_glob(ignored_path, disposable_globs):
+    if _matches_disposable_glob(ignored_path, _PROTECTED_IGNORED_GLOBS):
+        return False, f"unrecognized ignored file: {ignored_path} (protected)"
+    matched = _matches_disposable_glob(ignored_path, disposable_globs)
+    if ignored_path.endswith("/") and (
+        matched or _has_nested_disposable_glob(ignored_path, disposable_globs)
+    ):
         return _verify_ignored_dir_allowlisted(root_real, ignored_path, disposable_globs)
+    if matched:
+        return _verify_ignored_file_allowlisted(root_real, ignored_path, disposable_globs)
     return False, f"unrecognized ignored file: {ignored_path}"
 
 
@@ -541,7 +609,8 @@ def _check_submodules_clean_and_pushed(
                 "--ignored=matching",
                 "--ignore-submodules=none",
                 "-z",
-            ]
+            ],
+            preserve_newlines=True,
         )
         if sub_status.returncode != 0:
             return False, f"submodule {sub_rel} git status failed"
@@ -582,7 +651,8 @@ def _check_git_status_clean_and_allowlisted(
             "--ignored=matching",
             "--ignore-submodules=none",
             "-z",
-        ]
+        ],
+        preserve_newlines=True,
     )
     if proc.returncode != 0:
         return False, f"git status failed: {proc.stderr.strip() or proc.returncode}"
@@ -876,7 +946,8 @@ def prove_worktree(
 
     # Step 6: idle age & bounded sizing (future mtimes fail closed).
     try:
-        bytes_est, max_mtime = walk_size_and_max_mtime(wt_real)
+        # Git status never lists special files, so this walk is what blocks them.
+        bytes_est, max_mtime = walk_size_and_max_mtime(wt_real, reject_special=True)
     except ProofWalkError as exc:
         return ProofCandidate("worktree", target_str, False, skip_reason=str(exc))
 

@@ -456,6 +456,196 @@ class TestWorktreeProofs:
         assert not cand.eligible
         assert "unrecognized ignored file" in (cand.skip_reason or "")
 
+    @pytest.mark.parametrize(
+        ("rel_path", "globs"),
+        [
+            ("build/.env.local", None),
+            ("build/sub/secret.key", None),
+            ("build/sub/hack/PROJECT.md", None),
+            ("build/doc_Conflict.txt", None),
+            ("build/.env.d/settings", None),
+            # Glob targets a sub-path, so the match happens inside the collapsed dir.
+            ("build/out/sub/secret.key", ["build/out/"]),
+        ],
+    )
+    def test_protected_entry_in_disposable_ignored_dir_blocks_worktree(
+        self, tmp_path: Path, rel_path: str, globs: list[str] | None
+    ) -> None:
+        wt, t3_db = self._worktree_with_ignored_build(tmp_path)
+        overrides = {} if globs is None else {"disposable_ignored_globs": globs}
+        policy = _write_policy(tmp_path / "cfg", **overrides)
+        (wt / "build" / "out" / "sub").mkdir(parents=True)
+        (wt / "build" / "out" / "sub" / "app.o").write_text("obj", encoding="utf-8")
+        old_ts = time.time() - 72 * 3600
+        _set_tree_mtime(wt, old_ts)
+        clean = prove_worktree(wt, policy, open_paths=set(), t3_db_path=t3_db, cwd=tmp_path)
+        assert clean.eligible, clean.skip_reason
+
+        # Added after the dry-run: both a fresh proof and the pre-apply re-check must refuse.
+        protected = wt / rel_path
+        protected.parent.mkdir(parents=True, exist_ok=True)
+        protected.write_text("keep me\n", encoding="utf-8")
+        _set_tree_mtime(wt, old_ts)
+        cand = prove_worktree(wt, policy, open_paths=set(), t3_db_path=t3_db, cwd=tmp_path)
+        assert not cand.eligible
+        assert "(protected)" in (cand.skip_reason or "")
+
+        res = apply_worktree_delete(
+            clean.to_plan_item(),
+            policy,
+            run_id="run-0000000000000001",
+            state_dir=tmp_path / "state",
+            t3_db_path=t3_db,
+            open_paths_fn=set,
+            cwd=tmp_path,
+        )
+        assert res.status == "skipped"
+        assert protected.read_text(encoding="utf-8") == "keep me\n"
+
+    def test_protected_entry_beside_tracked_file_blocks_worktree(self, tmp_path: Path) -> None:
+        # A tracked file stops git collapsing build/, so the protected file is listed itself.
+        wt, t3_db = self._worktree_with_ignored_build(tmp_path)
+        (wt / "build").mkdir()
+        (wt / "build" / "tracked.txt").write_text("t\n", encoding="utf-8")
+        _git(wt, "add", "-f", "build/tracked.txt")
+        _git(wt, "commit", "-m", "track file in build")
+        _git(wt, "push", "origin", "feat/build")
+        (wt / "build" / ".env.local").write_text("keep me\n", encoding="utf-8")
+        _set_tree_mtime(wt, time.time() - 72 * 3600)
+
+        policy = _write_policy(tmp_path / "cfg")
+        cand = prove_worktree(wt, policy, open_paths=set(), t3_db_path=t3_db, cwd=tmp_path)
+        assert not cand.eligible
+        assert "build/.env.local (protected)" in (cand.skip_reason or "")
+
+    def test_symlink_in_disposable_ignored_dir_fails_closed(self, tmp_path: Path) -> None:
+        wt, t3_db = self._worktree_with_ignored_build(tmp_path)
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        (outside / "secret.key").write_text("k", encoding="utf-8")
+        (wt / "build" / "sub").mkdir(parents=True)
+        link = wt / "build" / "sub" / "escape"
+        link.symlink_to(outside)
+        old_ts = time.time() - 72 * 3600
+        os.utime(link, (old_ts, old_ts), follow_symlinks=False)
+        _set_tree_mtime(wt, old_ts)
+
+        policy = _write_policy(tmp_path / "cfg")
+        cand = prove_worktree(wt, policy, open_paths=set(), t3_db_path=t3_db, cwd=tmp_path)
+        assert not cand.eligible
+        # The link itself is reported; its target is never inspected.
+        assert "symlink: build/sub/escape" in (cand.skip_reason or "")
+        assert "secret.key" not in (cand.skip_reason or "")
+
+    @pytest.mark.parametrize(
+        ("entry", "expected"),
+        [
+            ("build/link", "symlink: build/link"),
+            ("build/fifo", "special file: build/fifo"),
+            ("fifo", "special file: fifo"),
+        ],
+    )
+    def test_non_regular_entry_beside_tracked_file_blocks_worktree(
+        self, tmp_path: Path, entry: str, expected: str
+    ) -> None:
+        # A tracked file stops git collapsing build/: links are listed alone, FIFOs not at all.
+        wt, t3_db = self._worktree_with_ignored_build(tmp_path)
+        (wt / "build").mkdir()
+        (wt / "build" / "tracked.txt").write_text("t\n", encoding="utf-8")
+        _git(wt, "add", "-f", "build/tracked.txt")
+        _git(wt, "commit", "-m", "track file in build")
+        _git(wt, "push", "origin", "feat/build")
+        (wt / "build" / "app.o").write_text("obj", encoding="utf-8")
+        old_ts = time.time() - 72 * 3600
+        _set_tree_mtime(wt, old_ts)
+        policy = _write_policy(tmp_path / "cfg")
+        clean = prove_worktree(wt, policy, open_paths=set(), t3_db_path=t3_db, cwd=tmp_path)
+        assert clean.eligible, clean.skip_reason
+
+        path = wt / entry
+        if path.name == "link":
+            outside = tmp_path / "outside"
+            outside.mkdir()
+            path.symlink_to(outside)
+        else:
+            os.mkfifo(path)
+        os.utime(path, (old_ts, old_ts), follow_symlinks=False)
+        _set_tree_mtime(wt, old_ts)
+        cand = prove_worktree(wt, policy, open_paths=set(), t3_db_path=t3_db, cwd=tmp_path)
+        assert not cand.eligible
+        assert expected in (cand.skip_reason or "")
+
+        res = apply_worktree_delete(
+            clean.to_plan_item(),
+            policy,
+            run_id="run-0000000000000001",
+            state_dir=tmp_path / "state",
+            t3_db_path=t3_db,
+            open_paths_fn=set,
+            cwd=tmp_path,
+        )
+        assert res.status == "skipped"
+        assert os.path.lexists(path)
+
+    def test_disposable_ignored_file_at_worktree_root_stays_eligible(self, tmp_path: Path) -> None:
+        wt, t3_db = self._worktree_with_ignored_build(tmp_path)
+        (wt / ".gitignore").write_text("build/\n*.tmpout\n", encoding="utf-8")
+        _git(wt, "commit", "-am", "ignore root output")
+        _git(wt, "push", "origin", "feat/build")
+        (wt / "a.tmpout").write_text("x", encoding="utf-8")
+        _set_tree_mtime(wt, time.time() - 72 * 3600)
+
+        policy = _write_policy(tmp_path / "cfg", disposable_ignored_globs=["*.tmpout"])
+        cand = prove_worktree(wt, policy, open_paths=set(), t3_db_path=t3_db, cwd=tmp_path)
+        assert cand.eligible, cand.skip_reason
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses directory permissions")
+    def test_unreadable_dir_in_disposable_ignored_dir_fails_closed(self, tmp_path: Path) -> None:
+        wt, t3_db = self._worktree_with_ignored_build(tmp_path)
+        locked = wt / "build" / "locked"
+        locked.mkdir(parents=True)
+        (locked / "secret.key").write_text("k", encoding="utf-8")
+        _set_tree_mtime(wt, time.time() - 72 * 3600)
+
+        policy = _write_policy(tmp_path / "cfg")
+        locked.chmod(0o000)
+        try:
+            cand = prove_worktree(wt, policy, open_paths=set(), t3_db_path=t3_db, cwd=tmp_path)
+        finally:
+            locked.chmod(0o700)
+        assert not cand.eligible
+        assert "cannot inspect ignored directory build/locked/" in (cand.skip_reason or "")
+
+    def test_cr_dirname_in_git_status_z_is_not_normalized_to_lf(self, tmp_path: Path) -> None:
+        wt, t3_db = self._worktree_with_ignored_build(tmp_path)
+        (wt / ".gitignore").write_text("*/build/\n", encoding="utf-8")
+        _git(wt, "commit", "-am", "ignore nested build")
+        _git(wt, "push", "origin", "feat/build")
+        (wt / "a\n" / "build").mkdir(parents=True)
+        (wt / "a\n" / "build" / "app.o").write_text("obj", encoding="utf-8")
+        (wt / "a\r" / "build").mkdir(parents=True)
+        (wt / "a\r" / "build" / "secret.key").write_text("keep", encoding="utf-8")
+        _set_tree_mtime(wt, time.time() - 72 * 3600)
+
+        policy = _write_policy(tmp_path / "cfg", disposable_ignored_globs=["build/"])
+        cand = prove_worktree(wt, policy, open_paths=set(), t3_db_path=t3_db, cwd=tmp_path)
+        assert not cand.eligible
+        assert "(protected)" in (cand.skip_reason or "")
+
+    @staticmethod
+    def _worktree_with_ignored_build(tmp_path: Path) -> tuple[Path, Path]:
+        """Create a clean, pushed worktree that ignores `build/`, plus an empty T3 DB."""
+        repo, _ = _init_repo_with_origin(tmp_path)
+        (repo / ".gitignore").write_text("build/\n", encoding="utf-8")
+        _git(repo, "commit", "-am", "ignore build directory")
+        _git(repo, "push", "origin", "main")
+        wt = tmp_path / "wt-build"
+        _git(repo, "worktree", "add", "-b", "feat/build", str(wt), "main")
+        _git(wt, "push", "-u", "origin", "feat/build")
+        t3_db = tmp_path / "statev2.sqlite"
+        _create_t3_db(t3_db, [])
+        return wt, t3_db
+
     def test_t3_db_canonical_realpath_and_corrupt_fail_closed(self, tmp_path: Path) -> None:
         repo, _ = _init_repo_with_origin(tmp_path)
         real_parent = tmp_path / "real-root"
