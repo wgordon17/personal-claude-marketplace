@@ -104,14 +104,19 @@ def has_open_fds_under(target_canonical: Path, open_paths: set[str]) -> list[str
     return sorted(filter_open_paths_under(target_canonical, open_paths))
 
 
-def _open_dir_nofollow(name: str | Path, *, dir_fd: int | None = None) -> int:
+def open_dir_nofollow(
+    name: str | Path,
+    *,
+    dir_fd: int | None = None,
+    error_cls: type[Exception] = SafetyError,
+) -> int:
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     try:
         if dir_fd is None:
             return os.open(os.fspath(name), flags)
         return os.open(os.fspath(name), flags, dir_fd=dir_fd)
     except OSError as exc:
-        raise SafetyError(
+        raise error_cls(
             f"Refusing to open directory {name!r} without following symlinks: {exc}"
         ) from exc
 
@@ -127,12 +132,12 @@ def _open_verified_entry(root: Path, session_id: str, entry_id: str) -> tuple[in
     session_fd = -1
     entry_fd = -1
     try:
-        root_fd = _open_dir_nofollow(root)
+        root_fd = open_dir_nofollow(root)
         root_dev = os.fstat(root_fd).st_dev
-        session_fd = _open_dir_nofollow(session_id, dir_fd=root_fd)
+        session_fd = open_dir_nofollow(session_id, dir_fd=root_fd)
         if os.fstat(session_fd).st_dev != root_dev:
             raise CrossDeviceError(f"Session directory {session_id!r} is on a different filesystem")
-        entry_fd = _open_dir_nofollow(entry_id, dir_fd=session_fd)
+        entry_fd = open_dir_nofollow(entry_id, dir_fd=session_fd)
         if os.fstat(entry_fd).st_dev != root_dev:
             raise CrossDeviceError(f"Scratch entry {entry_id!r} is on a different filesystem")
         return root_fd, session_fd, entry_fd, root_dev
@@ -177,7 +182,7 @@ def _ensure_dir_nofollow(
     except OSError as exc:
         raise SafetyError(f"Failed to create directory {name!r}: {exc}") from exc
 
-    fd = _open_dir_nofollow(name, dir_fd=dir_fd)
+    fd = open_dir_nofollow(name, dir_fd=dir_fd)
     try:
         st = os.fstat(fd)
         if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
@@ -230,16 +235,23 @@ def create_scratch_dir(root: Path, session_id: str, entry_id: str) -> Path:
                 os.close(fd)
 
 
-def _open_rel_dir_nofollow(base_fd: int, rel_parts: Sequence[str], *, expected_dev: int) -> int:
+def open_rel_dir_nofollow(
+    base_fd: int,
+    rel_parts: Sequence[str],
+    *,
+    expected_dev: int,
+    error_cls: type[Exception] = SafetyError,
+    cross_device_cls: type[Exception] = CrossDeviceError,
+) -> int:
     """Re-open a subdirectory path relative to `base_fd` using O_NOFOLLOW and st_dev checks."""
     current_fd = base_fd
     owns_current = False
     try:
         for part in rel_parts:
-            next_fd = _open_dir_nofollow(part, dir_fd=current_fd)
+            next_fd = open_dir_nofollow(part, dir_fd=current_fd, error_cls=error_cls)
             if os.fstat(next_fd).st_dev != expected_dev:
                 os.close(next_fd)
-                raise CrossDeviceError(
+                raise cross_device_cls(
                     f"Refusing to traverse subdirectory {part!r} on another filesystem"
                 )
             if owns_current:
@@ -280,7 +292,7 @@ def _unlink_tree_at_fd(
             remaining: list[str] = frame[2]  # type: ignore[assignment]
 
             if cur_fd is None:
-                cur_fd = _open_rel_dir_nofollow(dir_fd, rel_parts, expected_dev=expected_dev)
+                cur_fd = open_rel_dir_nofollow(dir_fd, rel_parts, expected_dev=expected_dev)
                 frame[1] = cur_fd
 
             if not remaining:
@@ -292,7 +304,7 @@ def _unlink_tree_at_fd(
                     parent_parts: list[str] = parent[0]  # type: ignore[assignment]
                     parent_fd: int | None = parent[1]  # type: ignore[assignment]
                     if parent_fd is None:
-                        parent_fd = _open_rel_dir_nofollow(
+                        parent_fd = open_rel_dir_nofollow(
                             dir_fd, parent_parts, expected_dev=expected_dev
                         )
                         parent[1] = parent_fd
@@ -302,7 +314,7 @@ def _unlink_tree_at_fd(
             name = remaining.pop()
             st = os.lstat(name, dir_fd=cur_fd)
             if stat.S_ISDIR(st.st_mode):
-                child_fd = _open_dir_nofollow(name, dir_fd=cur_fd)
+                child_fd = open_dir_nofollow(name, dir_fd=cur_fd)
                 try:
                     if os.fstat(child_fd).st_dev != expected_dev:
                         raise CrossDeviceError(
@@ -519,7 +531,7 @@ def _sweep_single_orphan(
         )
 
     try:
-        orphan_fd = _open_dir_nofollow(name, dir_fd=deleting_fd)
+        orphan_fd = open_dir_nofollow(name, dir_fd=deleting_fd)
     except SafetyError as exc:
         return _orphan_result(name, "skipped", reason=f"orphan vanished or changed: {exc}")
     lease_fd = -1
@@ -588,19 +600,20 @@ def sweep_orphaned_deleting(
     *,
     dry_run: bool = False,
     open_paths_fn: OpenPathsFn | None = None,
+    target_names: set[str] | None = None,
 ) -> list[dict[str, object]]:
     """Recover `.deleting/<staged>` directories left behind by interrupted runs."""
     if not root.exists() and not root.is_symlink():
         return []
 
     get_open_paths = snapshot_open_paths if open_paths_fn is None else open_paths_fn
-    root_fd = _open_dir_nofollow(root)
+    root_fd = open_dir_nofollow(root)
     deleting_fd = -1
     results: list[dict[str, object]] = []
     try:
         root_dev = os.fstat(root_fd).st_dev
         try:
-            deleting_fd = _open_dir_nofollow(DELETING_DIR_NAME, dir_fd=root_fd)
+            deleting_fd = open_dir_nofollow(DELETING_DIR_NAME, dir_fd=root_fd)
         except SafetyError:
             try:
                 os.lstat(DELETING_DIR_NAME, dir_fd=root_fd)
@@ -612,6 +625,8 @@ def sweep_orphaned_deleting(
             raise CrossDeviceError(f"{DELETING_DIR_NAME} is on a different filesystem")
 
         names = sorted(os.listdir(deleting_fd))
+        if target_names is not None:
+            names = [n for n in names if n in target_names]
         if not names:
             return []
 
@@ -638,3 +653,111 @@ def sweep_orphaned_deleting(
         os.close(root_fd)
 
     return results
+
+
+def safe_remove_tree_nofollow(
+    parent_dir: Path,
+    entry_name: str,
+    *,
+    open_paths_fn: OpenPathsFn | None = None,
+    pre_open_paths: set[str] | None = None,
+) -> int:
+    """Safely remove `<parent_dir>/<entry_name>` using O_NOFOLLOW, atomic staging, and lsof.
+
+    Refuses symlinks, path separators, `..`, cross-device mounts, directory swaps, or open
+    file descriptors (pre- and post-rename with rollback). Never invokes `shutil.rmtree`.
+    Returns total regular-file bytes removed.
+    """
+    if (
+        not entry_name
+        or entry_name in (".", "..")
+        or "/" in entry_name
+        or "\\" in entry_name
+        or "\x00" in entry_name
+    ):
+        raise SafetyError(f"Invalid directory entry name: {entry_name!r}")
+
+    get_open_paths = snapshot_open_paths if open_paths_fn is None else open_paths_fn
+    parent_fd = open_dir_nofollow(parent_dir)
+    target_fd = -1
+    try:
+        parent_dev = os.fstat(parent_fd).st_dev
+        target_fd = open_dir_nofollow(entry_name, dir_fd=parent_fd)
+        target_st = os.fstat(target_fd)
+        if target_st.st_dev != parent_dev:
+            raise CrossDeviceError(f"Directory {entry_name!r} is on a different filesystem")
+
+        try:
+            parent_resolved = parent_dir.resolve(strict=True)
+            target_resolved = (parent_resolved / entry_name).resolve(strict=True)
+            target_lstat = os.lstat(target_resolved)
+        except OSError as exc:
+            raise SafetyError(f"Target {entry_name!r} changed or vanished: {exc}") from exc
+
+        if not target_resolved.is_relative_to(parent_resolved):
+            raise SafetyError(f"Target {target_resolved} escaped parent {parent_resolved}")
+        if target_lstat.st_ino != target_st.st_ino or target_lstat.st_dev != target_st.st_dev:
+            raise SafetyError(f"Directory swap detected for {entry_name!r}")
+
+        open_before = (
+            filter_open_paths_under(parent_resolved, get_open_paths())
+            if pre_open_paths is None
+            else filter_open_paths_under(parent_resolved, pre_open_paths)
+        )
+        busy_before = has_open_fds_under(target_resolved, open_before)
+        if busy_before:
+            raise OpenFdError(
+                f"Refusing to remove {entry_name!r}: "
+                f"open file descriptors detected ({busy_before[0]})"
+            )
+
+        staged_name = f".safe-clean-deleting-{secrets.token_hex(8)}"
+        try:
+            os.rename(entry_name, staged_name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+        except OSError as exc:
+            if exc.errno == errno.EXDEV:
+                raise CrossDeviceError(
+                    f"Cross-device rename refused for {entry_name!r}: {exc}"
+                ) from exc
+            raise SafetyError(f"Failed to stage {entry_name!r} for deletion: {exc}") from exc
+
+        try:
+            staged_st = os.lstat(staged_name, dir_fd=parent_fd)
+        except OSError as exc:
+            raise SafetyError(f"Failed to stat staged directory {staged_name!r}: {exc}") from exc
+        if staged_st.st_ino != target_st.st_ino or staged_st.st_dev != target_st.st_dev:
+            _try_safe_rollback_rename(
+                staged_name, entry_name, deleting_fd=parent_fd, session_fd=parent_fd
+            )
+            raise SafetyError(
+                f"Directory swap detected during staging for {entry_name!r}: "
+                "staged inode differs from pinned directory"
+            )
+
+        staged_resolved = parent_resolved / staged_name
+        try:
+            open_after = filter_open_paths_under(parent_resolved, get_open_paths())
+            busy_after = has_open_fds_under(staged_resolved, open_after) or has_open_fds_under(
+                target_resolved, open_after
+            )
+        except SafetyError:
+            _try_safe_rollback_rename(
+                staged_name, entry_name, deleting_fd=parent_fd, session_fd=parent_fd
+            )
+            raise
+        if busy_after:
+            _try_safe_rollback_rename(
+                staged_name, entry_name, deleting_fd=parent_fd, session_fd=parent_fd
+            )
+            raise OpenFdError(
+                f"Refusing to remove {entry_name!r}: open file descriptors appeared "
+                f"during staging ({busy_after[0]})"
+            )
+
+        bytes_freed = _unlink_tree_at_fd(target_fd, expected_dev=parent_dev)
+        os.rmdir(staged_name, dir_fd=parent_fd)
+        return bytes_freed
+    finally:
+        if target_fd >= 0:
+            os.close(target_fd)
+        os.close(parent_fd)
