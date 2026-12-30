@@ -100,7 +100,7 @@ MCP_READ_ONLY: frozenset[str] = frozenset(
     # automation (Patchright/wafer-py) against live third-party sites.
     # Read-only status here is a manual audit finding, not an inherent
     # property — verified at pinned SHA
-    # 500078f7f349d080de1fb7f231cd5d11f3fc42d2 (github.com/Averyy/fetchaller-mcp):
+    # de7cc4a978b647e365ca864d498f19d6b22cc5cb (github.com/Averyy/fetchaller-mcp):
     # every tool below has a fixed, query/filter/ID-only MCP schema with
     # additionalProperties=False, no mutation-shaped parameters, hardcoded
     # public origins or strict ATS hostname regexes (*.eightfold.ai,
