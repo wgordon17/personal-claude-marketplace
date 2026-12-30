@@ -52,6 +52,7 @@ DEFAULT_PROTECTED_CACHE_NAMES: tuple[str, ...] = (
 )
 
 DEFAULT_DISPOSABLE_IGNORED_GLOBS: tuple[str, ...] = (
+    ".cache/",
     ".pytest_cache/",
     "__pycache__/",
     ".ruff_cache/",
@@ -163,6 +164,11 @@ def _open_verified_config_dir(config_dir: Path) -> int:
         try:
             st = os.lstat(config_dir)
         except OSError:
+            if isinstance(exc, FileNotFoundError):
+                raise PolicyError(
+                    f"Policy directory not initialized: {config_dir} "
+                    f"(run `safe-clean init-policy --human` to create it)"
+                ) from exc
             raise PolicyError(f"Policy directory not accessible: {config_dir}: {exc}") from exc
         if stat.S_ISLNK(st.st_mode):
             raise PolicyError(f"Refusing symlink policy directory: {config_dir}") from exc
@@ -197,6 +203,11 @@ def load_policy(
             try:
                 st = os.lstat(POLICY_FILENAME, dir_fd=dir_fd)
             except OSError:
+                if isinstance(exc, FileNotFoundError):
+                    raise PolicyError(
+                        f"Policy file not initialized: {policy_path} "
+                        f"(run `safe-clean init-policy --human` to create it)"
+                    ) from exc
                 raise PolicyError(
                     f"Policy file missing or inaccessible: {policy_path}: {exc}"
                 ) from exc

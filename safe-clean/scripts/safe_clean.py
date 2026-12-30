@@ -53,6 +53,7 @@ from safe_clean_lib.proofs import (  # noqa: E402
     discover_stashes,
     discover_worktrees,
     expire_backup_refs,
+    find_local_helper_image,
     prove_docker,
     prove_legacy_caches,
     prove_scratch_caches,
@@ -404,6 +405,7 @@ def _cmd_run(
             ordered_items = sorted(plan.items, key=_apply_sort_key)
             results: list[ApplyResult] = []
             affected_main_repos: set[str] = set()
+            docker_helper_resolved: tuple[str | None] | None = None
             for item in ordered_items:
                 ikind = str(item.get("kind", ""))
                 if ikind == "worktree":
@@ -469,6 +471,13 @@ def _cmd_run(
                         )
                     )
                 elif ikind == "docker":
+                    if docker_helper_resolved is None:
+                        pre = item.get("precondition", {})
+                        if pre.get("docker_type") == "volume" and not pre.get("session_id"):
+                            docker_helper_resolved = (find_local_helper_image(docker_bin),)
+                    docker_kwargs: dict[str, Any] = {}
+                    if docker_helper_resolved is not None:
+                        docker_kwargs["helper_image"] = docker_helper_resolved[0]
                     results.append(
                         apply_docker_delete(
                             item,
@@ -478,6 +487,7 @@ def _cmd_run(
                             docker_bin=docker_bin,
                             now=now,
                             now_epoch=now_epoch,
+                            **docker_kwargs,
                         )
                     )
                 else:
