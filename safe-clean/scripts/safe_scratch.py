@@ -20,6 +20,7 @@ if _SCRIPTS_DIR not in sys.path:
 
 from safe_clean_lib import require_human_tty  # noqa: E402
 from safe_clean_lib.fs_safety import (  # noqa: E402
+    DELETING_DIR_NAME,
     OpenPathsFn,
     SafetyError,
     create_scratch_dir,
@@ -32,14 +33,17 @@ from safe_clean_lib.fs_safety import (  # noqa: E402
 )
 from safe_clean_lib.registry import (  # noqa: E402
     DB_FILENAME,
+    NotEligibleError,
     RegistryError,
     ScratchEntry,
+    claim_gc_entry,
     connect_registry,
     consume_capability,
     default_scratch_root,
     default_state_dir,
     generate_entry_id,
     get_entry,
+    list_active_entry_ids,
     list_entries,
     list_gc_candidates,
     mark_entry_removed,
@@ -334,6 +338,18 @@ def _cmd_clean(
     return 1 if had_errors else 0
 
 
+def _entry_staged_in_deleting(scratch_root: Path, entry_id: str) -> bool:
+    """Return True if a staged directory for `entry_id` currently exists in `.deleting/`."""
+    deleting_dir = scratch_root / DELETING_DIR_NAME
+    if not deleting_dir.is_dir() or deleting_dir.is_symlink():
+        return False
+    prefix = f"{entry_id}-"
+    try:
+        return any(p.name.startswith(prefix) for p in deleting_dir.iterdir())
+    except OSError:
+        return True  # Fail closed if `.deleting/` cannot be listed.
+
+
 def _gc_single_entry(
     conn: sqlite3.Connection,
     entry: ScratchEntry,
@@ -342,6 +358,7 @@ def _gc_single_entry(
     apply_mode: bool,
     open_paths: set[str],
     open_paths_fn: OpenPathsFn | None,
+    now: datetime | None,
 ) -> bool:
     """Process one GC candidate entry. Returns True if an error occurred."""
     try:
@@ -361,8 +378,15 @@ def _gc_single_entry(
         return True
 
     if not entry_path.exists():
+        if _entry_staged_in_deleting(scratch_root, entry.id):
+            print(f"skip {entry.id}: directory currently staged in {DELETING_DIR_NAME}")
+            return False
         if apply_mode:
-            mark_entry_removed(conn, entry.id)
+            try:
+                claim_gc_entry(conn, entry.id, now=now)
+            except NotEligibleError as exc:
+                print(f"skip {entry.id}: {exc}")
+                return False
             print(f"marked_removed {entry.id} (directory already absent)")
         else:
             print(f"would_mark_removed {entry.id} (directory already absent)")
@@ -393,9 +417,12 @@ def _gc_single_entry(
             entry.id,
             open_paths_fn=open_paths_fn,
             pre_open_paths=open_paths,
+            before_unlink=lambda: claim_gc_entry(conn, entry.id, now=now),
         )
-        mark_entry_removed(conn, entry.id)
         print(f"removed {entry.id} ({freed} bytes)")
+        return False
+    except NotEligibleError as exc:
+        print(f"skip {entry.id}: {exc}")
         return False
     except (RegistryError, SafetyError, OSError) as exc:
         print(f"failed {entry.id}: {exc}", file=sys.stderr)
@@ -431,6 +458,7 @@ def _cmd_gc(
     had_errors = False
     db_path = state_dir / DB_FILENAME
 
+    active_entry_ids: set[str] = set()
     if db_path.exists() or db_path.is_symlink():
         conn = connect_registry(state_dir, create=False)
         try:
@@ -449,8 +477,10 @@ def _cmd_gc(
                     apply_mode=apply_mode,
                     open_paths=open_paths,
                     open_paths_fn=open_paths_fn,
+                    now=now,
                 ):
                     had_errors = True
+            active_entry_ids = list_active_entry_ids(conn)
         finally:
             conn.close()
 
@@ -458,6 +488,7 @@ def _cmd_gc(
         scratch_root,
         dry_run=not apply_mode,
         open_paths_fn=open_paths_fn,
+        skip_entry_ids=active_entry_ids,
     )
     _report_orphan_results(orphan_results)
     return 1 if had_errors else 0

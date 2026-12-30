@@ -38,12 +38,13 @@ from safe_clean_lib.policy import Policy, PolicyError
 from safe_clean_lib.registry import (
     DB_FILENAME,
     RegistryError,
+    claim_gc_entry,
     connect_registry,
     default_scratch_root,
     default_state_dir,
     format_iso,
+    list_active_entry_ids,
     list_gc_candidates,
-    mark_entry_removed,
     utc_now,
     validate_entry_id,
     validate_session_id,
@@ -2158,10 +2159,12 @@ def prove_scratch_caches(
     protected = set(policy.protected_cache_names)
 
     db_path = resolved_state / DB_FILENAME
+    active_entry_ids: set[str] = set()
     if db_path.exists() or db_path.is_symlink():
         conn = connect_registry(resolved_state, create=False)
         try:
             candidates = list_gc_candidates(conn, now=now)
+            active_entry_ids = list_active_entry_ids(conn)
         finally:
             conn.close()
 
@@ -2244,7 +2247,10 @@ def prove_scratch_caches(
     # Also inspect `.deleting/` orphans.
     if resolved_root.exists() and not resolved_root.is_symlink():
         orphan_rows = sweep_orphaned_deleting(
-            resolved_root, dry_run=True, open_paths_fn=lambda: open_paths
+            resolved_root,
+            dry_run=True,
+            open_paths_fn=lambda: open_paths,
+            skip_entry_ids=active_entry_ids,
         )
         for item in orphan_rows:
             name = str(item["name"])
@@ -2301,12 +2307,25 @@ def apply_scratch_cache_delete(
 
     if scratch_type == "orphan":
         orphan_name = str(pre["orphan_name"])
+        resolved_state = default_state_dir() if state_dir is None else Path(state_dir)
+        active_entry_ids: set[str] = set()
+        db_path = resolved_state / DB_FILENAME
+        if db_path.exists() or db_path.is_symlink():
+            try:
+                conn = connect_registry(resolved_state, create=False)
+                try:
+                    active_entry_ids = list_active_entry_ids(conn)
+                finally:
+                    conn.close()
+            except (RegistryError, sqlite3.Error, OSError) as exc:
+                return ApplyResult("cache", target, "skipped", proof=proof, skip_reason=str(exc))
         try:
             preview = sweep_orphaned_deleting(
                 scratch_root,
                 dry_run=True,
                 open_paths_fn=open_paths_fn,
                 target_names={orphan_name},
+                skip_entry_ids=active_entry_ids,
             )
         except (SafetyError, RegistryError, OSError) as exc:
             return ApplyResult("cache", target, "skipped", proof=proof, skip_reason=str(exc))
@@ -2334,6 +2353,7 @@ def apply_scratch_cache_delete(
                 dry_run=False,
                 open_paths_fn=open_paths_fn,
                 target_names={orphan_name},
+                skip_entry_ids=active_entry_ids,
             )
             matched = [r for r in swept if str(r["name"]) == orphan_name]
             if matched and matched[0]["status"] == "removed":
@@ -2424,12 +2444,15 @@ def apply_scratch_cache_delete(
         now=now,
     )
     try:
-        freed = safe_remove_scratch_dir(
-            scratch_root, session_id, entry_id, open_paths_fn=open_paths_fn
-        )
         conn = connect_registry(state_dir, create=False)
         try:
-            mark_entry_removed(conn, entry_id)
+            freed = safe_remove_scratch_dir(
+                scratch_root,
+                session_id,
+                entry_id,
+                open_paths_fn=open_paths_fn,
+                before_unlink=lambda: claim_gc_entry(conn, entry_id, now=now),
+            )
         finally:
             conn.close()
     except (SafetyError, RegistryError, sqlite3.Error, OSError) as exc:

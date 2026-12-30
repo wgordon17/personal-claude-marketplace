@@ -62,6 +62,7 @@ from safe_clean_lib.proofs import (  # noqa: E402
 from safe_clean_lib.registry import (  # noqa: E402
     connect_registry,
     generate_entry_id,
+    get_entry,
     mark_session_ended,
     register_entry,
     upsert_session,
@@ -1810,6 +1811,9 @@ class TestAdversarialProtectionRegressions:
             ttl_hours=1.0,
             now=t0,
         )
+        # Owner ended without its entries being marked, so only the TTL makes this eligible.
+        conn.execute("UPDATE sessions SET ended_at = started_at")
+        conn.commit()
         conn.close()
 
         t_expired = t0 + timedelta(hours=2)
@@ -1840,6 +1844,31 @@ class TestAdversarialProtectionRegressions:
         )
         assert sc_res.status == "skipped"
         assert sdir.exists()
+
+        # Session resumed after the re-check, during deletion's own open-file snapshot.
+        conn = connect_registry(state_dir, create=False)
+        mark_session_ended(conn, "sess-recheck", now=t0)
+
+        def resume_during_snapshot() -> set[str]:
+            upsert_session(conn, "sess-recheck", now=t_expired)
+            return set()
+
+        try:
+            race_res = apply_scratch_cache_delete(
+                sc_cands[0].to_plan_item(),
+                run_id="run-0000000000000014",
+                policy=policy,
+                state_dir=state_dir,
+                open_paths_fn=resume_during_snapshot,
+                now=t_expired,
+            )
+            entry = get_entry(conn, eid)
+        finally:
+            conn.close()
+        assert race_res.status == "failed"
+        assert "no longer eligible" in (race_res.error or "")
+        assert (sdir / "x.txt").exists()
+        assert entry is not None and entry.state == "active"
 
         # walk_size_and_max_mtime enforces max_entries and symlink refusal.
         with pytest.raises(ProofWalkError):

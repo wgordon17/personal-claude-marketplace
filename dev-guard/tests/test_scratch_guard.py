@@ -83,6 +83,7 @@ def _seed_entry(
     label: str = "work",
     thread_id: str | None = None,
     canonical_path: str | None = None,
+    expires_at: str = "2026-12-31T00:00:00.000000Z",
 ) -> None:
     conn = sqlite3.connect(str(db_path))
     try:
@@ -103,9 +104,9 @@ def _seed_entry(
             """
             INSERT INTO scratch_entries
                 (id, session_id, thread_id, label, canonical_path, created_at, expires_at, state)
-            VALUES (?, ?, ?, ?, ?, '2026-12-29T00:00:00.000000Z', '2026-12-31T00:00:00.000000Z', ?)
+            VALUES (?, ?, ?, ?, ?, '2026-12-29T00:00:00.000000Z', ?, ?)
             """,
-            (entry_id, session_id, thread_id, label, path, state),
+            (entry_id, session_id, thread_id, label, path, expires_at, state),
         )
         conn.commit()
     finally:
@@ -458,6 +459,75 @@ class TestScratchGuardSessionEnd:
         assert s1 == ("session_ended",)
         assert s2 == ("active",)
         assert ended is not None and ended[0] is not None
+
+    @pytest.mark.parametrize(
+        ("tool_input", "args"),
+        [({"command": "safe-scratch path sc-aaaa00000001"}, []), ({}, ["--validate"])],
+        ids=["scratch-command", "session-start"],
+    )
+    def test_resume_after_session_end_reactivates_only_own_unexpired_entries(
+        self, hook_env, tool_input, args
+    ):
+        fake_home, _guard_db, run = hook_env
+        db_path = _init_scratch_db(fake_home)
+        future, past = "2999-01-01T00:00:00.000000Z", "2000-01-01T00:00:00.000000Z"
+        for entry_id, session_id, state, expires_at in (
+            ("sc-aaaa00000001", "sess-resume-3", "active", future),
+            ("sc-aaaa00000002", "sess-resume-3", "active", past),
+            ("sc-aaaa00000003", "sess-resume-3", "removed", future),
+            ("sc-aaaa00000004", "sess-other", "session_ended", future),
+        ):
+            _seed_entry(
+                db_path,
+                entry_id=entry_id,
+                session_id=session_id,
+                state=state,
+                expires_at=expires_at,
+            )
+
+        res_end = run({}, session_id="sess-resume-3", args=["--session-end"])
+        assert res_end.returncode == 0, res_end.stderr
+        no_extra_rules = {"URL_GUARD_EXTRA_RULES": "", "COMMAND_GUARD_EXTRA_RULES": ""}
+        res = run(tool_input, session_id="sess-resume-3", args=args, extra_env=no_extra_rules)
+        assert res.returncode == 0, res.stderr
+
+        conn = sqlite3.connect(str(db_path))
+        states = dict(conn.execute("SELECT id, state FROM scratch_entries").fetchall())
+        conn.close()
+        assert states == {
+            "sc-aaaa00000001": "active",
+            "sc-aaaa00000002": "session_ended",
+            "sc-aaaa00000003": "removed",
+            "sc-aaaa00000004": "session_ended",
+        }
+
+    def test_resume_repairs_stuck_session_ended_row_when_ended_at_already_null(self, hook_env):
+        fake_home, _guard_db, run = hook_env
+        db_path = _init_scratch_db(fake_home)
+        future = "2999-01-01T00:00:00.000000Z"
+        _seed_entry(
+            db_path,
+            entry_id="sc-aaaa00000009",
+            session_id="sess-stuck-1",
+            state="session_ended",
+            expires_at=future,
+        )
+        # Simulate ended_at already cleared while scratch_entries row stayed session_ended.
+        conn = sqlite3.connect(str(db_path))
+        conn.execute("UPDATE sessions SET ended_at = NULL WHERE session_id = 'sess-stuck-1'")
+        conn.commit()
+        conn.close()
+
+        no_extra_rules = {"URL_GUARD_EXTRA_RULES": "", "COMMAND_GUARD_EXTRA_RULES": ""}
+        res = run({}, session_id="sess-stuck-1", args=["--validate"], extra_env=no_extra_rules)
+        assert res.returncode == 0, res.stderr
+
+        conn = sqlite3.connect(str(db_path))
+        row = conn.execute(
+            "SELECT state FROM scratch_entries WHERE id = 'sc-aaaa00000009'"
+        ).fetchone()
+        conn.close()
+        assert row == ("active",)
 
 
 class TestScratchGuardRoundTripWithSafeScratch:

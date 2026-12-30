@@ -37,7 +37,7 @@ Scratch directories are created under `~/.cache/agent-scratch/<session_id>/<id>/
 | `safe-scratch list --session-id <sid> [--include-removed]` | List `active` and `session_ended` entries (plus `removed` with `--include-removed`) for `<sid>` |
 | `safe-scratch remove <id> (--cap-token <tok> \| --human)` | Remove a single scratch entry after ownership, `flock`, `lsof`, and `O_NOFOLLOW` verification |
 | `safe-scratch clean (--cap-token <tok> \| --human)` | Remove all non-removed scratch entries owned by the token's session (or `human` in an interactive TTY) |
-| `safe-scratch gc [--dry-run \| --apply --human]` | Inspect or remove expired / `session_ended` scratch entries and orphaned `.deleting/<id>-<16hex>` crash leftovers (`--apply` requires `--human` and an interactive TTY) |
+| `safe-scratch gc [--dry-run \| --apply --human]` | Inspect or remove expired / `session_ended` scratch entries whose session is not active, and orphaned `.deleting/<id>-<16hex>` crash leftovers (`--apply` requires `--human` and an interactive TTY) |
 
 ### Two-Step Agent Workflow
 

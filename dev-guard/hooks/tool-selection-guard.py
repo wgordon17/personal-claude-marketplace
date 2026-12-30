@@ -5110,6 +5110,16 @@ def _handle_session_start() -> None:
     if not session_id:
         return
 
+    # Reactivate a resumed session's scratch entries (best-effort) so GC spares them.
+    scratch_db_path = Path.home() / ".local" / "share" / "safe-clean" / "scratch.db"
+    if scratch_db_path.exists() or scratch_db_path.is_symlink():
+        try:
+            import scratch_guard
+
+            scratch_guard.upsert_session_record(session_id, create=False)
+        except Exception as e:
+            print(f"Warning: scratch session-start update failed: {e}", file=sys.stderr)
+
     conn = _init_db()
     if not conn:
         return

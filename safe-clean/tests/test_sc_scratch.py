@@ -56,6 +56,7 @@ from safe_clean_lib.registry import (  # noqa: E402
     consume_capability,
     default_state_dir,
     get_entry,
+    list_gc_candidates,
     mark_session_ended,
     mint_capability,
     register_entry,
@@ -262,6 +263,206 @@ class TestScratchLifecycle:
         )
         assert not entry_path.exists()
 
+    def test_resume_reactivates_unexpired_entries_and_gc_spares_active_session(
+        self, tmp_path: Path
+    ) -> None:
+        state_dir, scratch_root = _make_dirs(tmp_path)
+        t0 = datetime(2026, 12, 29, 10, 0, 0, tzinfo=UTC)
+        t1 = t0 + timedelta(hours=2)
+        live_id, expired_id = "sc-00000000000a", "sc-00000000000b"
+
+        conn = connect_registry(state_dir, create=True)
+        try:
+            for entry_id, ttl_hours in ((live_id, 48.0), (expired_id, 1.0)):
+                register_entry(
+                    conn,
+                    entry_id=entry_id,
+                    session_id="sess_resume",
+                    thread_id=None,
+                    label="resume",
+                    canonical_path=scratch_root / "sess_resume" / entry_id,
+                    ttl_hours=ttl_hours,
+                    now=t0,
+                )
+            mark_session_ended(conn, "sess_resume", now=t0)
+            assert {c.id for c in list_gc_candidates(conn, now=t1)} == {live_id, expired_id}
+
+            upsert_session(conn, "sess_resume", now=t1)
+            live, expired = get_entry(conn, live_id), get_entry(conn, expired_id)
+            assert live is not None and live.state == "active"
+            assert expired is not None and expired.state == "session_ended"
+            assert list_gc_candidates(conn, now=t1) == []
+            # Even past its TTL, an entry is never collected while its session is active.
+            assert list_gc_candidates(conn, now=t0 + timedelta(hours=49)) == []
+            mark_session_ended(conn, "sess_resume", now=t1)
+            assert {c.id for c in list_gc_candidates(conn, now=t1)} == {live_id, expired_id}
+        finally:
+            conn.close()
+
+    @pytest.mark.parametrize("resume_on_call", [1, 2])
+    def test_gc_apply_spares_entry_resumed_during_open_file_snapshot(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], resume_on_call: int
+    ) -> None:
+        state_dir, scratch_root = _make_dirs(tmp_path)
+        t0 = datetime(2026, 12, 29, 10, 0, 0, tzinfo=UTC)
+        t1 = t0 + timedelta(hours=2)
+        assert (
+            safe_scratch.main(
+                ["create", "race", "--session-id", "sess_race"],
+                state_dir=state_dir,
+                scratch_root=scratch_root,
+                now=t0,
+            )
+            == 0
+        )
+        entry_id, entry_path = _parse_create_output(capsys.readouterr().out)
+        (entry_path / "work.txt").write_text("keep", encoding="utf-8")
+        conn = connect_registry(state_dir, create=False)
+        calls = 0
+
+        def resume_during_snapshot() -> set[str]:
+            nonlocal calls
+            calls += 1
+            if calls == resume_on_call:
+                upsert_session(conn, "sess_race", now=t1)
+            return set()
+
+        try:
+            mark_session_ended(conn, "sess_race", now=t0)
+            rc = safe_scratch.main(
+                ["gc", "--apply", "--human"],
+                state_dir=state_dir,
+                scratch_root=scratch_root,
+                stdin_isatty=lambda: True,
+                open_paths_fn=resume_during_snapshot,
+                now=t1,
+            )
+            entry = get_entry(conn, entry_id)
+        finally:
+            conn.close()
+        assert rc == 0
+        assert f"skip {entry_id}: " in capsys.readouterr().out
+        assert (entry_path / "work.txt").read_text(encoding="utf-8") == "keep"
+        assert entry is not None and entry.state == "active"
+
+    def test_gc_spares_stale_session_ended_row_of_active_session(self, tmp_path: Path) -> None:
+        state_dir, scratch_root = _make_dirs(tmp_path)
+        t0 = datetime(2026, 12, 29, 10, 0, 0, tzinfo=UTC)
+        entry_id = "sc-00000000000c"
+
+        conn = connect_registry(state_dir, create=True)
+        try:
+            register_entry(
+                conn,
+                entry_id=entry_id,
+                session_id="sess_stale",
+                thread_id=None,
+                label="stale",
+                canonical_path=scratch_root / "sess_stale" / entry_id,
+                now=t0,
+            )
+            # Row left behind by a resume that cleared only sessions.ended_at.
+            conn.execute("UPDATE scratch_entries SET state = 'session_ended'")
+            conn.commit()
+
+            assert list_gc_candidates(conn, now=t0 + timedelta(hours=2)) == []
+            assert list_gc_candidates(conn, now=t0 + timedelta(hours=49)) == []
+        finally:
+            conn.close()
+
+    def test_gc_orphan_sweep_spares_rollback_failed_active_entry(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """If a resumed session recreates the dir during staging, orphan sweep keeps originals."""
+        state_dir, scratch_root = _make_dirs(tmp_path)
+        t0 = datetime(2026, 12, 29, 10, 0, 0, tzinfo=UTC)
+        t1 = t0 + timedelta(hours=2)
+        assert (
+            safe_scratch.main(
+                ["create", "recreated", "--session-id", "sess_recreate"],
+                state_dir=state_dir,
+                scratch_root=scratch_root,
+                now=t0,
+            )
+            == 0
+        )
+        entry_id, entry_path = _parse_create_output(capsys.readouterr().out)
+        (entry_path / "original.txt").write_text("precious", encoding="utf-8")
+        conn = connect_registry(state_dir, create=False)
+        calls = 0
+
+        def resume_and_recreate_during_staging() -> set[str]:
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                # Session resumes and recreates the entry dir while original is in .deleting/.
+                upsert_session(conn, "sess_recreate", now=t1)
+                entry_path.mkdir(parents=True, exist_ok=True)
+                (entry_path / "new.txt").write_text("new", encoding="utf-8")
+            return set()
+
+        try:
+            mark_session_ended(conn, "sess_recreate", now=t0)
+            rc = safe_scratch.main(
+                ["gc", "--apply", "--human"],
+                state_dir=state_dir,
+                scratch_root=scratch_root,
+                stdin_isatty=lambda: True,
+                open_paths_fn=resume_and_recreate_during_staging,
+                now=t1,
+            )
+            entry = get_entry(conn, entry_id)
+        finally:
+            conn.close()
+        assert rc == 1
+        assert entry is not None and entry.state == "active"
+        out = capsys.readouterr()
+        assert "entry is still active in scratch.db" in out.out
+        # Original staged files must NOT have been deleted by orphan sweep.
+        staged_dirs = list((scratch_root / ".deleting").glob(f"{entry_id}-*"))
+        assert len(staged_dirs) == 1
+        assert (staged_dirs[0] / "original.txt").read_text(encoding="utf-8") == "precious"
+
+    def test_gc_does_not_mark_removed_when_dir_staged_in_deleting(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Concurrent GC seeing a staged-away dir must not mark the entry removed."""
+        state_dir, scratch_root = _make_dirs(tmp_path)
+        t0 = datetime(2026, 12, 29, 10, 0, 0, tzinfo=UTC)
+        t1 = t0 + timedelta(hours=2)
+        assert (
+            safe_scratch.main(
+                ["create", "staged", "--session-id", "sess_staged"],
+                state_dir=state_dir,
+                scratch_root=scratch_root,
+                now=t0,
+            )
+            == 0
+        )
+        entry_id, entry_path = _parse_create_output(capsys.readouterr().out)
+        # Simulate another GC having staged entry_path into .deleting/<entry_id>-<16hex>.
+        deleting_dir = scratch_root / ".deleting"
+        deleting_dir.mkdir(mode=0o700, exist_ok=True)
+        staged = deleting_dir / f"{entry_id}-{'a' * 16}"
+        entry_path.rename(staged)
+
+        conn = connect_registry(state_dir, create=False)
+        try:
+            mark_session_ended(conn, "sess_staged", now=t0)
+            rc = safe_scratch.main(
+                ["gc", "--apply", "--human"],
+                state_dir=state_dir,
+                scratch_root=scratch_root,
+                stdin_isatty=lambda: True,
+                open_paths_fn=set,
+                now=t1,
+            )
+            entry = get_entry(conn, entry_id)
+        finally:
+            conn.close()
+        assert rc == 0
+        assert entry is not None and entry.state == "session_ended"
+
     def test_clean_removes_all_non_removed_entries_for_session(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
@@ -338,6 +539,12 @@ class TestScratchLifecycle:
             == 0
         )
         future_id, future_path = _parse_create_output(capsys.readouterr().out)
+
+        conn = connect_registry(state_dir, create=False)
+        try:
+            mark_session_ended(conn, "sess_gc", now=base_now)
+        finally:
+            conn.close()
 
         # --apply without --human or without TTY must refuse and delete nothing.
         assert (
@@ -1430,7 +1637,8 @@ class TestHardeningAndEdgeCases:
             )
         conn = connect_registry(state_dir, create=False)
         try:
-            mark_session_ended(conn, "s_ended", now=t0)
+            for lbl in ("ended", "absent", "locked"):
+                mark_session_ended(conn, f"s_{lbl}", now=t0)
             rows = {
                 r["label"]: (r["id"], Path(r["canonical_path"]))
                 for r in conn.execute("SELECT id, label, canonical_path FROM scratch_entries")
@@ -2001,6 +2209,13 @@ class TestHardeningAndEdgeCases:
                 == 0
             )
             ids[lbl] = _parse_create_output(capsys.readouterr().out)
+
+        conn = connect_registry(state_dir, create=False)
+        try:
+            for lbl in ids:
+                mark_session_ended(conn, f"s_gc_{lbl}", now=t0)
+        finally:
+            conn.close()
 
         # Absent dir -> marked_removed on --apply.
         (ids["absent"][1] / LEASE_FILENAME).unlink()

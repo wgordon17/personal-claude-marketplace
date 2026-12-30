@@ -46,6 +46,10 @@ class CapabilityError(RegistryError):
     """Raised when a capability token is missing, invalid, expired, or reused."""
 
 
+class NotEligibleError(RegistryError):
+    """Raised when a scratch entry stopped being GC-eligible before deletion."""
+
+
 class LeaseHeldError(RegistryError):
     """Raised when a scratch entry's flock lease is currently held."""
 
@@ -351,6 +355,14 @@ def _upsert_session_row(
         """,
         (session_id, thread_id, ts),
     )
+    conn.execute(
+        """
+        UPDATE scratch_entries
+        SET state = 'active'
+        WHERE session_id = ? AND state = 'session_ended' AND expires_at >= ?
+        """,
+        (session_id, ts),
+    )
 
 
 def upsert_session(
@@ -519,7 +531,7 @@ def list_gc_candidates(
     *,
     now: datetime | None = None,
 ) -> list[ScratchEntry]:
-    """Return entries eligible for GC (session_ended or expired).
+    """Return entries eligible for GC (session_ended or expired, owning session not active).
 
     Entries with unparseable timestamps or future created_at are skipped fail-closed.
     """
@@ -528,6 +540,11 @@ def list_gc_candidates(
         """
         SELECT * FROM scratch_entries
         WHERE state IN ('active', 'session_ended')
+            AND NOT EXISTS (
+                SELECT 1 FROM sessions
+                WHERE sessions.session_id = scratch_entries.session_id
+                    AND sessions.ended_at IS NULL
+            )
         ORDER BY created_at ASC
         """
     ).fetchall()
@@ -544,6 +561,46 @@ def list_gc_candidates(
         if entry.state == "session_ended" or expires_dt < now_dt:
             candidates.append(entry)
     return candidates
+
+
+def list_active_entry_ids(conn: sqlite3.Connection) -> set[str]:
+    """Return entry IDs that are still active or owned by an active session."""
+    rows = conn.execute(
+        """
+        SELECT id FROM scratch_entries
+        WHERE state = 'active'
+            OR (
+                state = 'session_ended'
+                AND EXISTS (
+                    SELECT 1 FROM sessions
+                    WHERE sessions.session_id = scratch_entries.session_id
+                        AND sessions.ended_at IS NULL
+                )
+            )
+        """
+    ).fetchall()
+    return {str(row["id"]) for row in rows}
+
+
+def claim_gc_entry(
+    conn: sqlite3.Connection,
+    entry_id: str,
+    *,
+    now: datetime | None = None,
+) -> None:
+    """Atomically re-check GC eligibility and mark the entry removed.
+
+    The write lock serializes this with a concurrent session resume: either the resume
+    lands first and this raises `NotEligibleError`, or the entry is already `removed`.
+    """
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        if all(entry.id != entry_id for entry in list_gc_candidates(conn, now=now)):
+            raise NotEligibleError(f"Scratch entry {entry_id} is no longer eligible for GC")
+        mark_entry_removed(conn, entry_id)
+    except Exception:
+        conn.rollback()
+        raise
 
 
 def mint_capability(

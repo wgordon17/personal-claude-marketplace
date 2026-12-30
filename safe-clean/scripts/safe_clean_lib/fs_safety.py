@@ -386,9 +386,11 @@ def safe_remove_scratch_dir(
     *,
     open_paths_fn: OpenPathsFn | None = None,
     pre_open_paths: set[str] | None = None,
+    before_unlink: Callable[[], None] | None = None,
 ) -> int:
     """Safely remove `<root>/<session_id>/<entry_id>` using dir_fd pinning, flock, and lsof.
 
+    `before_unlink` runs after the last open-file check; if it raises, staging is rolled back.
     Returns total regular-file bytes removed. Fails closed on symlinks, folder swaps,
     cross-device moves (EXDEV), held leases, or open file descriptors.
     """
@@ -473,6 +475,8 @@ def safe_remove_scratch_dir(
                 raise OpenFdError(
                     f"Open file descriptor appeared during staging ({busy_after[0]}); rolled back"
                 )
+            if before_unlink is not None:
+                before_unlink()
         except Exception:
             _try_safe_rollback_rename(
                 staged_name, entry_id, deleting_fd=deleting_fd, session_fd=session_fd
@@ -601,6 +605,7 @@ def sweep_orphaned_deleting(
     dry_run: bool = False,
     open_paths_fn: OpenPathsFn | None = None,
     target_names: set[str] | None = None,
+    skip_entry_ids: set[str] | None = None,
 ) -> list[dict[str, object]]:
     """Recover `.deleting/<staged>` directories left behind by interrupted runs."""
     if not root.exists() and not root.is_symlink():
@@ -636,6 +641,15 @@ def sweep_orphaned_deleting(
         )
 
         for name in names:
+            if (
+                skip_entry_ids
+                and STAGED_NAME_RE.fullmatch(name)
+                and name.rsplit("-", 1)[0] in skip_entry_ids
+            ):
+                results.append(
+                    _orphan_result(name, "skipped", reason="entry is still active in scratch.db")
+                )
+                continue
             results.append(
                 _sweep_single_orphan(
                     name,

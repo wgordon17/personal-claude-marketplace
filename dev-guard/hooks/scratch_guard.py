@@ -398,13 +398,25 @@ def _upsert_session_on_conn(
         "SELECT thread_id, ended_at FROM sessions WHERE session_id = ?",
         (session_id,),
     ).fetchone()
+    ts = _utc_now_iso()
     if (
         existing is not None
         and existing["ended_at"] is None
         and (thread_id is None or existing["thread_id"] == thread_id)
     ):
-        return False
-    ts = _utc_now_iso()
+        has_stuck = (
+            conn.execute(
+                """
+                SELECT 1 FROM scratch_entries
+                WHERE session_id = ? AND state = 'session_ended' AND expires_at >= ?
+                LIMIT 1
+                """,
+                (session_id, ts),
+            ).fetchone()
+            is not None
+        )
+        if not has_stuck:
+            return False
     conn.execute(
         """
         INSERT INTO sessions (session_id, thread_id, started_at, ended_at)
@@ -414,6 +426,14 @@ def _upsert_session_on_conn(
             ended_at = NULL
         """,
         (session_id, thread_id, ts),
+    )
+    conn.execute(
+        """
+        UPDATE scratch_entries
+        SET state = 'active'
+        WHERE session_id = ? AND state = 'session_ended' AND expires_at >= ?
+        """,
+        (session_id, ts),
     )
     return True
 
