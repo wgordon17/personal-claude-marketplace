@@ -217,10 +217,23 @@ if args[:2] == ["inspect", "--type"]:
         else:
             out.append(by_id[oid])
     if missing:
-        for oid in missing:
-            print(f"Error: No such {{obj_type}}: {{oid}}", file=sys.stderr)
-        if state.get("partial_inspect_json", True):
+        wrong_tok = state.get("inspect_wrong_stderr_token")
+        if wrong_tok:
+            print(f"Error: No such object: {{wrong_tok}}", file=sys.stderr)
+        else:
+            for oid in missing:
+                print(f"Error: No such {{obj_type}}: {{oid}}", file=sys.stderr)
+        if state.get("inspect_empty_array_on_missing"):
+            print("[]")
+        elif state.get("partial_inspect_json", True):
             print(json.dumps(out))
+        sys.exit(1)
+    if (
+        state.get("inspect_single_error")
+        and len(ids) == 1
+        and ids[0] == state.get("inspect_single_error_id")
+    ):
+        print(state["inspect_single_error"], file=sys.stderr)
         sys.exit(1)
     print(json.dumps(out))
     sys.exit(0)
@@ -229,16 +242,34 @@ if args[:1] == ["run"]:
     if state.get("run_error"):
         print(state["run_error"], file=sys.stderr)
         sys.exit(1)
-    vname = ""
+    mounts = []
     for idx, tok in enumerate(args):
         if tok == "--mount" and idx + 1 < len(args):
+            src, dst = "", ""
             for kv in args[idx + 1].split(","):
                 if kv.startswith("source="):
-                    vname = kv[len("source="):]
+                    src = kv[len("source="):]
+                elif kv.startswith("target="):
+                    dst = kv[len("target="):]
+            mounts.append((src, dst))
+    err_vols = set(state.get("run_error_on_vols", []))
+    for src, _dst in mounts:
+        if src in err_vols:
+            print(f"ls: cannot open directory: Permission denied ({{src}})", file=sys.stderr)
+            sys.exit(1)
+    if state.get("run_stderr"):
+        print(state["run_stderr"], file=sys.stderr)
     vol_contents = state.get("volume_contents", {{}})
-    if vname in vol_contents:
-        for entry in vol_contents[vname]:
-            print(entry)
+    if len(mounts) > 1:
+        for src, dst in mounts:
+            entries = vol_contents.get(src, [])
+            status = "NONEMPTY" if entries else "EMPTY"
+            print(f"{{status}} {{dst}}")
+    elif len(mounts) == 1:
+        vname = mounts[0][0]
+        if vname in vol_contents:
+            for entry in vol_contents[vname]:
+                print(entry)
     sys.exit(0)
 
 if args[:1] == ["rm"]:
@@ -1646,7 +1677,7 @@ class TestAdversarialProtectionRegressions:
             json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()
         ]
         run_calls = [inv for inv in invocations if inv and inv[0] == "run"]
-        assert len(run_calls) == 2  # vol-anon-empty and vol-anon-pg; NOT vol-ended-session
+        assert len(run_calls) == 1  # vol-anon-empty and vol-anon-pg batched; NOT vol-ended-session
         for call in run_calls:
             assert "--rm" in call
             assert "--pull=never" in call
@@ -1655,10 +1686,14 @@ class TestAdversarialProtectionRegressions:
             assert "--cap-drop=ALL" in call
             assert "--security-opt=no-new-privileges" in call
             assert "safe-clean.helper=volume-empty-check" in call
-            assert any(
-                tok.startswith("type=volume,source=") and tok.endswith(",target=/mnt/vol,readonly")
+            mount_specs = [
+                tok
                 for tok in call
-            )
+                if tok.startswith("type=volume,source=") and tok.endswith(",readonly")
+            ]
+            assert any("source=vol-anon-empty," in m for m in mount_specs)
+            assert any("source=vol-anon-pg," in m for m in mount_specs)
+            assert not any("source=vol-ended-session," in m for m in mount_specs)
 
         # TOCTOU: vol-anon-empty gets populated before apply -> apply MUST skip!
         docker_state["volume_contents"]["vol-anon-empty"] = ["18"]
@@ -1832,9 +1867,471 @@ class TestAdversarialProtectionRegressions:
         assert "symlink" in (cand_link.skip_reason or "")
         link.unlink()
 
-        # Case E: default policy includes .cache/ per user decision.
+        # Case E: default policy includes .cache/.
         default_policy = _write_policy(tmp_path / "cfg-default")
         assert ".cache/" in default_policy.disposable_ignored_globs
+
+    def test_pr258_hardening_and_coverage(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from safe_clean_lib import proofs as proofs_mod
+
+        # 1. _matches_disposable_glob: '*' must not cross '/' boundaries, and file-only
+        #    globs must never match directories.
+        assert proofs_mod._matches_disposable_glob(".cache/a/cache/", [".cache/*/cache/"])
+        assert not proofs_mod._matches_disposable_glob(
+            ".cache/important/secrets/cache/", [".cache/*/cache/"]
+        )
+        assert proofs_mod._matches_disposable_glob(".cache/a/file.tmp", [".cache/*/*.tmp"])
+        assert not proofs_mod._matches_disposable_glob(".cache/a/b/file.tmp", [".cache/*/*.tmp"])
+        assert not proofs_mod._matches_disposable_glob(".DS_Store/", [".DS_Store"])
+        assert not proofs_mod._matches_disposable_glob(".cache/foo.tmp/", [".cache/*.tmp"])
+
+        # 2. _verify_ignored_dir_allowlisted: 3-segment nested globs, file-glob dir rejection,
+        #    non-regular FIFO, entry limit, timeout, wide breadth, depth limit, and '..' rejection.
+        work_root = tmp_path / "nested-wt"
+        (work_root / ".cache" / "tools" / "uv").mkdir(parents=True)
+        (work_root / ".cache" / "tools" / "uv" / "wheel.whl").write_text("ok", encoding="utf-8")
+        ok, err = proofs_mod._verify_ignored_dir_allowlisted(
+            work_root, ".cache/", [".cache/tools/uv/"]
+        )
+        assert ok and err is None
+
+        # A directory named to match a file-only glob MUST be rejected, not skipped.
+        (work_root / ".cache" / "sneaky.tmp").mkdir()
+        (work_root / ".cache" / "sneaky.tmp" / "secret.key").write_text("k", encoding="utf-8")
+        ok, err = proofs_mod._verify_ignored_dir_allowlisted(
+            work_root, ".cache/", [".cache/tools/uv/", ".cache/*.tmp"]
+        )
+        assert not ok and ".cache/sneaky.tmp/" in (err or "")
+        shutil.rmtree(work_root / ".cache" / "sneaky.tmp")
+
+        # Unlisted sibling under .cache/tools/ must block.
+        (work_root / ".cache" / "tools" / "secret.txt").write_text("x", encoding="utf-8")
+        ok, err = proofs_mod._verify_ignored_dir_allowlisted(
+            work_root, ".cache/", [".cache/tools/uv/"]
+        )
+        assert not ok and ".cache/tools/secret.txt" in (err or "")
+        (work_root / ".cache" / "tools" / "secret.txt").unlink()
+
+        # Non-regular special file (FIFO) inside ignored dir must fail closed even if glob matches.
+        fifo_path = work_root / ".cache" / "tools" / "pipe.tmp"
+        os.mkfifo(fifo_path)
+        ok, err = proofs_mod._verify_ignored_dir_allowlisted(
+            work_root, ".cache/", [".cache/tools/uv/", ".cache/tools/*.tmp"]
+        )
+        assert not ok and "non-regular file" in (err or "")
+        fifo_path.unlink()
+
+        # Entry limit, timeout, and '..' traversal rejection.
+        ok, err = proofs_mod._verify_ignored_dir_allowlisted(
+            work_root, ".cache/", [".cache/tools/uv/"], max_entries=1
+        )
+        assert not ok and "entry limit" in (err or "")
+        ok, err = proofs_mod._verify_ignored_dir_allowlisted(
+            work_root, ".cache/", [".cache/tools/uv/"], timeout_seconds=-1.0
+        )
+        assert not ok and "timed out" in (err or "")
+        ok, err = proofs_mod._verify_ignored_dir_allowlisted(
+            work_root, ".cache/../etc/", [".cache/tools/uv/"]
+        )
+        assert not ok and "unrecognized ignored file" in (err or "")
+
+        # Wide breadth (>32 matching siblings) succeeds with bounded open FDs.
+        wide_root = tmp_path / "wide-wt"
+        for idx in range(35):
+            (wide_root / ".cache" / f"s{idx:02d}" / "uv").mkdir(parents=True)
+        ok, err = proofs_mod._verify_ignored_dir_allowlisted(wide_root, ".cache/", [".cache/*/uv/"])
+        assert ok and err is None
+
+        # Deep nesting (>= _MAX_WALK_OPEN_FDS) fails closed with depth limit.
+        deep_root = tmp_path / "deep-wt"
+        deep_segs = ["d"] * 33
+        (deep_root / ".cache" / Path(*deep_segs)).mkdir(parents=True)
+        deep_glob = ".cache/" + "/".join(deep_segs) + "/uv/"
+        ok, err = proofs_mod._verify_ignored_dir_allowlisted(deep_root, ".cache/", [deep_glob])
+        assert not ok and "depth limit" in (err or "")
+
+        # 3. Submodule collapsed ignored dir with nested disposable globs.
+        submod_parent_dir = tmp_path / "submod-parent"
+        submod_parent_dir.mkdir()
+        parent_repo, _ = _init_repo_with_origin(submod_parent_dir)
+        sub_origin = tmp_path / "submod-origin"
+        sub_origin.mkdir()
+        _git(sub_origin, "init", "-b", "main")
+        (sub_origin / ".gitignore").write_text(".cache/\n", encoding="utf-8")
+        (sub_origin / "lib.txt").write_text("v1\n", encoding="utf-8")
+        _git(sub_origin, "add", ".gitignore", "lib.txt")
+        _git(sub_origin, "commit", "-m", "init sub")
+        _git(
+            parent_repo,
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            str(sub_origin),
+            "deps/sub",
+        )
+        _git(parent_repo, "commit", "-m", "add sub")
+        _git(parent_repo, "push", "origin", "main")
+        sub_wt = tmp_path / "wt-submod-nested"
+        _git(parent_repo, "worktree", "add", "-b", "feat/sub-nested", str(sub_wt))
+        _git(
+            sub_wt,
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "update",
+            "--init",
+            "--recursive",
+        )
+        _git(sub_wt, "push", "-u", "origin", "feat/sub-nested")
+        (sub_wt / "deps" / "sub" / ".cache" / "uv").mkdir(parents=True)
+        (sub_wt / "deps" / "sub" / ".cache" / "uv" / "w.whl").write_text("w", encoding="utf-8")
+        ok, reason = proofs_mod._check_submodules_clean_and_pushed(sub_wt, [".cache/uv/"])
+        assert ok and reason is None
+        (sub_wt / "deps" / "sub" / ".cache" / "notes.md").write_text("keep", encoding="utf-8")
+        ok, reason = proofs_mod._check_submodules_clean_and_pushed(sub_wt, [".cache/uv/"])
+        assert not ok and "notes.md" in (reason or "")
+
+        # 4. _normalize_docker_repo variants & find_local_helper_image fallback + precedence.
+        assert proofs_mod._normalize_docker_repo("docker.io/library/busybox:1.36") == "busybox"
+        assert (
+            proofs_mod._normalize_docker_repo("registry-1.docker.io/library/alpine@sha256:abc")
+            == "alpine"
+        )
+        assert proofs_mod._normalize_docker_repo("library/Alpine:3.21") == "alpine"
+        assert (
+            proofs_mod._normalize_docker_repo("localhost:5000/busybox:1")
+            == "localhost:5000/busybox"
+        )
+
+        # 5. _parse_missing_container_errors: mixed stderr, empty stderr, daemon 'No such object'.
+        assert proofs_mod._parse_missing_container_errors("") is None
+        assert (
+            proofs_mod._parse_missing_container_errors(
+                "Error: No such container: c1\nCannot connect to daemon\n"
+            )
+            is None
+        )
+        assert proofs_mod._parse_missing_container_errors(
+            "Error response from daemon: No such object: abcdef123456"
+        ) == ["abcdef123456"]
+
+        # 6. Docker volume emptiness: unexpected stderr on exit 0, invalid volume name,
+        #    ProofError timeout cleanup, batch probing + single-volume fallback,
+        #    apply happy path + disappeared helper image.
+        policy = _write_policy(tmp_path / "cfg-dkr", protected_docker_prefixes=["keep-"])
+        state_dir = tmp_path / "state-dkr"
+        state_file = tmp_path / "dkr-state.json"
+        log_file = tmp_path / "dkr-log.jsonl"
+        docker_state: dict[str, Any] = {
+            "containers": [],
+            "images": [
+                {
+                    "Id": "sha256:alpine1",
+                    "RepoTags": ["alpine:3.21"],
+                    "Created": "2026-01-01T00:00:00Z",
+                },
+                {
+                    "Id": "sha256:busy1",
+                    "RepoTags": ["busybox:latest"],
+                    "Created": "2026-01-01T00:00:00Z",
+                },
+            ],
+            "volumes": [
+                {"Name": "vol-empty-1", "Labels": {"com.docker.volume.anonymous": ""}},
+                {"Name": "vol-empty-2", "Labels": {"com.docker.volume.anonymous": ""}},
+                {"Name": "vol-bad,readonly=false", "Labels": {"com.docker.volume.anonymous": ""}},
+            ],
+            "volume_contents": {"vol-empty-1": [], "vol-empty-2": []},
+            "df": [],
+        }
+        state_file.write_text(json.dumps(docker_state), encoding="utf-8")
+        fake_docker = _make_fake_docker(tmp_path, state_file, log_file)
+
+        # Prefers busybox over alpine.
+        assert proofs_mod.find_local_helper_image(str(fake_docker)) == "sha256:busy1"
+
+        # Batch probes 2 valid anonymous volumes in ONE `docker run`; invalid name never mounted.
+        log_file.write_text("", encoding="utf-8")
+        cands = {
+            c.target: c
+            for c in prove_docker(policy, state_dir=state_dir, docker_bin=str(fake_docker))
+        }
+        assert cands["volume:vol-empty-1"].eligible
+        assert cands["volume:vol-empty-2"].eligible
+        assert not cands["volume:vol-bad,readonly=false"].eligible
+        assert "cannot safely mount volume" in (
+            cands["volume:vol-bad,readonly=false"].skip_reason or ""
+        )
+        run_calls = [
+            json.loads(line)
+            for line in log_file.read_text(encoding="utf-8").splitlines()
+            if json.loads(line)[:1] == ["run"]
+        ]
+        assert len(run_calls) == 1
+
+        # Batch fallback when one volume errors: the other still passes via per-volume probe.
+        docker_state["run_error_on_vols"] = ["vol-empty-2"]
+        state_file.write_text(json.dumps(docker_state), encoding="utf-8")
+        cands_fb = {
+            c.target: c
+            for c in prove_docker(policy, state_dir=state_dir, docker_bin=str(fake_docker))
+        }
+        assert cands_fb["volume:vol-empty-1"].eligible
+        assert not cands_fb["volume:vol-empty-2"].eligible
+        docker_state.pop("run_error_on_vols")
+
+        # Unexpected stderr on exit 0 MUST fail closed.
+        docker_state["run_stderr"] = "WARNING: platform mismatch"
+        state_file.write_text(json.dumps(docker_state), encoding="utf-8")
+        is_empty, reason = proofs_mod._is_docker_volume_empty(
+            str(fake_docker), "vol-empty-1", "sha256:busy1"
+        )
+        assert not is_empty and "unexpected stderr" in (reason or "")
+        docker_state.pop("run_stderr")
+        state_file.write_text(json.dumps(docker_state), encoding="utf-8")
+
+        # apply_docker_delete: skips when helper image disappears, removes when empty + present.
+        vol_plan_item = {
+            "kind": "docker",
+            "target": "volume:vol-empty-1",
+            "proof": "unattached anonymous volume verified empty (read-only probe)",
+            "bytes_estimate": 0,
+            "precondition": {
+                "docker_type": "volume",
+                "object_id": "vol-empty-1",
+                "session_id": None,
+            },
+        }
+        docker_state["images"] = []
+        state_file.write_text(json.dumps(docker_state), encoding="utf-8")
+        res_no_helper = apply_docker_delete(
+            vol_plan_item,
+            policy,
+            run_id="r-no-helper",
+            state_dir=state_dir,
+            docker_bin=str(fake_docker),
+        )
+        assert res_no_helper.status == "skipped"
+        assert "no local busybox/alpine helper image" in (res_no_helper.skip_reason or "")
+
+        docker_state["images"] = [
+            {
+                "Id": "sha256:busy1",
+                "RepoTags": ["busybox:latest"],
+                "Created": "2026-01-01T00:00:00Z",
+            }
+        ]
+        state_file.write_text(json.dumps(docker_state), encoding="utf-8")
+        res_removed = apply_docker_delete(
+            vol_plan_item,
+            policy,
+            run_id="r-ok",
+            state_dir=state_dir,
+            docker_bin=str(fake_docker),
+            helper_image="sha256:busy1",
+        )
+        assert res_removed.status == "removed"
+        assert all(
+            v["Name"] != "vol-empty-1" for v in json.loads(state_file.read_text())["volumes"]
+        )
+
+        # ProofError (timeout) in _is_docker_volume_empty fails closed and runs `docker rm -f`.
+        cleanup_calls: list[list[str]] = []
+
+        def _fake_run_timeout(argv: list[str], **_: Any) -> Any:
+            if argv[1] == "run":
+                raise ProofError("Command timed out (docker)")
+            cleanup_calls.append(list(argv))
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        monkeypatch.setattr(proofs_mod, "_run_cmd", _fake_run_timeout)
+        is_empty, reason = proofs_mod._is_docker_volume_empty("docker", "vol-t", "sha256:busy1")
+        assert not is_empty and "timed out" in (reason or "")
+        assert len(cleanup_calls) == 1 and cleanup_calls[0][1:4] == ["rm", "-f", "--"]
+        monkeypatch.undo()
+
+        # 7. _docker_inspect_containers_tolerate_vanished:
+        #    (a) mismatched stderr token fails closed,
+        #    (b) '[]' stdout with partial stderr triggers retry instead of dropping survivor,
+        #    (c) single vanished ID returns ([], [cid]).
+        van_state: dict[str, Any] = {
+            "containers": [
+                {"Id": "aaaaaaaaaaaa1111", "Name": "/alive", "State": {"Running": True}}
+            ],
+            "images": [],
+            "volumes": [],
+            "df": [],
+            "inspect_wrong_stderr_token": "/containers/json",
+        }
+        van_file = tmp_path / "van-state.json"
+        van_log = tmp_path / "van-log.jsonl"
+        van_file.write_text(json.dumps(van_state), encoding="utf-8")
+        van_docker = _make_fake_docker(tmp_path, van_file, van_log)
+        with pytest.raises(ProofError):
+            proofs_mod._docker_inspect_containers_tolerate_vanished(
+                str(van_docker), ["aaaaaaaaaaaa1111", "bbbbbbbbbbbb2222"]
+            )
+
+        van_state.pop("inspect_wrong_stderr_token")
+        van_state["inspect_empty_array_on_missing"] = True
+        van_file.write_text(json.dumps(van_state), encoding="utf-8")
+        van_log.write_text("", encoding="utf-8")
+        inspected, vanished = proofs_mod._docker_inspect_containers_tolerate_vanished(
+            str(van_docker), ["aaaaaaaaaaaa1111", "bbbbbbbbbbbb2222"]
+        )
+        assert [c["Id"] for c in inspected] == ["aaaaaaaaaaaa1111"]
+        assert vanished == ["bbbbbbbbbbbb2222"]
+        # Reduced-batch retry took only 2 docker inspect calls (initial batch + surviving batch).
+        inspect_calls = [
+            json.loads(line) for line in van_log.read_text(encoding="utf-8").splitlines()
+        ]
+        assert len(inspect_calls) == 2
+
+        # Single vanished ID with empty stdout.
+        van_state["partial_inspect_json"] = False
+        van_state.pop("inspect_empty_array_on_missing")
+        van_file.write_text(json.dumps(van_state), encoding="utf-8")
+        inspected_one, vanished_one = proofs_mod._docker_inspect_containers_tolerate_vanished(
+            str(van_docker), ["bbbbbbbbbbbb2222"]
+        )
+        assert inspected_one == [] and vanished_one == ["bbbbbbbbbbbb2222"]
+
+        # 8. find_local_helper_image: <none> tag skip, <none> repo inspect fallback, ProofError.
+        def _fake_helper_cmd(argv: list[str], **_: Any) -> Any:
+            if argv[1] == "images":
+                lines = [
+                    json.dumps({"ID": "sha256:badtag", "Repository": "busybox", "Tag": "<none>"}),
+                    json.dumps({"ID": "sha256:norepo", "Repository": "<none>", "Tag": "<none>"}),
+                ]
+                return subprocess.CompletedProcess(argv, 0, "\n".join(lines) + "\n", "")
+            if argv[1] == "inspect":
+                return subprocess.CompletedProcess(
+                    argv,
+                    0,
+                    json.dumps([{"Id": "sha256:norepo", "RepoTags": ["alpine:3.21"]}]),
+                    "",
+                )
+            raise ProofError("unexpected")
+
+        monkeypatch.setattr(proofs_mod, "_run_cmd", _fake_helper_cmd)
+        assert proofs_mod.find_local_helper_image("docker") == "sha256:norepo"
+        monkeypatch.setattr(
+            proofs_mod, "_run_cmd", lambda *a, **kw: (_ for _ in ()).throw(ProofError("down"))
+        )
+        assert proofs_mod.find_local_helper_image("docker") is None
+        monkeypatch.undo()
+
+        # 9. _docker_inspect_containers_tolerate_vanished per-ID fallback after 3 batch retries
+        #    and real error failing closed inside per-ID fallback.
+        call_num = 0
+
+        def _fake_vanish_cascade(argv: list[str], **_: Any) -> Any:
+            nonlocal call_num
+            call_num += 1
+            ids_arg = argv[argv.index("--") + 1 :]
+            if call_num <= 3:
+                return subprocess.CompletedProcess(
+                    argv, 1, "", f"Error: No such container: {ids_arg[0]}\n"
+                )
+            if ids_arg == ["dddddddddddd4444"]:
+                return subprocess.CompletedProcess(
+                    argv, 0, json.dumps([{"Id": "dddddddddddd4444"}]), ""
+                )
+            return subprocess.CompletedProcess(argv, 1, "", "Cannot connect to daemon\n")
+
+        monkeypatch.setattr(proofs_mod, "_run_cmd", _fake_vanish_cascade)
+        ins_fb, van_fb = proofs_mod._docker_inspect_containers_tolerate_vanished(
+            "docker",
+            ["aaaaaaaaaaaa1111", "bbbbbbbbbbbb2222", "cccccccccccc3333", "dddddddddddd4444"],
+        )
+        assert [c["Id"] for c in ins_fb] == ["dddddddddddd4444"]
+        assert van_fb == ["aaaaaaaaaaaa1111", "bbbbbbbbbbbb2222", "cccccccccccc3333"]
+
+        call_num = 0
+        with pytest.raises(ProofError, match="Cannot connect to daemon"):
+            proofs_mod._docker_inspect_containers_tolerate_vanished(
+                "docker",
+                [
+                    "aaaaaaaaaaaa1111",
+                    "bbbbbbbbbbbb2222",
+                    "cccccccccccc3333",
+                    "eeeeeeeeeeee5555",
+                ],
+            )
+        monkeypatch.undo()
+
+        # 10. safe_clean CLI apply resolves find_local_helper_image once across multiple anon vols.
+        import contextlib
+        import io
+
+        import safe_clean as safe_clean_cli
+
+        cli_cfg = tmp_path / "cli-cfg"
+        _write_policy(cli_cfg, protected_docker_prefixes=["keep-"])
+        cli_state = tmp_path / "cli-state"
+        cli_dkr_file = tmp_path / "cli-dkr.json"
+        cli_dkr_log = tmp_path / "cli-dkr.jsonl"
+        cli_dkr_file.write_text(
+            json.dumps(
+                {
+                    "containers": [],
+                    "images": [
+                        {
+                            "Id": "sha256:busy1",
+                            "RepoTags": ["busybox:latest"],
+                            "Created": "2026-01-01T00:00:00Z",
+                        }
+                    ],
+                    "volumes": [
+                        {"Name": "vol-cli-1", "Labels": {"com.docker.volume.anonymous": ""}},
+                        {"Name": "vol-cli-2", "Labels": {"com.docker.volume.anonymous": ""}},
+                    ],
+                    "volume_contents": {"vol-cli-1": [], "vol-cli-2": []},
+                    "df": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+        cli_docker = _make_fake_docker(tmp_path, cli_dkr_file, cli_dkr_log)
+        cli_bin = tmp_path / "cli-bin"
+        cli_bin.mkdir()
+        (cli_bin / "docker").symlink_to(cli_docker)
+        monkeypatch.setenv("PATH", f"{cli_bin}{os.pathsep}{os.environ.get('PATH', '')}")
+        monkeypatch.setenv("SAFE_CLEAN_CONFIG_DIR", str(cli_cfg))
+        monkeypatch.setenv("SAFE_CLEAN_STATE_DIR", str(cli_state))
+        monkeypatch.setattr(safe_clean_cli, "require_human_tty", lambda *a, **kw: None)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = safe_clean_cli.main(["run", "--kind", "docker", "--dry-run", "--json"])
+        assert rc == 0
+        plan_id = json.loads(buf.getvalue())["plan_id"]
+        cli_dkr_log.write_text("", encoding="utf-8")
+        buf2 = io.StringIO()
+        with contextlib.redirect_stdout(buf2):
+            rc2 = safe_clean_cli.main(
+                [
+                    "run",
+                    "--kind",
+                    "docker",
+                    "--apply",
+                    "--plan",
+                    plan_id,
+                    "--human",
+                    "--json",
+                ]
+            )
+        assert rc2 == 0
+        apply_payload = json.loads(buf2.getvalue())
+        assert apply_payload["removed_count"] == 2
+        images_calls = [
+            json.loads(line)
+            for line in cli_dkr_log.read_text(encoding="utf-8").splitlines()
+            if json.loads(line)[:1] == ["images"]
+        ]
+        assert len(images_calls) == 1
 
     def test_layer2_adversarial_regressions(self, tmp_path: Path) -> None:
         # 1. Directory-only glob (`target/`) must NOT match an ignored regular file `target`.
