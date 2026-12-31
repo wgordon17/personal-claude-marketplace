@@ -480,6 +480,7 @@ def _cmd_gc(
                     )
                 else:
                     open_paths = set()
+                failed_entry_ids: set[str] = set()
                 for entry in candidates:
                     if _gc_single_entry(
                         conn,
@@ -491,7 +492,8 @@ def _cmd_gc(
                         now=now,
                     ):
                         had_errors = True
-                active_entry_ids = list_active_entry_ids(conn, now=now)
+                        failed_entry_ids.add(entry.id)
+                active_entry_ids = list_active_entry_ids(conn, now=now) | failed_entry_ids
 
             orphan_results = sweep_orphaned_deleting(
                 scratch_root,

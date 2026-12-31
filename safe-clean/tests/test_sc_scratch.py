@@ -700,13 +700,18 @@ class TestScratchLifecycle:
             )
             == 0
         )
-        entry_id, _ = _parse_create_output(capsys.readouterr().out)
+        entry_id, entry_path = _parse_create_output(capsys.readouterr().out)
         conn = connect_registry(state_dir, create=False)
         try:
             # Active entry cannot be claimed.
             assert claim_orphan_entry(conn, entry_id) is False
-            # Ended session entry is atomically claimed and marked removed.
+            # Ended session entry whose canonical path still exists on disk cannot be claimed.
             mark_session_ended(conn, "sess_atomic_orph", now=t0)
+            assert claim_orphan_entry(conn, entry_id) is False
+            # Once canonical path is absent (staged in .deleting/), orphan is atomically claimed.
+            for child in entry_path.iterdir():
+                child.unlink()
+            entry_path.rmdir()
             assert claim_orphan_entry(conn, entry_id) is True
             # Subsequent resume cannot reactivate a claimed (removed) entry.
             upsert_session(conn, "sess_atomic_orph", now=t1)
@@ -715,7 +720,7 @@ class TestScratchLifecycle:
             conn.close()
         assert entry is not None and entry.state == "removed"
 
-    def test_human_scratch_expires_after_ttl(
+    def test_human_scratch_is_never_auto_deleted_by_gc(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
         state_dir, scratch_root = _make_dirs(tmp_path)
@@ -731,7 +736,8 @@ class TestScratchLifecycle:
             )
             == 0
         )
-        entry_id, _ = _parse_create_output(capsys.readouterr().out)
+        entry_id, entry_path = _parse_create_output(capsys.readouterr().out)
+        (entry_path / "notes.txt").write_text("keep", encoding="utf-8")
         rc = safe_scratch.main(
             ["gc", "--dry-run"],
             state_dir=state_dir,
@@ -740,7 +746,7 @@ class TestScratchLifecycle:
             now=t_expired,
         )
         assert rc == 0
-        assert f"would_remove {entry_id}" in capsys.readouterr().out
+        assert f"would_remove {entry_id}" not in capsys.readouterr().out
 
         rc_apply = safe_scratch.main(
             ["gc", "--apply", "--human"],
@@ -751,12 +757,13 @@ class TestScratchLifecycle:
             now=t_expired,
         )
         assert rc_apply == 0
+        assert (entry_path / "notes.txt").read_text(encoding="utf-8") == "keep"
         conn = connect_registry(state_dir, create=False)
         try:
             entry = get_entry(conn, entry_id)
         finally:
             conn.close()
-        assert entry is not None and entry.state == "removed"
+        assert entry is not None and entry.state == "active"
 
     def test_sweep_orphaned_deleting_respects_claim_orphan_false_and_error(
         self, tmp_path: Path
@@ -819,6 +826,60 @@ class TestScratchLifecycle:
         )
         assert rc == 1
         assert f.read_text(encoding="utf-8") == "still-working"
+
+    def test_gc_same_run_orphan_sweep_spares_failed_rollback_original(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """If mtime check fails and rollback fails due to recreated dir, same GC spares staged."""
+        state_dir, scratch_root = _make_dirs(tmp_path)
+        assert (
+            safe_scratch.main(
+                ["create", "rb-fail", "--session-id", "sess_rb_fail"],
+                state_dir=state_dir,
+                scratch_root=scratch_root,
+            )
+            == 0
+        )
+        entry_id, entry_path = _parse_create_output(capsys.readouterr().out)
+        conn = connect_registry(state_dir, create=False)
+        try:
+            mark_session_ended(conn, "sess_rb_fail")
+        finally:
+            conn.close()
+        orig = entry_path / "orig.txt"
+        orig.write_text("original-work", encoding="utf-8")
+        future_epoch = time.time() + 10.0
+        os.utime(orig, (future_epoch, future_epoch))
+
+        calls = 0
+
+        def _recreate_during_staging() -> set[str]:
+            nonlocal calls
+            calls += 1
+            # Call 2 is post-rename lsof inside safe_remove_scratch_dir; recreate canonical dir.
+            if calls == 2 and not entry_path.exists():
+                entry_path.mkdir(mode=0o700)
+                (entry_path / "new.txt").write_text("replacement", encoding="utf-8")
+            return set()
+
+        rc = safe_scratch.main(
+            ["gc", "--apply", "--human"],
+            state_dir=state_dir,
+            scratch_root=scratch_root,
+            stdin_isatty=lambda: True,
+            open_paths_fn=_recreate_during_staging,
+        )
+        assert rc == 1
+        staged_dirs = list((scratch_root / ".deleting").glob(f"{entry_id}-*"))
+        assert len(staged_dirs) == 1
+        assert (staged_dirs[0] / "orig.txt").read_text(encoding="utf-8") == "original-work"
+        assert (entry_path / "new.txt").read_text(encoding="utf-8") == "replacement"
+        conn = connect_registry(state_dir, create=False)
+        try:
+            entry = get_entry(conn, entry_id)
+        finally:
+            conn.close()
+        assert entry is not None and entry.state == "session_ended"
 
     def test_keyboard_interrupt_during_staging_rolls_back_scratch_dir(self, tmp_path: Path) -> None:
         from safe_clean_lib.fs_safety import safe_remove_scratch_dir

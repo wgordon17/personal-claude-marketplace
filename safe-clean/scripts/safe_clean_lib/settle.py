@@ -548,6 +548,7 @@ def _settle_docker(
     policy: Policy | None,
     policy_error: str | None,
     *,
+    thread_id: str,
     apply: bool,
     run_id: str,
     state_dir: Path,
@@ -598,6 +599,7 @@ def _settle_docker(
             now=now,
             now_epoch=now_epoch,
             target_session_ids=session_ids,
+            expected_thread_id=thread_id,
         )
 
     order = {"container": 0, "image": 1, "volume": 2}
@@ -740,6 +742,7 @@ def run_on_settle(
                     docker_session_ids,
                     policy,
                     policy_error,
+                    thread_id=thread_id,
                     apply=apply,
                     run_id=run_id,
                     state_dir=resolved_state,

@@ -41,7 +41,6 @@ from safe_clean_lib.registry import (
     NotEligibleError,
     RegistryError,
     claim_gc_entry,
-    claim_orphan_entry,
     connect_registry,
     default_scratch_root,
     default_state_dir,
@@ -697,32 +696,52 @@ def _check_submodules_clean_and_pushed(
     disposable_globs: Sequence[str],
 ) -> tuple[bool, str | None]:
     """Verify submodules (initialized and uninitialized) have no unpreserved user state."""
+    stage_proc = _run_cmd(
+        ["git", "-C", str(wt_real), "ls-files", "--stage", "-z"],
+        preserve_newlines=True,
+    )
+    if stage_proc.returncode != 0:
+        return (
+            False,
+            f"git ls-files --stage failed: {stage_proc.stderr.strip() or stage_proc.returncode}",
+        )
+    gitlinks: list[str] = []
+    for rec in stage_proc.stdout.split("\x00"):
+        if rec.startswith("160000 ") and "\t" in rec:
+            gitlinks.append(rec.split("\t", 1)[1])
+
     gitmodules = wt_real / ".gitmodules"
     if not gitmodules.exists() and not gitmodules.is_symlink():
+        if gitlinks:
+            return False, f"gitlink present without .gitmodules: {gitlinks[0]}"
         return True, None
 
-    proc = _run_cmd(["git", "-C", str(wt_real), "submodule", "status", "--recursive"])
+    proc = _run_cmd(
+        ["git", "-C", str(wt_real), "submodule", "status", "--recursive"],
+        preserve_newlines=True,
+    )
     if proc.returncode != 0:
         return False, f"git submodule status failed: {proc.stderr.strip() or proc.returncode}"
 
     for raw_line in proc.stdout.splitlines():
         if not raw_line:
             continue
-        if raw_line[0] == "-":
-            parts = raw_line[1:].strip().split(" ", 1)
-            if len(parts) < 2 or not parts[1].strip():
+        if len(raw_line) < 43 or raw_line[41] != " ":
+            return False, f"unparseable submodule status line: {raw_line.strip()}"
+        status_char = raw_line[0]
+        rest = raw_line[42:]
+        if status_char == "-":
+            if not rest:
                 return False, f"unparseable submodule status line: {raw_line.strip()}"
-            sub_rel = parts[1].strip()
-            ok, reason = _check_uninitialized_submodule_empty(wt_real, sub_rel)
+            ok, reason = _check_uninitialized_submodule_empty(wt_real, rest)
             if not ok:
                 return False, reason
             continue
-        if raw_line[0] in ("+", "U"):
+        if status_char in ("+", "U"):
             return False, f"submodule has modified or conflicted commit: {raw_line.strip()}"
-        parts = raw_line[1:].strip().split()
-        if len(parts) < 2:
+        sub_rel = re.sub(r" \([^)]+\)$", "", rest)
+        if not sub_rel:
             return False, f"unparseable submodule status line: {raw_line.strip()}"
-        sub_rel = parts[1]
         sub_path = wt_real / sub_rel
         sub_status = _run_cmd(
             [
@@ -1220,161 +1239,17 @@ def apply_worktree_delete(
         f"{recheck.proof}; branch={recheck.precondition.get('branch') or 'detached'} "
         f"head={recheck.precondition.get('head_sha')}"
     )
-
-    # Stage aside in the same parent directory before removing so a file created at the
-    # original path between pre-check and `git worktree remove` cannot be deleted.
-    staged_path = Path(recheck.target).parent / f".safe-clean-wt-{secrets.token_hex(8)}"
-    if staged_path.exists() or staged_path.is_symlink():
-        return ApplyResult(
-            "worktree",
-            recheck.target,
-            "skipped",
-            proof=proof_note,
-            skip_reason="worktree staging name collision",
-        )
-    move_proc = _run_cmd(
-        ["git", "-C", main_repo, "worktree", "move", "--", recheck.target, str(staged_path)]
-    )
-    if move_proc.returncode != 0:
-        err = move_proc.stderr.strip() or f"git worktree move exited {move_proc.returncode}"
-        return ApplyResult(
-            "worktree",
-            recheck.target,
-            "skipped",
-            proof=proof_note,
-            skip_reason=f"cannot stage worktree for safe removal: {err}",
-        )
-
-    def _try_rollback_worktree() -> bool:
-        target_p = Path(recheck.target)
-        # Refuse if target was recreated; `git worktree move` would nest staged_path inside it.
-        if target_p.exists() or target_p.is_symlink():
-            return False
-        try:
-            rb = _run_cmd(
-                [
-                    "git",
-                    "-C",
-                    main_repo,
-                    "worktree",
-                    "move",
-                    "--",
-                    str(staged_path),
-                    recheck.target,
-                ]
-            )
-            return rb.returncode == 0
-        except ProofError:
-            return False
-
-    def _rollback_staged_worktree(reason: str) -> ApplyResult:
-        if _try_rollback_worktree():
-            return ApplyResult(
-                "worktree",
-                recheck.target,
-                "skipped",
-                proof=proof_note,
-                skip_reason=f"post-stage re-verification failed (restored): {reason}",
-            )
-        return ApplyResult(
-            "worktree",
-            recheck.target,
-            "skipped",
-            proof=proof_note,
-            skip_reason=f"post-stage re-verification failed (kept at {staged_path}): {reason}",
-        )
-
-    try:
-        try:
-            post_open = get_open_paths()
-        except SafetyError as exc:
-            return _rollback_staged_worktree(str(exc))
-
-        staged_recheck = prove_worktree(
-            staged_path,
-            policy,
-            open_paths=post_open,
-            t3_db_path=t3_db_path,
-            idle_hours=0,
-            exclude_thread_id=exclude_thread_id,
-            cwd=cwd,
-            now_epoch=now_epoch,
-        )
-        if not staged_recheck.eligible:
-            return _rollback_staged_worktree(
-                staged_recheck.skip_reason or "worktree no longer clean"
-            )
-        if expected_head and staged_recheck.precondition.get("head_sha") != expected_head:
-            return _rollback_staged_worktree("HEAD SHA changed during staging")
-
-        append_audit_record(
-            state_dir,
-            run_id=run_id,
-            kind="worktree",
-            target=recheck.target,
-            status="pending",
-            bytes_freed=0,
-            proof=proof_note,
-            now=now,
-        )
-    except BaseException:
-        _try_rollback_worktree()
-        raise
-
-    def _restore_on_remove_failure(err_msg: str) -> str:
-        if _try_rollback_worktree():
-            return f"{err_msg} (restored to {recheck.target})"
-        return f"{err_msg} (staged copy kept at {staged_path})"
-
-    try:
-        rm_proc = _run_cmd(
-            ["git", "-C", main_repo, "worktree", "remove", "--", staged_recheck.target]
-        )
-        if rm_proc.returncode != 0:
-            err = _restore_on_remove_failure(
-                rm_proc.stderr.strip() or f"git worktree remove exited {rm_proc.returncode}"
-            )
-            append_audit_record(
-                state_dir,
-                run_id=run_id,
-                kind="worktree",
-                target=recheck.target,
-                status="failed",
-                proof=proof_note,
-                error=err,
-                now=now,
-            )
-            return ApplyResult("worktree", recheck.target, "failed", proof=proof_note, error=err)
-    except ProofError as exc:
-        err = _restore_on_remove_failure(str(exc))
-        append_audit_record(
-            state_dir,
-            run_id=run_id,
-            kind="worktree",
-            target=recheck.target,
-            status="failed",
-            proof=proof_note,
-            error=err,
-            now=now,
-        )
-        return ApplyResult("worktree", recheck.target, "failed", proof=proof_note, error=err)
-
-    append_audit_record(
-        state_dir,
-        run_id=run_id,
-        kind="worktree",
-        target=recheck.target,
-        status="deleted",
-        bytes_freed=recheck.bytes_estimate,
-        proof=proof_note,
-        now=now,
-    )
+    # Worktrees remain discoverable via `git worktree list` while registered, so automatic
+    # deletion cannot close concurrent-writer races cleanly; keep and report the manual command.
     return ApplyResult(
         "worktree",
         recheck.target,
-        "removed",
+        "skipped",
         proof=proof_note,
-        bytes_freed=recheck.bytes_estimate,
+        skip_reason=(
+            "automatic worktree deletion disabled; remove manually with: "
+            f"git -C {main_repo} worktree remove -- {recheck.target}"
+        ),
     )
 
 
@@ -2510,25 +2385,14 @@ def prove_scratch_caches(
                     )
                     continue
                 if item["status"] == "would_remove":
-                    try:
-                        bytes_est, _ = walk_size_and_max_mtime(Path(orphan_target))
-                    except ProofWalkError as exc:
-                        results.append(
-                            ProofCandidate("cache", orphan_target, False, skip_reason=str(exc))
-                        )
-                        continue
                     results.append(
                         ProofCandidate(
-                            kind="cache",
-                            target=orphan_target,
-                            eligible=True,
-                            proof="orphaned .deleting staging directory, flock free, 0 open FDs",
-                            bytes_estimate=bytes_est,
-                            precondition={
-                                "scratch_type": "orphan",
-                                "orphan_name": name,
-                                "scratch_root": str(resolved_root),
-                            },
+                            "cache",
+                            orphan_target,
+                            False,
+                            skip_reason=(
+                                "orphaned .deleting directory — inspect and remove manually"
+                            ),
                         )
                     )
                 else:
@@ -2585,117 +2449,13 @@ def apply_scratch_cache_delete(
     proof = str(plan_item.get("proof", ""))
 
     if scratch_type == "orphan":
-        orphan_name = str(pre["orphan_name"])
-        resolved_state = default_state_dir() if state_dir is None else Path(state_dir)
-        active_entry_ids: set[str] = set()
-        protected = set(policy.protected_cache_names) if policy is not None else set()
-        is_protected = _is_orphan_protected(orphan_name, protected, None)
-        db_path = resolved_state / DB_FILENAME
-        if db_path.exists() or db_path.is_symlink():
-            try:
-                conn = connect_registry(resolved_state, create=False)
-                try:
-                    active_entry_ids = list_active_entry_ids(conn, now=now)
-                    if not is_protected and protected:
-                        is_protected = _is_orphan_protected(orphan_name, protected, conn)
-                finally:
-                    conn.close()
-            except (RegistryError, sqlite3.Error, OSError) as exc:
-                return ApplyResult("cache", target, "skipped", proof=proof, skip_reason=str(exc))
-        if is_protected:
-            return ApplyResult(
-                "cache",
-                target,
-                "skipped",
-                proof=proof,
-                skip_reason="matches protected_cache_names",
-            )
-        try:
-            preview = sweep_orphaned_deleting(
-                scratch_root,
-                dry_run=True,
-                open_paths_fn=open_paths_fn,
-                target_names={orphan_name},
-                skip_entry_ids=active_entry_ids,
-            )
-        except (SafetyError, RegistryError, OSError) as exc:
-            return ApplyResult("cache", target, "skipped", proof=proof, skip_reason=str(exc))
-        preview_matched = [r for r in preview if str(r["name"]) == orphan_name]
-        if not preview_matched or preview_matched[0]["status"] != "would_remove":
-            reason = (
-                str(preview_matched[0].get("reason"))
-                if preview_matched
-                else "orphan vanished or busy"
-            )
-            return ApplyResult("cache", target, "skipped", proof=proof, skip_reason=reason)
-
-        def _claim_orphan_entry(eid: str) -> bool:
-            if not db_path.exists() and not db_path.is_symlink():
-                return True
-            check_conn = connect_registry(resolved_state, create=False)
-            try:
-                return claim_orphan_entry(check_conn, eid, now=now)
-            finally:
-                check_conn.close()
-
-        append_audit_record(
-            state_dir,
-            run_id=run_id,
-            kind="cache",
-            target=target,
-            status="pending",
+        return ApplyResult(
+            "cache",
+            target,
+            "skipped",
             proof=proof,
-            now=now,
+            skip_reason="automatic .deleting orphan deletion disabled; inspect and remove manually",
         )
-        try:
-            swept = sweep_orphaned_deleting(
-                scratch_root,
-                dry_run=False,
-                open_paths_fn=open_paths_fn,
-                target_names={orphan_name},
-                skip_entry_ids=active_entry_ids,
-                claim_orphan=_claim_orphan_entry,
-            )
-            matched = [r for r in swept if str(r["name"]) == orphan_name]
-            if matched and matched[0]["status"] == "removed":
-                freed = int(matched[0]["bytes_freed"])  # type: ignore[arg-type]
-                append_audit_record(
-                    state_dir,
-                    run_id=run_id,
-                    kind="cache",
-                    target=target,
-                    status="deleted",
-                    bytes_freed=freed,
-                    proof=proof,
-                    now=now,
-                )
-                return ApplyResult("cache", target, "removed", proof=proof, bytes_freed=freed)
-            reason = str(matched[0].get("reason")) if matched else "orphan vanished"
-            append_audit_record(
-                state_dir,
-                run_id=run_id,
-                kind="cache",
-                target=target,
-                status="failed",
-                proof=proof,
-                error=reason,
-                now=now,
-            )
-            if matched and matched[0]["status"] == "skipped":
-                return ApplyResult("cache", target, "skipped", proof=proof, skip_reason=reason)
-            return ApplyResult("cache", target, "failed", proof=proof, error=reason)
-        except (SafetyError, RegistryError, OSError) as exc:
-            append_audit_record(
-                state_dir,
-                run_id=run_id,
-                kind="cache",
-                target=target,
-                status="failed",
-                proof=proof,
-                error=str(exc),
-                now=now,
-            )
-            return ApplyResult("cache", target, "failed", proof=proof, error=str(exc))
 
     session_id = str(pre["session_id"])
     entry_id = str(pre["entry_id"])
@@ -3997,6 +3757,40 @@ def prove_docker(
     return results
 
 
+def _session_eligible_for_thread(
+    sid: str,
+    state_dir: Path | None,
+    expected_thread_id: str | None,
+) -> tuple[bool, str | None]:
+    """Re-verify in `scratch.db` that `sid` is ended and still owned by `expected_thread_id`."""
+    resolved = default_state_dir() if state_dir is None else Path(state_dir)
+    db_path = resolved / DB_FILENAME
+    if not db_path.exists() and not db_path.is_symlink():
+        return True, None
+    try:
+        conn = connect_registry(resolved, create=False)
+        try:
+            row = conn.execute(
+                "SELECT thread_id, ended_at FROM sessions WHERE session_id = ?",
+                (sid,),
+            ).fetchone()
+        finally:
+            conn.close()
+    except (RegistryError, sqlite3.Error, OSError) as exc:
+        return False, f"cannot verify session state in scratch.db: {exc}"
+    if row is None:
+        return True, None
+    if row["ended_at"] is None:
+        return False, f"session {sid} is active in scratch.db"
+    if (
+        expected_thread_id is not None
+        and row["thread_id"] is not None
+        and str(row["thread_id"]) != expected_thread_id
+    ):
+        return False, f"session {sid} was reassigned to another thread"
+    return True, None
+
+
 def apply_docker_delete(
     plan_item: dict[str, Any],
     policy: Policy,
@@ -4007,6 +3801,7 @@ def apply_docker_delete(
     now: datetime | None = None,
     now_epoch: float | None = None,
     target_session_ids: set[str] | None = None,
+    expected_thread_id: str | None = None,
     helper_image: str | None | object = _UNSET_HELPER_IMAGE,
 ) -> ApplyResult:
     """Re-verify Docker object references, policy, dangling, and session state before deletion."""
@@ -4139,6 +3934,9 @@ def apply_docker_delete(
                 return ApplyResult(
                     "docker", target, "skipped", skip_reason="container session mismatch"
                 )
+            ok_sess, sess_reason = _session_eligible_for_thread(sid, state_dir, expected_thread_id)
+            if not ok_sess:
+                return ApplyResult("docker", target, "skipped", skip_reason=sess_reason)
         elif not sid or not _session_is_ended(sid, state_dir):
             return ApplyResult(
                 "docker", target, "skipped", skip_reason="session active or label missing"
@@ -4166,6 +3964,9 @@ def apply_docker_delete(
                 return ApplyResult(
                     "docker", target, "skipped", skip_reason="image session mismatch"
                 )
+            ok_sess, sess_reason = _session_eligible_for_thread(sid, state_dir, expected_thread_id)
+            if not ok_sess:
+                return ApplyResult("docker", target, "skipped", skip_reason=sess_reason)
         else:
             is_dangling = not repo_tags or all(t == "<none>:<none>" for t in repo_tags)
             if not is_dangling:
@@ -4203,6 +4004,9 @@ def apply_docker_delete(
                 return ApplyResult(
                     "docker", target, "skipped", skip_reason="volume session mismatch"
                 )
+            ok_sess, sess_reason = _session_eligible_for_thread(sid, state_dir, expected_thread_id)
+            if not ok_sess:
+                return ApplyResult("docker", target, "skipped", skip_reason=sess_reason)
         elif sid and not _session_is_ended(sid, state_dir):
             return ApplyResult("docker", target, "skipped", skip_reason="session active")
         if _DOCKER_ANON_VOL_LABEL not in labels:

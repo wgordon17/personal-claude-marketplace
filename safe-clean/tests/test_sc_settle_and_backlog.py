@@ -407,11 +407,13 @@ class TestOnSettle:
             docker_bin=str(fake_docker),
             cwd=tmp_path,
         )
-        assert code == 0, payload
+        assert code == 2, payload
         assert payload["schema_version"] == SETTLE_SCHEMA_VERSION
-        assert payload["skipped_count"] == 0
+        wt_actions = [a for a in payload["actions"] if a["kind"] == "worktree"]
+        assert len(wt_actions) == 1 and wt_actions[0]["status"] == "skipped"
+        assert "automatic worktree deletion disabled" in (wt_actions[0]["skip_reason"] or "")
         assert not sc_path.exists()
-        assert not wt.exists()
+        assert wt.exists()
         assert json.loads(docker_state_file.read_text(encoding="utf-8"))["containers"] == []
 
     def test_on_settle_multi_thread_shared_worktree_blocks_with_exit_2(
@@ -905,6 +907,66 @@ def test_on_settle_rolls_back_scratch_when_resumed_during_snapshot(tmp_path: Pat
     cache_actions = [a for a in payload["actions"] if a["kind"] == "cache"]
     assert len(cache_actions) == 1 and cache_actions[0]["status"] == "skipped"
     assert (sdir / "work.txt").read_text(encoding="utf-8") == "precious\n"
+
+
+def test_on_settle_docker_apply_rechecks_session_reassigned_to_new_thread(tmp_path: Path) -> None:
+    """If a session resumes under thread2 before Docker apply, apply_docker_delete skips it."""
+    from safe_clean_lib.policy import load_policy
+    from safe_clean_lib.proofs import apply_docker_delete
+
+    cfg_dir = tmp_path / "cfg"
+    state_dir = tmp_path / "state"
+    _write_policy(cfg_dir)
+    policy = load_policy(cfg_dir, require_docker_prefixes=True)
+
+    conn = connect_registry(state_dir, create=True)
+    upsert_session(conn, "sess-docker-race", thread_id="thread-1")
+    mark_session_ended(conn, "sess-docker-race")
+    # Session resumes under thread-2 after discovery!
+    upsert_session(conn, "sess-docker-race", thread_id="thread-2")
+    conn.close()
+
+    docker_state = {
+        "containers": [
+            {
+                "Id": "cid-race",
+                "Name": "/race-stopped",
+                "State": {"Running": False, "Status": "exited"},
+                "Config": {
+                    "Image": "ubuntu:latest",
+                    "Labels": {"dev-guard.session": "sess-docker-race"},
+                },
+                "Mounts": [],
+            }
+        ],
+        "images": [],
+        "volumes": [],
+        "df": [],
+    }
+    sf = tmp_path / "docker-race.json"
+    sf.write_text(json.dumps(docker_state), encoding="utf-8")
+    fake_docker = _make_fake_docker(tmp_path, sf)
+
+    res = apply_docker_delete(
+        {
+            "target": "container:race-stopped",
+            "proof": "stale",
+            "precondition": {
+                "docker_type": "container",
+                "object_id": "cid-race",
+                "session_id": "sess-docker-race",
+            },
+        },
+        policy,
+        run_id="run-0000000000000105",
+        state_dir=state_dir,
+        docker_bin=str(fake_docker),
+        target_session_ids={"sess-docker-race"},
+        expected_thread_id="thread-1",
+    )
+    assert res.status == "skipped"
+    assert "active" in (res.skip_reason or "") or "reassigned" in (res.skip_reason or "")
+    assert len(json.loads(sf.read_text(encoding="utf-8"))["containers"]) == 1
 
 
 def test_on_settle_missing_provider_threads_table_fails_closed(tmp_path: Path) -> None:

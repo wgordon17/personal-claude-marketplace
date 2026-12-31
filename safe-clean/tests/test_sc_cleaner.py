@@ -31,7 +31,6 @@ from safe_clean_lib.audit import (  # noqa: E402
     effective_caps,
     incomplete_pending_entries,
     load_dry_run_plan,
-    read_audit_records,
     save_dry_run_plan,
 )
 from safe_clean_lib.fs_safety import (  # noqa: E402
@@ -346,11 +345,10 @@ class TestWorktreeProofs:
             open_paths_fn=set,
             cwd=tmp_path,
         )
-        assert res.status == "removed"
-        assert not wt.exists()
-        recs = read_audit_records(state_dir)
-        assert [r["status"] for r in recs] == ["pending", "deleted"]
-        assert incomplete_pending_entries(state_dir) == []
+        assert res.status == "skipped"
+        assert "automatic worktree deletion disabled" in (res.skip_reason or "")
+        assert "git -C" in (res.skip_reason or "")
+        assert wt.exists()
 
     def test_dirty_untracked_unpushed_locked_cwd_main_nongit_all_blocked(
         self, tmp_path: Path
@@ -760,55 +758,58 @@ class TestWorktreeProofs:
         assert not cand.eligible
         assert "uninitialized submodule deps/vendor is non-empty" in (cand.skip_reason or "")
 
-    def test_apply_worktree_delete_stages_aside_and_rolls_back_on_concurrent_file(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    def test_gitlink_without_gitmodules_and_whitespace_submodule_block_worktree(
+        self, tmp_path: Path
     ) -> None:
-        wt, t3_db = self._worktree_with_ignored_build(tmp_path)
-        (wt / "build").mkdir()
-        (wt / "build" / "out.o").write_text("ok", encoding="utf-8")
-        _set_tree_mtime(wt, time.time() - 72 * 3600)
-
-        policy = _write_policy(tmp_path / "cfg", disposable_ignored_globs=["build/"])
-        cand = prove_worktree(wt, policy, open_paths=set(), t3_db_path=t3_db, cwd=tmp_path)
-        assert cand.eligible
-
-        # Inject a protected file right before `git worktree move` runs.
-        orig_run = proofs._run_cmd
-        injected = False
-
-        def _inject_before_move(argv, **kwargs):
-            nonlocal injected
-            if not injected and "worktree" in argv and "move" in argv:
-                injected = True
-                (wt / "build" / ".env.local").write_text("TOP_SECRET=1\n", encoding="utf-8")
-            return orig_run(argv, **kwargs)
-
-        monkeypatch.setattr(proofs, "_run_cmd", _inject_before_move)
-        res = apply_worktree_delete(
-            cand.to_plan_item(),
-            policy,
-            run_id="run-0000000000000099",
-            state_dir=tmp_path / "state",
-            t3_db_path=t3_db,
-            open_paths_fn=set,
-            cwd=tmp_path,
+        # 1. Gitlink in index without .gitmodules blocks worktree removal.
+        repo, _ = _init_repo_with_origin(tmp_path)
+        sub_oid = _git(repo, "rev-parse", "HEAD")
+        _git(
+            repo,
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            f"160000,{sub_oid},orphan-gitlink",
         )
-        assert injected
-        assert res.status == "skipped"
-        assert "post-stage re-verification failed (restored)" in (res.skip_reason or "")
-        assert (wt / "build" / ".env.local").read_text(encoding="utf-8") == "TOP_SECRET=1\n"
-
-    def test_bare_git_repo_inside_disposable_dir_blocks_worktree(self, tmp_path: Path) -> None:
-        wt, t3_db = self._worktree_with_ignored_build(tmp_path)
-        _git(wt, "init", "--bare", str(wt / "build" / "mirror.git"))
+        _git(repo, "commit", "-m", "add bare gitlink")
+        _git(repo, "push", "origin", "main")
+        wt = tmp_path / "wt-gitlink"
+        _git(repo, "worktree", "add", "-b", "feat/gitlink", str(wt), "main")
+        _git(wt, "push", "-u", "origin", "feat/gitlink")
         _set_tree_mtime(wt, time.time() - 72 * 3600)
 
-        policy = _write_policy(tmp_path / "cfg", disposable_ignored_globs=["build/"])
+        t3_db = tmp_path / "statev2.sqlite"
+        _create_t3_db(t3_db, [])
+        policy = _write_policy(tmp_path / "cfg")
         cand = prove_worktree(wt, policy, open_paths=set(), t3_db_path=t3_db, cwd=tmp_path)
         assert not cand.eligible
-        assert "bare git repository" in (cand.skip_reason or "")
+        assert "gitlink present without .gitmodules" in (cand.skip_reason or "")
 
-    def test_apply_worktree_delete_does_not_prune_unrelated_moved_worktree(
+        # 2. Submodule path with leading space is preserved (not stripped) and blocks if non-empty.
+        _git(wt, "rm", "--cached", "orphan-gitlink")
+        (wt / ".gitmodules").write_text(
+            '[submodule " vendor"]\n\tpath = " vendor"\n\turl = https://example.com/v.git\n',
+            encoding="utf-8",
+        )
+        _git(wt, "add", ".gitmodules")
+        _git(
+            wt,
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            f"160000,{sub_oid}, vendor",
+        )
+        _git(wt, "commit", "-m", "add space submodule")
+        _git(wt, "push", "origin", "feat/gitlink")
+        (wt / " vendor").mkdir(parents=True, exist_ok=True)
+        (wt / " vendor" / "keep.txt").write_text("user work\n", encoding="utf-8")
+        _set_tree_mtime(wt, time.time() - 72 * 3600)
+
+        cand2 = prove_worktree(wt, policy, open_paths=set(), t3_db_path=t3_db, cwd=tmp_path)
+        assert not cand2.eligible
+        assert "uninitialized submodule  vendor is non-empty" in (cand2.skip_reason or "")
+
+    def test_apply_worktree_delete_never_deletes_or_prunes_unrelated_worktree(
         self, tmp_path: Path
     ) -> None:
         repo, _ = _init_repo_with_origin(tmp_path)
@@ -820,7 +821,6 @@ class TestWorktreeProofs:
         _git(wt_b, "push", "-u", "origin", "feat/b")
         _set_tree_mtime(wt_a, time.time() - 72 * 3600)
 
-        # Temporarily move wt_b away (simulating an unmounted volume).
         wt_b_away = tmp_path / "wt-b-away"
         wt_b.rename(wt_b_away)
 
@@ -839,10 +839,21 @@ class TestWorktreeProofs:
             open_paths_fn=set,
             cwd=tmp_path,
         )
-        assert res.status == "removed"
-        # Move wt_b back and verify its git admin data was NOT pruned!
+        assert res.status == "skipped"
+        assert "automatic worktree deletion disabled" in (res.skip_reason or "")
+        assert wt_a.exists()
         wt_b_away.rename(wt_b)
         assert _git(wt_b, "status", "--porcelain") == ""
+
+    def test_bare_git_repo_inside_disposable_dir_blocks_worktree(self, tmp_path: Path) -> None:
+        wt, t3_db = self._worktree_with_ignored_build(tmp_path)
+        _git(wt, "init", "--bare", "-b", "main", str(wt / "build" / "mirror.git"))
+        _set_tree_mtime(wt, time.time() - 72 * 3600)
+
+        policy = _write_policy(tmp_path / "cfg", disposable_ignored_globs=["build/"])
+        cand = prove_worktree(wt, policy, open_paths=set(), t3_db_path=t3_db, cwd=tmp_path)
+        assert not cand.eligible
+        assert "bare git repository" in (cand.skip_reason or "")
 
     def test_docker_container_inherited_session_label_and_case_insensitive_prefix(
         self, tmp_path: Path
@@ -2121,7 +2132,7 @@ class TestAdversarialProtectionRegressions:
             now=t1,
         )
         assert prot_res.status == "skipped"
-        assert prot_res.skip_reason == "matches protected_cache_names"
+        assert "automatic .deleting orphan deletion disabled" in (prot_res.skip_reason or "")
         assert (orphan_dir / "old.txt").read_text(encoding="utf-8") == "old\n"
 
     def test_plan_single_use_scope_binding_and_cleaner_lock(
@@ -2341,7 +2352,7 @@ class TestAdversarialProtectionRegressions:
         )
         assert not any(c.eligible and orphan_name in c.target for c in orphan_cands)
 
-        # Simulate session resuming between dry-run preview and apply unlink of the orphan.
+        # `.deleting/` orphans are listed for manual inspection, never auto-deleted by safe-clean.
         conn = connect_registry(state_dir, create=False)
         mark_session_ended(conn, "sess-recheck", now=t0)
         conn.close()
@@ -2353,31 +2364,27 @@ class TestAdversarialProtectionRegressions:
             now=t_expired,
         )
         orphan_cand = next(c for c in orphan_cands_ended if orphan_name in c.target)
-        assert orphan_cand.eligible
-
-        calls = 0
-
-        def _resume_on_second_snapshot() -> set[str]:
-            nonlocal calls
-            calls += 1
-            if calls == 2:
-                c2 = connect_registry(state_dir, create=False)
-                try:
-                    upsert_session(c2, "sess-recheck", now=t_expired)
-                finally:
-                    c2.close()
-            return set()
+        assert not orphan_cand.eligible
+        assert "manual" in (orphan_cand.skip_reason or "")
 
         orphan_res = apply_scratch_cache_delete(
-            orphan_cand.to_plan_item(),
+            {
+                "target": str(orphan_dir),
+                "proof": "orphan",
+                "precondition": {
+                    "scratch_type": "orphan",
+                    "orphan_name": orphan_name,
+                    "scratch_root": str(scratch_root),
+                },
+            },
             run_id="run-0000000000000015",
             policy=policy,
             state_dir=state_dir,
-            open_paths_fn=_resume_on_second_snapshot,
+            open_paths_fn=set,
             now=t_expired,
         )
         assert orphan_res.status == "skipped"
-        assert "still active" in (orphan_res.skip_reason or "")
+        assert "automatic .deleting orphan deletion disabled" in (orphan_res.skip_reason or "")
         assert (orphan_dir / "keep.txt").exists()
 
         # walk_size_and_max_mtime enforces max_entries and symlink refusal.

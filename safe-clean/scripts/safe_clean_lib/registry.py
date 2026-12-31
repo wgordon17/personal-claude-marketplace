@@ -566,7 +566,7 @@ def list_gc_candidates(
 ) -> list[ScratchEntry]:
     """Return entries eligible for GC (session_ended or expired, owning session not active).
 
-    The `human` session has no `SessionEnd` hook, so expired `human` entries remain eligible.
+    Entries owned by active sessions (`ended_at IS NULL`, including `human`) are spared.
     Entries with unparseable timestamps or future created_at are skipped fail-closed.
     """
     now_dt = utc_now(now)
@@ -578,7 +578,6 @@ def list_gc_candidates(
                 SELECT 1 FROM sessions
                 WHERE sessions.session_id = scratch_entries.session_id
                     AND sessions.ended_at IS NULL
-                    AND sessions.session_id != 'human'
             )
         ORDER BY created_at ASC
         """
@@ -591,14 +590,11 @@ def list_active_entry_ids(
     *,
     now: datetime | None = None,
 ) -> set[str]:
-    """Return entry IDs that are still active or owned by an active non-human session.
-
-    Expired `human` entries are excluded so interrupted deletions in `.deleting/` can be recovered.
-    """
-    now_dt = utc_now(now)
+    """Return entry IDs that are still active or owned by an active session."""
+    _ = now
     rows = conn.execute(
         """
-        SELECT * FROM scratch_entries
+        SELECT id FROM scratch_entries
         WHERE state = 'active'
             OR (
                 state = 'session_ended'
@@ -606,22 +602,15 @@ def list_active_entry_ids(
                     SELECT 1 FROM sessions
                     WHERE sessions.session_id = scratch_entries.session_id
                         AND sessions.ended_at IS NULL
-                        AND sessions.session_id != 'human'
                 )
             )
         """
     ).fetchall()
-    active_ids: set[str] = set()
-    for row in rows:
-        entry = _row_to_entry(row)
-        if entry.session_id == "human" and _is_entry_gc_eligible(entry, now_dt):
-            continue
-        active_ids.add(entry.id)
-    return active_ids
+    return {str(row["id"]) for row in rows}
 
 
 def is_entry_active(conn: sqlite3.Connection, entry_id: str) -> bool:
-    """Return True if `entry_id` is currently active or owned by an active non-human session."""
+    """Return True if `entry_id` is currently active or owned by an active session."""
     row = conn.execute(
         """
         SELECT 1 FROM scratch_entries
@@ -634,7 +623,6 @@ def is_entry_active(conn: sqlite3.Connection, entry_id: str) -> bool:
                         SELECT 1 FROM sessions
                         WHERE sessions.session_id = scratch_entries.session_id
                             AND sessions.ended_at IS NULL
-                            AND sessions.session_id != 'human'
                     )
                 )
             )
@@ -668,7 +656,6 @@ def claim_gc_entry(
                     SELECT 1 FROM sessions
                     WHERE sessions.session_id = scratch_entries.session_id
                         AND sessions.ended_at IS NULL
-                        AND sessions.session_id != 'human'
                 )
             """,
             (entry_id,),
@@ -690,12 +677,12 @@ def claim_orphan_entry(
     """Atomically verify an orphaned `.deleting/` entry is not active and mark it removed.
 
     Serialized under `BEGIN IMMEDIATE` against concurrent session resumes: if the entry is
-    active (other than an expired `human` entry) or owned by an active non-human session,
-    returns False without modifying state; if it is `session_ended` for an ended session or an
-    expired `human` entry, transitions it to `removed` so a subsequent resume cannot reactivate
-    it, then returns True; if absent or already `removed`, returns True.
+    active, owned by an active session, or its canonical path still exists on disk (e.g. a
+    replacement directory was created after a failed rollback), returns False without modifying
+    state; if it is `session_ended` for an ended session with no canonical directory, transitions
+    it to `removed` and returns True; if absent or already `removed`, returns True.
     """
-    now_dt = utc_now(now)
+    _ = now
     conn.execute("BEGIN IMMEDIATE")
     try:
         row = conn.execute(
@@ -706,19 +693,17 @@ def claim_orphan_entry(
             conn.rollback()
             return True
         entry = _row_to_entry(row)
-        if entry.state == "active":
-            if entry.session_id == "human" and _is_entry_gc_eligible(entry, now_dt):
-                mark_entry_removed(conn, entry_id)
-                return True
+        if entry.state != "session_ended":
             conn.rollback()
             return False
-        if entry.state != "session_ended":
+        canonical = Path(entry.canonical_path)
+        if canonical.exists() or canonical.is_symlink():
             conn.rollback()
             return False
         active_sess = conn.execute(
             """
             SELECT 1 FROM sessions
-            WHERE session_id = ? AND ended_at IS NULL AND session_id != 'human'
+            WHERE session_id = ? AND ended_at IS NULL
             LIMIT 1
             """,
             (entry.session_id,),
