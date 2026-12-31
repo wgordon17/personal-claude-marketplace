@@ -722,15 +722,16 @@ class TestWorktreeProofs:
     def test_non_empty_uninitialized_submodule_blocks_worktree(self, tmp_path: Path) -> None:
         repo, _ = _init_repo_with_origin(tmp_path)
         sub_origin = tmp_path / "sub-origin.git"
-        _git(tmp_path, "init", "--bare", str(sub_origin))
+        sub_origin.mkdir()
+        _git(sub_origin, "init", "--bare", "-b", "main")
         sub_seed = tmp_path / "sub-seed"
-        _git(tmp_path, "clone", str(sub_origin), str(sub_seed))
-        _git(sub_seed, "config", "user.email", "t@e.com")
-        _git(sub_seed, "config", "user.name", "T")
+        sub_seed.mkdir()
+        _git(sub_seed, "init", "-b", "main")
         (sub_seed / "lib.txt").write_text("v1\n", encoding="utf-8")
         _git(sub_seed, "add", "lib.txt")
         _git(sub_seed, "commit", "-m", "sub init")
-        _git(sub_seed, "push", "origin", "HEAD:main")
+        _git(sub_seed, "remote", "add", "origin", str(sub_origin))
+        _git(sub_seed, "push", "-u", "origin", "main")
 
         _git(
             repo,
