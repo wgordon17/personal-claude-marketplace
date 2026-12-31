@@ -909,8 +909,12 @@ def test_on_settle_rolls_back_scratch_when_resumed_during_snapshot(tmp_path: Pat
     assert (sdir / "work.txt").read_text(encoding="utf-8") == "precious\n"
 
 
-def test_on_settle_docker_apply_rechecks_session_reassigned_to_new_thread(tmp_path: Path) -> None:
-    """If a session resumes under thread2 before Docker apply, apply_docker_delete skips it."""
+@pytest.mark.parametrize("docker_type", ["container", "image", "volume"])
+@pytest.mark.parametrize("ended_under_new_thread", [False, True])
+def test_on_settle_docker_apply_rechecks_session_reassigned_to_new_thread(
+    tmp_path: Path, docker_type: str, ended_under_new_thread: bool
+) -> None:
+    """If a session is active or reassigned to thread2 before apply, apply_docker_delete skips."""
     from safe_clean_lib.policy import load_policy
     from safe_clean_lib.proofs import apply_docker_delete
 
@@ -922,8 +926,10 @@ def test_on_settle_docker_apply_rechecks_session_reassigned_to_new_thread(tmp_pa
     conn = connect_registry(state_dir, create=True)
     upsert_session(conn, "sess-docker-race", thread_id="thread-1")
     mark_session_ended(conn, "sess-docker-race")
-    # Session resumes under thread-2 after discovery!
+    # Session resumes under thread-2 after discovery (and optionally ends under thread-2).
     upsert_session(conn, "sess-docker-race", thread_id="thread-2")
+    if ended_under_new_thread:
+        mark_session_ended(conn, "sess-docker-race")
     conn.close()
 
     docker_state = {
@@ -939,21 +945,38 @@ def test_on_settle_docker_apply_rechecks_session_reassigned_to_new_thread(tmp_pa
                 "Mounts": [],
             }
         ],
-        "images": [],
-        "volumes": [],
+        "images": [
+            {
+                "Id": "sha256:img-race",
+                "RepoTags": ["race:latest"],
+                "Size": 1000,
+                "Created": "2026-12-29T00:00:00Z",
+                "Config": {"Labels": {"dev-guard.session": "sess-docker-race"}},
+            }
+        ],
+        "volumes": [
+            {
+                "Name": "vol-race",
+                "Labels": {
+                    "dev-guard.session": "sess-docker-race",
+                    "com.docker.volume.anonymous": "",
+                },
+            }
+        ],
         "df": [],
     }
     sf = tmp_path / "docker-race.json"
     sf.write_text(json.dumps(docker_state), encoding="utf-8")
     fake_docker = _make_fake_docker(tmp_path, sf)
 
+    obj_ids = {"container": "cid-race", "image": "sha256:img-race", "volume": "vol-race"}
     res = apply_docker_delete(
         {
-            "target": "container:race-stopped",
+            "target": f"{docker_type}:{obj_ids[docker_type]}",
             "proof": "stale",
             "precondition": {
-                "docker_type": "container",
-                "object_id": "cid-race",
+                "docker_type": docker_type,
+                "object_id": obj_ids[docker_type],
                 "session_id": "sess-docker-race",
             },
         },
@@ -965,8 +988,10 @@ def test_on_settle_docker_apply_rechecks_session_reassigned_to_new_thread(tmp_pa
         expected_thread_id="thread-1",
     )
     assert res.status == "skipped"
-    assert "active" in (res.skip_reason or "") or "reassigned" in (res.skip_reason or "")
-    assert len(json.loads(sf.read_text(encoding="utf-8"))["containers"]) == 1
+    expected_word = "reassigned" if ended_under_new_thread else "active"
+    assert expected_word in (res.skip_reason or "")
+    after = json.loads(sf.read_text(encoding="utf-8"))
+    assert len(after[f"{docker_type}s"]) == 1
 
 
 def test_on_settle_missing_provider_threads_table_fails_closed(tmp_path: Path) -> None:

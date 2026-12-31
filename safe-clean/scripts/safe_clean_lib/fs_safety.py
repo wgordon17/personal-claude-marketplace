@@ -622,6 +622,7 @@ def _sweep_single_orphan(
     get_open_paths: OpenPathsFn,
     is_entry_active: Callable[[str], bool] | None = None,
     claim_orphan: Callable[[str], bool] | None = None,
+    max_allowed_mtime_fn: Callable[[str], float | None] | None = None,
 ) -> dict[str, object]:
     if not STAGED_NAME_RE.fullmatch(name):
         return _orphan_result(name, "skipped", reason="unrecognized staged directory name")
@@ -699,6 +700,20 @@ def _sweep_single_orphan(
                     name, "skipped", reason=f"cannot verify scratch.db state: {exc}"
                 )
 
+        if max_allowed_mtime_fn is not None:
+            entry_id = name.rsplit("-", 1)[0]
+            try:
+                max_allowed = max_allowed_mtime_fn(entry_id)
+                if (
+                    max_allowed is not None
+                    and _max_mtime_at_fd(orphan_fd, expected_dev=root_dev) > max_allowed
+                ):
+                    return _orphan_result(
+                        name, "skipped", reason="orphan modified after session ended"
+                    )
+            except Exception as exc:
+                return _orphan_result(name, "skipped", reason=f"cannot verify orphan mtime: {exc}")
+
         if claim_orphan is not None:
             entry_id = name.rsplit("-", 1)[0]
             try:
@@ -734,6 +749,7 @@ def sweep_orphaned_deleting(
     skip_entry_ids: set[str] | None = None,
     is_entry_active: Callable[[str], bool] | None = None,
     claim_orphan: Callable[[str], bool] | None = None,
+    max_allowed_mtime_fn: Callable[[str], float | None] | None = None,
 ) -> list[dict[str, object]]:
     """Recover `.deleting/<staged>` directories left behind by interrupted runs."""
     if not root.exists() and not root.is_symlink():
@@ -789,6 +805,7 @@ def sweep_orphaned_deleting(
                     get_open_paths=get_open_paths,
                     is_entry_active=is_entry_active,
                     claim_orphan=claim_orphan,
+                    max_allowed_mtime_fn=max_allowed_mtime_fn,
                 )
             )
     finally:

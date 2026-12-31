@@ -8,6 +8,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import sqlite3
 import stat
 import subprocess
@@ -696,24 +697,18 @@ def _check_submodules_clean_and_pushed(
     disposable_globs: Sequence[str],
 ) -> tuple[bool, str | None]:
     """Verify submodules (initialized and uninitialized) have no unpreserved user state."""
-    stage_proc = _run_cmd(
-        ["git", "-C", str(wt_real), "ls-files", "--stage", "-z"],
-        preserve_newlines=True,
-    )
-    if stage_proc.returncode != 0:
-        return (
-            False,
-            f"git ls-files --stage failed: {stage_proc.stderr.strip() or stage_proc.returncode}",
-        )
-    gitlinks: list[str] = []
-    for rec in stage_proc.stdout.split("\x00"):
-        if rec.startswith("160000 ") and "\t" in rec:
-            gitlinks.append(rec.split("\t", 1)[1])
-
     gitmodules = wt_real / ".gitmodules"
     if not gitmodules.exists() and not gitmodules.is_symlink():
-        if gitlinks:
-            return False, f"gitlink present without .gitmodules: {gitlinks[0]}"
+        stage_proc = _run_cmd(
+            ["git", "-C", str(wt_real), "ls-files", "--stage", "-z"],
+            preserve_newlines=True,
+        )
+        if stage_proc.returncode != 0:
+            err = stage_proc.stderr.strip() or stage_proc.returncode
+            return False, f"git ls-files --stage failed: {err}"
+        for rec in stage_proc.stdout.split("\x00"):
+            if rec.startswith("160000 ") and "\t" in rec:
+                return False, f"gitlink present without .gitmodules: {rec.split('\t', 1)[1]}"
         return True, None
 
     proc = _run_cmd(
@@ -1198,7 +1193,7 @@ def apply_worktree_delete(
     now: datetime | None = None,
     now_epoch: float | None = None,
 ) -> ApplyResult:
-    """Re-verify worktree proof right before `git worktree remove` (never `--force`)."""
+    """Re-verify worktree proof and return a skip result with the manual removal command."""
     pre = plan_item.get("precondition", {})
     wt_path = Path(str(pre.get("canonical_path") or plan_item["target"]))
     expected_head = str(pre.get("head_sha", ""))
@@ -1248,7 +1243,7 @@ def apply_worktree_delete(
         proof=proof_note,
         skip_reason=(
             "automatic worktree deletion disabled; remove manually with: "
-            f"git -C {main_repo} worktree remove -- {recheck.target}"
+            f"git -C {shlex.quote(main_repo)} worktree remove -- {shlex.quote(recheck.target)}"
         ),
     )
 

@@ -495,6 +495,17 @@ def _cmd_gc(
                         failed_entry_ids.add(entry.id)
                 active_entry_ids = list_active_entry_ids(conn, now=now) | failed_entry_ids
 
+            def _orphan_max_mtime(eid: str) -> float | None:
+                assert conn is not None
+                row = get_entry(conn, eid)
+                if row is None or row.state == "removed":
+                    return None
+                ended_raw = get_session_ended_at(conn, row.session_id)
+                ended_dt = parse_iso(ended_raw) if ended_raw else None
+                if ended_dt is None:
+                    raise RegistryError(f"session {row.session_id} has no valid ended_at")
+                return ended_dt.timestamp()
+
             orphan_results = sweep_orphaned_deleting(
                 scratch_root,
                 dry_run=not apply_mode,
@@ -502,6 +513,9 @@ def _cmd_gc(
                 skip_entry_ids=active_entry_ids,
                 claim_orphan=(lambda eid: claim_orphan_entry(conn, eid, now=now))
                 if conn is not None
+                else None,
+                max_allowed_mtime_fn=_orphan_max_mtime
+                if (conn is not None and now is None)
                 else None,
             )
         finally:
