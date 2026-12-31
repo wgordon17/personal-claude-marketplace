@@ -491,14 +491,14 @@ def _cmd_gc(
                         now=now,
                     ):
                         had_errors = True
-                active_entry_ids = list_active_entry_ids(conn)
+                active_entry_ids = list_active_entry_ids(conn, now=now)
 
             orphan_results = sweep_orphaned_deleting(
                 scratch_root,
                 dry_run=not apply_mode,
                 open_paths_fn=open_paths_fn,
                 skip_entry_ids=active_entry_ids,
-                claim_orphan=(lambda eid: claim_orphan_entry(conn, eid))
+                claim_orphan=(lambda eid: claim_orphan_entry(conn, eid, now=now))
                 if conn is not None
                 else None,
             )

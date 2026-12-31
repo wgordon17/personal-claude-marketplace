@@ -1245,11 +1245,30 @@ def apply_worktree_delete(
             skip_reason=f"cannot stage worktree for safe removal: {err}",
         )
 
+    def _try_rollback_worktree() -> bool:
+        target_p = Path(recheck.target)
+        # Refuse if target was recreated; `git worktree move` would nest staged_path inside it.
+        if target_p.exists() or target_p.is_symlink():
+            return False
+        try:
+            rb = _run_cmd(
+                [
+                    "git",
+                    "-C",
+                    main_repo,
+                    "worktree",
+                    "move",
+                    "--",
+                    str(staged_path),
+                    recheck.target,
+                ]
+            )
+            return rb.returncode == 0
+        except ProofError:
+            return False
+
     def _rollback_staged_worktree(reason: str) -> ApplyResult:
-        rb = _run_cmd(
-            ["git", "-C", main_repo, "worktree", "move", "--", str(staged_path), recheck.target]
-        )
-        if rb.returncode == 0:
+        if _try_rollback_worktree():
             return ApplyResult(
                 "worktree",
                 recheck.target,
@@ -1266,54 +1285,45 @@ def apply_worktree_delete(
         )
 
     try:
-        post_open = get_open_paths()
-    except SafetyError as exc:
-        return _rollback_staged_worktree(str(exc))
+        try:
+            post_open = get_open_paths()
+        except SafetyError as exc:
+            return _rollback_staged_worktree(str(exc))
 
-    staged_recheck = prove_worktree(
-        staged_path,
-        policy,
-        open_paths=post_open,
-        t3_db_path=t3_db_path,
-        idle_hours=0,
-        exclude_thread_id=exclude_thread_id,
-        cwd=cwd,
-        now_epoch=now_epoch,
-    )
-    if not staged_recheck.eligible:
-        return _rollback_staged_worktree(staged_recheck.skip_reason or "worktree no longer clean")
-    if expected_head and staged_recheck.precondition.get("head_sha") != expected_head:
-        return _rollback_staged_worktree("HEAD SHA changed during staging")
+        staged_recheck = prove_worktree(
+            staged_path,
+            policy,
+            open_paths=post_open,
+            t3_db_path=t3_db_path,
+            idle_hours=0,
+            exclude_thread_id=exclude_thread_id,
+            cwd=cwd,
+            now_epoch=now_epoch,
+        )
+        if not staged_recheck.eligible:
+            return _rollback_staged_worktree(
+                staged_recheck.skip_reason or "worktree no longer clean"
+            )
+        if expected_head and staged_recheck.precondition.get("head_sha") != expected_head:
+            return _rollback_staged_worktree("HEAD SHA changed during staging")
 
-    append_audit_record(
-        state_dir,
-        run_id=run_id,
-        kind="worktree",
-        target=recheck.target,
-        status="pending",
-        bytes_freed=0,
-        proof=proof_note,
-        now=now,
-    )
+        append_audit_record(
+            state_dir,
+            run_id=run_id,
+            kind="worktree",
+            target=recheck.target,
+            status="pending",
+            bytes_freed=0,
+            proof=proof_note,
+            now=now,
+        )
+    except BaseException:
+        _try_rollback_worktree()
+        raise
 
     def _restore_on_remove_failure(err_msg: str) -> str:
-        try:
-            rb = _run_cmd(
-                [
-                    "git",
-                    "-C",
-                    main_repo,
-                    "worktree",
-                    "move",
-                    "--",
-                    str(staged_path),
-                    recheck.target,
-                ]
-            )
-            if rb.returncode == 0:
-                return f"{err_msg} (restored to {recheck.target})"
-        except ProofError:
-            pass
+        if _try_rollback_worktree():
+            return f"{err_msg} (restored to {recheck.target})"
         return f"{err_msg} (staged copy kept at {staged_path})"
 
     try:
@@ -2391,7 +2401,7 @@ def prove_scratch_caches(
         conn = connect_registry(resolved_state, create=False)
         try:
             candidates = list_gc_candidates(conn, now=now)
-            active_entry_ids = list_active_entry_ids(conn)
+            active_entry_ids = list_active_entry_ids(conn, now=now)
         finally:
             conn.close()
 
@@ -2585,7 +2595,7 @@ def apply_scratch_cache_delete(
             try:
                 conn = connect_registry(resolved_state, create=False)
                 try:
-                    active_entry_ids = list_active_entry_ids(conn)
+                    active_entry_ids = list_active_entry_ids(conn, now=now)
                     if not is_protected and protected:
                         is_protected = _is_orphan_protected(orphan_name, protected, conn)
                 finally:
@@ -2624,7 +2634,7 @@ def apply_scratch_cache_delete(
                 return True
             check_conn = connect_registry(resolved_state, create=False)
             try:
-                return claim_orphan_entry(check_conn, eid)
+                return claim_orphan_entry(check_conn, eid, now=now)
             finally:
                 check_conn.close()
 

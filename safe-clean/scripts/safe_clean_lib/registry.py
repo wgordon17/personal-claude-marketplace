@@ -586,11 +586,19 @@ def list_gc_candidates(
     return [entry for row in rows if _is_entry_gc_eligible(entry := _row_to_entry(row), now_dt)]
 
 
-def list_active_entry_ids(conn: sqlite3.Connection) -> set[str]:
-    """Return entry IDs that are still active or owned by an active non-human session."""
+def list_active_entry_ids(
+    conn: sqlite3.Connection,
+    *,
+    now: datetime | None = None,
+) -> set[str]:
+    """Return entry IDs that are still active or owned by an active non-human session.
+
+    Expired `human` entries are excluded so interrupted deletions in `.deleting/` can be recovered.
+    """
+    now_dt = utc_now(now)
     rows = conn.execute(
         """
-        SELECT id FROM scratch_entries
+        SELECT * FROM scratch_entries
         WHERE state = 'active'
             OR (
                 state = 'session_ended'
@@ -603,7 +611,13 @@ def list_active_entry_ids(conn: sqlite3.Connection) -> set[str]:
             )
         """
     ).fetchall()
-    return {str(row["id"]) for row in rows}
+    active_ids: set[str] = set()
+    for row in rows:
+        entry = _row_to_entry(row)
+        if entry.session_id == "human" and _is_entry_gc_eligible(entry, now_dt):
+            continue
+        active_ids.add(entry.id)
+    return active_ids
 
 
 def is_entry_active(conn: sqlite3.Connection, entry_id: str) -> bool:
@@ -667,24 +681,38 @@ def claim_gc_entry(
         raise
 
 
-def claim_orphan_entry(conn: sqlite3.Connection, entry_id: str) -> bool:
+def claim_orphan_entry(
+    conn: sqlite3.Connection,
+    entry_id: str,
+    *,
+    now: datetime | None = None,
+) -> bool:
     """Atomically verify an orphaned `.deleting/` entry is not active and mark it removed.
 
     Serialized under `BEGIN IMMEDIATE` against concurrent session resumes: if the entry is
-    active (or owned by an active non-human session), returns False without modifying state;
-    if it is `session_ended` for an ended session, transitions it to `removed` so a subsequent
-    resume cannot reactivate it, then returns True; if absent or already `removed`, returns True.
+    active (other than an expired `human` entry) or owned by an active non-human session,
+    returns False without modifying state; if it is `session_ended` for an ended session or an
+    expired `human` entry, transitions it to `removed` so a subsequent resume cannot reactivate
+    it, then returns True; if absent or already `removed`, returns True.
     """
+    now_dt = utc_now(now)
     conn.execute("BEGIN IMMEDIATE")
     try:
         row = conn.execute(
-            "SELECT state, session_id FROM scratch_entries WHERE id = ?",
+            "SELECT * FROM scratch_entries WHERE id = ?",
             (entry_id,),
         ).fetchone()
         if row is None or str(row["state"]) == "removed":
             conn.rollback()
             return True
-        if str(row["state"]) != "session_ended":
+        entry = _row_to_entry(row)
+        if entry.state == "active":
+            if entry.session_id == "human" and _is_entry_gc_eligible(entry, now_dt):
+                mark_entry_removed(conn, entry_id)
+                return True
+            conn.rollback()
+            return False
+        if entry.state != "session_ended":
             conn.rollback()
             return False
         active_sess = conn.execute(
@@ -693,7 +721,7 @@ def claim_orphan_entry(conn: sqlite3.Connection, entry_id: str) -> bool:
             WHERE session_id = ? AND ended_at IS NULL AND session_id != 'human'
             LIMIT 1
             """,
-            (str(row["session_id"]),),
+            (entry.session_id,),
         ).fetchone()
         if active_sess is not None:
             conn.rollback()

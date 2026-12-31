@@ -330,7 +330,9 @@ def _unlink_tree_at_fd(
                 open_frames = [f for f in stack[1:] if isinstance(f[1], int)]
                 if len(open_frames) >= _MAX_OPEN_DEPTH_FDS - 1:
                     evict = open_frames[0]
-                    os.close(evict[1])  # type: ignore[arg-type]
+                    evict_fd = evict[1]
+                    if isinstance(evict_fd, int):
+                        os.close(evict_fd)
                     evict[1] = None
 
                 stack.append([[*rel_parts, name], child_fd, child_names])
@@ -437,7 +439,9 @@ def _max_mtime_at_fd(dir_fd: int, *, expected_dev: int) -> float:
                 open_frames = [f for f in stack[1:] if isinstance(f[1], int)]
                 if len(open_frames) >= _MAX_OPEN_DEPTH_FDS - 1:
                     evict = open_frames[0]
-                    os.close(evict[1])  # type: ignore[arg-type]
+                    evict_fd = evict[1]
+                    if isinstance(evict_fd, int):
+                        os.close(evict_fd)
                     evict[1] = None
                 stack.append([[*rel_parts, name], child_fd, child_names])
     finally:
@@ -503,7 +507,17 @@ def safe_remove_scratch_dir(
                 f"Directory swap detected for {entry_id!r}: pinned inode differs from resolved path"
             )
 
+        try:
+            os.lstat(LEASE_FILENAME, dir_fd=entry_fd)
+            lease_existed = True
+        except FileNotFoundError:
+            lease_existed = False
+
         lease_fd = acquire_lease(entry_fd, create=True)
+        if not lease_existed:
+            # Creating `.lease.lock` bumps entry_fd's own mtime; restore it so
+            # post-stage `max_allowed_mtime` checks are not self-poisoned.
+            os.utime(entry_fd, ns=(entry_st.st_atime_ns, entry_st.st_mtime_ns))
 
         # Pre-rename lsof check so live processes are not disrupted if an FD is open.
         open_before = (
