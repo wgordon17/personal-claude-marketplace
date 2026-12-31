@@ -47,8 +47,10 @@ from safe_clean_lib.registry import (
     default_state_dir,
     format_iso,
     get_entry,
+    get_session_ended_at,
     list_active_entry_ids,
     list_gc_candidates,
+    parse_iso,
     utc_now,
     validate_entry_id,
     validate_session_id,
@@ -1293,12 +1295,35 @@ def apply_worktree_delete(
         proof=proof_note,
         now=now,
     )
+
+    def _restore_on_remove_failure(err_msg: str) -> str:
+        try:
+            rb = _run_cmd(
+                [
+                    "git",
+                    "-C",
+                    main_repo,
+                    "worktree",
+                    "move",
+                    "--",
+                    str(staged_path),
+                    recheck.target,
+                ]
+            )
+            if rb.returncode == 0:
+                return f"{err_msg} (restored to {recheck.target})"
+        except ProofError:
+            pass
+        return f"{err_msg} (staged copy kept at {staged_path})"
+
     try:
         rm_proc = _run_cmd(
             ["git", "-C", main_repo, "worktree", "remove", "--", staged_recheck.target]
         )
         if rm_proc.returncode != 0:
-            err = rm_proc.stderr.strip() or f"git worktree remove exited {rm_proc.returncode}"
+            err = _restore_on_remove_failure(
+                rm_proc.stderr.strip() or f"git worktree remove exited {rm_proc.returncode}"
+            )
             append_audit_record(
                 state_dir,
                 run_id=run_id,
@@ -1311,6 +1336,7 @@ def apply_worktree_delete(
             )
             return ApplyResult("worktree", recheck.target, "failed", proof=proof_note, error=err)
     except ProofError as exc:
+        err = _restore_on_remove_failure(str(exc))
         append_audit_record(
             state_dir,
             run_id=run_id,
@@ -1318,10 +1344,10 @@ def apply_worktree_delete(
             target=recheck.target,
             status="failed",
             proof=proof_note,
-            error=str(exc),
+            error=err,
             now=now,
         )
-        return ApplyResult("worktree", recheck.target, "failed", proof=proof_note, error=str(exc))
+        return ApplyResult("worktree", recheck.target, "failed", proof=proof_note, error=err)
 
     append_audit_record(
         state_dir,
@@ -2715,6 +2741,11 @@ def apply_scratch_cache_delete(
     try:
         conn = connect_registry(state_dir, create=False)
         try:
+            ended_at_raw = get_session_ended_at(conn, session_id)
+            ended_dt = parse_iso(ended_at_raw) if ended_at_raw else None
+            max_allowed_mtime = (
+                ended_dt.timestamp() if ended_dt is not None and now is None else None
+            )
             freed = safe_remove_scratch_dir(
                 scratch_root,
                 session_id,
@@ -2723,6 +2754,7 @@ def apply_scratch_cache_delete(
                 before_unlink=lambda: claim_gc_entry(conn, entry_id, now=now),
                 expected_dev=int(expected_dev) if expected_dev is not None else None,
                 expected_ino=int(expected_ino) if expected_ino is not None else None,
+                max_allowed_mtime=max_allowed_mtime,
             )
         finally:
             conn.close()

@@ -614,6 +614,22 @@ class TestScratchGuardSessionEnd:
         conn.close()
         assert row == ("active", "thread-2")
 
+        # Already-active entry is reassigned when SessionStart runs with a new T3CODE_THREAD_ID.
+        no_extra_rules = {"URL_GUARD_EXTRA_RULES": "", "COMMAND_GUARD_EXTRA_RULES": ""}
+        res = _run(
+            {},
+            session_id="sess-rethread-hook",
+            args=["--validate"],
+            extra_env={**no_extra_rules, "T3CODE_THREAD_ID": "thread-3"},
+        )
+        assert res.returncode == 0, res.stderr
+        conn = sqlite3.connect(str(db_path))
+        row2 = conn.execute(
+            "SELECT state, thread_id FROM scratch_entries WHERE id = 'sc-aaaa00000020'"
+        ).fetchone()
+        conn.close()
+        assert row2 == ("active", "thread-3")
+
 
 class TestScratchGuardRoundTripWithSafeScratch:
     """Verify dev-guard hook and safe_scratch.py share exact DB/token contracts."""

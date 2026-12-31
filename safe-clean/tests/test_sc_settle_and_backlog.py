@@ -546,6 +546,8 @@ def test_on_settle_apply_reproves_image_and_volume_freed_by_own_stopped_containe
     conn = connect_registry(state_dir, create=True)
     upsert_session(conn, "sess-own-stack", thread_id="thread-own-stack")
     upsert_session(conn, "sess-own-build", thread_id="thread-own-stack")
+    mark_session_ended(conn, "sess-own-stack")
+    mark_session_ended(conn, "sess-own-build")
     conn.close()
 
     t3_db = tmp_path / "statev2-own.sqlite"
@@ -613,6 +615,8 @@ def test_on_settle_docker_dry_run_matches_apply_and_retains_named_volume(tmp_pat
     conn = connect_registry(state_dir, create=True)
     upsert_session(conn, "sess-named", thread_id="thread-named")
     upsert_session(conn, "sess-named-img", thread_id="thread-named")
+    mark_session_ended(conn, "sess-named")
+    mark_session_ended(conn, "sess-named-img")
     conn.close()
 
     t3_db = tmp_path / "statev2-named.sqlite"
@@ -839,6 +843,68 @@ def test_on_settle_skips_active_session_and_staged_deleting_entry(tmp_path: Path
         assert get_entry(conn, eid_active).state == "active"  # type: ignore[union-attr]
     finally:
         conn.close()
+
+
+def test_on_settle_rolls_back_scratch_when_resumed_during_snapshot(tmp_path: Path) -> None:
+    """Session resume during on-settle's open-file snapshot triggers rollback and skip."""
+    cfg_dir = tmp_path / "cfg"
+    state_dir = tmp_path / "state"
+    scratch_root = tmp_path / "scratch"
+    _write_policy(cfg_dir)
+
+    conn = connect_registry(state_dir, create=True)
+    try:
+        eid = generate_entry_id()
+        sdir = create_scratch_dir(scratch_root, "sess-settle-race", eid)
+        (sdir / "work.txt").write_text("precious\n", encoding="utf-8")
+        register_entry(
+            conn,
+            entry_id=eid,
+            session_id="sess-settle-race",
+            thread_id="thread-race",
+            label="work",
+            canonical_path=sdir,
+        )
+        mark_session_ended(conn, "sess-settle-race")
+    finally:
+        conn.close()
+
+    t3_db = tmp_path / "statev2-race.sqlite"
+    _create_full_t3_db(t3_db, threads=[], provider_threads=[])
+    sf = tmp_path / "docker-empty-race.json"
+    sf.write_text(
+        json.dumps({"containers": [], "images": [], "volumes": [], "df": []}),
+        encoding="utf-8",
+    )
+    fake_docker = _make_fake_docker(tmp_path, sf)
+
+    calls = 0
+
+    def _resume_on_second() -> set[str]:
+        nonlocal calls
+        calls += 1
+        if calls >= 2:
+            c2 = connect_registry(state_dir, create=False)
+            try:
+                upsert_session(c2, "sess-settle-race", thread_id="thread-race")
+            finally:
+                c2.close()
+        return set()
+
+    rc, payload = run_on_settle(
+        thread_id="thread-race",
+        apply=True,
+        state_dir=state_dir,
+        scratch_root=scratch_root,
+        config_dir=cfg_dir,
+        t3_db_path=t3_db,
+        open_paths_fn=_resume_on_second,
+        docker_bin=str(fake_docker),
+    )
+    assert rc == 2
+    cache_actions = [a for a in payload["actions"] if a["kind"] == "cache"]
+    assert len(cache_actions) == 1 and cache_actions[0]["status"] == "skipped"
+    assert (sdir / "work.txt").read_text(encoding="utf-8") == "precious\n"
 
 
 def test_on_settle_missing_provider_threads_table_fails_closed(tmp_path: Path) -> None:

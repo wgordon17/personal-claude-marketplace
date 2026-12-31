@@ -742,6 +742,50 @@ class TestScratchLifecycle:
         assert rc == 0
         assert f"would_remove {entry_id}" in capsys.readouterr().out
 
+        rc_apply = safe_scratch.main(
+            ["gc", "--apply", "--human"],
+            state_dir=state_dir,
+            scratch_root=scratch_root,
+            stdin_isatty=lambda: True,
+            open_paths_fn=set,
+            now=t_expired,
+        )
+        assert rc_apply == 0
+        conn = connect_registry(state_dir, create=False)
+        try:
+            entry = get_entry(conn, entry_id)
+        finally:
+            conn.close()
+        assert entry is not None and entry.state == "removed"
+
+    def test_sweep_orphaned_deleting_respects_claim_orphan_false_and_error(
+        self, tmp_path: Path
+    ) -> None:
+        _, scratch_root = _make_dirs(tmp_path)
+        scratch_root.mkdir(mode=0o700, exist_ok=True)
+        deleting_dir = scratch_root / ".deleting"
+        deleting_dir.mkdir(mode=0o700, exist_ok=True)
+        staged = deleting_dir / f"sc-abcdef123456-{'1' * 16}"
+        staged.mkdir(mode=0o700)
+        (staged / ".lease.lock").write_text("", encoding="utf-8")
+        (staged / "keep.txt").write_text("safe", encoding="utf-8")
+
+        res_false = sweep_orphaned_deleting(
+            scratch_root, dry_run=False, open_paths_fn=set, claim_orphan=lambda _eid: False
+        )
+        assert res_false[0]["status"] == "skipped"
+        assert (staged / "keep.txt").exists()
+
+        def _boom(_eid: str) -> bool:
+            raise sqlite3.OperationalError("busy")
+
+        res_err = sweep_orphaned_deleting(
+            scratch_root, dry_run=False, open_paths_fn=set, claim_orphan=_boom
+        )
+        assert res_err[0]["status"] == "skipped"
+        assert "cannot verify scratch.db state" in str(res_err[0]["reason"])
+        assert (staged / "keep.txt").exists()
+
     def test_gc_spares_scratch_modified_after_session_ended(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:

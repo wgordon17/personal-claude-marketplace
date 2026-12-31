@@ -901,6 +901,25 @@ class TestWorktreeProofs:
         assert not by_target["container:Prod-db"].eligible
         assert "protected_docker_prefixes" in (by_target["container:Prod-db"].skip_reason or "")
 
+        # apply_docker_delete also re-checks image-label inheritance and skips.
+        apply_res = apply_docker_delete(
+            {
+                "target": "container:user-mine",
+                "proof": "stale",
+                "precondition": {
+                    "docker_type": "container",
+                    "object_id": "cid-inherited",
+                    "session_id": "sess-img",
+                },
+            },
+            policy,
+            run_id="run-0000000000000102",
+            state_dir=state_dir,
+            docker_bin=str(fake_docker),
+        )
+        assert apply_res.status == "skipped"
+        assert "inherited" in (apply_res.skip_reason or "")
+
     @staticmethod
     def _worktree_with_ignored_build(tmp_path: Path) -> tuple[Path, Path]:
         """Create a clean, pushed worktree that ignores `build/`, plus an empty T3 DB."""

@@ -52,6 +52,8 @@ from safe_clean_lib.registry import (
     connect_registry,
     default_scratch_root,
     default_state_dir,
+    get_session_ended_at,
+    parse_iso,
     validate_entry_id,
     validate_session_id,
     validate_thread_id,
@@ -193,6 +195,41 @@ def resolve_thread_sessions(
     return _sessions_from_scratch_db(state_dir, thread_id) | _sessions_from_t3_db(
         t3_db_path, thread_id
     )
+
+
+def _filter_ended_thread_sessions(
+    state_dir: Path,
+    thread_id: str,
+    session_ids: set[str],
+) -> set[str]:
+    """Exclude sessions still active (`ended_at IS NULL`) or reassigned to another thread."""
+    if not session_ids:
+        return set()
+    db_path = state_dir / DB_FILENAME
+    if not db_path.exists() and not db_path.is_symlink():
+        return set(session_ids)
+    conn = connect_registry(state_dir, create=False)
+    try:
+        placeholders = ", ".join("?" for _ in session_ids)
+        rows = conn.execute(
+            f"""
+            SELECT session_id, thread_id, ended_at FROM sessions
+            WHERE session_id IN ({placeholders})
+            """,
+            tuple(sorted(session_ids)),
+        ).fetchall()
+    except sqlite3.Error as exc:
+        raise SettleError(f"Failed querying sessions: {exc}") from exc
+    finally:
+        conn.close()
+
+    excluded: set[str] = set()
+    for row in rows:
+        sid = str(row["session_id"])
+        row_tid = str(row["thread_id"]) if row["thread_id"] is not None else None
+        if row["ended_at"] is None or (row_tid is not None and row_tid != thread_id):
+            excluded.add(sid)
+    return session_ids - excluded
 
 
 def _list_thread_scratch_entries(
@@ -390,6 +427,11 @@ def _clean_thread_scratch(
         try:
             conn = connect_registry(state_dir, create=False)
             try:
+                ended_at_raw = get_session_ended_at(conn, entry.session_id)
+                ended_dt = parse_iso(ended_at_raw) if ended_at_raw else None
+                max_allowed_mtime = (
+                    ended_dt.timestamp() if ended_dt is not None and now is None else None
+                )
                 freed = safe_remove_scratch_dir(
                     scratch_root,
                     entry.session_id,
@@ -398,6 +440,7 @@ def _clean_thread_scratch(
                     before_unlink=lambda c=conn, eid=entry.id: claim_thread_scratch_entry(
                         c, eid, thread_id
                     ),
+                    max_allowed_mtime=max_allowed_mtime,
                 )
             finally:
                 conn.close()
@@ -688,10 +731,13 @@ def run_on_settle(
                 )
             )
 
-            # 2. Docker objects labeled dev-guard.session=<sid> for this thread's sessions.
+            # 2. Docker objects labeled dev-guard.session=<sid> for ended sessions of this thread.
+            docker_session_ids = _filter_ended_thread_sessions(
+                resolved_state, thread_id, session_ids
+            )
             actions.extend(
                 _settle_docker(
-                    session_ids,
+                    docker_session_ids,
                     policy,
                     policy_error,
                     apply=apply,

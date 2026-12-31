@@ -382,8 +382,12 @@ def _try_safe_rollback_rename(
 def staged_entry_ids_in_deleting(scratch_root: Path) -> set[str] | None:
     """Return entry IDs currently staged in `.deleting/`, or None on error (fail closed)."""
     deleting_dir = scratch_root / DELETING_DIR_NAME
-    if not deleting_dir.is_dir() or deleting_dir.is_symlink():
+    if deleting_dir.is_symlink():
+        return None
+    if not deleting_dir.exists():
         return set()
+    if not deleting_dir.is_dir():
+        return None
     try:
         return {p.name.rsplit("-", 1)[0] for p in deleting_dir.iterdir() if "-" in p.name}
     except OSError:
@@ -391,36 +395,55 @@ def staged_entry_ids_in_deleting(scratch_root: Path) -> set[str] | None:
 
 
 def _max_mtime_at_fd(dir_fd: int, *, expected_dev: int) -> float:
-    """Compute recursive max mtime under an already-pinned dir_fd without following symlinks."""
+    """Compute recursive max mtime under an already-pinned dir_fd with bounded open FDs."""
     max_mtime = os.fstat(dir_fd).st_mtime
-    stack: list[tuple[int, bool]] = [(dir_fd, False)]
+    # Each stack frame is (rel_parts, open_fd_or_None, remaining_names).
+    stack: list[list[object]] = [[[], dir_fd, os.listdir(dir_fd)]]
     try:
         while stack:
-            cur_fd, should_close = stack.pop()
-            try:
-                for name in os.listdir(cur_fd):
-                    if name == LEASE_FILENAME:
-                        continue
-                    try:
-                        st = os.lstat(name, dir_fd=cur_fd)
-                    except FileNotFoundError:
-                        continue
-                    if st.st_mtime > max_mtime:
-                        max_mtime = st.st_mtime
-                    if stat.S_ISDIR(st.st_mode):
-                        child_fd = open_dir_nofollow(name, dir_fd=cur_fd)
-                        if os.fstat(child_fd).st_dev != expected_dev:
-                            os.close(child_fd)
-                            raise CrossDeviceError(
-                                f"Subdirectory {name!r} crosses filesystem boundary"
-                            )
-                        stack.append((child_fd, True))
-            finally:
-                if should_close:
+            frame = stack[-1]
+            rel_parts: list[str] = frame[0]  # type: ignore[assignment]
+            cur_fd: int | None = frame[1]  # type: ignore[assignment]
+            remaining: list[str] = frame[2]  # type: ignore[assignment]
+
+            if cur_fd is None:
+                cur_fd = open_rel_dir_nofollow(dir_fd, rel_parts, expected_dev=expected_dev)
+                frame[1] = cur_fd
+
+            if not remaining:
+                stack.pop()
+                if cur_fd != dir_fd:
                     os.close(cur_fd)
+                continue
+
+            name = remaining.pop()
+            if not rel_parts and name == LEASE_FILENAME:
+                continue
+            try:
+                st = os.lstat(name, dir_fd=cur_fd)
+            except FileNotFoundError:
+                continue
+            if st.st_mtime > max_mtime:
+                max_mtime = st.st_mtime
+            if stat.S_ISDIR(st.st_mode):
+                child_fd = open_dir_nofollow(name, dir_fd=cur_fd)
+                try:
+                    if os.fstat(child_fd).st_dev != expected_dev:
+                        raise CrossDeviceError(f"Subdirectory {name!r} crosses filesystem boundary")
+                    child_names = os.listdir(child_fd)
+                except Exception:
+                    os.close(child_fd)
+                    raise
+                open_frames = [f for f in stack[1:] if isinstance(f[1], int)]
+                if len(open_frames) >= _MAX_OPEN_DEPTH_FDS - 1:
+                    evict = open_frames[0]
+                    os.close(evict[1])  # type: ignore[arg-type]
+                    evict[1] = None
+                stack.append([[*rel_parts, name], child_fd, child_names])
     finally:
-        for fd, should_close in stack:
-            if should_close:
+        for frame in stack:
+            fd = frame[1]
+            if isinstance(fd, int) and fd >= 0 and fd != dir_fd:
                 os.close(fd)
     return max_mtime
 

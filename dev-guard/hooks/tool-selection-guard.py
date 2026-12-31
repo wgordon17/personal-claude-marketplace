@@ -5116,7 +5116,11 @@ def _handle_session_start() -> None:
         try:
             import scratch_guard
 
-            scratch_guard.upsert_session_record(session_id, create=False)
+            scratch_guard.upsert_session_record(
+                session_id,
+                thread_id=os.environ.get("T3CODE_THREAD_ID"),
+                create=False,
+            )
         except Exception as e:
             print(f"Warning: scratch session-start update failed: {e}", file=sys.stderr)
 
