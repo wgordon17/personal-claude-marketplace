@@ -881,6 +881,29 @@ class TestScratchLifecycle:
             conn.close()
         assert entry is not None and entry.state == "session_ended"
 
+        # Even after the temporary replacement canonical dir is removed, a follow-up GC run
+        # still spares the stranded `.deleting/` orphan because its mtime is after `ended_at`.
+        (entry_path / "new.txt").unlink()
+        entry_path.rmdir()
+        capsys.readouterr()
+        rc2 = safe_scratch.main(
+            ["gc", "--apply", "--human"],
+            state_dir=state_dir,
+            scratch_root=scratch_root,
+            stdin_isatty=lambda: True,
+            open_paths_fn=set,
+        )
+        out2 = capsys.readouterr().out
+        assert rc2 == 0
+        assert "orphan modified after session ended" in out2
+        assert (staged_dirs[0] / "orig.txt").read_text(encoding="utf-8") == "original-work"
+        conn = connect_registry(state_dir, create=False)
+        try:
+            entry2 = get_entry(conn, entry_id)
+        finally:
+            conn.close()
+        assert entry2 is not None and entry2.state == "session_ended"
+
     def test_keyboard_interrupt_during_staging_rolls_back_scratch_dir(self, tmp_path: Path) -> None:
         from safe_clean_lib.fs_safety import safe_remove_scratch_dir
 
