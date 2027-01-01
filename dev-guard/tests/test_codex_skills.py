@@ -570,6 +570,15 @@ class TestUnknownSources:
         put(repo, "alpha/skills/one/SKILL.md", skill(f"Call {tool} first.\n"))
         self.check(repo, f"Claude syntax left: {tool}")
 
+    def test_command_that_runs_before_the_skill(self, repo):
+        put(repo, "alpha/skills/one/SKILL.md", skill("Status: !`git status`\n"))
+        self.check(repo, "Claude syntax left")
+        assert "`!`" in convert(repo, "The `!` sign and wow!\n")
+
+    def test_broken_link_next_to_the_file(self, repo):
+        put(repo, "alpha/skills/one/SKILL.md", skill("[x](./gone.md)\n"))
+        self.check(repo, "link ./gone.md has no target")
+
     def test_teams_note_takes_no_other_line_with_it(self, repo):
         text = convert(repo, f"{cs.TEAMS_NOTE}\nNever delete user data without asking.\n")
         assert "Never delete user data without asking." in text

@@ -37,7 +37,7 @@ MAX_NAME_CHARS = 64
 TEXT_SUFFIXES = frozenset({".md", ".json"})
 FORBIDDEN_NAMES = frozenset({".mcp.json", "mcp.json", "plugin.json", "hooks.json", ".app.json"})
 # Other relative links are examples in the texts, such as [API](docs/api.md).
-OWN_LINK_STARTS = ("../", "references/", "part-", GUIDE_NAME)
+OWN_LINK_STARTS = ("../", "./", "references/", "part-", GUIDE_NAME)
 MODELS = {"opus": "Astra", "sonnet": "Sol", "haiku": "Luna"}
 
 # Codex prefers assumptions over questions unless a text says that an answer is required.
@@ -103,7 +103,8 @@ KNOWN_TOOLS = frozenset(
 WRITE_TOOLS = frozenset({"Edit", "Write"})
 READ_ONLY_NOTE = (
     "This role only reads and reports: don't create, change or delete project files, and don't "
-    "commit. The only file you may write is a report that your message asks for.\n\n"
+    "commit. Two exceptions: a report file that your message asks for, and what the checks you "
+    "were asked to run change by themselves, such as a formatter in a hook.\n\n"
 )
 TEAMS_NOTE = (
     "**Prerequisite:** Agent teams require `CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1` to be set in "
@@ -118,6 +119,7 @@ LEFTOVER_RE = re.compile(
     r"|\b(?:TodoWrite|TodoRead|TaskOutput|TaskStop|CronList|ScheduleWakeup|RemoteTrigger)\b"
     r"|\b(?:Enter|Exit)(?:Worktree|PlanMode)\b|\b(?:NotebookEdit|MultiEdit|ToolSearch)\b"
     r"|\b(?:BashOutput|KillShell|KillBash|SlashCommand|PushNotification|\w+McpResource\w*)\b"
+    r"|(?:^|\s)!`[^`\s][^`]*`"  # a command that Claude Code runs before the skill starts
     r"|bypassPermissions|\$ARGUMENTS|\{skill_dir\}|\bAgent\(|\bSkill\("
     r"|(?<![\w-])(?:[Oo]pus|[Ss]onnet|[Hh]aiku)(?![\w-])"
 )

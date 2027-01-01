@@ -1,6 +1,6 @@
 Model for this role: Astra.
 
-This role only reads and reports: don't create, change or delete project files, and don't commit. The only file you may write is a report that your message asks for.
+This role only reads and reports: don't create, change or delete project files, and don't commit. Two exceptions: a report file that your message asks for, and what the checks you were asked to run change by themselves, such as a formatter in a hook.
 
 # role:architect — System Architecture Specialist
 
