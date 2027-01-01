@@ -1,4 +1,4 @@
-.PHONY: all lint lint-review-rules lint-standup format format-standup test test-review-rules test-skill-eval test-standup test-llm test-live typecheck typecheck-review-rules typecheck-standup prek prek-install eval eval-changed eval-update-baselines eval-coverage-check eval-composition
+.PHONY: all lint lint-review-rules lint-standup format format-standup test test-review-rules test-skill-eval test-standup test-llm test-live typecheck typecheck-review-rules typecheck-standup codex-skills check-codex-skills prek prek-install eval eval-changed eval-update-baselines eval-coverage-check eval-composition
 
 all: lint test typecheck  ## Full check suite (lint + test + typecheck)
 
@@ -45,6 +45,12 @@ typecheck-review-rules:  ## Pyright typecheck for code-quality/review-rules
 
 typecheck-standup:  ## Pyright typecheck for standup plugin
 	cd standup && uv run --group dev pyright
+
+codex-skills:  ## Rebuild codex/, the Codex copy of the skills, from the plugins
+	uv run --no-project python .github/scripts/codex_skills.py
+
+check-codex-skills:  ## Fail if codex/ is out of date
+	uv run --no-project python .github/scripts/codex_skills.py --check
 
 prek:  ## Run pre-commit on all files
 	uvx prek run --all-files

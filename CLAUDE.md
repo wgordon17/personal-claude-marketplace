@@ -11,6 +11,7 @@ make lint-standup            # uv lock --check + ruff check/format for standup
 make typecheck-review-rules  # Pyright typecheck for code-quality/review-rules
 make typecheck-standup       # Pyright typecheck for standup
 make test-review-rules       # Run isolated uv project tests in code-quality/review-rules/tests/
+make codex-skills            # Rebuild codex/ (Codex copy of the skills); never edit codex/ by hand
 make test-standup            # Run standup plugin tests (cd standup && uv run --group dev pytest)
 ```
 
@@ -33,7 +34,7 @@ Python 3.13+. Ruff line-length 100, select `E,W,F,I,UP,B,SIM`. Tests live in per
 
 1. **Develop and test locally** — Run `make all` before committing.
 2. **Branch, commit, push, PR** — Branch from `origin/main`. Conventional commits. Show the PR link to the user.
-3. **Wait for CI** — `gh pr checks <number> --watch`. Do not merge on red. Three CI workflows run on every PR to `main`, with no path filters because their jobs are meant to be required checks: `ci.yml` (`make all`), `plugin-lint.yml` (`uvx skillsaw@0.23.0 lint --strict --no-plugins`, `ATLAS.md` staleness, ShellCheck, actionlint, link check, plus the advisory Skill Eval Coverage Check), and `secrets-scan.yml` (Gitleaks, also on `push` to `main`).
+3. **Wait for CI** — `gh pr checks <number> --watch`. Do not merge on red. Four CI workflows run on every PR to `main`, with no path filters because their jobs are meant to be required checks: `ci.yml` (`make all`), `plugin-lint.yml` (`uvx skillsaw@0.23.0 lint --strict --no-plugins`, `ATLAS.md` staleness, ShellCheck, actionlint, link check, plus the advisory Skill Eval Coverage Check), `secrets-scan.yml` (Gitleaks, also on `push` to `main`), and `codex-skills.yml` (`codex/` is up to date, also on `push` to `main`).
 4. **Wait for user to merge** — Do NOT merge automatically. Tell the user the PR is ready for review and wait for them to confirm the merge. Only proceed to step 5 after the user says it's merged.
 5. **Update local plugin** — After merge, run these commands (do not hand them to the user).
    Claude Code blocks nested `claude` CLI invocations (since v2.1.39). Prefix with `CLAUDECODE=""` to bypass:
@@ -75,6 +76,17 @@ Each plugin ships dual manifests: `.claude-plugin/plugin.json` (Claude Code) and
 - **Semantic check:** the pre-push hook asks Claude on Vertex AI whether changed skills and agents contradict their descriptions and whether changed references repeat a neighbour. It needs `ANTHROPIC_VERTEX_PROJECT_ID` and is skipped without it. Only a critical finding with real quotes, from texts the model saw uncut, blocks a push; `SKIP=atlas-health git push` overrides it. `--all` checks everything, `--dry-run` lists the calls.
 - **Hooks:** `make prek-install` installs both.
 
+## Codex skills
+
+`codex/` is a generated copy of the code-quality and git-tools skills for Codex. The plugins stay the only source.
+
+- **Never edit `codex/`.** Run `make codex-skills` and commit the result. The pre-commit hook does this too, and CI fails on any difference.
+- **Converter:** `.github/scripts/codex_skills.py` converts every skill, command and agent with general rules. Fix a rule before you write an override for one skill.
+- **Settings:** `.github/codex/skills.toml` has the `ready` list, the left-out skills and the overrides. `runtime.md` next to it is the guide that every converted skill makes Codex read first.
+- **Publishing:** add a skill to `ready` only after it passed a test in a real Codex. A server installs `codex/` from `main` automatically, so a broken copy reaches it. Render untested skills with `uv run --no-project python .github/scripts/codex_skills.py --candidates --out <empty folder>`.
+- **Override needs a look:** when CI says that a section changed, check that its replacement in `.github/codex/overrides/` still fits, then update `sha256`.
+- **New Claude tool names** in a skill fail the check until the converter knows them, also for skills that aren't published.
+
 ## CI
 
-GitHub Actions on PRs to main. Three workflows: `ci.yml` (Python checks via `make all`, `uv sync --group dev`), `plugin-lint.yml` (plugin structure via `uvx skillsaw@0.23.0 lint --strict --no-plugins` configured in `.skillsaw.yaml`, the `ATLAS.md` staleness check, plus `actionlint` for workflow YAML validation), and `secrets-scan.yml` (unfiltered Gitleaks secret scanning across git history on `pull_request` and `push` to `main`).
+GitHub Actions on PRs to main. Four workflows: `ci.yml` (Python checks via `make all`, `uv sync --group dev`), `plugin-lint.yml` (plugin structure via `uvx skillsaw@0.23.0 lint --strict --no-plugins` configured in `.skillsaw.yaml`, the `ATLAS.md` staleness check, plus `actionlint` for workflow YAML validation), `secrets-scan.yml` (unfiltered Gitleaks secret scanning across git history on `pull_request` and `push` to `main`), and `codex-skills.yml` (`codex/` is up to date, also on `push` to `main`, because two PRs that are fine alone can leave it stale together).

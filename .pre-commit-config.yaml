@@ -26,6 +26,13 @@ repos:
         # A files filter would miss commits that only delete components.
         always_run: true
 
+      - id: codex-skills
+        name: rebuild codex/ from the plugins
+        language: system
+        entry: uv run --no-project python .github/scripts/codex_skills.py
+        pass_filenames: false
+        always_run: true
+
       - id: atlas-health
         name: ATLAS semantic health (Vertex AI)
         language: system

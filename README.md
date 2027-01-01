@@ -17,6 +17,12 @@ New plugins that ship hooks are not required to ship an omp bridge; the four bri
 
 All 17 plugins also ship dual manifests: Claude Code manifests in `<plugin>/.claude-plugin/plugin.json` (plus `.claude-plugin/marketplace.json`) and [Agent Plugins v1](https://agent-plugins.org) manifests in `<plugin>/plugin.json` (plus `<plugin>/mcp.json` and `.agents/plugins/marketplace.json`).
 
+## Skills for Codex
+
+`codex/` holds skills of Code Quality and Git Tools for OpenAI Codex, generated from the plugins. They are plain skills without hooks or MCP servers. `codex/manifest.json` lists them; only skills that passed a test in a real Codex are in it.
+
+To install them, copy the **whole** `codex/` folder into a skills folder that Codex reads, such as `/etc/codex/skills/`, because the skills link to shared files next to them. Don't edit the copy: change the plugin and run `make codex-skills`.
+
 ## Plugins
 
 [ATLAS.md](ATLAS.md) is a generated inventory of every skill, agent, command, hook and reference, with the recommended skill workflow and a health report.

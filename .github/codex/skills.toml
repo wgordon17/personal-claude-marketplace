@@ -1,0 +1,50 @@
+# Settings for .github/scripts/codex_skills.py, which generates codex/ from the plugins.
+
+plugins = ["code-quality", "git-tools"]
+
+# Only skills that passed a test in a real Codex. Everything else is converted and checked, but
+# not published.
+ready = []
+
+[excluded]
+lsp-navigation = "Codex has no language server tool"
+lsp-status = "Codex has no language server tool"
+reflect = "needs the Serena MCP server"
+rules-refresh = "needs the review-rules program, which writes outside the sandbox"
+rules-review = "needs the review-rules program, which writes outside the sandbox"
+rules-stats = "needs the review-rules program, which writes outside the sandbox"
+
+# Codex picks skills by their description. These replace descriptions that only make sense for a
+# command that a person types, or that name something only Claude Code has.
+[descriptions]
+contributing = "Generate or update CONTRIBUTING.md with Conventional Commits standards. Use when the user asks for contribution or commit message guidelines in a repository."
+incremental-planning = "Plans work step by step: explores the code, asks clarifying questions first, then writes the plan to a file one section at a time. Use when asked to \"plan\", \"design an approach\", \"how should we implement\", or before any multi-file implementation task. Gives context and summaries in chat, never the full plan."
+review-commits = "Review the commits of a branch for PR readiness: messages, scope, and what to squash or split. Use when asked to \"review my commits\", \"clean up the history\", or before opening a pull request."
+review-project = "Comprehensive project review that checks TODO items and documented claims against the code. Use when asked to \"review the project\" or whether TODO and project notes are still true."
+session-end = "Update the project's memory files (TODO, PROJECT, SESSIONS, NEXT, LESSONS) before a session ends. Use when the user ends a session or asks to save progress or project notes."
+session-start = "Load the project's memory files at the start of a session, or set them up for a new project. Use when the user starts a session or asks to load or initialize project memory."
+
+# Whole files replaced by a text from overrides/.
+[files]
+"code-quality/references/ripwire-cli.md" = "ripwire-cli.md"
+"code-quality/references/review-rules-integration.md" = "review-rules-integration.md"
+
+# Sections replaced by a text from overrides/, or left out when `with` is empty. sha256 is the
+# hash of the replaced source text: when that changes, someone has to look at the override.
+[[sections]]
+file = "code-quality/references/project-memory-reference.md"
+heading = "Directory Detection"
+with = "memory-detection.md"
+sha256 = "674446db9cb62967ed2b58fc7d8829b929ca07ecbcdd538ad9f36465648c2232"
+
+[[sections]]
+file = "code-quality/references/project-memory-reference.md"
+heading = "Agent Orchestration Pattern Selection"
+with = "helper-patterns.md"
+sha256 = "f563804a52ce3f9018365fd4465f20b0f4212ced9c11e4a8918e2fa9d091fb77"
+
+[[sections]]
+file = "code-quality/skills/uv-python/SKILL.md"
+heading = "Integration with LSP"
+with = ""
+sha256 = "01536669ed3ee223fd71d8f47c1da4d87762b35c9d1a909f7801e5b9d1c951d3"
