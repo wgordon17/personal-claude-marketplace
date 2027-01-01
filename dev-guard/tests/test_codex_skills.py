@@ -42,7 +42,7 @@ def repo(tmp_path: Path) -> Path:
     put(root, ".github/codex/runtime.md", "# Guide\n")
     put(root, "alpha/skills/one/SKILL.md", skill())
     put(root, "alpha/commands/two.md", skill("# Two\n\nRun `/alpha:one`.\n"))
-    put(root, "alpha/agents/qa.md", skill("# QA\n\nLook closely.\n"))
+    put(root, "alpha/agents/qa.md", "---\nname: qa\ndescription: x\n---\n\n# QA\n\nLook closely.\n")
     put(root, "alpha/references/shared.md", "# Shared\n")
     put(root, "beta/skills/three/SKILL.md", skill("# Three\n"))
     return root
@@ -526,3 +526,119 @@ class TestCodexDefaults:
         text = convert(repo, 'Launch one (`Agent`, `subagent_type: "general-purpose"`).\n')
         assert 'fork_turns="none"' in text
         assert "general-purpose" not in text
+
+
+class TestUnknownSources:
+    """What no rule covers has to fail instead of being copied or dropped."""
+
+    def check(self, root: Path, message: str) -> None:
+        code, out = run(root)
+        assert code == 1
+        assert message in out
+
+    @pytest.mark.parametrize(
+        "line", ["disable-model-invocation: true", "new_key: 1", "model: opus"]
+    )
+    def test_unknown_skill_frontmatter(self, repo, line):
+        put(repo, "alpha/skills/one/SKILL.md", skill().replace("allowed", f"{line}\nallowed", 1))
+        self.check(repo, f"nobody converts: {line.split(':')[0]}")
+
+    def test_unknown_agent_frontmatter(self, repo):
+        put(repo, "alpha/agents/qa.md", skill().replace("allowed-tools: Bash", "hooks: x"))
+        put(repo, "alpha/skills/one/SKILL.md", skill("Spawn `alpha:qa`.\n"))
+        self.check(repo, "frontmatter that nobody converts: hooks")
+
+    def test_unknown_listed_tool(self, repo):
+        text = skill().replace("Bash", "Bash(git:*), mcp__x__y, BrandNewTool")
+        put(repo, "alpha/skills/one/SKILL.md", text)
+        self.check(repo, "tools that nobody converts: BrandNewTool")
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            'Agent(name="x", subagent_type="other:worker", prompt="Go")',
+            'Agent(name="x", subagent_type="other:qa", prompt="Go")',
+            'Start one (`subagent_type: "other:worker"`).',
+        ],
+    )
+    def test_unknown_agent_type(self, repo, body):
+        put(repo, "alpha/skills/one/SKILL.md", skill(body + "\n"))
+        self.check(repo, "nobody converts: other:")
+
+    @pytest.mark.parametrize("tool", ["TodoWrite", "ExitPlanMode", "ExitWorktree", "NotebookEdit"])
+    def test_claude_tool_in_text(self, repo, tool):
+        put(repo, "alpha/skills/one/SKILL.md", skill(f"Call {tool} first.\n"))
+        self.check(repo, f"Claude syntax left: {tool}")
+
+    def test_teams_note_takes_no_other_line_with_it(self, repo):
+        text = convert(repo, f"{cs.TEAMS_NOTE}\nNever delete user data without asking.\n")
+        assert "Never delete user data without asking." in text
+        assert "Agent teams" not in text
+
+    def test_changed_teams_note_fails(self, repo):
+        body = "Set `CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1`. Never delete user data.\n"
+        put(repo, "alpha/skills/one/SKILL.md", skill(body))
+        self.check(repo, "Claude syntax left: CLAUDE_CODE_EXPERIMENTAL")
+
+
+class TestReadOnlyRoles:
+    @pytest.mark.parametrize(
+        ("tools", "limited"),
+        [("tools: Read, Bash\n", True), ("tools: Read, Edit\n", False), ("", False)],
+    )
+    def test_role_without_write_tools_says_so(self, repo, tools, limited):
+        text = f"---\nname: qa\ndescription: Tests\n{tools}---\n\n# QA\n"
+        put(repo, "alpha/agents/qa.md", text)
+        put(repo, "alpha/skills/one/SKILL.md", skill("Spawn `alpha:qa`.\n"))
+        files = cs.Converter.load(repo).render(["one"])
+        assert (cs.READ_ONLY_NOTE in files["alpha/references/roles/qa.md"]) is limited
+
+
+class TestServerAgreement:
+    def test_empty_list_fails(self, repo):
+        put(repo, ".github/codex/skills.toml", CONFIG.replace('"one"', ""))
+        code, out = run(repo)
+        assert code == 1
+        assert "empty list" in out
+
+    def test_long_name_fails(self, repo):
+        put(repo, f"alpha/skills/{'a' * 65}/SKILL.md", skill())
+        assert "not a valid skill name" in run(repo)[1]
+
+    def test_folder_that_was_not_generated_fails(self, repo):
+        assert run(repo)[0] == 0
+        (repo / "codex/alpha/skills/evil").mkdir()
+        code, out = run(repo, "--check")
+        assert code == 1
+        assert "alpha/skills/evil: folder not generated" in out
+
+    def test_symlinked_output_fails(self, repo):
+        assert run(repo)[0] == 0
+        (repo / "codex").rename(repo / "elsewhere")
+        (repo / "codex").symlink_to(repo / "elsewhere")
+        code, out = run(repo, "--check")
+        assert code == 1
+        assert "codex: is a symlink" in out
+
+    @pytest.mark.parametrize("extra", ["folder", "entry"])
+    def test_manifest_has_to_match_the_folders(self, repo, extra):
+        files = cs.Converter.load(repo).render(["one"])
+        if extra == "folder":
+            files["alpha/skills/evil/SKILL.md"] = "# Evil\n"
+        else:
+            del files["alpha/skills/one/SKILL.md"]
+        with pytest.raises(cs.ConversionError, match="folder and manifest differ"):
+            cs.validate(files)
+
+    def test_link_out_of_the_repository_fails(self, repo):
+        put(repo.parent, "secret.md", "# Secret\n")
+        put(repo, "alpha/skills/one/SKILL.md", skill("[x](../../../../secret.md)\n"))
+        code, out = run(repo)
+        assert code == 1
+        assert "leaves the repository" in out
+
+
+def test_terms_for_public_texts_keep_both_sets():
+    guide = (REPO_ROOT / "codex/code-quality/references/codex-runtime.md").read_text("utf-8")
+    for term in ("Opus", "Sonnet", "Haiku", "Astra", "Sol", "Luna", "/fix", "$fix", "/swarm"):
+        assert f"`{term}`" in guide

@@ -33,6 +33,7 @@ GUIDE_NAME = "codex-runtime.md"
 # Codex cuts a skill that the user names directly after 8,000 bytes of SKILL.md.
 MAX_SKILL_BYTES = 7500
 MAX_DESCRIPTION_CHARS = 1024
+MAX_NAME_CHARS = 64
 TEXT_SUFFIXES = frozenset({".md", ".json"})
 FORBIDDEN_NAMES = frozenset({".mcp.json", "mcp.json", "plugin.json", "hooks.json", ".app.json"})
 # Other relative links are examples in the texts, such as [API](docs/api.md).
@@ -60,6 +61,9 @@ HEADING_RE = re.compile(r"^(#{1,6})\s+(.*?)\s*$")
 LINK_RE = re.compile(r"\[([^\[\]]*)\]\(([^()\s]+)\)")
 MODEL_RE = re.compile(r"(?<![\w-])(opus|sonnet|haiku)(?![\w-])", re.IGNORECASE)
 CALL_RE = re.compile(r"\b(Agent|SendMessage)\(")
+# Frontmatter that is converted, and what Codex has nothing for. Anything else is an error.
+SKILL_KEYS = frozenset({"name", "description", "allowed-tools", "compatibility", "argument-hint"})
+AGENT_KEYS = frozenset({"name", "description", "model", "tools", "color", "spawned-by"})
 # Arguments of the calls that are converted, and those that Codex has nothing for.
 CALL_ARGS = {
     "Agent": {"name", "description", "subagent_type", "model", "prompt"}
@@ -82,14 +86,38 @@ WORDS = {
     "CronCreate": "watchdog",
     "CronDelete": "stop",
     "CronDeletes": "stops",
+    "EnterWorktree": "git worktree add",
+    "TaskOutput": "transcript polling",
     "bypassPermissions": "write access",
     "subagent_type": "role",
     "$ARGUMENTS": "the user's request",
 }
 WORD_RE = re.compile(r"(?<![\w$])(" + "|".join(map(re.escape, WORDS)) + r")(?!\w)")
+# Tools that a skill or agent may list: the guide or a rule here covers them. `mcp__` tools are
+# optional by the guide.
+KNOWN_TOOLS = frozenset(
+    {"Read", "Write", "Edit", "Glob", "Grep", "Bash", "LSP", "WebSearch", "WebFetch"}
+    | {"Agent", "Skill", "ToolSearch", "AskUserQuestion", "SendMessage"}
+    | {"TaskCreate", "TaskUpdate", "TaskList", "TaskGet", "CronCreate", "CronDelete"}
+)
+WRITE_TOOLS = frozenset({"Edit", "Write"})
+READ_ONLY_NOTE = (
+    "This role only reads and reports: don't create, change or delete project files, and don't "
+    "commit. The only file you may write is a report that your message asks for.\n\n"
+)
+TEAMS_NOTE = (
+    "**Prerequisite:** Agent teams require `CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1` to be set in "
+    "the environment or `settings.json` — without it, named teammates spawned via "
+    "`Agent(name=...)` do not join a shared implicit team and `SendMessage` routing between them "
+    "will not work."
+)
+TEAMS_NOTE_RE = re.compile(r"\s+".join(map(re.escape, TEAMS_NOTE.split())) + r"[ \n]*")
 LEFTOVER_RE = re.compile(
     r"subagent_type|SendMessage|AskUserQuestion|CLAUDE_PLUGIN_ROOT|CLAUDE_CODE_EXPERIMENTAL"
     r"|\bCron(?:Create|Delete)|\bTask(?:Create|Update|List|Get)\b|\bTeam(?:Create|Delete)\b"
+    r"|\b(?:TodoWrite|TodoRead|TaskOutput|TaskStop|CronList|ScheduleWakeup|RemoteTrigger)\b"
+    r"|\b(?:Enter|Exit)(?:Worktree|PlanMode)\b|\b(?:NotebookEdit|MultiEdit|ToolSearch)\b"
+    r"|\b(?:BashOutput|KillShell|KillBash|SlashCommand|PushNotification|\w+McpResource\w*)\b"
     r"|bypassPermissions|\$ARGUMENTS|\{skill_dir\}|\bAgent\(|\bSkill\("
     r"|(?<![\w-])(?:[Oo]pus|[Ss]onnet|[Hh]aiku)(?![\w-])"
 )
@@ -110,7 +138,7 @@ def split_frontmatter(text: str, where: str) -> tuple[dict[str, str], str]:
     fields: dict[str, str] = {}
     key = ""
     for line in match.group(1).splitlines():
-        start = re.match(r"([A-Za-z-]+):\s*(.*)$", line)
+        start = re.match(r"([\w-]+):\s*(.*)$", line)
         if start:
             key = start.group(1)
             value = start.group(2).strip()
@@ -121,6 +149,17 @@ def split_frontmatter(text: str, where: str) -> tuple[dict[str, str], str]:
         if len(value) > 1 and value[0] == value[-1] and value[0] in "\"'":
             fields[name] = value[1:-1]
     return fields, text[match.end() :]
+
+
+def check_frontmatter(fields: dict[str, str], known: frozenset[str], where: str) -> frozenset[str]:
+    """Fail on settings and tools that no rule covers, and return the listed tools."""
+    if unknown := sorted(set(fields) - known):
+        raise ConversionError(f"{where}: frontmatter that nobody converts: {', '.join(unknown)}")
+    listed = re.sub(r"\([^)]*\)", "", fields.get("tools") or fields.get("allowed-tools") or "")
+    tools = frozenset(re.findall(r"[^\s,\[\]\"']+", listed))
+    if unknown := sorted(t for t in tools - KNOWN_TOOLS if not t.startswith("mcp__")):
+        raise ConversionError(f"{where}: tools that nobody converts: {', '.join(unknown)}")
+    return tools
 
 
 def lines_outside_fences(text: str) -> Iterator[tuple[int, str, bool]]:
@@ -265,7 +304,7 @@ def _prefix_message(message: str, note: str) -> str:
 
 
 def _convert_call(
-    name: str, args: list[tuple[str, str]], agents: dict[str, str], roles: str
+    name: str, args: list[tuple[str, str]], plugin: str, agents: dict[str, str], roles: str
 ) -> tuple[str, list[tuple[str, str]]]:
     more = [arg for arg in args if arg in {("", "..."), ("", "…")}]
     args = [arg for arg in args if arg not in more]
@@ -293,7 +332,10 @@ def _convert_call(
             out.append(("message", given["message"]))
         return tool, out + more
 
-    role = given.get("subagent_type", "").strip("\"'").rpartition(":")[2]
+    role = given.get("subagent_type", "").strip("\"'")
+    role = role.removeprefix(f"{plugin}:")
+    if role and role != "general-purpose" and role not in agents:
+        raise ConversionError(f"Agent call has a type that nobody converts: {role}")
     label = given.get("name") or given.get("description")
     if not label and role:
         label = f'"{role}"'
@@ -317,7 +359,7 @@ def _convert_call(
     return "spawn_agent", out + more
 
 
-def convert_calls(text: str, agents: dict[str, str], roles: str, where: str) -> str:
+def convert_calls(text: str, plugin: str, agents: dict[str, str], roles: str, where: str) -> str:
     """Rewrite Agent(...) and SendMessage(...) calls, which may span several lines."""
     out: list[str] = []
     pos = 0
@@ -325,7 +367,7 @@ def convert_calls(text: str, agents: dict[str, str], roles: str, where: str) -> 
         line = text.count("\n", 0, match.start()) + 1
         args, end = parse_call(text, match.end(), f"{where}:{line}")
         try:
-            tool, new_args = _convert_call(match.group(1), args, agents, roles)
+            tool, new_args = _convert_call(match.group(1), args, plugin, agents, roles)
         except ConversionError as err:
             raise ConversionError(f"{where}:{line}: {err}") from err
         rendered = [f"{key}={value}" if key else value for key, value in new_args]
@@ -408,7 +450,7 @@ class Converter:
             sources = [(p.parent.name, p) for p in sorted((base / "skills").glob("*/SKILL.md"))]
             sources += [(p.stem, p) for p in sorted((base / "commands").glob("*.md"))]
             for name, path in sources:
-                if not NAME_RE.match(name):
+                if not NAME_RE.match(name) or len(name) > MAX_NAME_CHARS:
                     raise ConversionError(f"{path}: {name!r} is not a valid skill name")
                 if name in seen:
                     raise ConversionError(f"two skills are called {name!r}; names must be unique")
@@ -508,12 +550,7 @@ class Converter:
         agents = self.agents[plugin]
         text = re.sub(r"^> \*\*Note:\*\* `\{skill_dir\}` refers to .*\n\n?", "", text, flags=re.M)
         text = re.sub(r"^<!-- OMP note:.*-->\n", "", text, flags=re.M)
-        text = re.sub(
-            r"(?:(?<=\n\n)|\A)(?:[^\n]+\n)*[^\n]*CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS"
-            r"[^\n]*\n(?:[^\n]+\n)*\n?",
-            "",
-            text,
-        )
+        text = TEAMS_NOTE_RE.sub("", text)
         text = re.sub(r"\\n▸dp:[^\"`\n]*", "", text)
         text = self._convert_links(text, source, needs)
         home = self.target(source)
@@ -522,7 +559,7 @@ class Converter:
         def relative(target: str) -> str:
             return PurePosixPath(os.path.relpath(f"{plugin}/{target}", home.parent)).as_posix()
 
-        text = convert_calls(text, agents, relative("references/roles"), str(source))
+        text = convert_calls(text, plugin, agents, relative("references/roles"), str(source))
         text = re.sub(
             rf"(?<![\w/.]){plugin}/references/(?=[\w-]+\.md)", relative("references") + "/", text
         )
@@ -549,6 +586,9 @@ class Converter:
         text = re.sub(rf"(?<![\w-])(?:{prefix}):([a-z][a-z-]*[a-z])", unprefix, text)
         # The default agent type has no role file; what matters is that it starts fresh.
         text = re.sub(r'subagent_type[:=]\s*"general-purpose"', 'fork_turns="none"', text)
+        for role in re.findall(r"subagent_type[:=]\s*[\"']([^\"']*)[\"']", text):
+            if role.removeprefix("role:") not in agents:
+                raise ConversionError(f"{source}: agent type that nobody converts: {role}")
         text = re.sub(r"(`?)\bCronCreate\1 (?:watchdog|job)\b", "watchdog", text)
         text = WORD_RE.sub(lambda m: WORDS[m.group(1)], text)
         text = MODEL_RE.sub(lambda m: MODELS[m.group(1).lower()], text)
@@ -567,6 +607,7 @@ class Converter:
     def _render_skill(self, skill: Skill, needs: set[PurePosixPath]) -> dict[str, str]:
         source = skill.source
         fields, body = split_frontmatter(self._read(source), str(source))
+        check_frontmatter(fields, SKILL_KEYS, str(source))
         original = self.settings.descriptions.get(skill.name) or fields.get("description", "")
         description = self.convert(original, source, needs).strip()
         if not description:
@@ -641,7 +682,11 @@ class Converter:
             text = self._read(source)
             if source.parts[1] == "agents":
                 fields, text = split_frontmatter(text, str(source))
+                tools = check_frontmatter(fields, AGENT_KEYS, str(source))
                 text = text.lstrip("\n")
+                # Helpers share a writable sandbox, so the limit has to be in the text.
+                if tools and not tools & WRITE_TOOLS:
+                    text = READ_ONLY_NOTE + text
                 if model := fields.get("model"):
                     text = f"Model for this role: {model}.\n\n{text}"
             files[str(target)] = self.convert(text, source, needs)
@@ -696,6 +741,8 @@ def validate(files: dict[str, str]) -> None:
                     problems.append(f"{path}:{number}: link {link} has no target")
     if manifest := files.get("manifest.json"):
         listed = {entry["path"] for entry in json.loads(manifest)["skills"]}
+        if not listed:
+            problems.append("manifest.json: no skills, and the server refuses an empty list")
         folders = {"/".join(path.split("/")[:3]) for path in files if "/skills/" in path}
         problems += [f"{path}: folder and manifest differ" for path in sorted(listed ^ folders)]
     if problems:
@@ -711,11 +758,16 @@ def compare(files: dict[str, str], out: Path) -> list[str]:
         return [f"{out.name}: is a symlink"]
     problems: list[str] = []
     found: set[str] = set()
+    folders = {str(parent) for name in files for parent in PurePosixPath(name).parents}
     for path in sorted(out.rglob("*")):
         name = path.relative_to(out).as_posix()
         if path.is_symlink() or not (path.is_dir() or path.is_file()):
             problems.append(f"{name}: not a regular file")
-        elif path.is_file():
+        elif path.is_dir():
+            # Also what a checkout leaves of a submodule.
+            if name not in folders:
+                problems.append(f"{name}: folder not generated")
+        else:
             found.add(name)
             if name not in files:
                 problems.append(f"{name}: not generated")

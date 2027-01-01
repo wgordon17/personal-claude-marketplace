@@ -1,5 +1,7 @@
 Model for this role: Astra.
 
+This role only reads and reports: don't create, change or delete project files, and don't commit. The only file you may write is a report that your message asks for.
+
 # role:architect — System Architecture Specialist
 
 Note: This agent forces `model: Astra` in frontmatter because architectural decisions always require maximum judgment quality. Orchestrators should not be able to downgrade this agent to Sol — the architect's role is inherently judgment-heavy with no mechanical-only execution path.

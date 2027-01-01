@@ -85,7 +85,7 @@ Each plugin ships dual manifests: `.claude-plugin/plugin.json` (Claude Code) and
 - **Settings:** `.github/codex/skills.toml` has the `ready` list, the left-out skills and the overrides. `runtime.md` next to it is the guide that every converted skill makes Codex read first.
 - **Publishing:** add a skill to `ready` only after it passed a test in a real Codex. A server installs `codex/` from `main` automatically, so a broken copy reaches it. Render untested skills with `uv run --no-project python .github/scripts/codex_skills.py --candidates --out <empty folder>`.
 - **Override needs a look:** when CI says that a section changed, check that its replacement in `.github/codex/overrides/` still fits, then update `sha256`.
-- **New Claude tool names** in a skill fail the check until the converter knows them, also for skills that aren't published.
+- **New Claude syntax** fails the check until the converter knows it, also for skills that aren't published: frontmatter keys, tools in `allowed-tools` or `tools`, agent types, and arguments of `Agent` and `SendMessage` calls. In running text only the tool names in `LEFTOVER_RE` are found, so list a new tool in the frontmatter too.
 
 ## CI
 

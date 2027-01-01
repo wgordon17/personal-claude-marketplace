@@ -99,5 +99,5 @@ Follow `[references/issue-tracking.md](references/issue-tracking.md)` for full r
 #### Issue Sanitization
 
 - **Strip internal details:** Never include plan file paths, agent/model/skill/hook names, PII, Cynefin domain, or iteration counters in issue titles or bodies.
-- **Post-generation forbidden-term check:** Scan the draft title and body (case-insensitive) for `swarm`, `subagent`, `Claude`, `Astra`, `Sol`, `Luna`, `$fix`, `$swarm`, `$quality-gate`, `$plan-review`, `$incremental-planning`, `hack/`, `SKILL.md`, `Cynefin`, `review-cycle`, `fix-cycle`, or conventional commit prefixes (`feat:`, `fix(`, etc.) at the start of the title, and flag any match in `request_user_input_async` approval text.
+- **Post-generation forbidden-term check:** Scan the draft title and body for every term listed under "Public text" in `codex-runtime.md`, which you read at the start, or conventional commit prefixes (`feat:`, `fix(`, etc.) at the start of the title, and flag any match in `request_user_input_async` approval text.
 - **Shell safety:** Assign LLM-generated `--title` and `--body` to shell variables (`TITLE="..."; BODY="..."`) before calling `gh issue create`.

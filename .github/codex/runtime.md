@@ -7,7 +7,7 @@ The skills were written for another agent and converted. This guide wins whereve
 - Tool output is cut off when it is long. Check the size first (`wc -c`) and read files above 8,000 bytes in slices (`sed -n '1,150p'`), up to the last line.
 - Paths in a skill are relative to the file that names them. Give helpers absolute paths.
 - `$name` means the skill `name`: open its `SKILL.md` and follow it. If it isn't in your list of skills, it isn't installed: skip that step and say so.
-- `Read`, `Write`, `Edit`, `Glob`, `Grep` and `Bash` mean your own way to do the same.
+- `Read`, `Write`, `Edit`, `Glob`, `Grep`, `Bash`, `WebSearch` and `WebFetch` mean your own way to do the same.
 - A tool, MCP server or program that you don't have (LSP, Serena, claude-mem, Jira, `ripwire`, `review-rules`) is optional: use the fallback the skill names, else skip the step and say so.
 
 ## Sandbox
@@ -48,6 +48,13 @@ Ask with `request_user_input_async(questions=[{"title": "...", "options": ["..."
 - `checklist.add`, `.update`, `.list` and `.get`: keep the list in your plan, or in a file of the run's folder when a skill must be able to resume.
 - A watchdog: there are no scheduled jobs. Call `wait_agent` with a time limit instead, and check on a helper that stays silent.
 - No hook reads `▸dp:` or `▸fk:` marks or saves decisions: leave the marks out and write decisions down where the skill says.
+
+## Public text
+
+Before you show or post the text of an issue, a comment or a pull request, search title and body for these terms, ignoring case. Name every match to the user before they approve.
+
+- As whole words: `Opus`, `Sonnet`, `Haiku`, `Astra`, `Sol`, `Luna`.
+- Anywhere: `swarm`, `subagent`, `Claude`, `Codex`, `Cynefin`, `review-cycle`, `fix-cycle`, `hack/`, `SKILL.md`, and skill names called with `/` or `$`, such as `/fix`, `$fix`, `/swarm`, `$swarm`, `/quality-gate`, `/plan-review` and `/incremental-planning`.
 
 ## Project memory
 

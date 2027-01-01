@@ -97,8 +97,8 @@ The body describes the problem or need — not the implementation plan.
 
 **Strip (never include in issue title or body):**
 - Plan file paths (e.g., `hack/plans/...`, `~/.t3/hack/plans/...`, `~/.claude/plans/...`)
-- Agent/subagent references (swarm, subagent, Claude, Astra, Sol, Luna)
-- Internal skill names (`$fix`, `$swarm`, `$quality-gate`, `$plan-review`)
+- Agent/subagent references (see the terms below)
+- Internal skill names (called with `/` or `$`)
 - Hook names, guard names, plugin infrastructure
 - Model names or AI tooling references
 - PII (names, emails, internal URLs)
@@ -109,9 +109,7 @@ The body describes the problem or need — not the implementation plan.
 - Version bump details
 
 **Post-generation forbidden-term check:** After generating the draft issue title and body,
-scan for any of the following terms (case-insensitive): `swarm`, `subagent`, `Claude`,
-`Astra`, `Sol`, `Luna`, `$fix`, `$swarm`, `$quality-gate`, `$plan-review`,
-`$incremental-planning`, `hack/`, `SKILL.md`, `Cynefin`, `review-cycle`, `fix-cycle`.
+scan for every term listed under "Public text" in `codex-runtime.md`, which you read at the start.
 Also check (case-insensitive) whether the title starts with a conventional commit prefix: any of
 `feat`, `fix`, `docs`, `chore`, `refactor`, `test`, `perf`, `style`, `build`, `ci`
 at the start of the title, followed by `:` or `(`. Do not flag these words when they

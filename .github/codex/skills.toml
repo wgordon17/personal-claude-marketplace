@@ -54,3 +54,21 @@ file = "code-quality/skills/incremental-planning/SKILL.md"
 heading = "Hard Gate"
 with = "planning-hard-gate.md"
 sha256 = "d1cc949b4faa214f0eb3d27a272c4f6584a5f182ed7e2fd9866605e2127bcf62"
+
+[[sections]]
+file = "code-quality/skills/incremental-planning/SKILL.md"
+heading = "Activation"
+with = "planning-activation.md"
+sha256 = "fb575fed3e0486fb42b4635f4ee38a7f5128f9d41bbd19f759dbb2193b9e3c03"
+
+[[sections]]
+file = "code-quality/skills/incremental-planning/SKILL.md"
+heading = "Issue Sanitization"
+with = "planning-issue-terms.md"
+sha256 = "a2606a8761776770f88000cb7af8f8447c795c83e024232671ac86829225dca9"
+
+[[sections]]
+file = "code-quality/skills/incremental-planning/references/issue-tracking.md"
+heading = "Issue Sanitization"
+with = "issue-tracking-terms.md"
+sha256 = "6c8bf7680ab0c8b698aefdaf91521bbaf0aa1ce18b26d2ae6eeb2b74a2335e86"

@@ -6,7 +6,6 @@ The plan lives in a file. Chat contains research, questions, and summaries — n
 ## Activation
 
 This skill activates when:
-- `EnterPlanMode` is denied by the tool-selection-guard hook (message includes "incremental-planning")
 - User asks to "plan", "design", "how should we build", "let's think about how to implement"
 - You're about to start a multi-file implementation task
 
