@@ -48,3 +48,9 @@ file = "code-quality/skills/uv-python/SKILL.md"
 heading = "Integration with LSP"
 with = ""
 sha256 = "01536669ed3ee223fd71d8f47c1da4d87762b35c9d1a909f7801e5b9d1c951d3"
+
+[[sections]]
+file = "code-quality/skills/incremental-planning/SKILL.md"
+heading = "Hard Gate"
+with = "planning-hard-gate.md"
+sha256 = "d1cc949b4faa214f0eb3d27a272c4f6584a5f182ed7e2fd9866605e2127bcf62"

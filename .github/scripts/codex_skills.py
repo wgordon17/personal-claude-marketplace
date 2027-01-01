@@ -39,6 +39,14 @@ FORBIDDEN_NAMES = frozenset({".mcp.json", "mcp.json", "plugin.json", "hooks.json
 OWN_LINK_STARTS = ("../", "references/", "part-", GUIDE_NAME)
 MODELS = {"opus": "Astra", "sonnet": "Sol", "haiku": "Luna"}
 
+# Codex prefers assumptions over questions unless a text says that an answer is required.
+QUESTIONS_NOTE = (
+    "\n**Every question that this skill asks for is required, not optional clarification.** When a "
+    "step asks the user something, call `request_user_input_async`, end your turn and leave the "
+    "question pending until the user answers. A clear task, a small task or a sensible default is "
+    "no reason to skip a question or to answer it yourself.\n"
+)
+
 NAME_RE = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
 FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.*?)\s*$")
@@ -250,7 +258,7 @@ def _prefix_message(message: str, note: str) -> str:
 
 
 def _convert_call(
-    name: str, args: list[tuple[str, str]], agents: set[str], roles: str
+    name: str, args: list[tuple[str, str]], agents: dict[str, str], roles: str
 ) -> tuple[str, list[tuple[str, str]]]:
     more = [arg for arg in args if arg in {("", "..."), ("", "…")}]
     args = [arg for arg in args if arg not in more]
@@ -288,6 +296,9 @@ def _convert_call(
         out.append(("task_name", label))
     if "model" in given:
         out.append(("model", given["model"]))
+    elif agents.get(role):
+        # An agent type brings its own model, a role file can't.
+        out.append(("model", f'"{agents[role]}"'))
     message = given.get("prompt")
     if role in agents:
         note = f"First read {roles}/{role}.md completely and act in that role."
@@ -299,7 +310,7 @@ def _convert_call(
     return "spawn_agent", out + more
 
 
-def convert_calls(text: str, agents: set[str], roles: str, where: str) -> str:
+def convert_calls(text: str, agents: dict[str, str], roles: str, where: str) -> str:
     """Rewrite Agent(...) and SendMessage(...) calls, which may span several lines."""
     out: list[str] = []
     pos = 0
@@ -355,7 +366,8 @@ class Converter:
     root: Path
     settings: Settings
     skills: dict[str, Skill] = field(default_factory=dict)
-    agents: dict[str, set[str]] = field(default_factory=dict)
+    # Plugin -> agent -> the model that the agent's frontmatter names, or "".
+    agents: dict[str, dict[str, str]] = field(default_factory=dict)
     rendered: set[str] = field(default_factory=set)
     used_sections: set[int] = field(default_factory=set)
     used_files: set[str] = field(default_factory=set)
@@ -382,7 +394,10 @@ class Converter:
         seen: set[str] = set()
         for plugin in self.settings.plugins:
             base = self.root / plugin
-            self.agents[plugin] = {p.stem for p in (base / "agents").glob("*.md")}
+            self.agents[plugin] = {
+                p.stem: split_frontmatter(p.read_text(encoding="utf-8"), str(p))[0].get("model", "")
+                for p in sorted((base / "agents").glob("*.md"))
+            }
             sources = [(p.parent.name, p) for p in sorted((base / "skills").glob("*/SKILL.md"))]
             sources += [(p.stem, p) for p in sorted((base / "commands").glob("*.md"))]
             for name, path in sources:
@@ -509,8 +524,15 @@ class Converter:
         text = re.sub(r"`Agent`|\bAgent(?= tool\b| call)", "`spawn_agent`", text)
         names = "|".join(sorted([*self.skills, *self.settings.excluded], key=len, reverse=True))
         prefix = "|".join(self.settings.plugins)
+
+        def mention(match: re.Match[str]) -> str:
+            name = match.group(1)
+            if name in self.settings.excluded:
+                return f"{name} (not available in Codex)"
+            return f"${name}"
+
         text = re.sub(
-            rf"(?<![\w/.}}>)\]~*-])/(?:(?:{prefix}):)?({names})(?![\w/-]|\.\w)", r"$\1", text
+            rf"(?<![\w/.}}>)\]~*-])/(?:(?:{prefix}):)?({names})(?![\w/-]|\.\w)", mention, text
         )
 
         def unprefix(match: re.Match[str]) -> str:
@@ -551,6 +573,8 @@ class Converter:
             f"**First read [{GUIDE_NAME}](../../references/{GUIDE_NAME}) completely.** It says how "
             "Codex differs from what this skill may assume. Where the two differ, the guide wins.\n"
         )
+        if "request_user_input_async" in body:
+            head += QUESTIONS_NOTE
         folder = PurePosixPath(skill.plugin, "skills", skill.name)
         if len(f"{head}\n{body}".encode()) <= MAX_SKILL_BYTES:
             return {str(folder / "SKILL.md"): f"{head}\n{body}"}
@@ -605,7 +629,10 @@ class Converter:
                 raise ConversionError(f"{source}: only .md and .json files can be converted")
             text = self._read(source)
             if source.parts[1] == "agents":
-                text = split_frontmatter(text, str(source))[1].lstrip("\n")
+                fields, text = split_frontmatter(text, str(source))
+                text = text.lstrip("\n")
+                if model := fields.get("model"):
+                    text = f"Model for this role: {model}.\n\n{text}"
             files[str(target)] = self.convert(text, source, needs)
         guide = (self.root / CONFIG_DIR / "runtime.md").read_text(encoding="utf-8")
         entries = [

@@ -20,19 +20,24 @@ The skills were written for another agent and converted. This guide wins whereve
 
 ## Questions to the user
 
-`request_user_input_async` returns at once; the answer arrives later.
+Ask with `request_user_input_async(questions=[{"title": "...", "options": ["...", "..."]}])`. It returns at once; the answer arrives later.
 
-- Before a step that depends on the answer, stop and wait for it. Never choose for the user and never go on as if they had agreed.
-- Ask up to three short questions per call, each with two or three options, recommended first. Spread longer lists over several calls. If several answers may be picked, say so in the question.
+- **A question that a skill asks for is a required answer, not an optional clarification.** A clear task, light planning or a sensible default is no reason to skip it, to answer it yourself or to write an assumption down instead.
+- After asking, end your turn and leave the question pending. Don't wait with `sleep`, don't go on after some seconds without an answer, and never act as if the user had agreed.
+- Nothing that depends on the answer may exist before it: no plan file before the planning questions are answered, for example.
+- An option is one plain string. Where a skill has `question`, `label` and `description`, the question becomes `title` and each option "label: description". Leave out `header` and `multiSelect`; if several answers may be picked, say so in the title.
+- The first option is preselected, so put the recommended one first. Use a skill's fixed options as they are, all of them. When you write your own, give two or three. The user can always type another answer.
+- Ask up to three short questions per call. Spread longer lists over several calls.
 - Only the lead asks. A helper puts its question in its final answer.
 
 ## Helpers
 
-- Start helpers with `spawn_agent(task_name, message, model, fork_turns)`. There are no agent types. Task names use only lowercase letters, digits and underscores: a helper that a text calls `test-writer` is `test_writer`.
-- `role:NAME` means the file `references/roles/NAME.md` of the same plugin. Tell the helper in the message to read that file completely first, with its absolute path.
+- Start helpers with `spawn_agent(task_name, message, model, fork_turns)`. Give one you already have more work with `followup_task(target, message)`, and tell it something without starting a turn with `send_message(target, message)`. There are no agent types. Task names use only lowercase letters, digits and underscores: a helper that a text calls `test-writer` is `test_writer`.
+- `role:NAME` means the file `references/roles/NAME.md` of the same plugin. Tell the helper in the message to read that file completely first, with its absolute path. The file's first line names the model for the role.
 - A helper knows only its message (`fork_turns="none"`): give it every fact, path and rule it needs, this guide's path included.
-- Astra, Sol and Luna are models for hard, normal and simple work. Look up their exact ids with `list_agent_models` before the first start. If one isn't offered, leave `model` out and say so.
-- All helpers run at the same time as you. Start independent ones one right after the other, up to your limit, then the next when one ends. Collect results with `wait_agent`.
+- **Always pass the model that a skill or a role names.** That is the skill's explicit request, so no other permission is needed. Astra, Sol and Luna are model families for hard, normal and simple work. Call `list_agent_models` before the first start and take the newest id of the family. If the family isn't offered, or the skill names no model, leave `model` out. Say so in the first case.
+- Always pass `fork_turns="none"`: without it a helper gets your whole conversation, and `model` may be refused.
+- All helpers run at the same time as you. At most four agents run at once and you are one of them, so start up to three, then the next when one ends. Where a skill starts more at once, work in groups of three. Collect results with `wait_agent(timeout_ms)`, and call it again while helpers are still working.
 - A helper's final answer goes to the lead by itself. Where a text has a helper message `team-lead`, that is its final answer. To give a helper more work, or the second pass of a review, use `followup_task`. A shutdown request isn't needed.
 - Helpers have no permission mode and no worktree of their own: all share your files and your sandbox. Let only one at a time write to the same files. For competing versions, let each work in its own copy inside the workspace, or one after the other.
 - If you can't start helpers, do their work yourself, one role at a time, and say so.
@@ -47,7 +52,8 @@ The skills were written for another agent and converted. This guide wins whereve
 
 `{memory_dir}` is the folder with the project's notes (`hack/`, `.local/`, `scratch/` or `.dev/`), usually in the main checkout and not in Git.
 
-- **Read** it there, also from another worktree.
-- **Write** there if that works. If the sandbox refuses, don't ask for approval: write to `hack/` in your own workspace, look there first when you read, and tell the user the paths, because these files are gone when the worktree is deleted.
+- **Read** both folders if both exist: the main checkout's first, then the one in your own workspace. The second only adds newer notes of this branch. Finding it is never a reason to skip the first.
+- **Write** to the main checkout's folder if `test -w` says that you can. If not, or if the write is refused, don't ask for approval: write to `hack/` in your own workspace, and tell the user the paths, because these files are gone when the worktree is deleted.
+- Put only your additions into a notes file in the workspace. Don't create empty or placeholder notes there just because a file is missing.
 - Never commit this folder. If Git doesn't ignore it, say so.
 - Where a skill falls back to a folder in the home directory, use the workspace's `hack/` instead.

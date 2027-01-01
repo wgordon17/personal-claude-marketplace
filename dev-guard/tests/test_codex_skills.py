@@ -478,3 +478,42 @@ class TestValidation:
     def test_binary_or_script_is_refused(self, repo: Path):
         put(repo, "alpha/skills/one/run.sh", "true")
         assert "only .md and .json" in run(repo)[1]
+
+
+class TestCodexDefaults:
+    """Codex skips questions and models unless a skill clearly requires them."""
+
+    AGENT = "---\nname: qa\ndescription: Tests\nmodel: haiku\n---\n\n# QA\n\nLook closely.\n"
+
+    def test_role_brings_its_own_model(self, repo):
+        put(repo, "alpha/agents/qa.md", self.AGENT)
+        text = convert(repo, 'Agent(subagent_type="alpha:qa", prompt="Go")\n')
+        assert 'model="Luna"' in text
+
+    def test_model_of_the_call_wins(self, repo):
+        put(repo, "alpha/agents/qa.md", self.AGENT)
+        text = convert(repo, 'Agent(subagent_type="alpha:qa", model="opus", prompt="Go")\n')
+        assert 'model="Astra"' in text
+        assert "Luna" not in text
+
+    def test_call_without_role_or_model_names_none(self, repo):
+        text = convert(repo, 'Agent(name="x", prompt="Go")\n')
+        assert "model=" not in text
+
+    def test_role_file_names_its_model(self, repo):
+        put(repo, "alpha/agents/qa.md", self.AGENT)
+        put(repo, "alpha/skills/one/SKILL.md", skill("Spawn `alpha:qa`.\n"))
+        files = cs.Converter.load(repo).render(["one"])
+        assert files["alpha/references/roles/qa.md"].startswith("Model for this role: Luna.\n")
+
+    def test_skill_that_asks_says_that_questions_are_required(self, repo):
+        text = convert(repo, "Ask with `AskUserQuestion`.\n")
+        assert cs.QUESTIONS_NOTE in text
+        assert cs.QUESTIONS_NOTE not in convert(repo, "Ask nobody.\n")
+
+    def test_left_out_skill_is_not_offered(self, repo):
+        put(repo, "alpha/skills/gone/SKILL.md", skill())
+        put(repo, ".github/codex/skills.toml", CONFIG + '[excluded]\ngone = "no tool"\n')
+        text = convert(repo, "See `/alpha:gone` and `/gone`.\n")
+        assert "$gone" not in text
+        assert text.count("gone (not available in Codex)") == 2
