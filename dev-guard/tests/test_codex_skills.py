@@ -67,6 +67,30 @@ class TestCommittedCopy:
         code, out = run(REPO_ROOT, "--check")
         assert code == 0, out
 
+    def test_rules_lose_no_heading_or_fence(self):
+        """A call that is parsed past its end would swallow the text after it."""
+        converter = cs.Converter.load(REPO_ROOT)
+        original = converter.convert
+        lost: list[str] = []
+        seen = 0
+
+        def spy(text, source, needs):
+            nonlocal seen
+            new = original(text, source, needs)
+            for marker in ("#", "```", "|", "- "):
+                count = [
+                    sum(x.lstrip().startswith(marker) for x in s.split("\n")) for s in (text, new)
+                ]
+                seen += count[0]
+                if count[0] != count[1]:
+                    lost.append(f"{source}: {marker!r} lines {count[0]} -> {count[1]}")
+            return new
+
+        converter.convert = spy
+        converter.render(sorted(converter.skills))
+        assert seen > 1000
+        assert not lost
+
     def test_renovate_changes_no_copied_file(self):
         """A dependency update must never leave codex/ out of date, because nothing rebuilds it."""
         converter = cs.Converter.load(REPO_ROOT)
@@ -277,6 +301,41 @@ class TestTextRules:
 
     def test_call_without_an_end_is_an_error(self, repo: Path):
         put(repo, "alpha/skills/one/SKILL.md", skill('Agent(name="x"\n'))
+        code, out = run(repo)
+        assert code == 1
+        assert "call has no end" in out
+
+    @pytest.mark.parametrize(
+        ("call", "message"),
+        [
+            ('Agent(name="x", budget=3)', "nobody converts: budget"),
+            ('Agent("x", "y")', "nobody converts: without a name"),
+            ('SendMessage(message="x")', "has no `to`"),
+            ('Agent(name="x", name="y")', "twice"),
+        ],
+    )
+    def test_no_argument_is_dropped_silently(self, repo: Path, call: str, message: str):
+        put(repo, "alpha/skills/one/SKILL.md", skill(f"{call}\n"))
+        code, out = run(repo)
+        assert code == 1
+        assert message in out
+
+    def test_quotes_inside_a_message_do_not_hide_the_end(self, repo: Path):
+        text = convert(
+            repo,
+            '```\nSendMessage(to="team-lead",\n'
+            '  message=\'{"a": "doesn\'t, run(\'x\', (y,))"}\',\n  summary="s")\n```\n\n'
+            "## Next role\n\nDon't lose this, (or that).\n",
+        )
+        assert "message='{\"a\": \"doesn't, run('x', (y,))\"}'\n)\n```" in text
+        assert "## Next role\n\nDon't lose this, (or that).\n" in text
+
+    def test_call_never_runs_past_its_code_block(self, repo: Path):
+        put(
+            repo,
+            "alpha/skills/one/SKILL.md",
+            skill('```\nAgent(name="x\n```\n\nText.\n\n```\nAgent(name="y")\n```\n'),
+        )
         code, out = run(repo)
         assert code == 1
         assert "call has no end" in out

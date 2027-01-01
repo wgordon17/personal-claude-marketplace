@@ -45,6 +45,18 @@ HEADING_RE = re.compile(r"^(#{1,6})\s+(.*?)\s*$")
 LINK_RE = re.compile(r"\[([^\[\]]*)\]\(([^()\s]+)\)")
 MODEL_RE = re.compile(r"(?<![\w-])(opus|sonnet|haiku)(?![\w-])", re.IGNORECASE)
 CALL_RE = re.compile(r"\b(Agent|SendMessage)\(")
+# Arguments of the calls that are converted, and those that Codex has nothing for.
+CALL_ARGS = {
+    "Agent": {"name", "description", "subagent_type", "model", "prompt"}
+    | {"mode", "run_in_background", "isolation"},
+    "SendMessage": {"to", "message"} | {"summary"},
+}
+# A string may be followed by the next argument, the end, a note, `+` or another string.
+STRING_END_RE = {
+    '"': re.compile(r"""(?<!\\)"(?=\s*(?:[,:)+←\]}]|f?["']|\Z))"""),
+    "'": re.compile(r"""(?<!\\)'(?=\s*(?:[,:)+←\]}]|\Z))"""),
+}
+JSON_END_RE = re.compile(r"\}'(?=\s*[,)])")
 WORDS = {
     "AskUserQuestion": "request_user_input_async",
     "SendMessage": "followup_task",
@@ -177,10 +189,13 @@ def _end_of_value(text: str, pos: int, where: str) -> int:
     while pos < len(text):
         char = text[pos]
         if char in "\"'" and (char == '"' or not text[pos - 1].isalnum()):
-            pos += 1
-            while pos < len(text) and text[pos] != char:
-                pos += 2 if text[pos] == "\\" else 1
-            pos += 1
+            # The texts don't escape every inner quote, so the closing one is recognized by what
+            # follows it. A quoted JSON object ends with its bracket.
+            closing = JSON_END_RE if text.startswith("'{", pos) else STRING_END_RE[char]
+            end = closing.search(text, pos + 1)
+            if not end:
+                break
+            pos = end.end()
             continue
         if char == "<" and (close := re.compile(r">(?=\s*(?:[,)+←]|$))").search(text, pos)):
             pos = close.end()
@@ -197,9 +212,16 @@ def _end_of_value(text: str, pos: int, where: str) -> int:
     raise ConversionError(f"{where}: call has no end")
 
 
+def call_region(text: str, pos: int) -> str:
+    """Cut the text off where a call that starts here must have ended: at the next fence."""
+    fence = re.compile(r"^\s*(?:`{3,}|~{3,})", re.MULTILINE).search(text, pos)
+    return text[: fence.start()] if fence else text
+
+
 def parse_call(text: str, pos: int, where: str) -> tuple[list[tuple[str, str]], int]:
     """Parse the arguments from just after the opening bracket; return them and the end."""
     args: list[tuple[str, str]] = []
+    text = call_region(text, pos)
     while True:
         end = _end_of_value(text, pos, where)
         raw = text[pos:end].strip()
@@ -230,12 +252,21 @@ def _prefix_message(message: str, note: str) -> str:
 def _convert_call(
     name: str, args: list[tuple[str, str]], agents: set[str], roles: str
 ) -> tuple[str, list[tuple[str, str]]]:
-    if len(args) == 1 and args[0][0] == "" and args[0][1] in {"...", "…"}:
-        return ("spawn_agent" if name == "Agent" else "followup_task"), [("", "...")]
+    more = [arg for arg in args if arg in {("", "..."), ("", "…")}]
+    args = [arg for arg in args if arg not in more]
+    if more and not args:
+        return ("spawn_agent" if name == "Agent" else "followup_task"), more
     given = dict(args)
+    # Nothing may disappear unnoticed: every argument is either converted or dropped on purpose.
+    if unknown := sorted({key or "without a name" for key in given} - CALL_ARGS[name]):
+        raise ConversionError(f"{name} call has arguments nobody converts: {', '.join(unknown)}")
+    if len(given) != len(args):
+        raise ConversionError(f"{name} call names an argument twice")
     out: list[tuple[str, str]] = []
     if name == "SendMessage":
-        target = given.get("to", "...")
+        if "to" not in given:
+            raise ConversionError("SendMessage call has no `to`")
+        target = given["to"]
         if target.strip("\"'") == "team-lead":
             tool = "send_message"
         else:
@@ -245,7 +276,7 @@ def _convert_call(
         out.append(("target", target))
         if "message" in given:
             out.append(("message", given["message"]))
-        return tool, out
+        return tool, out + more
 
     role = given.get("subagent_type", "").strip("\"'").rpartition(":")[2]
     label = given.get("name") or given.get("description")
@@ -265,7 +296,7 @@ def _convert_call(
         out.append(("message", message))
     if len(given) > 1 or message:
         out.append(("fork_turns", '"none"'))
-    return "spawn_agent", out
+    return "spawn_agent", out + more
 
 
 def convert_calls(text: str, agents: set[str], roles: str, where: str) -> str:
@@ -275,7 +306,10 @@ def convert_calls(text: str, agents: set[str], roles: str, where: str) -> str:
     while match := CALL_RE.search(text, pos):
         line = text.count("\n", 0, match.start()) + 1
         args, end = parse_call(text, match.end(), f"{where}:{line}")
-        tool, new_args = _convert_call(match.group(1), args, agents, roles)
+        try:
+            tool, new_args = _convert_call(match.group(1), args, agents, roles)
+        except ConversionError as err:
+            raise ConversionError(f"{where}:{line}: {err}") from err
         rendered = [f"{key}={value}" if key else value for key, value in new_args]
         source_line = text[text.rfind("\n", 0, match.start()) + 1 : match.start()]
         indent = re.match(r"\s*", source_line)
@@ -536,9 +570,10 @@ class Converter:
             rows.append(
                 f"{number}. [{name}]({name})" + (f": {'; '.join(titles)}" if titles else "")
             )
+        count = "1 part" if len(parts) == 1 else f"{len(parts)} parts"
         files[str(folder / "SKILL.md")] = (
-            f"{head}\nThis file is only the start. The instructions are in {len(parts)} parts next "
-            "to it. **Before you act, read every part completely and in this order**, one file per "
+            f"{head}\nThis file is only the start. The instructions are in {count} next to it. "
+            "**Before you act, read every part completely and in this order**, one file per "
             "command. Don't search in them or skip one: later parts hold rules for earlier steps. "
             "If an output was cut off, read the rest.\n\n" + "\n".join(rows) + "\n"
         )
