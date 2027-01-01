@@ -517,3 +517,12 @@ class TestCodexDefaults:
         text = convert(repo, "See `/alpha:gone` and `/gone`.\n")
         assert "$gone" not in text
         assert text.count("gone (not available in Codex)") == 2
+
+    def test_skill_with_notes_says_where_they_are(self, repo):
+        assert cs.NOTES_NOTE in convert(repo, "Read `{memory_dir}/PROJECT.md`.\n")
+        assert cs.NOTES_NOTE not in convert(repo, "Read the code.\n")
+
+    def test_default_agent_type_starts_fresh(self, repo):
+        text = convert(repo, 'Launch one (`Agent`, `subagent_type: "general-purpose"`).\n')
+        assert 'fork_turns="none"' in text
+        assert "general-purpose" not in text

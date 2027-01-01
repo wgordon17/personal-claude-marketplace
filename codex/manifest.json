@@ -1,4 +1,25 @@
 {
   "schema": 1,
-  "skills": []
+  "skills": [
+    {
+      "name": "incremental-planning",
+      "plugin": "code-quality",
+      "path": "code-quality/skills/incremental-planning"
+    },
+    {
+      "name": "index-repo",
+      "plugin": "code-quality",
+      "path": "code-quality/skills/index-repo"
+    },
+    {
+      "name": "test-runner",
+      "plugin": "code-quality",
+      "path": "code-quality/skills/test-runner"
+    },
+    {
+      "name": "uv-python",
+      "plugin": "code-quality",
+      "path": "code-quality/skills/uv-python"
+    }
+  ]
 }

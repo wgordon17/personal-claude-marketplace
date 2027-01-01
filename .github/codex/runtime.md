@@ -24,9 +24,10 @@ Ask with `request_user_input_async(questions=[{"title": "...", "options": ["..."
 
 - **A question that a skill asks for is a required answer, not an optional clarification.** A clear task, light planning or a sensible default is no reason to skip it, to answer it yourself or to write an assumption down instead.
 - After asking, end your turn and leave the question pending. Don't wait with `sleep`, don't go on after some seconds without an answer, and never act as if the user had agreed.
-- Nothing that depends on the answer may exist before it: no plan file before the planning questions are answered, for example.
+- Nothing that depends on the answer may exist before it: no plan file in any folder, the temporary one included, before the planning questions are answered, for example.
+- All of this also holds when another agent sent the prompt and not the user.
 - An option is one plain string. Where a skill has `question`, `label` and `description`, the question becomes `title` and each option "label: description". Leave out `header` and `multiSelect`; if several answers may be picked, say so in the title.
-- The first option is preselected, so put the recommended one first. Use a skill's fixed options as they are, all of them. When you write your own, give two or three. The user can always type another answer.
+- The first option is preselected, so put the recommended one first. Use a skill's fixed options as they are, all of them, but if the first one would publish something (an issue, a comment), put the option that does nothing first. When you write your own, give two or three. The user can always type another answer.
 - Ask up to three short questions per call. Spread longer lists over several calls.
 - Only the lead asks. A helper puts its question in its final answer.
 
@@ -52,7 +53,7 @@ Ask with `request_user_input_async(questions=[{"title": "...", "options": ["..."
 
 `{memory_dir}` is the folder with the project's notes (`hack/`, `.local/`, `scratch/` or `.dev/`), usually in the main checkout and not in Git.
 
-- **Read** both folders if both exist: the main checkout's first, then the one in your own workspace. The second only adds newer notes of this branch. Finding it is never a reason to skip the first.
+- **Read** both folders if both exist: the main checkout's first (the first path that `git worktree list` prints), then the one in your own workspace. The second only adds newer notes of this branch. Finding it is never a reason to skip the first.
 - **Write** to the main checkout's folder if `test -w` says that you can. If not, or if the write is refused, don't ask for approval: write to `hack/` in your own workspace, and tell the user the paths, because these files are gone when the worktree is deleted.
 - Put only your additions into a notes file in the workspace. Don't create empty or placeholder notes there just because a file is missing.
 - Never commit this folder. If Git doesn't ignore it, say so.

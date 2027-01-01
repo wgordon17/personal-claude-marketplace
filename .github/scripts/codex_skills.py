@@ -44,7 +44,14 @@ QUESTIONS_NOTE = (
     "\n**Every question that this skill asks for is required, not optional clarification.** When a "
     "step asks the user something, call `request_user_input_async`, end your turn and leave the "
     "question pending until the user answers. A clear task, a small task or a sensible default is "
-    "no reason to skip a question or to answer it yourself.\n"
+    "no reason to skip a question or to answer it yourself. This also holds when another agent "
+    "sent the prompt.\n"
+)
+# Codex stops at the first notes folder it sees unless a text names the command that finds both.
+NOTES_NOTE = (
+    "\n**Project notes:** they are in the main checkout, the first path that `git worktree list` "
+    "prints. Before you plan or change anything, read `hack/PROJECT.md` and `hack/LESSONS.md` "
+    "there first, then the ones in your own worktree. Skip files that don't exist.\n"
 )
 
 NAME_RE = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
@@ -540,6 +547,8 @@ class Converter:
             return f"role:{name}" if name in agents else name
 
         text = re.sub(rf"(?<![\w-])(?:{prefix}):([a-z][a-z-]*[a-z])", unprefix, text)
+        # The default agent type has no role file; what matters is that it starts fresh.
+        text = re.sub(r'subagent_type[:=]\s*"general-purpose"', 'fork_turns="none"', text)
         text = re.sub(r"(`?)\bCronCreate\1 (?:watchdog|job)\b", "watchdog", text)
         text = WORD_RE.sub(lambda m: WORDS[m.group(1)], text)
         text = MODEL_RE.sub(lambda m: MODELS[m.group(1).lower()], text)
@@ -575,6 +584,8 @@ class Converter:
         )
         if "request_user_input_async" in body:
             head += QUESTIONS_NOTE
+        if "{memory_dir}" in body:
+            head += NOTES_NOTE
         folder = PurePosixPath(skill.plugin, "skills", skill.name)
         if len(f"{head}\n{body}".encode()) <= MAX_SKILL_BYTES:
             return {str(folder / "SKILL.md"): f"{head}\n{body}"}

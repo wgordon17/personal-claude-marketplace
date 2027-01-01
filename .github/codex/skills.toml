@@ -4,7 +4,7 @@ plugins = ["code-quality", "git-tools"]
 
 # Only skills that passed a test in a real Codex. Everything else is converted and checked, but
 # not published.
-ready = []
+ready = ["incremental-planning", "index-repo", "test-runner", "uv-python"]
 
 [excluded]
 lsp-navigation = "Codex has no language server tool"
