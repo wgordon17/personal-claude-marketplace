@@ -40,7 +40,7 @@ fetchaller-mcp omits the `executable_path` argument when constructing
 `wafer-py`'s `BrowserSolver` (confirmed directly in fetchaller-mcp's
 `server.py` at the pinned commit), and `BrowserSolver` itself then falls back
 to its own OS-standard Chrome auto-detection — confirmed directly in
-`wafer-py`'s own `browser/_solver.py` at the pinned `0.7.14` version
+`wafer-py`'s own `browser/_solver.py` at the pinned `0.8.3` version
 (`_browser_executable()` calls `_system_chrome_executable()` when no
 executable path was configured). On macOS that fallback checks exactly
 `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome`. If a Chrome
@@ -57,8 +57,8 @@ fetchaller-mcp's README at the pinned commit, its documented environment
 variables, and `wafer-py`'s `BrowserSolver` API): fetchaller-mcp exposes no
 `CHROME_ARGS`-style environment variable or launch-flag passthrough, and
 `wafer-py`'s `BrowserSolver` only accepts `executable_path`, `headless`,
-`idle_timeout`, `solve_timeout`, `egress_guard_proxy`, `proxy_server`, and
-`timezone` — no `user_data_dir` parameter (though Patchright's
+`idle_timeout`, `solve_timeout`, `egress_guard_proxy`, `proxy`, `timezone`,
+and `platform` — no `user_data_dir` parameter (though Patchright's
 `chromium.launch()` creates a fresh temporary profile directory internally).
 As defense-in-depth against any upstream regression that attaches to a
 persistent user profile, install a second, separate Chrome (or Chrome for
@@ -68,7 +68,7 @@ that instead.
 ## Pinned version
 
 Pinned to
-[`v3.8.12`](https://github.com/Averyy/fetchaller-mcp/commit/500078f7f349d080de1fb7f231cd5d11f3fc42d2)
+[`v3.9.6`](https://github.com/Averyy/fetchaller-mcp/commit/de7cc4a978b647e365ca864d498f19d6b22cc5cb)
 rather than tracking `main`,
 because:
 - Solo maintainer, fast-moving scraper/WAF surface
@@ -77,7 +77,7 @@ because:
 - Depends on `wafer-py[browser]`, a fast-churning, trust-critical dependency
   (TLS-fingerprint impersonation + bot-challenge solving)
 
-`.mcp.json` additionally pins `--with "wafer-py[browser]==0.7.14"` — the exact
+`.mcp.json` additionally pins `--with "wafer-py[browser]==0.8.3"` — the exact
 version fetchaller-mcp's own `uv.lock` (and `pyproject.toml`) resolves to at
 this commit. This explicit `--with` pin is kept as defense-in-depth:
 `uvx --from git+` does not consult the target repository's own `uv.lock` when
@@ -88,13 +88,13 @@ upstream commit ever uses a `>=` floor in `pyproject.toml` without `--with`,
 SHA pin holding fetchaller-mcp's own code fixed.
 
 `.mcp.json` also caps Python via `--python "<3.15"` because
-`wafer-py[browser]==0.7.14` depends on `onnxruntime`, which does not yet publish
+`wafer-py[browser]==0.8.3` depends on `onnxruntime`, which does not yet publish
 `cp315` wheels — without the cap, `uvx` selects managed CPython 3.15 when
 installed and fails to resolve dependencies.
 
-The combined `uvx --python "<3.15" --from git+...@500078f7f --with "wafer-py[browser]==0.7.14"
+The combined `uvx --python "<3.15" --from git+...@de7cc4a97 --with "wafer-py[browser]==0.8.3"
 fetchaller-mcp` invocation was independently live-verified (via `--help`,
-Reddit reads, and `web.archive.org`) to resolve and start cleanly (2026-11-15).
+Reddit reads and `search_reddit`, and `web.archive.org`) to resolve and start cleanly (2026-12-30).
 This verification is also a permanent regression test —
 `dev-guard/tests/test_plugin_integrity.py::TestFetchallerMcpConfigSecurity::test_live_uvx_invocation_resolves_and_starts`,
 opt-in via `make test-live`.
@@ -151,7 +151,7 @@ below is completed. To bump the pin:
   shared/multi-tenant environment.
 
 **Tool capability audit** (performed at the pinned commit,
-`500078f7f349d080de1fb7f231cd5d11f3fc42d2`, covering all 28 registered MCP
+`de7cc4a978b647e365ca864d498f19d6b22cc5cb`, covering all 28 registered MCP
 tools, and re-required on every future SHA bump per the manual update process
 above):
 

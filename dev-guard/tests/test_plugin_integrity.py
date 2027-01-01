@@ -1089,6 +1089,19 @@ class TestFetchallerMcpConfigSecurity:
         with pytest.raises(AssertionError, match=f"must pin {re.escape(repr(orig_with_arg))}"):
             self.test_wafer_py_version_pinned(tmp_mcp)
 
+        # Extra uvx flags (duplicate --with, -w<pkg>, --with-requirements, --overrides) fail closed
+        for extra_args in (
+            ["--with", "wafer-py"],
+            ["-wwafer-py"],
+            ["--with-requirements", "reqs.txt"],
+            ["--overrides", "overrides.txt"],
+        ):
+            dup_with_data = json.loads(orig_mcp)
+            dup_with_data["mcpServers"]["fetchaller"]["args"].extend(extra_args)
+            tmp_mcp.write_text(json.dumps(dup_with_data), encoding="utf-8")
+            with pytest.raises(AssertionError, match="unexpected uvx args shape"):
+                self.test_wafer_py_version_pinned(tmp_mcp)
+
     @pytest.mark.parametrize("mcp_path", [FETCHALLER_MCP_JSON, FETCHALLER_AGENT_MCP_JSON])
     def test_no_http_mode_flag(self, mcp_path: Path):
         """--http must never appear in args (stdio-only, per Security Flags)."""
@@ -1100,12 +1113,21 @@ class TestFetchallerMcpConfigSecurity:
     @pytest.mark.parametrize("mcp_path", [FETCHALLER_MCP_JSON, FETCHALLER_AGENT_MCP_JSON])
     def test_wafer_py_version_pinned(self, mcp_path: Path):
         """The wafer-py[browser] pin must stay present and exact -- guards
-        against it being accidentally dropped during a future SHA bump."""
+        against it being accidentally dropped or overridden via extra uvx flags."""
         args = self._load_args(mcp_path)
-        with_index = args.index("--with")
-        assert args[with_index + 1] == "wafer-py[browser]==0.7.14", (
-            f"{mcp_path.relative_to(REPO_ROOT)} must pin 'wafer-py[browser]==0.7.14' via --with, "
-            f"got: {args[with_index + 1]!r}"
+        assert len(args) == 7 and [args[0], args[2], args[4], args[6]] == [
+            "--python",
+            "--from",
+            "--with",
+            "fetchaller-mcp",
+        ], (
+            f"{mcp_path.relative_to(REPO_ROOT)} has unexpected uvx args shape "
+            "(expected ['--python', <spec>, '--from', <git+sha>, '--with', <pin>, "
+            f"'fetchaller-mcp']): {args!r}"
+        )
+        assert args[5] == "wafer-py[browser]==0.8.3", (
+            f"{mcp_path.relative_to(REPO_ROOT)} must pin 'wafer-py[browser]==0.8.3' via --with, "
+            f"got: {args[5]!r}"
         )
 
     @pytest.mark.parametrize("mcp_path", [FETCHALLER_MCP_JSON, FETCHALLER_AGENT_MCP_JSON])

@@ -49,7 +49,7 @@ roadmap (several plans) ──► swarm ──► pr-review ──► fix ──
 | vscode-html-css-npx | 1.1.2 | HTML/CSS language servers (requires vscode-langservers-extracted on PATH) |
 | rust-analyzer-rustup | 1.1.0 | Rust language server (requires rust-analyzer via rustup) |
 
-### dev-guard (v1.77.1)
+### dev-guard (v1.77.2)
 
 Development environment policy enforcement: tool selection guard, commit validation, URL fetch guard, trust management, oc/kubectl introspection, subagent…
 
@@ -290,7 +290,7 @@ Draw.io diagram generation skill — creates native .drawio files with optional 
 |---|---|---|
 | drawio | <small>Read, Write, Bash</small> | — |
 
-### fetchaller-mcp (v1.0.4)
+### fetchaller-mcp (v1.0.5)
 
 Pinned MCP fetch/search server for domains that block Claude's built-in WebFetch/WebSearch (Reddit and 15 other sites), verified live against Reddit and…
 

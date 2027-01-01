@@ -8,9 +8,9 @@
         "--python",
         "<3.15",
         "--from",
-        "git+https://github.com/Averyy/fetchaller-mcp@500078f7f349d080de1fb7f231cd5d11f3fc42d2",
+        "git+https://github.com/Averyy/fetchaller-mcp@de7cc4a978b647e365ca864d498f19d6b22cc5cb",
         "--with",
-        "wafer-py[browser]==0.7.14",
+        "wafer-py[browser]==0.8.3",
         "fetchaller-mcp"
       ],
       "env": {
